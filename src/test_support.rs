@@ -1,0 +1,27 @@
+//! Helpers shared by the unit tests of every module. Compiled only for tests.
+
+use crate::{Block, BlockKind, Page};
+
+/// Builds a page from `(kind, text)` pairs, so tests can describe a page in
+/// one line.
+pub(crate) fn page_with(blocks: &[(BlockKind, &str)]) -> Page {
+    Page {
+        blocks: blocks
+            .iter()
+            .map(|(kind, text)| Block::new(*kind, *text))
+            .collect(),
+    }
+}
+
+/// The type of every block, in order.
+pub(crate) fn kinds(page: &Page) -> Vec<BlockKind> {
+    page.blocks.iter().map(|block| block.kind).collect()
+}
+
+/// The text of every block, in order.
+pub(crate) fn texts(page: &Page) -> Vec<&str> {
+    page.blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect()
+}

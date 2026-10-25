@@ -1,0 +1,220 @@
+//! Block types, and the rules that depend only on the type.
+
+/// The type of a block.
+///
+/// Adding a type means handling it in every `match` on `BlockKind`, in the
+/// core and in the apps: the compiler lists each place to update.
+///
+/// Types that need their own data (an image needs a file, a code block a
+/// language, a database block a database) will be added when that data is
+/// designed (see the block table in `SPECS.fr.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    /// Title of the page. Always the first block, and only the first block.
+    Title,
+    /// Plain text.
+    Paragraph,
+    /// Largest section heading (`# ` shortcut).
+    Heading1,
+    /// Section heading (`## ` shortcut).
+    Heading2,
+    /// Sub-section heading (`### ` shortcut).
+    Heading3,
+    /// Smallest heading (`#### ` shortcut).
+    Heading4,
+    /// Bulleted list item (`- ` shortcut).
+    Bulleted,
+    /// Numbered list item (`1. ` shortcut). The number is computed when
+    /// drawing, see [`Page::list_number`](crate::Page::list_number).
+    Numbered,
+    /// To-do item with a checkbox (`[] ` shortcut).
+    Todo {
+        /// Whether the checkbox is ticked.
+        checked: bool,
+    },
+    /// Toggle list item: a line that can fold its content (`> ` shortcut, as
+    /// in Notion). Until blocks can be nested, it behaves like a list item
+    /// with a disclosure arrow.
+    Toggle,
+    /// Quotation (`" ` shortcut).
+    Quote,
+    /// Highlighted note with an icon, to make a piece of text stand out
+    /// (`| ` shortcut).
+    Callout,
+    /// Horizontal line (`---` shortcut). The only block without text.
+    Divider,
+}
+
+impl BlockKind {
+    /// Block types offered in the `/` menu and in "Turn into…", in display
+    /// order. `Title` is excluded: a page has exactly one title.
+    pub const MENU: [BlockKind; 12] = [
+        BlockKind::Paragraph,
+        BlockKind::Heading1,
+        BlockKind::Heading2,
+        BlockKind::Heading3,
+        BlockKind::Heading4,
+        BlockKind::Bulleted,
+        BlockKind::Numbered,
+        BlockKind::Todo { checked: false },
+        BlockKind::Toggle,
+        BlockKind::Quote,
+        BlockKind::Callout,
+        BlockKind::Divider,
+    ];
+
+    /// Name shown to the user.
+    ///
+    /// User-facing text will probably move to the apps when we add
+    /// translations: the core shouldn't decide how things are worded.
+    pub fn label(self) -> &'static str {
+        match self {
+            BlockKind::Title => "Page title",
+            BlockKind::Paragraph => "Text",
+            BlockKind::Heading1 => "Heading 1",
+            BlockKind::Heading2 => "Heading 2",
+            BlockKind::Heading3 => "Heading 3",
+            BlockKind::Heading4 => "Heading 4",
+            BlockKind::Bulleted => "Bulleted list",
+            BlockKind::Numbered => "Numbered list",
+            BlockKind::Todo { .. } => "To-do",
+            BlockKind::Toggle => "Toggle list",
+            BlockKind::Quote => "Quote",
+            BlockKind::Callout => "Callout",
+            BlockKind::Divider => "Divider",
+        }
+    }
+
+    /// Extra search words for the `/` menu, on top of [`label`](Self::label),
+    /// so that `/todo` or `/h1` work as in Notion.
+    pub fn keywords(self) -> &'static str {
+        match self {
+            BlockKind::Title => "",
+            BlockKind::Paragraph => "paragraph plain",
+            BlockKind::Heading1 => "h1 heading",
+            BlockKind::Heading2 => "h2 heading",
+            BlockKind::Heading3 => "h3 heading",
+            BlockKind::Heading4 => "h4 heading",
+            BlockKind::Bulleted => "bullet ul",
+            BlockKind::Numbered => "ol",
+            BlockKind::Todo { .. } => "todo checkbox task",
+            BlockKind::Toggle => "toggle collapse fold",
+            BlockKind::Quote => "blockquote citation",
+            BlockKind::Callout => "callout note tip",
+            BlockKind::Divider => "hr line separator",
+        }
+    }
+
+    /// Markdown shortcut that creates this type, as shown in the `/` menu.
+    /// Typed at the start of a paragraph and followed by a space (except
+    /// `---`, which needs no space).
+    pub fn markdown_shortcut(self) -> Option<&'static str> {
+        match self {
+            BlockKind::Heading1 => Some("#"),
+            BlockKind::Heading2 => Some("##"),
+            BlockKind::Heading3 => Some("###"),
+            BlockKind::Heading4 => Some("####"),
+            BlockKind::Bulleted => Some("-"),
+            BlockKind::Numbered => Some("1."),
+            BlockKind::Todo { .. } => Some("[]"),
+            BlockKind::Quote => Some("\""),
+            BlockKind::Divider => Some("---"),
+            BlockKind::Toggle => Some(">"),
+            BlockKind::Callout => Some("|"),
+            BlockKind::Title | BlockKind::Paragraph => None,
+        }
+    }
+
+    /// The type created by a Markdown prefix typed at the start of a
+    /// paragraph, space included (`"## "` → [`BlockKind::Heading2`]).
+    /// Accepts a few alternative spellings (`* `, `[ ] `, `[x] `).
+    /// The divider shortcut, which has no space, is handled by the page.
+    pub(crate) fn from_markdown_prefix(prefix: &str) -> Option<BlockKind> {
+        match prefix {
+            "# " => Some(BlockKind::Heading1),
+            "## " => Some(BlockKind::Heading2),
+            "### " => Some(BlockKind::Heading3),
+            "#### " => Some(BlockKind::Heading4),
+            "- " | "* " => Some(BlockKind::Bulleted),
+            "1. " => Some(BlockKind::Numbered),
+            "[] " | "[ ] " => Some(BlockKind::Todo { checked: false }),
+            "[x] " => Some(BlockKind::Todo { checked: true }),
+            "\" " => Some(BlockKind::Quote),
+            "> " => Some(BlockKind::Toggle),
+            "| " => Some(BlockKind::Callout),
+            _ => None,
+        }
+    }
+
+    /// Whether blocks of this type hold editable text. Only a divider doesn't;
+    /// the cursor never stops on it.
+    pub fn has_text(self) -> bool {
+        self != BlockKind::Divider
+    }
+
+    /// Whether Enter at the end of this block creates another one of the same
+    /// type, like list items in every text editor.
+    pub(crate) fn continues_on_enter(self) -> bool {
+        matches!(
+            self,
+            BlockKind::Bulleted | BlockKind::Numbered | BlockKind::Todo { .. } | BlockKind::Toggle
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_never_offers_a_title() {
+        assert!(!BlockKind::MENU.contains(&BlockKind::Title));
+    }
+
+    #[test]
+    fn every_menu_type_has_a_label_and_keywords() {
+        for kind in BlockKind::MENU {
+            assert!(!kind.label().is_empty(), "{kind:?}");
+            assert!(!kind.keywords().is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn displayed_shortcut_matches_the_typed_prefix() {
+        // What the menu shows, followed by a space, must create that type.
+        for kind in BlockKind::MENU {
+            let Some(shortcut) = kind.markdown_shortcut() else {
+                continue;
+            };
+            if kind == BlockKind::Divider {
+                continue;
+            }
+            let created = BlockKind::from_markdown_prefix(&format!("{shortcut} "));
+            assert_eq!(created, Some(kind), "{shortcut}");
+        }
+    }
+
+    #[test]
+    fn unknown_prefixes_create_nothing() {
+        for prefix in ["#", "##### ", "2. ", "-", "text "] {
+            assert_eq!(BlockKind::from_markdown_prefix(prefix), None, "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn only_lists_continue_on_enter() {
+        let continuing: Vec<BlockKind> = BlockKind::MENU
+            .into_iter()
+            .filter(|kind| kind.continues_on_enter())
+            .collect();
+        assert_eq!(
+            continuing,
+            [
+                BlockKind::Bulleted,
+                BlockKind::Numbered,
+                BlockKind::Todo { checked: false },
+                BlockKind::Toggle,
+            ]
+        );
+    }
+}

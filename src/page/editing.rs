@@ -1,0 +1,448 @@
+//! What the keyboard does to a page.
+//!
+//! Each operation takes the cursor position, changes the blocks, and returns
+//! where the cursor goes next. The behaviors follow Notion, our reference for
+//! block editing (see the resources in `SPECS.fr.md`).
+
+use std::ops::Range;
+
+use super::Page;
+use crate::block::{Block, BlockKind};
+use crate::caret::Caret;
+
+impl Page {
+    /// Replaces the bytes in `range` of a block's text with `new_text`, and
+    /// returns the cursor position right after the inserted text.
+    ///
+    /// This is the single entry point for typing, deleting and pasting. Line
+    /// breaks in `new_text` become spaces, because a block holds a single line
+    /// (pasting several paragraphs as several blocks will come later).
+    ///
+    /// Returns `None`, and changes nothing, when the block cannot hold text
+    /// (a divider). Found by the property tests: without this check, typing
+    /// on a divider gave it text and put the cursor on it.
+    pub fn replace_text(
+        &mut self,
+        block_index: usize,
+        range: Range<usize>,
+        new_text: &str,
+    ) -> Option<Caret> {
+        let block = &mut self.blocks[block_index];
+        if !block.kind.has_text() {
+            return None;
+        }
+        let single_line_text = new_text.replace(['\n', '\r'], " ");
+        block.text.replace_range(range.clone(), &single_line_text);
+        Some(Caret::new(
+            block_index,
+            range.start + single_line_text.len(),
+        ))
+    }
+
+    /// Enter key: splits the block at the cursor, and returns the cursor at
+    /// the start of the new block.
+    ///
+    /// The text after the cursor moves to a new block below. Its type follows
+    /// Notion's rules:
+    ///
+    /// - a list item, to-do or toggle continues the list (a to-do starts
+    ///   unticked);
+    /// - anything else (title, heading, quote, callout) is followed by a
+    ///   paragraph;
+    /// - Enter on an **empty** list item ends the list: the item turns into a
+    ///   paragraph instead of creating another empty item.
+    ///
+    /// ```
+    /// use atelier_core::{Caret, Page};
+    ///
+    /// let mut page = Page::new("Notes");
+    /// page.blocks[1].text = "Hello world".to_string();
+    ///
+    /// // Cursor after "Hello", press Enter.
+    /// let caret = page.split(Caret::new(1, 5));
+    ///
+    /// assert_eq!(page.blocks[1].text, "Hello");
+    /// assert_eq!(page.blocks[2].text, " world");
+    /// assert_eq!(caret, Caret::new(2, 0)); // start of the new block
+    /// ```
+    pub fn split(&mut self, caret: Caret) -> Caret {
+        let kind = self.blocks[caret.block].kind;
+
+        if kind.continues_on_enter() && self.blocks[caret.block].text.is_empty() {
+            self.blocks[caret.block].kind = BlockKind::Paragraph;
+            return Caret::new(caret.block, 0);
+        }
+
+        if !kind.has_text() {
+            self.blocks
+                .insert(caret.block + 1, Block::new(BlockKind::Paragraph, ""));
+            return Caret::new(caret.block + 1, 0);
+        }
+
+        let text_after_caret = self.blocks[caret.block].text.split_off(caret.offset);
+        let new_kind = match kind {
+            BlockKind::Todo { .. } => BlockKind::Todo { checked: false },
+            list_kind if list_kind.continues_on_enter() => list_kind,
+            _ => BlockKind::Paragraph,
+        };
+        self.blocks
+            .insert(caret.block + 1, Block::new(new_kind, text_after_caret));
+        Caret::new(caret.block + 1, 0)
+    }
+
+    /// Backspace pressed at the very start of a block. Returns the new cursor
+    /// position, or `None` when there is nothing to do (start of the title).
+    ///
+    /// Like Notion, this happens in two steps:
+    ///
+    /// 1. a typed block (list item, heading, quote…) first turns back into a
+    ///    plain paragraph, keeping its text;
+    /// 2. a paragraph merges into the block above it.
+    pub fn backspace_at_start(&mut self, block_index: usize) -> Option<Caret> {
+        match self.blocks[block_index].kind {
+            BlockKind::Title => None,
+            BlockKind::Paragraph | BlockKind::Divider => self.merge_into_previous(block_index),
+            _ => {
+                self.blocks[block_index].kind = BlockKind::Paragraph;
+                Some(Caret::new(block_index, 0))
+            }
+        }
+    }
+
+    /// Delete key pressed at the very end of a block: pulls the next block's
+    /// text into this one. Returns `None` on the last block.
+    pub fn delete_at_end(&mut self, block_index: usize) -> Option<Caret> {
+        if block_index + 1 >= self.blocks.len() {
+            return None;
+        }
+        let length_before = self.blocks[block_index].text.len();
+        self.merge_into_previous(block_index + 1).map(|_| {
+            let offset = length_before.min(self.blocks[block_index].text.len());
+            Caret::new(block_index, offset)
+        })
+    }
+
+    /// Appends the text of a block to the block above it, removes it, and
+    /// returns the cursor at the junction. Dividers have no text, so they are
+    /// simply removed instead.
+    fn merge_into_previous(&mut self, block_index: usize) -> Option<Caret> {
+        if block_index == 0 {
+            return None;
+        }
+        let previous_index = block_index - 1;
+
+        // Text cannot be merged into a divider: remove the divider instead.
+        if !self.blocks[previous_index].kind.has_text() {
+            self.blocks.remove(previous_index);
+            return Some(Caret::new(previous_index, 0));
+        }
+        // A divider being merged just disappears; the cursor goes to the end
+        // of the block above.
+        if !self.blocks[block_index].kind.has_text() {
+            self.blocks.remove(block_index);
+            let end_of_previous = self.blocks[previous_index].text.len();
+            return Some(Caret::new(previous_index, end_of_previous));
+        }
+
+        let removed_block = self.blocks.remove(block_index);
+        let junction = self.blocks[previous_index].text.len();
+        self.blocks[previous_index]
+            .text
+            .push_str(&removed_block.text);
+        Some(Caret::new(previous_index, junction))
+    }
+
+    /// Markdown shortcuts, checked by the app after every insertion (each
+    /// keystroke, each paste).
+    ///
+    /// If the text before the cursor of a paragraph is exactly a shortcut
+    /// (see [`BlockKind::markdown_shortcut`]), the shortcut is removed and the
+    /// block changes type. `---` turns the block into a divider and moves the
+    /// rest of its text to a new paragraph below. Returns the new cursor
+    /// position if a shortcut was applied, `None` otherwise.
+    pub fn apply_markdown_shortcut(&mut self, caret: Caret) -> Option<Caret> {
+        let block = &self.blocks[caret.block];
+        if block.kind != BlockKind::Paragraph {
+            return None;
+        }
+        let typed_prefix = &block.text[..caret.offset];
+
+        if Some(typed_prefix) == BlockKind::Divider.markdown_shortcut() {
+            let block = &mut self.blocks[caret.block];
+            block.text.replace_range(..caret.offset, "");
+            block.kind = BlockKind::Divider;
+            let text_after_shortcut = std::mem::take(&mut block.text);
+            self.blocks.insert(
+                caret.block + 1,
+                Block::new(BlockKind::Paragraph, text_after_shortcut),
+            );
+            return Some(Caret::new(caret.block + 1, 0));
+        }
+
+        let new_kind = BlockKind::from_markdown_prefix(typed_prefix)?;
+        let block = &mut self.blocks[caret.block];
+        block.text.replace_range(..caret.offset, "");
+        block.kind = new_kind;
+        Some(Caret::new(caret.block, 0))
+    }
+
+    /// "Turn into…": changes a block's type and keeps its text. Returns the
+    /// cursor at the end of the block.
+    ///
+    /// Turning a block into a divider moves its text into a new paragraph
+    /// below (a divider has no text), and the returned cursor points there.
+    ///
+    /// Returns `None`, and changes nothing, if the title is involved: the
+    /// title cannot change type, and no other block can become a title.
+    pub fn turn_into(&mut self, block_index: usize, new_kind: BlockKind) -> Option<Caret> {
+        if self.blocks[block_index].kind == BlockKind::Title || new_kind == BlockKind::Title {
+            return None;
+        }
+        if new_kind == BlockKind::Divider {
+            let block = &mut self.blocks[block_index];
+            let moved_text = std::mem::take(&mut block.text);
+            block.kind = BlockKind::Divider;
+            self.blocks.insert(
+                block_index + 1,
+                Block::new(BlockKind::Paragraph, moved_text),
+            );
+            return Some(Caret::new(block_index + 1, 0));
+        }
+        self.blocks[block_index].kind = new_kind;
+        Some(Caret::new(block_index, self.blocks[block_index].text.len()))
+    }
+
+    /// Inserts an empty block of the given type below a block, and returns
+    /// the cursor inside it. Used by the `/` menu when the current block
+    /// already has text. A divider is followed by an empty paragraph, so the
+    /// cursor always lands in a block that can hold text.
+    ///
+    /// Returns `None`, and changes nothing, for a title: a page has exactly
+    /// one. (Found by the property tests.)
+    pub fn insert_block_after(&mut self, block_index: usize, kind: BlockKind) -> Option<Caret> {
+        if kind == BlockKind::Title {
+            return None;
+        }
+        self.blocks.insert(block_index + 1, Block::new(kind, ""));
+        if kind == BlockKind::Divider {
+            self.blocks
+                .insert(block_index + 2, Block::new(BlockKind::Paragraph, ""));
+            return Some(Caret::new(block_index + 2, 0));
+        }
+        Some(Caret::new(block_index + 1, 0))
+    }
+
+    /// Ticks or unticks a to-do. Does nothing on other block types.
+    pub fn toggle_todo(&mut self, block_index: usize) {
+        if let BlockKind::Todo { checked } = &mut self.blocks[block_index].kind {
+            *checked = !*checked;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{kinds, page_with, texts};
+
+    #[test]
+    fn split_paragraph_in_the_middle() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (BlockKind::Paragraph, "Bonjour")]);
+        let caret = page.split(Caret::new(1, 3));
+        assert_eq!(texts(&page), ["T", "Bon", "jour"]);
+        assert_eq!(caret, Caret::new(2, 0));
+    }
+
+    #[test]
+    fn split_title_creates_paragraph() {
+        let mut page = page_with(&[(BlockKind::Title, "Ma page")]);
+        page.split(Caret::new(0, 7));
+        assert_eq!(kinds(&page), [BlockKind::Title, BlockKind::Paragraph]);
+    }
+
+    #[test]
+    fn split_heading_creates_paragraph_but_list_continues() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Heading1, "H"),
+            (BlockKind::Todo { checked: true }, "fait"),
+        ]);
+        page.split(Caret::new(1, 1));
+        assert_eq!(page.blocks[2].kind, BlockKind::Paragraph);
+        page.split(Caret::new(3, 4));
+        assert_eq!(page.blocks[4].kind, BlockKind::Todo { checked: false });
+    }
+
+    #[test]
+    fn split_toggle_continues_but_callout_does_not() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Toggle, "Details"),
+            (BlockKind::Callout, "Note"),
+        ]);
+        page.split(Caret::new(1, 7));
+        assert_eq!(page.blocks[2].kind, BlockKind::Toggle);
+        page.split(Caret::new(3, 4));
+        assert_eq!(page.blocks[4].kind, BlockKind::Paragraph);
+    }
+
+    #[test]
+    fn enter_on_empty_list_item_turns_it_into_text() {
+        let mut page = page_with(&[(BlockKind::Title, ""), (BlockKind::Bulleted, "")]);
+        let caret = page.split(Caret::new(1, 0));
+        assert_eq!(kinds(&page), [BlockKind::Title, BlockKind::Paragraph]);
+        assert_eq!(caret, Caret::new(1, 0));
+    }
+
+    #[test]
+    fn backspace_on_list_item_first_converts_then_merges() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Paragraph, "Avant"),
+            (BlockKind::Bulleted, "puce"),
+        ]);
+        assert_eq!(page.backspace_at_start(2), Some(Caret::new(2, 0)));
+        assert_eq!(page.blocks[2].kind, BlockKind::Paragraph);
+        assert_eq!(page.backspace_at_start(2), Some(Caret::new(1, 5)));
+        assert_eq!(texts(&page), ["", "Avantpuce"]);
+    }
+
+    #[test]
+    fn backspace_at_title_start_does_nothing() {
+        let mut page = page_with(&[(BlockKind::Title, "T")]);
+        assert_eq!(page.backspace_at_start(0), None);
+    }
+
+    #[test]
+    fn backspace_after_divider_removes_it() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Divider, ""),
+            (BlockKind::Paragraph, "x"),
+        ]);
+        assert_eq!(page.backspace_at_start(2), Some(Caret::new(1, 0)));
+        assert_eq!(kinds(&page), [BlockKind::Title, BlockKind::Paragraph]);
+    }
+
+    #[test]
+    fn delete_at_end_merges_next() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Paragraph, "ab"),
+            (BlockKind::Paragraph, "cd"),
+        ]);
+        assert_eq!(page.delete_at_end(1), Some(Caret::new(1, 2)));
+        assert_eq!(texts(&page), ["", "abcd"]);
+        assert_eq!(page.delete_at_end(1), None);
+    }
+
+    #[test]
+    fn markdown_shortcuts() {
+        for (prefix, kind) in [
+            ("# ", BlockKind::Heading1),
+            ("## ", BlockKind::Heading2),
+            ("### ", BlockKind::Heading3),
+            ("#### ", BlockKind::Heading4),
+            ("- ", BlockKind::Bulleted),
+            ("1. ", BlockKind::Numbered),
+            ("| ", BlockKind::Callout),
+            ("> ", BlockKind::Toggle),
+            ("[] ", BlockKind::Todo { checked: false }),
+            ("\" ", BlockKind::Quote),
+        ] {
+            let mut page = page_with(&[(BlockKind::Title, ""), (BlockKind::Paragraph, prefix)]);
+            let caret = page.apply_markdown_shortcut(Caret::new(1, prefix.len()));
+            assert_eq!(caret, Some(Caret::new(1, 0)), "{prefix}");
+            assert_eq!(page.blocks[1].kind, kind, "{prefix}");
+            assert_eq!(page.blocks[1].text, "", "{prefix}");
+        }
+    }
+
+    #[test]
+    fn markdown_shortcut_keeps_following_text() {
+        let mut page = page_with(&[(BlockKind::Title, ""), (BlockKind::Paragraph, "# Bonjour")]);
+        page.apply_markdown_shortcut(Caret::new(1, 2));
+        assert_eq!(page.blocks[1].text, "Bonjour");
+    }
+
+    #[test]
+    fn markdown_shortcut_only_at_block_start_of_paragraph() {
+        let mut page = page_with(&[(BlockKind::Title, ""), (BlockKind::Paragraph, "a # ")]);
+        assert_eq!(page.apply_markdown_shortcut(Caret::new(1, 4)), None);
+        let mut page = page_with(&[(BlockKind::Title, ""), (BlockKind::Heading1, "# ")]);
+        assert_eq!(page.apply_markdown_shortcut(Caret::new(1, 2)), None);
+    }
+
+    #[test]
+    fn triple_dash_creates_divider() {
+        let mut page = page_with(&[(BlockKind::Title, ""), (BlockKind::Paragraph, "---")]);
+        let caret = page.apply_markdown_shortcut(Caret::new(1, 3));
+        assert_eq!(
+            kinds(&page),
+            [BlockKind::Title, BlockKind::Divider, BlockKind::Paragraph]
+        );
+        assert_eq!(caret, Some(Caret::new(2, 0)));
+    }
+
+    #[test]
+    fn turn_into_keeps_text_and_never_touches_title() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (BlockKind::Paragraph, "x")]);
+        page.turn_into(1, BlockKind::Quote);
+        assert_eq!(page.blocks[1].kind, BlockKind::Quote);
+        assert_eq!(page.blocks[1].text, "x");
+        assert_eq!(page.turn_into(0, BlockKind::Heading1), None);
+        assert_eq!(page.blocks[0].kind, BlockKind::Title);
+        assert_eq!(page.turn_into(1, BlockKind::Title), None);
+        assert_eq!(page.blocks[1].kind, BlockKind::Quote);
+    }
+
+    #[test]
+    fn insert_block_after_divider_adds_paragraph() {
+        let mut page = page_with(&[(BlockKind::Title, ""), (BlockKind::Paragraph, "x")]);
+        assert_eq!(
+            page.insert_block_after(1, BlockKind::Heading2),
+            Some(Caret::new(2, 0))
+        );
+        let caret = page.insert_block_after(2, BlockKind::Divider);
+        assert_eq!(
+            kinds(&page),
+            [
+                BlockKind::Title,
+                BlockKind::Paragraph,
+                BlockKind::Heading2,
+                BlockKind::Divider,
+                BlockKind::Paragraph
+            ]
+        );
+        assert_eq!(caret, Some(Caret::new(4, 0)));
+        assert_eq!(page.insert_block_after(0, BlockKind::Title), None);
+    }
+
+    #[test]
+    fn toggle_todo_flips_only_todos() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Todo { checked: false }, "a"),
+            (BlockKind::Paragraph, "b"),
+        ]);
+        page.toggle_todo(1);
+        page.toggle_todo(2);
+        assert_eq!(page.blocks[1].kind, BlockKind::Todo { checked: true });
+        assert_eq!(page.blocks[2].kind, BlockKind::Paragraph);
+    }
+
+    #[test]
+    fn replace_text_flattens_newlines() {
+        let mut page = page_with(&[(BlockKind::Title, ""), (BlockKind::Paragraph, "ac")]);
+        let caret = page.replace_text(1, 1..1, "b\nb");
+        assert_eq!(page.blocks[1].text, "ab bc");
+        assert_eq!(caret, Some(Caret::new(1, 4)));
+    }
+
+    #[test]
+    fn replace_text_refuses_dividers() {
+        let mut page = page_with(&[(BlockKind::Title, ""), (BlockKind::Divider, "")]);
+        assert_eq!(page.replace_text(1, 0..0, "x"), None);
+        assert_eq!(page.blocks[1].text, "");
+    }
+}

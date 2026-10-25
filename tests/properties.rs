@@ -1,39 +1,25 @@
-//! Property-based tests for the page model.
+//! Property-based tests for the page model: rules that must hold for any page
+//! and any sequence of edits, checked on random inputs (see the "How we test"
+//! section of `GUIDE.md` in the docs repository).
 //!
-//! A unit test checks one example chosen by hand. A **property test** states a
-//! rule that must hold for *every* input, and lets `proptest` generate
-//! hundreds of random inputs to try to break it. When it finds a failing
-//! input, it *shrinks* it: it simplifies the input step by step until it finds
-//! the smallest one that still fails, and prints it. That minimal example is
-//! usually enough to understand the bug.
+//! When a property finds a bug, the minimal failing case also becomes a named
+//! unit test next to the fixed code (for example
+//! `replace_text_refuses_dividers` in `src/page/editing.rs`).
 //!
-//! When a property finds a bug, we fix it and also add the minimal failing
-//! case as a named unit test in `src/lib.rs` (for example
-//! `replace_text_refuses_dividers`), so that this exact bug is checked forever
-//! with a readable name.
-//!
-//! The number of random cases per property defaults to 256. For a deeper
-//! search, run: `PROPTEST_CASES=10000 cargo test --release`.
-//!
-//! This file lives in `tests/`, so it is an *integration test*: it only sees
-//! the public API of `atelier_core`, exactly like the app.
+//! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    BlockKind, Caret, Page, next_boundary, next_word_end, previous_boundary, previous_word_start,
+    Block, BlockKind, Caret, Page, next_boundary, next_word_end, previous_boundary,
+    previous_word_start,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
 
 // --- Generators -------------------------------------------------------------
-//
-// A *strategy* describes how to generate random values of a type. proptest
-// composes small strategies into bigger ones: `prop_oneof!` picks one of
-// several, `prop_map` transforms a generated value, `vec(…)` builds lists.
 
 /// Short random text that mixes plain letters, accents, emoji (a thumbs-up and
 /// a skin-tone modifier, which form one grapheme together), spaces, line
 /// breaks, and the characters used by Markdown shortcuts and the `/` menu.
-/// A string literal used as a strategy is a regular expression.
 fn text() -> impl Strategy<Value = String> {
     "[abé👍🏽 \n#*\\-\\[\\]x>/1.]{0,12}"
 }
@@ -47,10 +33,13 @@ fn any_kind() -> impl Strategy<Value = BlockKind> {
         Just(BlockKind::Heading1),
         Just(BlockKind::Heading2),
         Just(BlockKind::Heading3),
+        Just(BlockKind::Heading4),
         Just(BlockKind::Bulleted),
         Just(BlockKind::Numbered),
         any::<bool>().prop_map(|checked| BlockKind::Todo { checked }),
+        Just(BlockKind::Toggle),
         Just(BlockKind::Quote),
+        Just(BlockKind::Callout),
         Just(BlockKind::Divider),
     ]
 }
@@ -59,7 +48,7 @@ fn any_kind() -> impl Strategy<Value = BlockKind> {
 /// `Title`. Line breaks are removed and dividers are empty, so the page
 /// respects every invariant before we start editing it.
 fn page() -> impl Strategy<Value = Page> {
-    let content_kind = any_kind().prop_filter("only one title", |k| *k != BlockKind::Title);
+    let content_kind = any_kind().prop_filter("only one title", |kind| *kind != BlockKind::Title);
     (text(), prop::collection::vec((content_kind, text()), 0..8)).prop_map(|(title, blocks)| {
         let mut page = Page::new(title.replace('\n', " "));
         page.blocks.pop();
@@ -69,7 +58,7 @@ fn page() -> impl Strategy<Value = Page> {
             } else {
                 String::new()
             };
-            page.blocks.push(atelier_core::Block::new(kind, text));
+            page.blocks.push(Block::new(kind, text));
         }
         page
     })
@@ -78,8 +67,8 @@ fn page() -> impl Strategy<Value = Page> {
 /// One editing action, as the editor would perform it.
 #[derive(Clone, Debug)]
 enum Op {
-    /// Type (or paste) text at the cursor, then check Markdown shortcuts if
-    /// it was a space, like the editor does.
+    /// Type (or paste) text at the cursor, then check Markdown shortcuts,
+    /// like the editor does.
     Type(String),
     /// Replace a range of text (typing over a selection).
     ReplaceSelection(String),
@@ -110,24 +99,24 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// An action plus where it happens. `Index` is a random position that
-/// proptest lets us map onto any list size, so the same step works whatever
-/// the page looks like at that moment.
+/// An action plus where it happens. The positions are random indexes mapped
+/// onto the page as it is at that moment, so a step stays valid whatever the
+/// previous steps did.
 #[derive(Clone, Debug)]
 struct Step {
     op: Op,
     block: Index,
     offset: Index,
-    other_offset: Index,
+    selection_end: Index,
 }
 
 fn step() -> impl Strategy<Value = Step> {
     (op(), any::<Index>(), any::<Index>(), any::<Index>()).prop_map(
-        |(op, block, offset, other_offset)| Step {
+        |(op, block, offset, selection_end)| Step {
             op,
             block,
             offset,
-            other_offset,
+            selection_end,
         },
     )
 }
@@ -138,7 +127,7 @@ fn step() -> impl Strategy<Value = Step> {
 /// end of the text.
 fn boundaries(text: &str) -> Vec<usize> {
     text.char_indices()
-        .map(|(i, _)| i)
+        .map(|(index, _)| index)
         .chain([text.len()])
         .collect()
 }
@@ -147,51 +136,51 @@ fn boundaries(text: &str) -> Vec<usize> {
 /// would. Every page has at least its title, so there is always one.
 fn pick_caret(page: &Page, block: Index, offset: Index) -> Caret {
     let text_blocks: Vec<usize> = (0..page.blocks.len())
-        .filter(|&i| page.blocks[i].kind.has_text())
+        .filter(|&index| page.blocks[index].kind.has_text())
         .collect();
-    let block = *block.get(&text_blocks);
-    let offset = *offset.get(&boundaries(&page.blocks[block].text));
-    Caret::new(block, offset)
+    let block_index = *block.get(&text_blocks);
+    let offset = *offset.get(&boundaries(&page.blocks[block_index].text));
+    Caret::new(block_index, offset)
 }
 
 /// Applies one step to the page. Returns the cursor position reported by the
 /// model, when the operation returns one.
 fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
-    let at = pick_caret(page, step.block, step.offset);
-    let text = &page.blocks[at.block].text;
+    let caret = pick_caret(page, step.block, step.offset);
+    let text = &page.blocks[caret.block].text;
     match &step.op {
-        Op::Type(s) => {
-            let caret = page.replace_text(at.block, at.offset..at.offset, s)?;
-            if s == " " {
-                return page.apply_markdown_shortcut(caret).or(Some(caret));
-            }
-            Some(caret)
+        Op::Type(typed) => {
+            let after_typing = page.replace_text(caret.block, caret.offset..caret.offset, typed)?;
+            Some(
+                page.apply_markdown_shortcut(after_typing)
+                    .unwrap_or(after_typing),
+            )
         }
-        Op::ReplaceSelection(s) => {
-            let other = *step.other_offset.get(&boundaries(text));
-            let range = at.offset.min(other)..at.offset.max(other);
-            page.replace_text(at.block, range, s)
+        Op::ReplaceSelection(typed) => {
+            let selection_end = *step.selection_end.get(&boundaries(text));
+            let range = caret.offset.min(selection_end)..caret.offset.max(selection_end);
+            page.replace_text(caret.block, range, typed)
         }
-        Op::Backspace if at.offset == 0 => page.backspace_at_start(at.block),
+        Op::Backspace if caret.offset == 0 => page.backspace_at_start(caret.block),
         Op::Backspace => {
-            let start = previous_boundary(text, at.offset);
-            page.replace_text(at.block, start..at.offset, "")
+            let start = previous_boundary(text, caret.offset);
+            page.replace_text(caret.block, start..caret.offset, "")
         }
-        Op::Delete if at.offset == text.len() => page.delete_at_end(at.block),
+        Op::Delete if caret.offset == text.len() => page.delete_at_end(caret.block),
         Op::Delete => {
-            let end = next_boundary(text, at.offset);
-            page.replace_text(at.block, at.offset..end, "")
+            let end = next_boundary(text, caret.offset);
+            page.replace_text(caret.block, caret.offset..end, "")
         }
-        Op::Enter => Some(page.split(at)),
-        Op::TurnInto(kind) => page.turn_into(at.block, *kind),
-        Op::InsertAfter(kind) => page.insert_block_after(at.block, *kind),
+        Op::Enter => Some(page.split(caret)),
+        Op::TurnInto(kind) => page.turn_into(caret.block, *kind),
+        Op::InsertAfter(kind) => page.insert_block_after(caret.block, *kind),
         Op::ToggleTodo => {
-            page.toggle_todo(at.block);
+            page.toggle_todo(caret.block);
             None
         }
-        Op::TypeAnywhere(s) => {
-            let block = step.block.index(page.blocks.len());
-            page.replace_text(block, 0..0, s)
+        Op::TypeAnywhere(typed) => {
+            let any_block_index = step.block.index(page.blocks.len());
+            page.replace_text(any_block_index, 0..0, typed)
         }
     }
 }
@@ -199,14 +188,13 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
 /// All the text of a page, concatenated: used to check that an operation
 /// neither loses nor invents text.
 fn all_text(page: &Page) -> String {
-    page.blocks.iter().map(|b| b.text.as_str()).collect()
+    page.blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect()
 }
 
 // --- Properties -------------------------------------------------------------
-//
-// `proptest!` turns each function into a test that runs 256 times with fresh
-// random inputs. `prop_assert!` is like `assert!`, but lets proptest shrink
-// the failing input before reporting it.
 
 proptest! {
     /// The core property: whatever the user does, the page stays valid and
@@ -232,10 +220,10 @@ proptest! {
     /// order, is the same before and after a split.
     #[test]
     fn split_preserves_all_text(mut page in page(), block in any::<Index>(), offset in any::<Index>()) {
-        let at = pick_caret(&page, block, offset);
-        let before = all_text(&page);
-        page.split(at);
-        prop_assert_eq!(all_text(&page), before);
+        let caret = pick_caret(&page, block, offset);
+        let text_before = all_text(&page);
+        page.split(caret);
+        prop_assert_eq!(all_text(&page), text_before);
     }
 
     /// Enter then Backspace in a paragraph is a perfect round trip: same
@@ -246,12 +234,12 @@ proptest! {
         page.blocks[1].text = text.clone();
         let offset = *offset.get(&boundaries(&text));
 
-        let new_caret = page.split(Caret::new(1, offset));
-        let back = page.backspace_at_start(new_caret.block);
+        let caret_after_enter = page.split(Caret::new(1, offset));
+        let caret_after_backspace = page.backspace_at_start(caret_after_enter.block);
 
         prop_assert_eq!(page.blocks.len(), 2);
         prop_assert_eq!(&page.blocks[1].text, &text);
-        prop_assert_eq!(back, Some(Caret::new(1, offset)));
+        prop_assert_eq!(caret_after_backspace, Some(Caret::new(1, offset)));
     }
 
     /// `replace_text` does exactly what it says: before + inserted + after,
@@ -260,53 +248,54 @@ proptest! {
     fn replace_text_splices_and_flattens(
         original in "[abé👍🏽 ]{0,12}",
         inserted in text(),
-        a in any::<Index>(),
-        b in any::<Index>(),
+        selection_start in any::<Index>(),
+        selection_end in any::<Index>(),
     ) {
         let mut page = Page::new("T");
         page.blocks[1].text = original.clone();
-        let bounds = boundaries(&original);
-        let (a, b) = (*a.get(&bounds), *b.get(&bounds));
-        let range = a.min(b)..a.max(b);
+        let original_boundaries = boundaries(&original);
+        let start = *selection_start.get(&original_boundaries);
+        let end = *selection_end.get(&original_boundaries);
+        let range = start.min(end)..start.max(end);
 
         let caret = page.replace_text(1, range.clone(), &inserted);
 
-        let clean = inserted.replace(['\n', '\r'], " ");
-        let expected = format!("{}{}{}", &original[..range.start], clean, &original[range.end..]);
+        let single_line = inserted.replace(['\n', '\r'], " ");
+        let expected = format!("{}{}{}", &original[..range.start], single_line, &original[range.end..]);
         prop_assert_eq!(&page.blocks[1].text, &expected);
-        prop_assert_eq!(caret, Some(Caret::new(1, range.start + clean.len())));
+        prop_assert_eq!(caret, Some(Caret::new(1, range.start + single_line.len())));
     }
 
     /// The navigation helpers always move in the right direction and always
     /// land on a character boundary, so slicing the text there is safe.
     #[test]
-    fn navigation_moves_to_char_boundaries(s in "[abé👍🏽 .,]{0,16}", offset in any::<Index>()) {
-        let o = *offset.get(&boundaries(&s));
+    fn navigation_moves_to_char_boundaries(text in "[abé👍🏽 .,]{0,16}", offset in any::<Index>()) {
+        let offset = *offset.get(&boundaries(&text));
 
-        let prev = previous_boundary(&s, o);
-        let next = next_boundary(&s, o);
-        let word_start = previous_word_start(&s, o);
-        let word_end = next_word_end(&s, o);
+        let previous = previous_boundary(&text, offset);
+        let next = next_boundary(&text, offset);
+        let word_start = previous_word_start(&text, offset);
+        let word_end = next_word_end(&text, offset);
 
-        for p in [prev, next, word_start, word_end] {
-            prop_assert!(s.is_char_boundary(p), "{p} is not a boundary of {s:?}");
+        for position in [previous, next, word_start, word_end] {
+            prop_assert!(text.is_char_boundary(position), "{position} is not a boundary of {text:?}");
         }
-        prop_assert!(prev < o || o == 0);
-        prop_assert!(next > o || o == s.len());
-        prop_assert!(word_start <= o);
-        prop_assert!(word_end >= o);
+        prop_assert!(previous < offset || offset == 0);
+        prop_assert!(next > offset || offset == text.len());
+        prop_assert!(word_start <= offset);
+        prop_assert!(word_end >= offset);
     }
 
     /// Numbering starts at 1 and counts up through consecutive numbered items.
     #[test]
     fn list_numbers_count_consecutive_items(page in page()) {
-        for i in 1..page.blocks.len() {
-            let n = page.list_number(i);
-            let previous_is_numbered = page.blocks[i - 1].kind == BlockKind::Numbered;
+        for index in 1..page.blocks.len() {
+            let number = page.list_number(index);
+            let previous_is_numbered = page.blocks[index - 1].kind == BlockKind::Numbered;
             if previous_is_numbered {
-                prop_assert_eq!(n, page.list_number(i - 1) + 1);
+                prop_assert_eq!(number, page.list_number(index - 1) + 1);
             } else {
-                prop_assert_eq!(n, 1);
+                prop_assert_eq!(number, 1);
             }
         }
     }

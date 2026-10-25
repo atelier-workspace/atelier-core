@@ -1,0 +1,151 @@
+//! The rules every page respects, and how to check them.
+//!
+//! The editing operations are written to preserve these rules; the tests call
+//! [`Page::validate`] after every single edit to prove it.
+
+use std::fmt;
+
+use super::Page;
+use crate::block::BlockKind;
+use crate::caret::Caret;
+
+/// A broken page invariant, reported by [`Page::validate`].
+///
+/// Each variant is one rule of [`Page`]. Variants carrying a `usize` say which
+/// block breaks the rule. If this ever shows up outside a test, there is a bug
+/// in an editing operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvariantError {
+    /// The page has no blocks at all.
+    Empty,
+    /// The first block is not a [`BlockKind::Title`].
+    FirstBlockNotTitle,
+    /// A second title was found at this block index.
+    ExtraTitle(usize),
+    /// The text of the block at this index contains a line break.
+    LineBreak(usize),
+    /// The divider at this index has text (dividers must be empty).
+    DividerWithText(usize),
+}
+
+impl fmt::Display for InvariantError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvariantError::Empty => write!(formatter, "the page has no blocks"),
+            InvariantError::FirstBlockNotTitle => {
+                write!(formatter, "the first block is not the title")
+            }
+            InvariantError::ExtraTitle(index) => {
+                write!(formatter, "block {index} is a second title")
+            }
+            InvariantError::LineBreak(index) => {
+                write!(formatter, "block {index} contains a line break")
+            }
+            InvariantError::DividerWithText(index) => write!(formatter, "divider {index} has text"),
+        }
+    }
+}
+
+impl std::error::Error for InvariantError {}
+
+impl Page {
+    /// Checks every invariant of the page (see [`Page`]), and returns the
+    /// first broken rule, if any.
+    ///
+    /// ```
+    /// use atelier_core::{Block, BlockKind, InvariantError, Page};
+    ///
+    /// let page = Page::new("Notes");
+    /// assert_eq!(page.validate(), Ok(()));
+    ///
+    /// let broken = Page { blocks: vec![Block::new(BlockKind::Paragraph, "no title")] };
+    /// assert_eq!(broken.validate(), Err(InvariantError::FirstBlockNotTitle));
+    /// ```
+    pub fn validate(&self) -> Result<(), InvariantError> {
+        let Some(first_block) = self.blocks.first() else {
+            return Err(InvariantError::Empty);
+        };
+        if first_block.kind != BlockKind::Title {
+            return Err(InvariantError::FirstBlockNotTitle);
+        }
+        for (index, block) in self.blocks.iter().enumerate() {
+            if index > 0 && block.kind == BlockKind::Title {
+                return Err(InvariantError::ExtraTitle(index));
+            }
+            if block.text.contains(['\n', '\r']) {
+                return Err(InvariantError::LineBreak(index));
+            }
+            if !block.kind.has_text() && !block.text.is_empty() {
+                return Err(InvariantError::DividerWithText(index));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the cursor can be at `caret`: an existing block that holds
+    /// text, and an offset inside that text on a character boundary.
+    pub fn is_valid_caret(&self, caret: Caret) -> bool {
+        match self.blocks.get(caret.block) {
+            Some(block) => block.kind.has_text() && block.text.is_char_boundary(caret.offset),
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::page_with;
+
+    #[test]
+    fn a_new_page_is_valid() {
+        assert_eq!(Page::new("Notes").validate(), Ok(()));
+    }
+
+    #[test]
+    fn each_broken_rule_is_reported() {
+        let cases = [
+            (page_with(&[]), InvariantError::Empty),
+            (
+                page_with(&[(BlockKind::Paragraph, "")]),
+                InvariantError::FirstBlockNotTitle,
+            ),
+            (
+                page_with(&[(BlockKind::Title, ""), (BlockKind::Title, "")]),
+                InvariantError::ExtraTitle(1),
+            ),
+            (
+                page_with(&[(BlockKind::Title, ""), (BlockKind::Paragraph, "a\nb")]),
+                InvariantError::LineBreak(1),
+            ),
+            (
+                page_with(&[(BlockKind::Title, ""), (BlockKind::Divider, "x")]),
+                InvariantError::DividerWithText(1),
+            ),
+        ];
+        for (page, expected) in cases {
+            assert_eq!(page.validate(), Err(expected));
+        }
+    }
+
+    #[test]
+    fn errors_read_as_sentences() {
+        assert_eq!(
+            InvariantError::ExtraTitle(3).to_string(),
+            "block 3 is a second title"
+        );
+    }
+
+    #[test]
+    fn caret_positions_are_checked() {
+        let page = page_with(&[(BlockKind::Title, "é"), (BlockKind::Divider, "")]);
+        assert!(page.is_valid_caret(Caret::new(0, 0)));
+        assert!(page.is_valid_caret(Caret::new(0, 2)));
+        assert!(!page.is_valid_caret(Caret::new(0, 1)), "inside the é");
+        assert!(!page.is_valid_caret(Caret::new(1, 0)), "on a divider");
+        assert!(
+            !page.is_valid_caret(Caret::new(2, 0)),
+            "past the last block"
+        );
+    }
+}
