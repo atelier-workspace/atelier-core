@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+#
+# Runs every check that must pass before a commit in atelier-core:
+#
+#   1. formatting   (cargo fmt)
+#   2. lints        (cargo clippy, warnings are errors)
+#   3. tests        (unit, integration, property and doc tests)
+#   4. boundary     (the core must never depend on a UI library, see ADR 0002)
+#
+# Usage, from anywhere in the repository:
+#
+#   scripts/check.sh
+#
+# The script stops at the first failure and exits with a non-zero code, so it
+# can also be used by CI later.
+
+# -e: stop on the first failing command. -u: error on undefined variables.
+# -o pipefail: a pipeline fails if any command in it fails.
+set -euo pipefail
+
+# Always run from the repository root, whatever the current directory.
+cd "$(dirname "$0")/.."
+
+step() { printf '\n\033[1m==> %s\033[0m\n' "$1"; }
+
+step "Formatting"
+cargo fmt --all --check
+
+step "Lints"
+cargo clippy --all-targets -- -D warnings
+
+step "Tests"
+cargo test
+
+step "Boundary: the core must not depend on a UI library"
+# `cargo tree` lists every dependency, direct or indirect. None of them may be
+# a UI framework: the core must stay usable by any app (desktop, mobile…).
+if cargo tree --edges normal,build --prefix none | grep -qE '^(gpui|gtk4?|winit) '; then
+    echo "error: atelier-core depends on a UI library. The core must stay UI-free (ADR 0002)."
+    exit 1
+fi
+echo "ok: no UI dependency"
+
+step "All checks passed"

@@ -1,0 +1,18 @@
+[package]
+name = "atelier-core"
+description = "The core of Atelier: data model and editing rules, with no user interface."
+version = "0.0.1"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+# Never published on crates.io: the apps use it from git (see ADR 0002).
+publish = false
+
+[dependencies]
+unicode-segmentation = "1.12"
+uuid = { version = "1.18", features = ["v7"] }
+
+# Dev-dependencies are only compiled for tests, examples and benchmarks:
+# they never end up in the apps.
+[dev-dependencies]
+# Property-based testing. MIT OR Apache-2.0.
+proptest = "1.12"
