@@ -1,0 +1,129 @@
+//! The rules every workspace respects, and how to check them.
+//!
+//! The workspace operations are written to preserve these rules; the tests
+//! call [`Workspace::validate`] after every operation to prove it.
+
+use std::fmt;
+
+use super::{Workspace, sub_pages_of};
+use crate::ids::DocumentId;
+use crate::page::InvariantError;
+
+/// A broken workspace invariant, reported by [`Workspace::validate`].
+///
+/// If this ever shows up outside a test, there is a bug in a workspace
+/// operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceError {
+    /// A loaded page breaks one of its own rules.
+    InvalidPage(DocumentId, InvariantError),
+    /// A loaded page disagrees with its index entry (id, parent, title,
+    /// icon or sub-pages).
+    PageOutOfSync(DocumentId),
+    /// This id is listed (as a top-level document, a parent or a child) but
+    /// isn't in the index.
+    MissingDocument(DocumentId),
+    /// This document isn't listed exactly once where it belongs: among the
+    /// top-level documents if it has no parent, among its parent's children
+    /// otherwise.
+    MisplacedDocument(DocumentId),
+    /// Following the parents of this document never reaches the top level.
+    Cycle(DocumentId),
+}
+
+impl fmt::Display for WorkspaceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorkspaceError::InvalidPage(page_id, error) => {
+                write!(formatter, "page {} is invalid: {error}", page_id.0)
+            }
+            WorkspaceError::PageOutOfSync(page_id) => {
+                write!(formatter, "page {} disagrees with the index", page_id.0)
+            }
+            WorkspaceError::MissingDocument(document_id) => {
+                write!(formatter, "document {} is not in the index", document_id.0)
+            }
+            WorkspaceError::MisplacedDocument(document_id) => write!(
+                formatter,
+                "document {} is not listed exactly once by its parent",
+                document_id.0
+            ),
+            WorkspaceError::Cycle(document_id) => {
+                write!(formatter, "document {} is its own ancestor", document_id.0)
+            }
+        }
+    }
+}
+
+impl std::error::Error for WorkspaceError {}
+
+impl Workspace {
+    /// Checks every invariant of the workspace (see [`Workspace`]) and
+    /// returns the first broken rule, if any.
+    ///
+    /// Pages that are not loaded are only checked through the index: their
+    /// contents were checked when they were loaded.
+    pub fn validate(&self) -> Result<(), WorkspaceError> {
+        for root_id in &self.root_documents {
+            let info = self
+                .index
+                .get(root_id)
+                .ok_or(WorkspaceError::MissingDocument(*root_id))?;
+            if info.parent.is_some() {
+                return Err(WorkspaceError::MisplacedDocument(*root_id));
+            }
+        }
+
+        for (document_id, info) in &self.index {
+            for child_id in &info.children {
+                let child = self
+                    .index
+                    .get(child_id)
+                    .ok_or(WorkspaceError::MissingDocument(*child_id))?;
+                if child.parent != Some(*document_id) {
+                    return Err(WorkspaceError::MisplacedDocument(*child_id));
+                }
+            }
+
+            let listings = match info.parent {
+                None => &self.root_documents,
+                Some(parent_id) => {
+                    &self
+                        .index
+                        .get(&parent_id)
+                        .ok_or(WorkspaceError::MissingDocument(parent_id))?
+                        .children
+                }
+            };
+            let times_listed = listings
+                .iter()
+                .filter(|&&listed_id| listed_id == *document_id)
+                .count();
+            if info.id != *document_id || times_listed != 1 {
+                return Err(WorkspaceError::MisplacedDocument(*document_id));
+            }
+
+            if self.ancestors(*document_id).len() >= self.index.len() {
+                return Err(WorkspaceError::Cycle(*document_id));
+            }
+        }
+
+        for (page_id, page) in &self.loaded_pages {
+            page.validate()
+                .map_err(|error| WorkspaceError::InvalidPage(*page_id, error))?;
+            let info = self
+                .index
+                .get(page_id)
+                .ok_or(WorkspaceError::MissingDocument(*page_id))?;
+            let agrees_with_index = page.id == *page_id
+                && page.parent == info.parent
+                && page.title() == info.title
+                && page.icon == info.icon
+                && sub_pages_of(page) == info.children;
+            if !agrees_with_index {
+                return Err(WorkspaceError::PageOutOfSync(*page_id));
+            }
+        }
+        Ok(())
+    }
+}

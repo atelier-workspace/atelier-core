@@ -5,12 +5,12 @@ use crate::{Block, BlockKind, Page};
 /// Builds a page from `(kind, text)` pairs, so tests can describe a page in
 /// one line.
 pub(crate) fn page_with(blocks: &[(BlockKind, &str)]) -> Page {
-    Page {
-        blocks: blocks
+    Page::from_blocks(
+        blocks
             .iter()
             .map(|(kind, text)| Block::new(*kind, *text))
             .collect(),
-    }
+    )
 }
 
 /// The type of every block, in order.

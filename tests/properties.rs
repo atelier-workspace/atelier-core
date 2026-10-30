@@ -9,8 +9,8 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    Block, BlockKind, Caret, Page, next_boundary, next_word_end, previous_boundary,
-    previous_word_start,
+    Block, BlockKind, Caret, DocumentId, Page, Workspace, next_boundary, next_word_end,
+    previous_boundary, previous_word_start,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -24,8 +24,8 @@ fn text() -> impl Strategy<Value = String> {
     "[abé👍🏽 \n#*\\-\\[\\]x>/1.]{0,12}"
 }
 
-/// Any block type, including `Title`: some properties check that the model
-/// refuses to create a second title.
+/// Any block type, including `Title` and page blocks: some properties check
+/// that the model refuses to create a second title or a page block.
 fn any_kind() -> impl Strategy<Value = BlockKind> {
     prop_oneof![
         Just(BlockKind::Title),
@@ -41,6 +41,9 @@ fn any_kind() -> impl Strategy<Value = BlockKind> {
         Just(BlockKind::Quote),
         Just(BlockKind::Callout),
         Just(BlockKind::Divider),
+        Just(BlockKind::Page {
+            page: DocumentId::new()
+        }),
     ]
 }
 
@@ -121,6 +124,27 @@ fn step() -> impl Strategy<Value = Step> {
     )
 }
 
+/// One workspace action. Pages are picked among those created so far.
+#[derive(Clone, Debug)]
+enum WorkspaceOperation {
+    AddPage,
+    /// Create a sub-page of a page, at one of its blocks.
+    AddSubPage(Index, Index),
+    Rename(Index, String),
+    Open(Index),
+}
+
+fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
+    prop_oneof![
+        Just(WorkspaceOperation::AddPage),
+        (any::<Index>(), any::<Index>())
+            .prop_map(|(page, block)| WorkspaceOperation::AddSubPage(page, block)),
+        (any::<Index>(), "[abé👍🏽 ]{0,8}")
+            .prop_map(|(page, title)| WorkspaceOperation::Rename(page, title)),
+        any::<Index>().prop_map(WorkspaceOperation::Open),
+    ]
+}
+
 // --- Helpers ----------------------------------------------------------------
 
 /// Every valid cursor offset in `text`: the start of each character, plus the
@@ -185,6 +209,15 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
     }
 }
 
+/// The page blocks of a page, in order: editing must never change them.
+fn page_blocks(page: &Page) -> Vec<Block> {
+    page.blocks
+        .iter()
+        .filter(|block| block.kind.linked_page().is_some())
+        .cloned()
+        .collect()
+}
+
 /// All the text of a page, concatenated: used to check that an operation
 /// neither loses nor invents text.
 fn all_text(page: &Page) -> String {
@@ -214,6 +247,58 @@ proptest! {
                 );
             }
         }
+    }
+
+    /// Editing never deletes, changes or creates a page block: pages are
+    /// only created and deleted by the workspace (ADR 0004).
+    #[test]
+    fn editing_never_touches_page_blocks(
+        mut page in page(),
+        steps in prop::collection::vec(step(), 0..30),
+    ) {
+        let page_blocks_before = page_blocks(&page);
+        for step in &steps {
+            apply(&mut page, step);
+            prop_assert_eq!(&page_blocks(&page), &page_blocks_before, "after {:?}", step.op);
+        }
+    }
+
+    /// Whatever pages are created, opened and edited, in any order, the
+    /// workspace stays valid. More pages are created than the cache holds,
+    /// so pages are released to the store and loaded back along the way.
+    #[test]
+    fn any_workspace_operation_sequence_keeps_it_valid(
+        operations in prop::collection::vec(workspace_operation(), 1..60),
+    ) {
+        let mut workspace = Workspace::new();
+        let mut page_ids: Vec<DocumentId> = Vec::new();
+        for operation in &operations {
+            match *operation {
+                WorkspaceOperation::AddPage => {
+                    page_ids.push(workspace.create_page("Page"));
+                }
+                WorkspaceOperation::AddSubPage(parent, block) if !page_ids.is_empty() => {
+                    let parent_id = *parent.get(&page_ids);
+                    let block_count = workspace.open_page(parent_id).unwrap().blocks.len();
+                    let sub_page_id = workspace
+                        .create_sub_page(parent_id, block.index(block_count), "Sub-page")
+                        .unwrap();
+                    page_ids.push(sub_page_id);
+                }
+                WorkspaceOperation::Rename(page, ref title) if !page_ids.is_empty() => {
+                    let page_id = *page.get(&page_ids);
+                    workspace.edit_page(page_id, |page| page.blocks[0].text.clone_from(title));
+                    prop_assert_eq!(&workspace.info(page_id).unwrap().title, title);
+                }
+                WorkspaceOperation::Open(page) if !page_ids.is_empty() => {
+                    let page_id = *page.get(&page_ids);
+                    prop_assert!(workspace.open_page(page_id).is_some());
+                }
+                _ => {}
+            }
+            prop_assert_eq!(workspace.validate(), Ok(()), "after {:?}", operation);
+        }
+        prop_assert_eq!(workspace.document_count(), page_ids.len());
     }
 
     /// Enter never loses or duplicates text: the text of all blocks, read in

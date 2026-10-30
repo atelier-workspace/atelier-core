@@ -1,5 +1,7 @@
 //! Block types, and the rules that depend only on the type.
 
+use crate::ids::DocumentId;
+
 /// The type of a block.
 ///
 /// Adding a type means handling it in every `match` on `BlockKind`, in the
@@ -41,13 +43,23 @@ pub enum BlockKind {
     /// Highlighted note with an icon, to make a piece of text stand out
     /// (`| ` shortcut).
     Callout,
-    /// Horizontal line (`---` shortcut). The only block without text.
+    /// Horizontal line (`---` shortcut). Holds no text.
     Divider,
+    /// A sub-page, shown as its icon and title (read from the workspace).
+    /// Clicking it opens the page. Holds no text, and editing never deletes
+    /// it: deleting a page will be an explicit action (see ADR 0004 in the
+    /// docs repository).
+    Page {
+        /// The sub-page this block opens.
+        page: DocumentId,
+    },
 }
 
 impl BlockKind {
     /// Block types offered in the `/` menu and in "Turn into…", in display
-    /// order. `Title` is excluded: a page has exactly one title.
+    /// order. `Title` is excluded: a page has exactly one title. `Page` is
+    /// excluded too: a page block needs a page, which only the
+    /// [`Workspace`](crate::Workspace) can create.
     pub const MENU: [BlockKind; 12] = [
         BlockKind::Paragraph,
         BlockKind::Heading1,
@@ -82,6 +94,7 @@ impl BlockKind {
             BlockKind::Quote => "Quote",
             BlockKind::Callout => "Callout",
             BlockKind::Divider => "Divider",
+            BlockKind::Page { .. } => "Page",
         }
     }
 
@@ -102,6 +115,7 @@ impl BlockKind {
             BlockKind::Quote => "blockquote citation",
             BlockKind::Callout => "callout note tip",
             BlockKind::Divider => "hr line separator",
+            BlockKind::Page { .. } => "page subpage document",
         }
     }
 
@@ -121,7 +135,7 @@ impl BlockKind {
             BlockKind::Divider => Some("---"),
             BlockKind::Toggle => Some(">"),
             BlockKind::Callout => Some("|"),
-            BlockKind::Title | BlockKind::Paragraph => None,
+            BlockKind::Title | BlockKind::Paragraph | BlockKind::Page { .. } => None,
         }
     }
 
@@ -146,10 +160,18 @@ impl BlockKind {
         }
     }
 
-    /// Whether blocks of this type hold editable text. Only a divider doesn't;
-    /// the cursor never stops on it.
+    /// Whether blocks of this type hold editable text. Dividers and page
+    /// blocks don't; the cursor never stops on them.
     pub fn has_text(self) -> bool {
-        self != BlockKind::Divider
+        !matches!(self, BlockKind::Divider | BlockKind::Page { .. })
+    }
+
+    /// The sub-page a page block opens, `None` for every other type.
+    pub fn linked_page(self) -> Option<DocumentId> {
+        match self {
+            BlockKind::Page { page } => Some(page),
+            _ => None,
+        }
     }
 
     /// Whether Enter at the end of this block creates another one of the same
@@ -192,6 +214,15 @@ mod tests {
             let created = BlockKind::from_markdown_prefix(&format!("{shortcut} "));
             assert_eq!(created, Some(kind), "{shortcut}");
         }
+    }
+
+    #[test]
+    fn page_blocks_hold_no_text_and_link_their_page() {
+        let sub_page = DocumentId::new();
+        let kind = BlockKind::Page { page: sub_page };
+        assert!(!kind.has_text());
+        assert_eq!(kind.linked_page(), Some(sub_page));
+        assert_eq!(BlockKind::Paragraph.linked_page(), None);
     }
 
     #[test]

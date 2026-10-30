@@ -25,21 +25,56 @@ impl Default for BlockId {
     }
 }
 
+/// Stable identifier of a document: a page, a whiteboard or a database.
+///
+/// Same format as [`BlockId`] (a UUIDv7), but a separate type so a block id
+/// can never be passed where a document id is expected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DocumentId(pub Uuid);
+
+impl DocumentId {
+    /// Creates a new, unique identifier.
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for DocumentId {
+    /// Same as [`DocumentId::new`]: a default id is a fresh, unique one.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn new_ids_are_unique() {
+    fn new_block_ids_are_unique() {
         let first = BlockId::new();
         let second = BlockId::new();
         assert_ne!(first, second);
     }
 
     #[test]
-    fn ids_sort_by_creation_time() {
+    fn block_ids_sort_by_creation_time() {
         let earlier = BlockId::new();
         let later = BlockId::new();
+        assert!(earlier.0 < later.0);
+    }
+
+    #[test]
+    fn new_document_ids_are_unique() {
+        let first = DocumentId::new();
+        let second = DocumentId::new();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn document_ids_sort_by_creation_time() {
+        let earlier = DocumentId::new();
+        let later = DocumentId::new();
         assert!(earlier.0 < later.0);
     }
 }

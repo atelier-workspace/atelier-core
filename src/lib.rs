@@ -1,12 +1,17 @@
 //! # atelier-core
 //!
 //! The core of Atelier. It holds everything that is not drawing: today the
-//! page model and its editing rules; later storage, history and sync.
+//! workspace, the page model and its editing rules; later storage, history
+//! and sync.
+//!
+//! A **workspace** ([`Workspace`]) holds every page of a user, as a tree: a
+//! page can contain sub-pages. It keeps a light index of all pages in memory
+//! and loads page contents only when they are opened.
 //!
 //! A **page** is an ordered list of **blocks** (paragraphs, headings, list
-//! items, to-dos…). Every editing operation (typing, Enter, Backspace,
-//! Markdown shortcuts, "Turn into…") is a method of [`Page`] that returns where
-//! the cursor goes next.
+//! items, to-dos, sub-pages…). Every editing operation (typing, Enter,
+//! Backspace, Markdown shortcuts, "Turn into…") is a method of [`Page`] that
+//! returns where the cursor goes next.
 //!
 //! ## Place in the architecture
 //!
@@ -22,10 +27,11 @@
 //!
 //! | Module | Content |
 //! |---|---|
-//! | `ids` | [`BlockId`] |
+//! | `ids` | [`BlockId`], [`DocumentId`] |
 //! | `caret` | [`Caret`], a cursor position |
 //! | `block` | [`Block`] and [`BlockKind`] |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
+//! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
 //!
 //! ## Text positions
@@ -41,12 +47,16 @@ mod caret;
 mod ids;
 mod page;
 mod text;
+mod workspace;
 
 #[cfg(test)]
 mod test_support;
 
 pub use block::{Block, BlockKind};
 pub use caret::Caret;
-pub use ids::BlockId;
+pub use ids::{BlockId, DocumentId};
 pub use page::{InvariantError, Page};
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
+pub use workspace::{
+    DocumentInfo, DocumentKind, MemoryPageStore, PageStore, Workspace, WorkspaceError,
+};

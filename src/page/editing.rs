@@ -9,6 +9,7 @@ use std::ops::Range;
 use super::Page;
 use crate::block::{Block, BlockKind};
 use crate::caret::Caret;
+use crate::ids::DocumentId;
 
 impl Page {
     /// Replaces the bytes in `range` of a block's text with `new_text`, and
@@ -98,9 +99,13 @@ impl Page {
     /// 1. a typed block (list item, heading, quote…) first turns back into a
     ///    plain paragraph, keeping its text;
     /// 2. a paragraph merges into the block above it.
+    ///
+    /// Page blocks are never deleted this way: below a page block, Backspace
+    /// only moves the cursor to the end of the nearest text block above,
+    /// jumping over any page blocks in between (ADR 0004).
     pub fn backspace_at_start(&mut self, block_index: usize) -> Option<Caret> {
         match self.blocks[block_index].kind {
-            BlockKind::Title => None,
+            BlockKind::Title | BlockKind::Page { .. } => None,
             BlockKind::Paragraph | BlockKind::Divider => self.merge_into_previous(block_index),
             _ => {
                 self.blocks[block_index].kind = BlockKind::Paragraph;
@@ -125,11 +130,24 @@ impl Page {
     /// Appends the text of a block to the block above it, removes it, and
     /// returns the cursor at the junction. Dividers have no text, so they are
     /// simply removed instead.
+    ///
+    /// Page blocks are protected: a page block is never merged away, and when
+    /// the block above is a page block, nothing changes and the cursor jumps
+    /// to the nearest text block above.
     fn merge_into_previous(&mut self, block_index: usize) -> Option<Caret> {
-        if block_index == 0 {
+        if block_index == 0 || self.blocks[block_index].kind.linked_page().is_some() {
             return None;
         }
         let previous_index = block_index - 1;
+
+        if self.blocks[previous_index].kind.linked_page().is_some() {
+            // The title holds text, so there is always a block to land on.
+            let landing_index = (0..previous_index)
+                .rev()
+                .find(|&index| self.blocks[index].kind.has_text())?;
+            let end_of_landing = self.blocks[landing_index].text.len();
+            return Some(Caret::new(landing_index, end_of_landing));
+        }
 
         // Text cannot be merged into a divider: remove the divider instead.
         if !self.blocks[previous_index].kind.has_text() {
@@ -192,10 +210,16 @@ impl Page {
     /// Turning a block into a divider moves its text into a new paragraph
     /// below (a divider has no text), and the returned cursor points there.
     ///
-    /// Returns `None`, and changes nothing, if the title is involved: the
-    /// title cannot change type, and no other block can become a title.
+    /// Returns `None`, and changes nothing, if the title or a page block is
+    /// involved: the title cannot change type and no other block can become a
+    /// title; a page block stays a page block, and only the
+    /// [`Workspace`](crate::Workspace) creates them (they need a page).
     pub fn turn_into(&mut self, block_index: usize, new_kind: BlockKind) -> Option<Caret> {
-        if self.blocks[block_index].kind == BlockKind::Title || new_kind == BlockKind::Title {
+        let current_kind = self.blocks[block_index].kind;
+        let involves_title = current_kind == BlockKind::Title || new_kind == BlockKind::Title;
+        let involves_page_block =
+            current_kind.linked_page().is_some() || new_kind.linked_page().is_some();
+        if involves_title || involves_page_block {
             return None;
         }
         if new_kind == BlockKind::Divider {
@@ -217,10 +241,11 @@ impl Page {
     /// already has text. A divider is followed by an empty paragraph, so the
     /// cursor always lands in a block that can hold text.
     ///
-    /// Returns `None`, and changes nothing, for a title: a page has exactly
-    /// one. (Found by the property tests.)
+    /// Returns `None`, and changes nothing, for a title (a page has exactly
+    /// one; found by the property tests) and for a page block (only the
+    /// [`Workspace`](crate::Workspace) creates them).
     pub fn insert_block_after(&mut self, block_index: usize, kind: BlockKind) -> Option<Caret> {
-        if kind == BlockKind::Title {
+        if kind == BlockKind::Title || kind.linked_page().is_some() {
             return None;
         }
         self.blocks.insert(block_index + 1, Block::new(kind, ""));
@@ -230,6 +255,22 @@ impl Page {
             return Some(Caret::new(block_index + 2, 0));
         }
         Some(Caret::new(block_index + 1, 0))
+    }
+
+    /// Puts a page block for `sub_page` at `block_index`, and returns the
+    /// index where it landed. Like `/page` in Notion, an empty paragraph there
+    /// is replaced; any other block is kept and the page block goes right
+    /// below it. Only the workspace calls this, as it also creates the page.
+    pub(crate) fn place_page_block(&mut self, block_index: usize, sub_page: DocumentId) -> usize {
+        let page_block_kind = BlockKind::Page { page: sub_page };
+        let target = &mut self.blocks[block_index];
+        if target.kind == BlockKind::Paragraph && target.text.is_empty() {
+            target.kind = page_block_kind;
+            return block_index;
+        }
+        self.blocks
+            .insert(block_index + 1, Block::new(page_block_kind, ""));
+        block_index + 1
     }
 
     /// Ticks or unticks a to-do. Does nothing on other block types.
@@ -322,6 +363,87 @@ mod tests {
         ]);
         assert_eq!(page.backspace_at_start(2), Some(Caret::new(1, 0)));
         assert_eq!(kinds(&page), [BlockKind::Title, BlockKind::Paragraph]);
+    }
+
+    /// A page with a sub-page block in the middle:
+    /// `[Title "T", Paragraph "above", Page, Page, Paragraph "below"]`.
+    fn page_with_two_page_blocks() -> Page {
+        page_with(&[
+            (BlockKind::Title, "T"),
+            (BlockKind::Paragraph, "above"),
+            (
+                BlockKind::Page {
+                    page: DocumentId::new(),
+                },
+                "",
+            ),
+            (
+                BlockKind::Page {
+                    page: DocumentId::new(),
+                },
+                "",
+            ),
+            (BlockKind::Paragraph, "below"),
+        ])
+    }
+
+    #[test]
+    fn backspace_below_page_blocks_jumps_over_them() {
+        let mut page = page_with_two_page_blocks();
+        let before = page.clone();
+        assert_eq!(page.backspace_at_start(4), Some(Caret::new(1, 5)));
+        assert_eq!(page, before, "nothing is deleted or merged");
+    }
+
+    #[test]
+    fn backspace_below_page_block_lands_on_title_if_nothing_else() {
+        let mut page = page_with(&[
+            (BlockKind::Title, "Notes"),
+            (
+                BlockKind::Page {
+                    page: DocumentId::new(),
+                },
+                "",
+            ),
+            (BlockKind::Paragraph, ""),
+        ]);
+        assert_eq!(page.backspace_at_start(2), Some(Caret::new(0, 5)));
+        assert_eq!(page.blocks.len(), 3);
+    }
+
+    #[test]
+    fn delete_before_page_block_does_nothing() {
+        let mut page = page_with_two_page_blocks();
+        let before = page.clone();
+        assert_eq!(page.delete_at_end(1), None);
+        assert_eq!(page, before);
+    }
+
+    #[test]
+    fn page_blocks_cannot_be_turned_into_or_created_by_editing() {
+        let mut page = page_with_two_page_blocks();
+        let page_kind = page.blocks[2].kind;
+        let before = page.clone();
+        assert_eq!(page.turn_into(2, BlockKind::Paragraph), None);
+        assert_eq!(page.turn_into(1, page_kind), None);
+        assert_eq!(page.insert_block_after(1, page_kind), None);
+        assert_eq!(page.backspace_at_start(2), None);
+        assert_eq!(page, before);
+    }
+
+    #[test]
+    fn page_block_replaces_an_empty_paragraph_or_goes_below() {
+        let mut page = page_with(&[
+            (BlockKind::Title, "T"),
+            (BlockKind::Paragraph, ""),
+            (BlockKind::Paragraph, "text"),
+        ]);
+        let first_sub_page = DocumentId::new();
+        assert_eq!(page.place_page_block(1, first_sub_page), 1);
+        assert_eq!(page.blocks[1].kind.linked_page(), Some(first_sub_page));
+        assert_eq!(page.place_page_block(2, DocumentId::new()), 3);
+        assert_eq!(page.blocks[2].text, "text");
+        assert_eq!(page.blocks.len(), 4);
     }
 
     #[test]

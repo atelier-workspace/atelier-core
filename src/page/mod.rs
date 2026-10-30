@@ -13,8 +13,13 @@ mod invariants;
 pub use invariants::InvariantError;
 
 use crate::block::{Block, BlockKind};
+use crate::ids::DocumentId;
 
 /// A page: a title block followed by content blocks.
+///
+/// A page is one document of a workspace (see [`Workspace`](crate::Workspace)):
+/// it knows its own id and the page it lives in, so it can be saved, loaded
+/// and synced on its own.
 ///
 /// # Invariants
 ///
@@ -23,13 +28,20 @@ use crate::block::{Block, BlockKind};
 ///
 /// - `blocks` is never empty, and `blocks[0]` is the only [`BlockKind::Title`].
 /// - No block text contains a line break.
-/// - Dividers have no text.
+/// - Blocks that hold no text (dividers, page blocks) have no text.
 ///
 /// Methods take block indices and byte offsets. Passing an index out of
 /// bounds, or an offset that is not on a character boundary, is a bug in the
 /// caller and panics.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Page {
+    /// Stable identifier of this page in its workspace.
+    pub id: DocumentId,
+    /// The page that contains this one, or `None` for a top-level page. The
+    /// parent holds a [`BlockKind::Page`] block pointing here.
+    pub parent: Option<DocumentId>,
+    /// Emoji shown before the title, in the sidebar and in page blocks.
+    pub icon: Option<String>,
     /// The blocks, in display order. Public for now to keep the prototype
     /// simple; it will become private once edits go through commands that
     /// can be undone and synced.
@@ -37,13 +49,24 @@ pub struct Page {
 }
 
 impl Page {
-    /// Creates an empty page: a title and one empty paragraph to type in.
+    /// Creates an empty top-level page with a fresh id: a title and one empty
+    /// paragraph to type in.
     pub fn new(title: impl Into<String>) -> Self {
+        Self::from_blocks(vec![
+            Block::new(BlockKind::Title, title),
+            Block::new(BlockKind::Paragraph, ""),
+        ])
+    }
+
+    /// Creates a top-level page with a fresh id from existing blocks. The
+    /// blocks are taken as they are: call [`Page::validate`] if they don't
+    /// come from a trusted source.
+    pub fn from_blocks(blocks: Vec<Block>) -> Self {
         Self {
-            blocks: vec![
-                Block::new(BlockKind::Title, title),
-                Block::new(BlockKind::Paragraph, ""),
-            ],
+            id: DocumentId::new(),
+            parent: None,
+            icon: None,
+            blocks,
         }
     }
 
@@ -77,6 +100,12 @@ mod tests {
         assert_eq!(page.blocks.len(), 2);
         assert_eq!(page.blocks[1].kind, BlockKind::Paragraph);
         assert_eq!(page.blocks[1].text, "");
+        assert_eq!(page.parent, None);
+    }
+
+    #[test]
+    fn each_new_page_gets_its_own_id() {
+        assert_ne!(Page::new("A").id, Page::new("A").id);
     }
 
     #[test]

@@ -24,8 +24,9 @@ pub enum InvariantError {
     ExtraTitle(usize),
     /// The text of the block at this index contains a line break.
     LineBreak(usize),
-    /// The divider at this index has text (dividers must be empty).
-    DividerWithText(usize),
+    /// The block at this index has text, but its type holds none (a divider
+    /// or a page block).
+    UnexpectedText(usize),
 }
 
 impl fmt::Display for InvariantError {
@@ -41,7 +42,9 @@ impl fmt::Display for InvariantError {
             InvariantError::LineBreak(index) => {
                 write!(formatter, "block {index} contains a line break")
             }
-            InvariantError::DividerWithText(index) => write!(formatter, "divider {index} has text"),
+            InvariantError::UnexpectedText(index) => {
+                write!(formatter, "block {index} has text but its type holds none")
+            }
         }
     }
 }
@@ -58,7 +61,7 @@ impl Page {
     /// let page = Page::new("Notes");
     /// assert_eq!(page.validate(), Ok(()));
     ///
-    /// let broken = Page { blocks: vec![Block::new(BlockKind::Paragraph, "no title")] };
+    /// let broken = Page::from_blocks(vec![Block::new(BlockKind::Paragraph, "no title")]);
     /// assert_eq!(broken.validate(), Err(InvariantError::FirstBlockNotTitle));
     /// ```
     pub fn validate(&self) -> Result<(), InvariantError> {
@@ -76,7 +79,7 @@ impl Page {
                 return Err(InvariantError::LineBreak(index));
             }
             if !block.kind.has_text() && !block.text.is_empty() {
-                return Err(InvariantError::DividerWithText(index));
+                return Err(InvariantError::UnexpectedText(index));
             }
         }
         Ok(())
@@ -120,7 +123,7 @@ mod tests {
             ),
             (
                 page_with(&[(BlockKind::Title, ""), (BlockKind::Divider, "x")]),
-                InvariantError::DividerWithText(1),
+                InvariantError::UnexpectedText(1),
             ),
         ];
         for (page, expected) in cases {
