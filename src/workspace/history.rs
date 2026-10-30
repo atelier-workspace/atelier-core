@@ -1,0 +1,441 @@
+//! Undo and redo (Cmd+Z, Cmd+Shift+Z).
+//!
+//! Each user action opens an **undo step** with
+//! [`Workspace::start_undo_step`]. The first time the step changes a
+//! document, the workspace keeps a copy of that document as it was before
+//! (or remembers that it didn't exist yet). Undoing puts those copies back,
+//! and keeps the current versions in a redo step, so the action can be
+//! redone.
+//!
+//! Typing and deleting are grouped, as in Notion and macOS text fields:
+//! typing a word is one step, and so is holding Backspace. See
+//! [`EditKind`].
+//!
+//! Copying whole pages is simple and can't get out of sync with the editing
+//! rules. It costs one copy of the page per step; once blocks are a tree
+//! (ADR 0004, section 4), steps can copy only the blocks they change.
+
+use super::Workspace;
+use crate::caret::Caret;
+use crate::ids::DocumentId;
+use crate::page::Page;
+
+/// How many steps can be undone. Older steps are forgotten, so a long
+/// session doesn't keep every version of its pages in memory.
+const UNDO_STEP_LIMIT: usize = 100;
+
+/// A cursor position in a given page: where the user was when an action
+/// started, so undo can bring them back there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageCaret {
+    /// The page holding the cursor.
+    pub page: DocumentId,
+    /// The cursor in that page.
+    pub caret: Caret,
+}
+
+/// What a user action does, which decides whether it joins the previous
+/// undo step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditKind {
+    /// Typing text. Typing on in the same block joins the step, one word at
+    /// a time: the first letter typed after a space starts a new step.
+    Typing,
+    /// Deleting text with Backspace or Delete. Deleting on in the same block
+    /// joins the step.
+    Deleting,
+    /// Anything else (Enter, "Turn into…", a new page…): always a step of
+    /// its own.
+    Other,
+}
+
+/// One action that can be undone (or redone): what to put back.
+#[derive(Debug)]
+struct UndoStep {
+    kind: EditKind,
+    /// Where the cursor goes when this step is put back.
+    caret_to_restore: PageCaret,
+    /// The cursor when the latest action of this step started, to decide
+    /// whether the next action joins it.
+    latest_caret: PageCaret,
+    /// Each document this step changes, as it was before (`None`: it didn't
+    /// exist yet).
+    documents: Vec<(DocumentId, Option<Page>)>,
+    /// The list of top-level documents as it was before, if this step
+    /// changes it.
+    root_documents: Option<Vec<DocumentId>>,
+}
+
+impl UndoStep {
+    fn new(kind: EditKind, caret: PageCaret) -> Self {
+        Self {
+            kind,
+            caret_to_restore: caret,
+            latest_caret: caret,
+            documents: Vec::new(),
+            root_documents: None,
+        }
+    }
+
+    fn changes_nothing(&self) -> bool {
+        self.documents.is_empty() && self.root_documents.is_none()
+    }
+}
+
+/// The undo and redo steps of a workspace.
+#[derive(Debug, Default)]
+pub(super) struct UndoHistory {
+    /// Steps that can be undone, the most recent last.
+    undo_steps: Vec<UndoStep>,
+    /// Steps that were undone and can be redone, the next one last.
+    redo_steps: Vec<UndoStep>,
+    /// The step of the current user action: it still collects changes. It
+    /// joins the undo steps when the next action starts, or on undo.
+    open_step: Option<UndoStep>,
+}
+
+impl Workspace {
+    /// Starts the undo step of a user action, before it changes anything.
+    /// `caret` is where the cursor is now: undo brings it back there.
+    ///
+    /// Typing and deleting may join the step already open instead (see
+    /// [`EditKind`]). Changes made while no step was ever started (building
+    /// the demo pages, for example) can't be undone.
+    ///
+    /// ```
+    /// use atelier_core::{Caret, EditKind, PageCaret, Workspace};
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let page_id = workspace.create_page("Notes");
+    /// let caret = PageCaret { page: page_id, caret: Caret::new(1, 0) };
+    ///
+    /// workspace.start_undo_step(caret, EditKind::Typing);
+    /// workspace.edit_page(page_id, |page| page.replace_text(1, 0..0, "Hi"));
+    ///
+    /// assert_eq!(workspace.undo(caret), Some(caret));
+    /// assert_eq!(workspace.page(page_id).unwrap().blocks[1].text, "");
+    /// ```
+    pub fn start_undo_step(&mut self, caret: PageCaret, kind: EditKind) {
+        if self.joins_open_step(caret, kind) {
+            if let Some(open_step) = &mut self.history.open_step {
+                open_step.latest_caret = caret;
+            }
+            return;
+        }
+        self.close_undo_step();
+        self.history.open_step = Some(UndoStep::new(kind, caret));
+    }
+
+    /// Undoes the latest step and returns where to put the cursor, or `None`
+    /// if there is nothing to undo. `current_caret` is where the cursor is
+    /// now: redo brings it back there.
+    pub fn undo(&mut self, current_caret: PageCaret) -> Option<PageCaret> {
+        self.close_undo_step();
+        let step = self.history.undo_steps.pop()?;
+        let caret_to_restore = step.caret_to_restore;
+        let redo_step = self.put_back(step, current_caret);
+        self.history.redo_steps.push(redo_step);
+        Some(caret_to_restore)
+    }
+
+    /// Redoes the latest undone step and returns where to put the cursor, or
+    /// `None` if there is nothing to redo. Any new change since the undo
+    /// makes redo impossible, as in every editor.
+    pub fn redo(&mut self, current_caret: PageCaret) -> Option<PageCaret> {
+        self.close_undo_step();
+        let step = self.history.redo_steps.pop()?;
+        let caret_to_restore = step.caret_to_restore;
+        let undo_step = self.put_back(step, current_caret);
+        self.history.undo_steps.push(undo_step);
+        Some(caret_to_restore)
+    }
+
+    /// Called by every operation that changes a document, before the
+    /// change: keeps the document as it was, the first time the open step
+    /// changes it. Does nothing if no step is open.
+    pub(super) fn remember_before_change(&mut self, document_id: DocumentId) {
+        let already_remembered = match &self.history.open_step {
+            None => return,
+            Some(open_step) => open_step.documents.iter().any(|(id, _)| *id == document_id),
+        };
+        if already_remembered {
+            return;
+        }
+        // A document that isn't in the index yet is being created.
+        let version_before = if self.load(document_id) {
+            self.loaded_pages.get(&document_id).cloned()
+        } else {
+            None
+        };
+        if let Some(open_step) = &mut self.history.open_step {
+            open_step.documents.push((document_id, version_before));
+        }
+    }
+
+    /// Called before the list of top-level documents changes: keeps it as
+    /// it was, the first time the open step changes it.
+    pub(super) fn remember_root_documents_before_change(&mut self) {
+        if let Some(open_step) = &mut self.history.open_step
+            && open_step.root_documents.is_none()
+        {
+            open_step.root_documents = Some(self.root_documents.clone());
+        }
+    }
+
+    /// Whether an action joins the open step instead of starting its own
+    /// (the grouping rules of [`EditKind`]).
+    fn joins_open_step(&self, caret: PageCaret, kind: EditKind) -> bool {
+        let Some(open_step) = &self.history.open_step else {
+            return false;
+        };
+        let latest = open_step.latest_caret;
+        let same_block = open_step.kind == kind
+            && latest.page == caret.page
+            && latest.caret.block == caret.caret.block;
+        if !same_block {
+            return false;
+        }
+        match kind {
+            EditKind::Typing => {
+                caret.caret.offset >= latest.caret.offset && !self.caret_follows_a_space(caret)
+            }
+            EditKind::Deleting => caret.caret.offset <= latest.caret.offset,
+            EditKind::Other => false,
+        }
+    }
+
+    /// Whether the character right before the cursor is a space (or a tab):
+    /// typing there starts a new word.
+    fn caret_follows_a_space(&self, caret: PageCaret) -> bool {
+        self.page(caret.page)
+            .and_then(|page| page.blocks.get(caret.caret.block))
+            .and_then(|block| block.text.get(..caret.caret.offset))
+            .and_then(|text_before| text_before.chars().next_back())
+            .is_some_and(char::is_whitespace)
+    }
+
+    /// Moves the open step to the undo steps, unless it changed nothing in
+    /// the end (Backspace at the start of the title, for example). A step
+    /// that changed something makes the undone steps impossible to redo.
+    fn close_undo_step(&mut self) {
+        let Some(mut step) = self.history.open_step.take() else {
+            return;
+        };
+        step.documents
+            .retain(|(document_id, version_before)| !self.is_current(*document_id, version_before));
+        if step.root_documents.as_ref() == Some(&self.root_documents) {
+            step.root_documents = None;
+        }
+        if step.changes_nothing() {
+            return;
+        }
+        self.history.redo_steps.clear();
+        self.history.undo_steps.push(step);
+        if self.history.undo_steps.len() > UNDO_STEP_LIMIT {
+            self.history.undo_steps.remove(0);
+        }
+    }
+
+    /// Whether `version` (`None`: no such document) is what the workspace
+    /// holds right now for this document.
+    fn is_current(&self, document_id: DocumentId, version: &Option<Page>) -> bool {
+        let exists = self.index.contains_key(&document_id);
+        match version {
+            None => !exists,
+            Some(page) => {
+                exists
+                    && match self.loaded_pages.get(&document_id) {
+                        Some(current_page) => current_page == page,
+                        None => self.store.load_page(document_id).as_ref() == Some(page),
+                    }
+            }
+        }
+    }
+
+    /// Puts back the versions kept in `step`, and returns the opposite step:
+    /// the versions they replaced, with `current_caret`. Undo and redo are
+    /// the same operation in opposite directions.
+    fn put_back(&mut self, step: UndoStep, current_caret: PageCaret) -> UndoStep {
+        let mut opposite_step = UndoStep::new(EditKind::Other, current_caret);
+        if let Some(root_documents) = step.root_documents {
+            opposite_step.root_documents =
+                Some(std::mem::replace(&mut self.root_documents, root_documents));
+        }
+        for (document_id, version) in step.documents {
+            let replaced_version = self.take_document(document_id);
+            opposite_step
+                .documents
+                .push((document_id, replaced_version));
+            if let Some(page) = version {
+                self.add_loaded_page(page);
+            }
+        }
+        opposite_step
+    }
+
+    /// Removes a document from the workspace (index, loaded pages and store)
+    /// and returns its page, `None` if there was no such document.
+    fn take_document(&mut self, document_id: DocumentId) -> Option<Page> {
+        self.index.remove(&document_id)?;
+        self.recently_used.retain(|&used_id| used_id != document_id);
+        let loaded_page = self.loaded_pages.remove(&document_id);
+        let stored_page = self.store.remove_page(document_id);
+        loaded_page.or(stored_page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::BlockKind;
+
+    /// A workspace with one page ("Notes", empty paragraph at index 1).
+    fn workspace_with_page() -> (Workspace, DocumentId) {
+        let mut workspace = Workspace::new();
+        let page_id = workspace.create_page("Notes");
+        (workspace, page_id)
+    }
+
+    fn caret_at(page: DocumentId, block: usize, offset: usize) -> PageCaret {
+        PageCaret {
+            page,
+            caret: Caret::new(block, offset),
+        }
+    }
+
+    /// Types `text` one character at a time in block 1, as the app does.
+    fn type_text(workspace: &mut Workspace, page_id: DocumentId, text: &str) {
+        for character in text.chars() {
+            let offset = workspace.page(page_id).unwrap().blocks[1].text.len();
+            workspace.start_undo_step(caret_at(page_id, 1, offset), EditKind::Typing);
+            workspace.edit_page(page_id, |page| {
+                page.replace_text(1, offset..offset, &character.to_string())
+            });
+        }
+    }
+
+    fn block_text(workspace: &Workspace, page_id: DocumentId) -> &str {
+        &workspace.page(page_id).unwrap().blocks[1].text
+    }
+
+    #[test]
+    fn typing_is_undone_one_word_at_a_time() {
+        let (mut workspace, page_id) = workspace_with_page();
+        type_text(&mut workspace, page_id, "hello big world");
+        let end = caret_at(page_id, 1, 15);
+
+        assert_eq!(workspace.undo(end), Some(caret_at(page_id, 1, 10)));
+        assert_eq!(block_text(&workspace, page_id), "hello big ");
+        workspace.undo(end);
+        assert_eq!(block_text(&workspace, page_id), "hello ");
+        workspace.undo(end);
+        assert_eq!(block_text(&workspace, page_id), "");
+        assert_eq!(workspace.undo(end), None);
+    }
+
+    #[test]
+    fn redo_puts_back_what_undo_removed() {
+        let (mut workspace, page_id) = workspace_with_page();
+        type_text(&mut workspace, page_id, "hello");
+        let end = caret_at(page_id, 1, 5);
+
+        workspace.undo(end);
+        assert_eq!(workspace.redo(caret_at(page_id, 1, 0)), Some(end));
+        assert_eq!(block_text(&workspace, page_id), "hello");
+        assert_eq!(workspace.redo(end), None);
+    }
+
+    #[test]
+    fn a_new_change_after_undo_clears_redo() {
+        let (mut workspace, page_id) = workspace_with_page();
+        type_text(&mut workspace, page_id, "first");
+        workspace.undo(caret_at(page_id, 1, 5));
+        type_text(&mut workspace, page_id, "second");
+
+        assert_eq!(workspace.redo(caret_at(page_id, 1, 6)), None);
+        assert_eq!(block_text(&workspace, page_id), "second");
+    }
+
+    #[test]
+    fn holding_backspace_is_one_step() {
+        let (mut workspace, page_id) = workspace_with_page();
+        workspace.edit_page(page_id, |page| page.blocks[1].text = "abc".to_string());
+        for offset in (1..=3).rev() {
+            workspace.start_undo_step(caret_at(page_id, 1, offset), EditKind::Deleting);
+            workspace.edit_page(page_id, |page| page.replace_text(1, offset - 1..offset, ""));
+        }
+
+        assert_eq!(
+            workspace.undo(caret_at(page_id, 1, 0)),
+            Some(caret_at(page_id, 1, 3))
+        );
+        assert_eq!(block_text(&workspace, page_id), "abc");
+    }
+
+    #[test]
+    fn typing_in_another_block_starts_a_new_step() {
+        let (mut workspace, page_id) = workspace_with_page();
+        type_text(&mut workspace, page_id, "body");
+        workspace.start_undo_step(caret_at(page_id, 0, 5), EditKind::Typing);
+        workspace.edit_page(page_id, |page| page.replace_text(0, 5..5, "!"));
+
+        workspace.undo(caret_at(page_id, 0, 6));
+        assert_eq!(workspace.page(page_id).unwrap().title(), "Notes");
+        assert_eq!(block_text(&workspace, page_id), "body");
+    }
+
+    #[test]
+    fn an_action_that_changes_nothing_is_not_a_step() {
+        let (mut workspace, page_id) = workspace_with_page();
+        type_text(&mut workspace, page_id, "kept");
+        // Backspace at the start of the title: the core refuses it.
+        workspace.start_undo_step(caret_at(page_id, 0, 0), EditKind::Other);
+        workspace.edit_page(page_id, |page| page.backspace_at_start(0));
+
+        workspace.undo(caret_at(page_id, 0, 0));
+        assert_eq!(block_text(&workspace, page_id), "", "undid the typing");
+    }
+
+    #[test]
+    fn changes_without_a_step_cannot_be_undone() {
+        let (mut workspace, page_id) = workspace_with_page();
+        workspace.edit_page(page_id, |page| page.blocks[1].text = "demo".to_string());
+        assert_eq!(workspace.undo(caret_at(page_id, 1, 0)), None);
+        assert_eq!(block_text(&workspace, page_id), "demo");
+    }
+
+    #[test]
+    fn undoing_a_new_sub_page_removes_it_and_redo_brings_it_back() {
+        let (mut workspace, parent) = workspace_with_page();
+        let before = caret_at(parent, 1, 0);
+        workspace.start_undo_step(before, EditKind::Other);
+        let child = workspace.create_sub_page(parent, 1, "Child").unwrap();
+        let in_child = caret_at(child, 0, 5);
+
+        assert_eq!(workspace.undo(in_child), Some(before));
+        assert_eq!(workspace.info(child), None);
+        assert_eq!(workspace.info(parent).unwrap().children, []);
+        assert_eq!(
+            workspace.page(parent).unwrap().blocks[1].kind,
+            BlockKind::Paragraph
+        );
+        assert_eq!(workspace.validate(), Ok(()));
+
+        assert_eq!(workspace.redo(before), Some(in_child));
+        assert_eq!(workspace.info(parent).unwrap().children, [child]);
+        assert_eq!(workspace.info(child).unwrap().title, "Child");
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn undoing_a_new_top_level_page_removes_it_from_the_sidebar() {
+        let (mut workspace, first) = workspace_with_page();
+        workspace.start_undo_step(caret_at(first, 0, 0), EditKind::Other);
+        let second = workspace.create_page("Second");
+
+        workspace.undo(caret_at(second, 0, 0));
+        assert_eq!(workspace.root_documents(), [first]);
+        assert_eq!(workspace.document_count(), 1);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+}

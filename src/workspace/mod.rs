@@ -11,15 +11,19 @@
 //!   leaving the cache are handed to a [`PageStore`].
 //!
 //! Every change to a page goes through [`Workspace::edit_page`], which keeps
-//! the index in step with the page (its title, icon and sub-pages).
+//! the index in step with the page (its title, icon and sub-pages), and lets
+//! the undo history keep the page as it was.
 //!
+//! - `history`: undo and redo ([`Workspace::undo`]);
 //! - `store`: the [`PageStore`] trait and its in-memory version;
 //! - `invariants`: the rules a workspace always respects, checked by
 //!   [`Workspace::validate`].
 
+mod history;
 mod invariants;
 mod store;
 
+pub use history::{EditKind, PageCaret};
 pub use invariants::WorkspaceError;
 pub use store::{MemoryPageStore, PageStore};
 
@@ -27,6 +31,7 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::ids::DocumentId;
 use crate::page::Page;
+use history::UndoHistory;
 
 /// How many pages stay loaded at most. The open page and the last pages
 /// visited stay in memory, so back and forward don't wait for storage; older
@@ -108,6 +113,8 @@ pub struct Workspace {
     recently_used: VecDeque<DocumentId>,
     /// Where pages go when they leave the cache, and come back from.
     store: Box<dyn PageStore>,
+    /// Steps that can be undone and redone.
+    history: UndoHistory,
 }
 
 impl Workspace {
@@ -122,6 +129,7 @@ impl Workspace {
             loaded_pages: HashMap::new(),
             recently_used: VecDeque::new(),
             store: Box::new(MemoryPageStore::default()),
+            history: UndoHistory::default(),
         }
     }
 
@@ -167,6 +175,8 @@ impl Workspace {
     pub fn create_page(&mut self, title: impl Into<String>) -> DocumentId {
         let page = Page::new(title);
         let page_id = page.id;
+        self.remember_root_documents_before_change();
+        self.remember_before_change(page_id);
         self.root_documents.push(page_id);
         self.add_loaded_page(page);
         page_id
@@ -195,6 +205,7 @@ impl Workspace {
         self.edit_page(parent_id, |parent| {
             parent.place_page_block(block_index, sub_page_id)
         })?;
+        self.remember_before_change(sub_page_id);
         self.add_loaded_page(sub_page);
         Some(sub_page_id)
     }
@@ -258,6 +269,7 @@ impl Workspace {
         if !self.load(page_id) {
             return None;
         }
+        self.remember_before_change(page_id);
         let page = self.loaded_pages.get_mut(&page_id)?;
         let edit_result = edit(page);
         if let Some(info) = self.index.get_mut(&page_id) {

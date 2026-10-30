@@ -9,8 +9,8 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    Block, BlockKind, Caret, DocumentId, Page, Workspace, next_boundary, next_word_end,
-    previous_boundary, previous_word_start,
+    Block, BlockKind, Caret, DocumentId, DocumentInfo, EditKind, Page, PageCaret, Workspace,
+    next_boundary, next_word_end, previous_boundary, previous_word_start,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -124,14 +124,18 @@ fn step() -> impl Strategy<Value = Step> {
     )
 }
 
-/// One workspace action. Pages are picked among those created so far.
+/// One workspace action. Pages are picked among those that exist.
 #[derive(Clone, Debug)]
 enum WorkspaceOperation {
     AddPage,
     /// Create a sub-page of a page, at one of its blocks.
     AddSubPage(Index, Index),
-    Rename(Index, String),
+    /// Type in the title of a page (grouped with the previous typing, as
+    /// in the app).
+    TypeInTitle(Index, String),
     Open(Index),
+    Undo,
+    Redo,
 }
 
 fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
@@ -140,9 +144,83 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
         (any::<Index>(), any::<Index>())
             .prop_map(|(page, block)| WorkspaceOperation::AddSubPage(page, block)),
         (any::<Index>(), "[abé👍🏽 ]{0,8}")
-            .prop_map(|(page, title)| WorkspaceOperation::Rename(page, title)),
+            .prop_map(|(page, text)| WorkspaceOperation::TypeInTitle(page, text)),
         any::<Index>().prop_map(WorkspaceOperation::Open),
+        Just(WorkspaceOperation::Undo),
+        Just(WorkspaceOperation::Redo),
     ]
+}
+
+/// Every document of a workspace, parents before their children.
+fn all_documents(workspace: &Workspace) -> Vec<DocumentId> {
+    let mut documents = Vec::new();
+    let mut pending: Vec<DocumentId> = workspace.root_documents().iter().rev().copied().collect();
+    while let Some(document_id) = pending.pop() {
+        documents.push(document_id);
+        if let Some(info) = workspace.info(document_id) {
+            pending.extend(info.children.iter().rev());
+        }
+    }
+    documents
+}
+
+/// Everything a user could see of a workspace: its tree and every page.
+fn workspace_contents(workspace: &mut Workspace) -> Vec<(DocumentInfo, Page)> {
+    all_documents(workspace)
+        .into_iter()
+        .map(|document_id| {
+            let info = workspace.info(document_id).unwrap().clone();
+            let page = workspace.open_page(document_id).unwrap().clone();
+            (info, page)
+        })
+        .collect()
+}
+
+/// Runs one operation the way the app does: an undo step first, then the
+/// change. The cursor given to the undo step is at the start of the page.
+fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOperation) {
+    let documents = all_documents(workspace);
+    let some_page = documents.first().copied().unwrap_or_else(DocumentId::new);
+    let caret_in = |page| PageCaret {
+        page,
+        caret: Caret::new(0, 0),
+    };
+    match operation {
+        WorkspaceOperation::AddPage => {
+            workspace.start_undo_step(caret_in(some_page), EditKind::Other);
+            workspace.create_page("Page");
+        }
+        WorkspaceOperation::AddSubPage(parent, block) if !documents.is_empty() => {
+            let parent_id = *parent.get(&documents);
+            let block_count = workspace.open_page(parent_id).unwrap().blocks.len();
+            workspace.start_undo_step(caret_in(parent_id), EditKind::Other);
+            workspace
+                .create_sub_page(parent_id, block.index(block_count), "Sub-page")
+                .unwrap();
+        }
+        WorkspaceOperation::TypeInTitle(page, text) if !documents.is_empty() => {
+            let page_id = *page.get(&documents);
+            let title_end = workspace.open_page(page_id).unwrap().title().len();
+            let caret = PageCaret {
+                page: page_id,
+                caret: Caret::new(0, title_end),
+            };
+            workspace.start_undo_step(caret, EditKind::Typing);
+            workspace.edit_page(page_id, |page| {
+                page.replace_text(0, title_end..title_end, text)
+            });
+        }
+        WorkspaceOperation::Open(page) if !documents.is_empty() => {
+            workspace.open_page(*page.get(&documents)).unwrap();
+        }
+        WorkspaceOperation::Undo => {
+            workspace.undo(caret_in(some_page));
+        }
+        WorkspaceOperation::Redo => {
+            workspace.redo(caret_in(some_page));
+        }
+        _ => {}
+    }
 }
 
 // --- Helpers ----------------------------------------------------------------
@@ -263,42 +341,46 @@ proptest! {
         }
     }
 
-    /// Whatever pages are created, opened and edited, in any order, the
-    /// workspace stays valid. More pages are created than the cache holds,
-    /// so pages are released to the store and loaded back along the way.
+    /// Whatever pages are created, opened, edited, undone and redone, in any
+    /// order, the workspace stays valid. More pages are created than the
+    /// cache holds, so pages are released to the store and loaded back along
+    /// the way.
     #[test]
     fn any_workspace_operation_sequence_keeps_it_valid(
         operations in prop::collection::vec(workspace_operation(), 1..60),
     ) {
         let mut workspace = Workspace::new();
-        let mut page_ids: Vec<DocumentId> = Vec::new();
         for operation in &operations {
-            match *operation {
-                WorkspaceOperation::AddPage => {
-                    page_ids.push(workspace.create_page("Page"));
-                }
-                WorkspaceOperation::AddSubPage(parent, block) if !page_ids.is_empty() => {
-                    let parent_id = *parent.get(&page_ids);
-                    let block_count = workspace.open_page(parent_id).unwrap().blocks.len();
-                    let sub_page_id = workspace
-                        .create_sub_page(parent_id, block.index(block_count), "Sub-page")
-                        .unwrap();
-                    page_ids.push(sub_page_id);
-                }
-                WorkspaceOperation::Rename(page, ref title) if !page_ids.is_empty() => {
-                    let page_id = *page.get(&page_ids);
-                    workspace.edit_page(page_id, |page| page.blocks[0].text.clone_from(title));
-                    prop_assert_eq!(&workspace.info(page_id).unwrap().title, title);
-                }
-                WorkspaceOperation::Open(page) if !page_ids.is_empty() => {
-                    let page_id = *page.get(&page_ids);
-                    prop_assert!(workspace.open_page(page_id).is_some());
-                }
-                _ => {}
-            }
+            run_workspace_operation(&mut workspace, operation);
             prop_assert_eq!(workspace.validate(), Ok(()), "after {:?}", operation);
         }
-        prop_assert_eq!(workspace.document_count(), page_ids.len());
+        prop_assert_eq!(workspace.document_count(), all_documents(&workspace).len());
+    }
+
+    /// Undoing every step gives back the workspace as it was before the
+    /// first one, and redoing every step gives back the latest version (with
+    /// the steps that were undone along the way redone too).
+    #[test]
+    fn undo_everything_then_redo_everything_is_a_round_trip(
+        operations in prop::collection::vec(workspace_operation(), 1..40),
+    ) {
+        let mut workspace = Workspace::new();
+        let first_page = workspace.create_page("Start");
+        let start = workspace_contents(&mut workspace);
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        let caret = PageCaret { page: first_page, caret: Caret::new(0, 0) };
+        while workspace.redo(caret).is_some() {}
+        let end = workspace_contents(&mut workspace);
+
+        while workspace.undo(caret).is_some() {}
+        prop_assert_eq!(workspace_contents(&mut workspace), start);
+        prop_assert_eq!(workspace.validate(), Ok(()));
+
+        while workspace.redo(caret).is_some() {}
+        prop_assert_eq!(workspace_contents(&mut workspace), end);
+        prop_assert_eq!(workspace.validate(), Ok(()));
     }
 
     /// Enter never loses or duplicates text: the text of all blocks, read in

@@ -1,8 +1,8 @@
 //! # atelier-core
 //!
 //! The core of Atelier. It holds everything that is not drawing: today the
-//! workspace, the page model and its editing rules; later storage, history
-//! and sync.
+//! workspace, the page model, its editing rules and undo; later storage and
+//! sync.
 //!
 //! A **workspace** ([`Workspace`]) holds every page of a user, as a tree: a
 //! page can contain sub-pages. It keeps a light index of all pages in memory
@@ -31,7 +31,7 @@
 //! | `caret` | [`Caret`], a cursor position |
 //! | `block` | [`Block`] and [`BlockKind`] |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
-//! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages |
+//! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]) |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
 //!
 //! ## Text positions
@@ -58,5 +58,6 @@ pub use ids::{BlockId, DocumentId};
 pub use page::{InvariantError, Page};
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use workspace::{
-    DocumentInfo, DocumentKind, MemoryPageStore, PageStore, Workspace, WorkspaceError,
+    DocumentInfo, DocumentKind, EditKind, MemoryPageStore, PageCaret, PageStore, Workspace,
+    WorkspaceError,
 };

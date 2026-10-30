@@ -23,6 +23,10 @@ pub trait PageStore {
 
     /// Saves a page, replacing any earlier version with the same id.
     fn save_page(&mut self, page: Page);
+
+    /// Removes a page and returns it, or `None` if it isn't stored. Undoing
+    /// the creation of a page removes it this way.
+    fn remove_page(&mut self, page_id: DocumentId) -> Option<Page>;
 }
 
 /// A [`PageStore`] that keeps pages in memory: used by the prototype and the
@@ -40,6 +44,10 @@ impl PageStore for MemoryPageStore {
     fn save_page(&mut self, page: Page) {
         self.pages.insert(page.id, page);
     }
+
+    fn remove_page(&mut self, page_id: DocumentId) -> Option<Page> {
+        self.pages.remove(&page_id)
+    }
 }
 
 #[cfg(test)]
@@ -52,6 +60,15 @@ mod tests {
         let page = Page::new("Notes");
         store.save_page(page.clone());
         assert_eq!(store.load_page(page.id), Some(page));
+    }
+
+    #[test]
+    fn a_removed_page_is_gone() {
+        let mut store = MemoryPageStore::default();
+        let page = Page::new("Draft");
+        store.save_page(page.clone());
+        assert_eq!(store.remove_page(page.id), Some(page.clone()));
+        assert_eq!(store.load_page(page.id), None);
     }
 
     #[test]
