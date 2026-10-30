@@ -2,7 +2,7 @@
 //!
 //! Each operation takes the cursor position, changes the blocks, and returns
 //! where the cursor goes next. The behaviors follow Notion, our reference for
-//! block editing (see the resources in `SPECS.fr.md`).
+//! block editing (see `product/resources.fr.md` in the docs repository).
 
 use std::ops::Range;
 

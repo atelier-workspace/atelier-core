@@ -7,7 +7,7 @@
 ///
 /// Types that need their own data (an image needs a file, a code block a
 /// language, a database block a database) will be added when that data is
-/// designed (see the block table in `SPECS.fr.md`).
+/// designed (see `product/features/blocks.fr.md` in the docs repository).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
     /// Title of the page. Always the first block, and only the first block.

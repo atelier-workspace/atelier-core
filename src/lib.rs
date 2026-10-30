@@ -16,7 +16,7 @@
 //! - they are tested without opening a window;
 //! - every app behaves exactly the same;
 //! - each operation can later become a CRDT operation for sync (see
-//!   `ARCHITECTURE.md` in the `atelier-docs` repository).
+//!   `architecture/sync.md` in the `atelier-docs` repository).
 //!
 //! ## Modules
 //!

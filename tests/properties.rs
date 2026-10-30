@@ -1,6 +1,6 @@
 //! Property-based tests for the page model: rules that must hold for any page
 //! and any sequence of edits, checked on random inputs (see the "How we test"
-//! section of `GUIDE.md` in the docs repository).
+//! page `guide/testing.md` in the docs repository).
 //!
 //! When a property finds a bug, the minimal failing case also becomes a named
 //! unit test next to the fixed code (for example
