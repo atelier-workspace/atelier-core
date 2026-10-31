@@ -273,6 +273,18 @@ impl Page {
         block_index + 1
     }
 
+    /// Removes the page block of `sub_page` and returns the index it had, or
+    /// `None` if this page has no block for it. Only the workspace calls
+    /// this, as it also deletes the sub-page.
+    pub(crate) fn remove_page_block(&mut self, sub_page: DocumentId) -> Option<usize> {
+        let block_index = self
+            .blocks
+            .iter()
+            .position(|block| block.kind.linked_page() == Some(sub_page))?;
+        self.blocks.remove(block_index);
+        Some(block_index)
+    }
+
     /// Ticks or unticks a to-do. Does nothing on other block types.
     pub fn toggle_todo(&mut self, block_index: usize) {
         if let BlockKind::Todo { checked } = &mut self.blocks[block_index].kind {
@@ -444,6 +456,19 @@ mod tests {
         assert_eq!(page.place_page_block(2, DocumentId::new()), 3);
         assert_eq!(page.blocks[2].text, "text");
         assert_eq!(page.blocks.len(), 4);
+    }
+
+    #[test]
+    fn removing_a_page_block_returns_where_it_was() {
+        let sub_page = DocumentId::new();
+        let mut page = page_with(&[
+            (BlockKind::Title, "T"),
+            (BlockKind::Paragraph, "above"),
+            (BlockKind::Page { page: sub_page }, ""),
+        ]);
+        assert_eq!(page.remove_page_block(sub_page), Some(2));
+        assert_eq!(texts(&page), ["T", "above"]);
+        assert_eq!(page.remove_page_block(sub_page), None);
     }
 
     #[test]

@@ -134,6 +134,7 @@ enum WorkspaceOperation {
     /// in the app).
     TypeInTitle(Index, String),
     Open(Index),
+    Delete(Index),
     Undo,
     Redo,
 }
@@ -146,6 +147,7 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
         (any::<Index>(), "[abé👍🏽 ]{0,8}")
             .prop_map(|(page, text)| WorkspaceOperation::TypeInTitle(page, text)),
         any::<Index>().prop_map(WorkspaceOperation::Open),
+        any::<Index>().prop_map(WorkspaceOperation::Delete),
         Just(WorkspaceOperation::Undo),
         Just(WorkspaceOperation::Redo),
     ]
@@ -212,6 +214,11 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
         }
         WorkspaceOperation::Open(page) if !documents.is_empty() => {
             workspace.open_page(*page.get(&documents)).unwrap();
+        }
+        WorkspaceOperation::Delete(page) if !documents.is_empty() => {
+            let page_id = *page.get(&documents);
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            workspace.delete_page(page_id).unwrap();
         }
         WorkspaceOperation::Undo => {
             workspace.undo(caret_in(some_page));

@@ -58,6 +58,6 @@ pub use ids::{BlockId, DocumentId};
 pub use page::{InvariantError, Page};
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use workspace::{
-    DocumentInfo, DocumentKind, EditKind, MemoryPageStore, PageCaret, PageStore, Workspace,
-    WorkspaceError,
+    DocumentInfo, DocumentKind, EditKind, MemoryPageStore, PageCaret, PageDeletion, PageStore,
+    Workspace, WorkspaceError,
 };

@@ -87,6 +87,19 @@ fn sub_pages_of(page: &Page) -> Vec<DocumentId> {
         .collect()
 }
 
+/// What [`Workspace::delete_page`] removed, so the app can update what it
+/// shows (leave a deleted page, move the cursor up in the parent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageDeletion {
+    /// The parent of the deleted page, `None` if it was a top-level page.
+    pub parent: Option<DocumentId>,
+    /// The index the page block had in the parent, `None` for a top-level
+    /// page.
+    pub page_block_index: Option<usize>,
+    /// The deleted page and its sub-pages, at every depth.
+    pub deleted_documents: Vec<DocumentId>,
+}
+
 /// All the documents of one user, as a tree of pages.
 ///
 /// # Invariants
@@ -208,6 +221,57 @@ impl Workspace {
         self.remember_before_change(sub_page_id);
         self.add_loaded_page(sub_page);
         Some(sub_page_id)
+    }
+
+    // --- Deleting pages -------------------------------------------------------
+
+    /// Deletes a page and all its sub-pages, at every depth, and removes its
+    /// page block from its parent (or the page from the top level). Returns
+    /// what was deleted, `None` if there is no such page.
+    ///
+    /// Like every change, it joins the open undo step: Cmd+Z brings the
+    /// whole branch back. A trash will come with storage on disk (ADR 0005).
+    pub fn delete_page(&mut self, page_id: DocumentId) -> Option<PageDeletion> {
+        let parent = self.info(page_id)?.parent;
+        let deleted_documents = self.branch(page_id);
+        let page_block_index = match parent {
+            Some(parent_id) => self
+                .edit_page(parent_id, |parent_page| {
+                    parent_page.remove_page_block(page_id)
+                })
+                .flatten(),
+            None => {
+                self.remember_root_documents_before_change();
+                self.root_documents.retain(|&root_id| root_id != page_id);
+                None
+            }
+        };
+        for &document_id in &deleted_documents {
+            self.remember_before_change(document_id);
+            self.take_document(document_id);
+        }
+        Some(PageDeletion {
+            parent,
+            page_block_index,
+            deleted_documents,
+        })
+    }
+
+    /// A document and everything under it, parents before their children.
+    fn branch(&self, document_id: DocumentId) -> Vec<DocumentId> {
+        let mut branch = Vec::new();
+        let mut pending = vec![document_id];
+        while let Some(next_id) = pending.pop() {
+            // A cycle is a bug that `validate` reports; never loop forever.
+            if branch.contains(&next_id) {
+                continue;
+            }
+            branch.push(next_id);
+            if let Some(info) = self.info(next_id) {
+                pending.extend(info.children.iter().rev());
+            }
+        }
+        branch
     }
 
     /// Adds a new page to the index and to the loaded pages.
@@ -384,6 +448,43 @@ mod tests {
     fn editing_an_unknown_page_does_nothing() {
         let mut workspace = Workspace::new();
         assert_eq!(workspace.edit_page(DocumentId::new(), |_| 42), None);
+    }
+
+    #[test]
+    fn deleting_a_page_deletes_its_sub_pages_and_its_page_block() {
+        let mut workspace = Workspace::new();
+        let top = workspace.create_page("Top");
+        let middle = workspace.create_sub_page(top, 1, "Middle").unwrap();
+        let bottom = workspace.create_sub_page(middle, 1, "Bottom").unwrap();
+
+        let deletion = workspace.delete_page(middle).unwrap();
+
+        assert_eq!(deletion.parent, Some(top));
+        assert_eq!(deletion.page_block_index, Some(1));
+        assert_eq!(deletion.deleted_documents, [middle, bottom]);
+        assert_eq!(workspace.document_count(), 1);
+        assert_eq!(workspace.info(top).unwrap().children, []);
+        assert_eq!(
+            workspace.page(top).unwrap().blocks.len(),
+            1,
+            "only the title"
+        );
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn deleting_a_top_level_page_removes_it_from_the_top_level() {
+        let mut workspace = Workspace::new();
+        let first = workspace.create_page("First");
+        let second = workspace.create_page("Second");
+
+        let deletion = workspace.delete_page(first).unwrap();
+
+        assert_eq!(deletion.parent, None);
+        assert_eq!(deletion.page_block_index, None);
+        assert_eq!(workspace.root_documents(), [second]);
+        assert_eq!(workspace.validate(), Ok(()));
+        assert_eq!(workspace.delete_page(first), None, "already deleted");
     }
 
     #[test]

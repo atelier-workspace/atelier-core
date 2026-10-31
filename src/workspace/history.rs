@@ -275,7 +275,7 @@ impl Workspace {
 
     /// Removes a document from the workspace (index, loaded pages and store)
     /// and returns its page, `None` if there was no such document.
-    fn take_document(&mut self, document_id: DocumentId) -> Option<Page> {
+    pub(super) fn take_document(&mut self, document_id: DocumentId) -> Option<Page> {
         self.index.remove(&document_id)?;
         self.recently_used.retain(|&used_id| used_id != document_id);
         let loaded_page = self.loaded_pages.remove(&document_id);
@@ -424,6 +424,24 @@ mod tests {
         assert_eq!(workspace.redo(before), Some(in_child));
         assert_eq!(workspace.info(parent).unwrap().children, [child]);
         assert_eq!(workspace.info(child).unwrap().title, "Child");
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn undoing_a_deletion_brings_back_the_whole_branch() {
+        let (mut workspace, top) = workspace_with_page();
+        let middle = workspace.create_sub_page(top, 1, "Middle").unwrap();
+        let bottom = workspace.create_sub_page(middle, 1, "Bottom").unwrap();
+        workspace.edit_page(bottom, |page| page.blocks[1].text = "kept".to_string());
+        let before = caret_at(middle, 0, 6);
+
+        workspace.start_undo_step(before, EditKind::Other);
+        workspace.delete_page(middle);
+        assert_eq!(workspace.undo(caret_at(top, 0, 0)), Some(before));
+
+        assert_eq!(workspace.info(top).unwrap().children, [middle]);
+        assert_eq!(workspace.info(middle).unwrap().children, [bottom]);
+        assert_eq!(workspace.open_page(bottom).unwrap().blocks[1].text, "kept");
         assert_eq!(workspace.validate(), Ok(()));
     }
 
