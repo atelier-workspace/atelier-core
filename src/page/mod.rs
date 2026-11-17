@@ -31,6 +31,7 @@ use crate::ids::DocumentId;
 /// - `blocks` is never empty, and `blocks[0]` is the only [`BlockKind::Title`].
 /// - No block text contains a line break.
 /// - Blocks that hold no text (dividers, page blocks) have no text.
+/// - Every block has its own id: no two blocks share one.
 ///
 /// Methods take block indices and byte offsets. Passing an index out of
 /// bounds, or an offset that is not on a character boundary, is a bug in the

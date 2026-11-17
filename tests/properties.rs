@@ -399,12 +399,106 @@ proptest! {
         prop_assert_eq!(decode_page(&encode_page(&page)), Ok(page));
     }
 
+    /// Pages produced by real editing (typing, Enter, Backspace, Markdown
+    /// shortcuts, "Turn into…") come back identical too, not only pages
+    /// built directly.
+    #[test]
+    fn any_edited_page_saved_then_read_back_is_identical(
+        mut page in page(),
+        steps in prop::collection::vec(step(), 0..40),
+    ) {
+        for step in &steps {
+            apply(&mut page, step);
+        }
+        prop_assert_eq!(decode_page(&encode_page(&page)), Ok(page));
+    }
+
+    /// Any Unicode text (any script, emoji, control characters, unassigned
+    /// code points), except line breaks which a block never holds, comes
+    /// back identical.
+    #[test]
+    fn any_unicode_text_saved_then_read_back_is_identical(texts in prop::collection::vec(any::<String>(), 1..6)) {
+        let mut page = Page::new("Title");
+        page.blocks.pop();
+        for text in texts {
+            page.blocks.push(Block::new(BlockKind::Paragraph, text.replace(['\n', '\r'], " ")));
+        }
+        prop_assert_eq!(decode_page(&encode_page(&page)), Ok(page));
+    }
+
+    /// A saved page cut anywhere before its end is always refused: a save
+    /// interrupted half-way is never read as a shorter page.
+    #[test]
+    fn a_saved_page_cut_short_is_always_refused(page in page(), cut in any::<Index>()) {
+        let bytes = encode_page(&page);
+        let length = cut.index(bytes.len());
+        prop_assert!(decode_page(&bytes[..length]).is_err());
+    }
+
+    /// Bytes added after a saved page are always refused: two saves glued
+    /// together are never read as one page.
+    #[test]
+    fn bytes_added_after_a_saved_page_are_always_refused(
+        page in page(),
+        extra in prop::collection::vec(any::<u8>(), 1..20),
+    ) {
+        let mut bytes = encode_page(&page);
+        bytes.extend_from_slice(&extra);
+        prop_assert!(decode_page(&bytes).is_err());
+    }
+
+    /// Reading then saving again gives back exactly the same bytes: saving
+    /// a page that didn't change never rewrites it differently.
+    #[test]
+    fn a_page_read_back_saves_to_the_same_bytes(page in page()) {
+        let bytes = encode_page(&page);
+        let read_back = decode_page(&bytes).unwrap();
+        prop_assert_eq!(encode_page(&read_back), bytes);
+    }
+
+    /// Two different pages never save to the same bytes (nothing is lost
+    /// when saving).
+    #[test]
+    fn different_pages_save_to_different_bytes(first in page(), second in page()) {
+        if first != second {
+            prop_assert_ne!(encode_page(&first), encode_page(&second));
+        }
+    }
+
     /// Damaged data never crashes the app: reading any bytes either gives
     /// a valid page or a clear error.
     #[test]
     fn reading_any_bytes_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..200)) {
         if let Ok(page) = decode_page(&bytes) {
             prop_assert_eq!(page.validate(), Ok(()));
+        }
+    }
+
+    /// Same, with a valid version in front, so the reader goes past the
+    /// version and really tries to read a page from random bytes.
+    #[test]
+    fn reading_random_bytes_after_a_valid_version_never_panics(
+        bytes in prop::collection::vec(any::<u8>(), 0..300),
+    ) {
+        let mut saved = atelier_core::PAGE_FORMAT_VERSION.to_le_bytes().to_vec();
+        saved.extend_from_slice(&bytes);
+        if let Ok(page) = decode_page(&saved) {
+            prop_assert_eq!(page.validate(), Ok(()));
+        }
+    }
+
+    /// Every page of a workspace, after pages are created, typed in, deleted,
+    /// undone and redone in any order, comes back identical.
+    #[test]
+    fn every_page_of_any_workspace_saves_and_reads_back(
+        operations in prop::collection::vec(workspace_operation(), 1..40),
+    ) {
+        let mut workspace = Workspace::new();
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        for (_, page) in workspace_contents(&mut workspace) {
+            prop_assert_eq!(decode_page(&encode_page(&page)), Ok(page));
         }
     }
 

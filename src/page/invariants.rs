@@ -3,6 +3,7 @@
 //! The editing operations are written to preserve these rules; the tests call
 //! [`Page::validate`] after every single edit to prove it.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use super::Page;
@@ -27,6 +28,9 @@ pub enum InvariantError {
     /// The block at this index has text, but its type holds none (a divider
     /// or a page block).
     UnexpectedText(usize),
+    /// The block at this index has the same id as a block above it. Ids must
+    /// be unique: sync and the block tree find blocks by id.
+    DuplicateBlockId(usize),
 }
 
 impl fmt::Display for InvariantError {
@@ -44,6 +48,12 @@ impl fmt::Display for InvariantError {
             }
             InvariantError::UnexpectedText(index) => {
                 write!(formatter, "block {index} has text but its type holds none")
+            }
+            InvariantError::DuplicateBlockId(index) => {
+                write!(
+                    formatter,
+                    "block {index} has the same id as a block above it"
+                )
             }
         }
     }
@@ -71,7 +81,11 @@ impl Page {
         if first_block.kind != BlockKind::Title {
             return Err(InvariantError::FirstBlockNotTitle);
         }
+        let mut seen_ids = HashSet::with_capacity(self.blocks.len());
         for (index, block) in self.blocks.iter().enumerate() {
+            if !seen_ids.insert(block.id) {
+                return Err(InvariantError::DuplicateBlockId(index));
+            }
             if index > 0 && block.kind == BlockKind::Title {
                 return Err(InvariantError::ExtraTitle(index));
             }
@@ -137,6 +151,17 @@ mod tests {
             InvariantError::ExtraTitle(3).to_string(),
             "block 3 is a second title"
         );
+    }
+
+    #[test]
+    fn two_blocks_with_the_same_id_break_the_page() {
+        let mut page = page_with(&[
+            (BlockKind::Title, "T"),
+            (BlockKind::Paragraph, "a"),
+            (BlockKind::Paragraph, "b"),
+        ]);
+        page.blocks[2].id = page.blocks[0].id;
+        assert_eq!(page.validate(), Err(InvariantError::DuplicateBlockId(2)));
     }
 
     #[test]

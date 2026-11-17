@@ -244,7 +244,363 @@ mod tests {
     }
 
     #[test]
-    fn errors_read_as_sentences() {
+    fn two_blocks_with_the_same_id_are_refused() {
+        // Every block has its own id (sync and the block tree rely on it):
+        // a save that repeats one is damaged.
+        let mut page = known_page();
+        let first_id = page.blocks[1].id;
+        page.blocks[2].id = first_id;
+        assert_eq!(
+            decode_page(&encode_page(&page)),
+            Err(PageFormatError::InvalidPage(
+                InvariantError::DuplicateBlockId(2)
+            ))
+        );
+    }
+
+    // --- Every valid page comes back identical -------------------------
+
+    /// A page holding `blocks` after its title, with fresh ids.
+    fn page_with_blocks(blocks: Vec<Block>) -> Page {
+        let mut all_blocks = vec![Block::new(BlockKind::Title, "Title")];
+        all_blocks.extend(blocks);
+        Page::from_blocks(all_blocks)
+    }
+
+    fn assert_round_trip(page: &Page) {
+        assert_eq!(decode_page(&encode_page(page)).as_ref(), Ok(page));
+    }
+
+    /// Every block type, in the order of `BlockKind`. The `match` has no
+    /// catch-all: adding a variant fails to compile here until it is added
+    /// with its saved number.
+    fn every_kind_with_its_saved_number() -> Vec<(BlockKind, u8)> {
+        let sub_page = DocumentId(Uuid::from_u128(42));
+        let kinds = [
+            BlockKind::Title,
+            BlockKind::Paragraph,
+            BlockKind::Heading1,
+            BlockKind::Heading2,
+            BlockKind::Heading3,
+            BlockKind::Heading4,
+            BlockKind::Bulleted,
+            BlockKind::Numbered,
+            BlockKind::Todo { checked: false },
+            BlockKind::Toggle,
+            BlockKind::Quote,
+            BlockKind::Callout,
+            BlockKind::Divider,
+            BlockKind::Page { page: sub_page },
+        ];
+        kinds
+            .into_iter()
+            .map(|kind| {
+                let saved_number = match kind {
+                    BlockKind::Title => 0,
+                    BlockKind::Paragraph => 1,
+                    BlockKind::Heading1 => 2,
+                    BlockKind::Heading2 => 3,
+                    BlockKind::Heading3 => 4,
+                    BlockKind::Heading4 => 5,
+                    BlockKind::Bulleted => 6,
+                    BlockKind::Numbered => 7,
+                    BlockKind::Todo { .. } => 8,
+                    BlockKind::Toggle => 9,
+                    BlockKind::Quote => 10,
+                    BlockKind::Callout => 11,
+                    BlockKind::Divider => 12,
+                    BlockKind::Page { .. } => 13,
+                };
+                (kind, saved_number)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_block_type_keeps_its_saved_number() {
+        // Reordering `BlockKind` would silently turn saved headings into
+        // lists: each type must keep its number forever.
+        for (kind, saved_number) in every_kind_with_its_saved_number() {
+            let block = Block::new(kind, "");
+            let bytes = postcard::to_allocvec(&block).unwrap();
+            // A block is its id (1 length byte + 16 bytes), then its type.
+            assert_eq!(bytes[17], saved_number, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn every_block_type_comes_back_identical() {
+        let blocks = every_kind_with_its_saved_number()
+            .into_iter()
+            .filter(|(kind, _)| *kind != BlockKind::Title)
+            .map(|(kind, _)| {
+                let text = if kind.has_text() { "text" } else { "" };
+                Block::new(kind, text)
+            })
+            .chain([Block::new(BlockKind::Todo { checked: true }, "done")])
+            .collect();
+        assert_round_trip(&page_with_blocks(blocks));
+    }
+
+    #[test]
+    fn unusual_texts_come_back_identical() {
+        let texts = [
+            String::new(),
+            " ".to_string(),
+            "\t tabs \t and spaces   ".to_string(),
+            "NUL \0 inside".to_string(),
+            "é è ê ë ç œ æ ß".to_string(),
+            "e\u{301} (e + combining accent)".to_string(),
+            "👨‍👩‍👧‍👦 🏳️‍🌈 👍🏽 🇫🇷".to_string(),
+            "مرحبا بالعالم (right to left)".to_string(),
+            "日本語のテキスト、中文、한국어".to_string(),
+            "\u{200b}zero width\u{feff}".to_string(),
+            "\u{1F600}".repeat(1_000),
+            "a".repeat(200_000),
+        ];
+        let blocks = texts
+            .iter()
+            .map(|text| Block::new(BlockKind::Paragraph, text.clone()))
+            .collect();
+        assert_round_trip(&page_with_blocks(blocks));
+    }
+
+    #[test]
+    fn missing_and_empty_optional_parts_come_back_identical() {
+        let mut page = known_page();
+        page.parent = None;
+        page.icon = None;
+        assert_round_trip(&page);
+        page.icon = Some(String::new());
+        assert_round_trip(&page);
+        page.icon = Some("👨‍👩‍👧‍👦".to_string());
+        assert_round_trip(&page);
+    }
+
+    #[test]
+    fn a_page_with_only_its_title_comes_back_identical() {
+        assert_round_trip(&Page::from_blocks(vec![Block::new(BlockKind::Title, "")]));
+    }
+
+    #[test]
+    fn a_page_of_twenty_thousand_blocks_comes_back_identical_and_stays_compact() {
+        let sentence = "Lorem ipsum dolor sit amet, consectetur adipiscing elit sed do.";
+        let blocks: Vec<Block> = (0..20_000)
+            .map(|number| Block::new(BlockKind::Bulleted, format!("{number} {sentence}")))
+            .collect();
+        let text_bytes: usize = blocks.iter().map(|block| block.text.len()).sum();
+        let page = page_with_blocks(blocks);
+        let bytes = encode_page(&page);
+        assert_eq!(decode_page(&bytes).as_ref(), Ok(&page));
+        // Per block: an id (17 bytes), a type and a text length (a few
+        // bytes). No hidden bloat on big pages.
+        let overhead_per_block = (bytes.len() - text_bytes) / page.blocks.len();
+        assert!(
+            overhead_per_block <= 22,
+            "{overhead_per_block} bytes per block"
+        );
+    }
+
+    #[test]
+    fn saving_the_same_page_twice_gives_the_same_bytes() {
+        let page = known_page();
+        let bytes = encode_page(&page);
+        assert_eq!(encode_page(&page), bytes);
+        // Read back, then saved again: still the same bytes.
+        assert_eq!(encode_page(&decode_page(&bytes).unwrap()), bytes);
+    }
+
+    // --- Damaged or foreign bytes are refused --------------------------------
+
+    /// Where `needle` starts in `bytes`.
+    fn position_of(bytes: &[u8], needle: &[u8]) -> usize {
+        bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("the needle is in the saved page")
+    }
+
+    #[test]
+    fn version_zero_and_next_versions_are_refused() {
+        for version in [0u16, 2, u16::MAX] {
+            let mut bytes = encode_page(&known_page());
+            bytes[..2].copy_from_slice(&version.to_le_bytes());
+            assert_eq!(
+                decode_page(&bytes),
+                Err(PageFormatError::UnknownVersion(version))
+            );
+        }
+    }
+
+    #[test]
+    fn the_version_is_read_little_endian() {
+        // Bytes `00 01` are version 256, not 1: a big-endian writer would be
+        // caught here.
+        let mut bytes = encode_page(&known_page());
+        bytes[..2].copy_from_slice(&[0, 1]);
+        assert_eq!(
+            decode_page(&bytes),
+            Err(PageFormatError::UnknownVersion(256))
+        );
+    }
+
+    #[test]
+    fn a_version_alone_is_reported_as_damaged() {
+        let bytes = PAGE_FORMAT_VERSION.to_le_bytes();
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_page_cut_anywhere_is_refused() {
+        let bytes = encode_page(&known_page());
+        for length in 0..bytes.len() {
+            assert!(decode_page(&bytes[..length]).is_err(), "cut at {length}");
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_utf8_is_reported_as_damaged() {
+        let mut bytes = encode_page(&known_page());
+        let kyoto = position_of(&bytes, b"Kyoto");
+        // 0xff never appears in UTF-8.
+        bytes[kyoto] = 0xff;
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_huge_text_length_is_refused_without_reserving_memory() {
+        // The length of "Kyoto" (5) replaced by about 4 billion: the reader
+        // must notice the bytes aren't there, not try to reserve 4 GB.
+        let bytes = encode_page(&known_page());
+        let kyoto = position_of(&bytes, b"Kyoto");
+        let mut damaged = bytes[..kyoto - 1].to_vec();
+        damaged.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]);
+        damaged.extend_from_slice(&bytes[kyoto..]);
+        assert!(matches!(
+            decode_page(&damaged),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_huge_block_count_is_refused_without_reserving_memory() {
+        let bytes = encode_page(&known_page());
+        // The block count (3) comes right after the icon.
+        let block_count = position_of(&bytes, "✈️".as_bytes()) + "✈️".len();
+        assert_eq!(bytes[block_count], 3);
+        let mut damaged = bytes[..block_count].to_vec();
+        damaged.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]);
+        damaged.extend_from_slice(&bytes[block_count + 1..]);
+        assert!(matches!(
+            decode_page(&damaged),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_block_count_larger_than_the_blocks_saved_is_refused() {
+        let mut bytes = encode_page(&known_page());
+        let block_count = position_of(&bytes, "✈️".as_bytes()) + "✈️".len();
+        bytes[block_count] = 4;
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn an_unknown_block_type_is_reported_as_damaged() {
+        let mut bytes = encode_page(&known_page());
+        // "Book" is the text of the to-do: its type (8) is two bytes before
+        // its text length.
+        let book = position_of(&bytes, b"Book");
+        assert_eq!(bytes[book - 3], 8);
+        bytes[book - 3] = 0x7f;
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_tick_that_is_neither_true_nor_false_is_reported_as_damaged() {
+        let mut bytes = encode_page(&known_page());
+        let book = position_of(&bytes, b"Book");
+        assert_eq!(bytes[book - 2], 1, "the to-do is ticked");
+        bytes[book - 2] = 2;
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn an_optional_part_marked_neither_present_nor_absent_is_damaged() {
+        let mut bytes = encode_page(&known_page());
+        // The parent is marked present (1) right after the page id.
+        assert_eq!(bytes[2 + 17], 1);
+        bytes[2 + 17] = 2;
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    // --- Readable pages that break a page rule are refused -------------------
+
+    #[test]
+    fn every_broken_page_rule_is_refused_on_reading() {
+        let title = || Block::new(BlockKind::Title, "T");
+        let cases = [
+            (Page::from_blocks(vec![]), InvariantError::Empty),
+            (
+                Page::from_blocks(vec![Block::new(BlockKind::Paragraph, "x")]),
+                InvariantError::FirstBlockNotTitle,
+            ),
+            (
+                Page::from_blocks(vec![title(), title()]),
+                InvariantError::ExtraTitle(1),
+            ),
+            (
+                Page::from_blocks(vec![title(), Block::new(BlockKind::Paragraph, "a\nb")]),
+                InvariantError::LineBreak(1),
+            ),
+            (
+                Page::from_blocks(vec![title(), Block::new(BlockKind::Paragraph, "a\rb")]),
+                InvariantError::LineBreak(1),
+            ),
+            (
+                Page::from_blocks(vec![title(), Block::new(BlockKind::Divider, "text")]),
+                InvariantError::UnexpectedText(1),
+            ),
+        ];
+        for (page, broken_rule) in cases {
+            assert_eq!(
+                decode_page(&encode_page(&page)),
+                Err(PageFormatError::InvalidPage(broken_rule))
+            );
+        }
+    }
+
+    #[test]
+    fn every_error_reads_as_a_sentence() {
+        let errors = [
+            PageFormatError::TooShort,
+            PageFormatError::UnknownVersion(3),
+            PageFormatError::Damaged("unexpected end".to_string()),
+            PageFormatError::InvalidPage(InvariantError::Empty),
+        ];
+        for error in errors {
+            let message = error.to_string();
+            assert!(message.starts_with("the "), "{message}");
+            assert!(!message.ends_with('.'), "{message}");
+        }
         assert_eq!(
             PageFormatError::UnknownVersion(3).to_string(),
             "the page was saved in format version 3, which this version of Atelier can't read"
