@@ -3,10 +3,18 @@
 //!
 //! - `format`: a page turned into bytes and back ([`encode_page`],
 //!   [`decode_page`]), with a format version so old saves stay readable;
-//! - `sqlite`: the database of a workspace ([`SqlitePageStore`]).
+//! - `sqlite`: the database of a workspace ([`SqlitePageStore`]);
+//! - `folder`: a workspace on disk, encrypted and locked
+//!   ([`open_workspace_folder`]).
 
+mod folder;
 mod format;
 mod sqlite;
 
+pub use folder::{
+    DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
+    OpenedFolder, open_workspace_folder,
+};
+
 pub use format::{PAGE_FORMAT_VERSION, PageFormatError, decode_page, encode_page};
-pub use sqlite::{DATABASE_FILE_NAME, LOCK_FILE_NAME, SCHEMA_VERSION, SqlitePageStore};
+pub use sqlite::{SCHEMA_VERSION, SqlitePageStore};

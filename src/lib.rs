@@ -1,8 +1,8 @@
 //! # atelier-core
 //!
 //! The core of Atelier. It holds everything that is not drawing: today the
-//! workspace, the page model, its editing rules, undo and the saved format of
-//! pages; later the encrypted database and sync.
+//! workspace, the page model, its editing rules, undo, and saving it all to
+//! an encrypted database on disk; later sync.
 //!
 //! A **workspace** ([`Workspace`]) holds every page of a user, as a tree: a
 //! page can contain sub-pages. It keeps a light index of all pages in memory
@@ -27,12 +27,13 @@
 //!
 //! | Module | Content |
 //! |---|---|
-//! | `ids` | [`BlockId`], [`DocumentId`] |
+//! | `ids` | [`BlockId`], [`DocumentId`], [`WorkspaceId`] |
 //! | `caret` | [`Caret`], a cursor position |
 //! | `block` | [`Block`] and [`BlockKind`] |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]) |
-//! | `storage` | Saving pages: [`encode_page`], [`decode_page`] (versioned format), [`SqlitePageStore`] (the database) |
+//! | `storage` | Saving pages: [`encode_page`], [`decode_page`] (versioned format), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk) |
+//! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
 //!
 //! ## Text positions
@@ -45,6 +46,7 @@
 
 mod block;
 mod caret;
+mod crypto;
 mod ids;
 mod page;
 mod storage;
@@ -56,11 +58,16 @@ mod test_support;
 
 pub use block::{Block, BlockKind};
 pub use caret::Caret;
-pub use ids::{BlockId, DocumentId};
+pub use crypto::{
+    InsecureFileKeyVault, KEY_LENGTH, KEYS_FORMAT_VERSION, KeyError, KeyVault, KeysFile,
+    MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
+};
+pub use ids::{BlockId, DocumentId, WorkspaceId};
 pub use page::{InvariantError, Page};
 pub use storage::{
-    DATABASE_FILE_NAME, LOCK_FILE_NAME, PAGE_FORMAT_VERSION, PageFormatError, SCHEMA_VERSION,
-    SqlitePageStore, decode_page, encode_page,
+    DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
+    OpenedFolder, PAGE_FORMAT_VERSION, PageFormatError, SCHEMA_VERSION, SqlitePageStore,
+    decode_page, encode_page, open_workspace_folder,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use workspace::{

@@ -47,6 +47,26 @@ impl Default for DocumentId {
     }
 }
 
+/// Stable identifier of a workspace: names its folder on disk and its key
+/// in the OS keychain. Kept in its keys file, so a copied workspace keeps
+/// its id (ADR 0007).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WorkspaceId(pub Uuid);
+
+impl WorkspaceId {
+    /// Creates a new, unique identifier.
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for WorkspaceId {
+    /// Same as [`WorkspaceId::new`]: a default id is a fresh, unique one.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

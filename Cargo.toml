@@ -14,6 +14,19 @@ serde = { version = "1.0", features = ["derive"] }
 # The compact binary format pages are saved in (ADR 0007). `alloc`: encode
 # into a `Vec<u8>`; no other default feature is needed. MIT OR Apache-2.0.
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+# --- Encryption (ADR 0007): RustCrypto crates, audited, MIT OR Apache-2.0
+# unless noted.
+# Computes the workspace key from the recovery phrase (Argon2id).
+argon2 = "0.6.0"
+# The 24-word recovery phrase (BIP-39 word list and checksum). CC0-1.0.
+bip39 = "3.0.0"
+# Random bytes from the operating system, for keys, salts and nonces.
+getrandom = "0.4.3"
+# The OS keychain: macOS Keychain, Linux Secret Service, Windows Credential
+# Manager.
+keyring = "4.2.0"
+# Wipes keys from memory when they are no longer needed.
+zeroize = { version = "1.9.1", features = ["derive"] }
 # SQLite with SQLCipher compiled in: the encrypted database of each workspace
 # (ADR 0003, ADR 0007). Uses Apple's CommonCrypto on macOS, so no OpenSSL to
 # build. rusqlite: MIT; SQLCipher: BSD-3-Clause.
@@ -29,3 +42,8 @@ uuid = { version = "1.18", features = ["v7", "serde"] }
 proptest = "1.12"
 # Temporary files and folders for database tests. MIT OR Apache-2.0.
 tempfile = "3.27"
+
+# Dependencies are optimized even in test builds: the key hardening
+# (Argon2id) is deliberately slow, and would be very slow unoptimized.
+[profile.dev.package."*"]
+opt-level = 2

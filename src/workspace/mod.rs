@@ -562,6 +562,18 @@ impl Workspace {
     }
 }
 
+impl std::fmt::Debug for Workspace {
+    /// A summary (never the content of pages), for test failures and logs.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Workspace")
+            .field("documents", &self.index.len())
+            .field("loaded_pages", &self.loaded_pages.len())
+            .field("unsaved_documents", &self.unsaved_documents.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for Workspace {
     /// Same as [`Workspace::new`]: an empty workspace in memory.
     fn default() -> Self {

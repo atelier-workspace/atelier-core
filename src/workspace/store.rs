@@ -69,6 +69,14 @@ pub enum StoreError {
     Database(String),
     /// The workspace in this folder is already open in another app.
     AlreadyOpen(String),
+    /// The key doesn't open the database: another workspace's key, or a
+    /// file that isn't an encrypted Atelier database.
+    CannotDecrypt,
+    /// The database in the folder belongs to another workspace than its
+    /// keys file.
+    WrongDatabase,
+    /// A key could not be created, found or opened.
+    Key(crate::crypto::KeyError),
     /// The database was created by a newer version of Atelier.
     NewerDatabase {
         /// The version of the database's layout.
@@ -90,6 +98,14 @@ impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::Database(message) => write!(formatter, "the database failed: {message}"),
+            StoreError::CannotDecrypt => {
+                write!(formatter, "the key doesn't open this workspace's database")
+            }
+            StoreError::Key(error) => write!(formatter, "{error}"),
+            StoreError::WrongDatabase => write!(
+                formatter,
+                "the database in this folder belongs to another workspace"
+            ),
             StoreError::AlreadyOpen(folder) => write!(
                 formatter,
                 "the workspace in {folder} is already open in another window"

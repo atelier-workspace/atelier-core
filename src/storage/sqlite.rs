@@ -5,42 +5,37 @@
 //! ```sql
 //! pages        (id, kind, parent, position, title, icon)  -- the index, read at startup
 //! page_content (id, content)                              -- a page's blocks, read when opened
+//! meta         (name, value)                              -- the workspace's id
 //! ```
+//!
+//! The workspace id is kept inside the (encrypted) database too, so a
+//! database put in the wrong folder is recognized.
 //!
 //! `content` is a page in the saved format of [`encode_page`] (versioned).
 //! Ids are stored as 16 bytes. The layout's version is SQLite's
 //! `user_version` ([`SCHEMA_VERSION`]): a database from a newer Atelier is
 //! refused rather than misread.
 //!
-//! SQLCipher is compiled in: step 4 of ADR 0007 adds the key that encrypts
-//! the file. Until then the file is a plain SQLite database.
-//!
-//! A workspace is a folder ([`SqlitePageStore::open_folder`]):
-//!
-//! ```text
-//! <workspace folder>/
-//! ├── workspace.db      the database
-//! ├── workspace.db-wal  recent changes, while the app is open
-//! └── workspace.lock    locked while an app has the workspace open
-//! ```
+//! The app opens its database with a key ([`SqlitePageStore::open_encrypted`]):
+//! SQLCipher then encrypts every page of the file as SQLite writes it. The
+//! folder around it (lock, keys file) is handled by `storage::folder`.
 
-use std::fs::{File, OpenOptions, TryLockError};
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use uuid::Uuid;
 
+use crate::crypto::WorkspaceKey;
 use crate::ids::DocumentId;
+use crate::ids::WorkspaceId;
 use crate::page::Page;
 use crate::storage::{decode_page, encode_page};
 use crate::workspace::{DocumentKind, PageStore, StoreChanges, StoreError, StoredDocument};
 
-/// The database file inside a workspace folder.
-pub const DATABASE_FILE_NAME: &str = "workspace.db";
-
-/// The lock file inside a workspace folder: locked while an app has the
-/// workspace open, so a second app can't open it too (ADR 0007).
-pub const LOCK_FILE_NAME: &str = "workspace.lock";
+/// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
+/// starts with random-looking bytes instead.
+const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 
 /// The version of the database layout this build writes and reads. Raised
 /// whenever a table changes, with a migration from the older versions.
@@ -82,50 +77,55 @@ fn kind_name(kind: DocumentKind) -> &'static str {
 /// ```
 pub struct SqlitePageStore {
     connection: Connection,
-    /// The locked `workspace.lock` of the folder, when opened with
-    /// [`open_folder`](Self::open_folder). The lock is released when the
-    /// store is dropped, or by the OS if the app crashes.
+    /// The locked `workspace.lock` of the workspace folder, kept as long as
+    /// the store: released when the store is dropped, or by the OS if the
+    /// app crashes (see `storage::folder`).
     _folder_lock: Option<File>,
 }
 
 impl SqlitePageStore {
-    /// Opens the workspace saved in `folder`: creates the folder and its
-    /// database if needed, then locks the folder so that no other app can
-    /// open it at the same time (the lock lasts as long as the store).
-    ///
-    /// Fails with [`StoreError::AlreadyOpen`] if another app (or another
-    /// store in this app) has the workspace open, and like
-    /// [`open`](Self::open) otherwise.
-    pub fn open_folder(folder: &Path) -> Result<Self, StoreError> {
-        std::fs::create_dir_all(folder).map_err(|error| io_error(folder, &error))?;
-        let lock_path = folder.join(LOCK_FILE_NAME);
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|error| io_error(&lock_path, &error))?;
-        match lock_file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(StoreError::AlreadyOpen(folder.display().to_string()));
-            }
-            Err(TryLockError::Error(error)) => return Err(io_error(&lock_path, &error)),
-        }
-        // Locked first: the database is never opened by two apps.
-        let mut store = Self::open(&folder.join(DATABASE_FILE_NAME))?;
-        store._folder_lock = Some(lock_file);
-        Ok(store)
-    }
-
-    /// Opens the database at `path`, creating it (and its tables) if the
-    /// file doesn't exist. The folder must exist. Takes no lock: prefer
-    /// [`open_folder`](Self::open_folder) in the app.
+    /// Opens the **unencrypted** database at `path`, creating it (and its
+    /// tables) if the file doesn't exist: for tests, and to read databases
+    /// written before encryption. The app opens its workspace with
+    /// `open_workspace_folder` (encrypted, locked).
     ///
     /// Fails if the file can't be opened or isn't a database, or if it was
     /// written by a newer Atelier.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_file(path, None)
+    }
+
+    /// Opens the database at `path`, encrypted with `key`, creating it if
+    /// the file doesn't exist (encrypted from its first byte).
+    ///
+    /// Fails with [`StoreError::CannotDecrypt`] if the key doesn't open the
+    /// file (another key, or not an encrypted database).
+    pub fn open_encrypted(path: &Path, key: &WorkspaceKey) -> Result<Self, StoreError> {
+        Self::open_file(path, Some(key))
+    }
+
+    /// Keeps the folder's lock as long as this store (see `storage::folder`).
+    pub(crate) fn hold_folder_lock(&mut self, lock: File) {
+        self._folder_lock = Some(lock);
+    }
+
+    fn open_file(path: &Path, key: Option<&WorkspaceKey>) -> Result<Self, StoreError> {
         let connection = Connection::open(path).map_err(database_error)?;
+        if let Some(key) = key {
+            // Must come first: every page of the file is read and written
+            // through this key.
+            connection
+                .pragma_update(None, "key", key.sqlcipher_raw_key().as_str())
+                .map_err(database_error)?;
+        }
+        // Read the file once before anything else: a wrong key, or a file
+        // that isn't a database, must be reported as such.
+        connection
+            .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .map_err(|error| match error.sqlite_error_code() {
+                Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
+                _ => database_error(error),
+            })?;
         // Write-ahead log: a crash never damages the file, and saving doesn't
         // wait for the disk twice. NORMAL is safe with it: at worst the last
         // save before a power cut is lost, never the file.
@@ -146,9 +146,14 @@ impl SqlitePageStore {
     /// Creates the tables of a new database, or checks the layout version of
     /// an existing one.
     fn with_connection(connection: Connection) -> Result<Self, StoreError> {
+        // The first read: with a wrong key (or a file that isn't ours), SQLite
+        // sees random bytes and says "not a database".
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(database_error)?;
+            .map_err(|error| match error.sqlite_error_code() {
+                Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
+                _ => database_error(error),
+            })?;
         match version {
             0 => {
                 connection
@@ -165,10 +170,49 @@ impl SqlitePageStore {
                 });
             }
         }
+        // Added after layout 1 was first written: created when missing.
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;",
+            )
+            .map_err(database_error)?;
         Ok(Self {
             connection,
             _folder_lock: None,
         })
+    }
+
+    /// The id of the workspace this database belongs to, `None` if it was
+    /// never written (a database from before ids were kept).
+    pub fn workspace_id(&self) -> Result<Option<WorkspaceId>, StoreError> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'workspace_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        bytes
+            .map(|bytes| {
+                Uuid::from_slice(&bytes).map(WorkspaceId).map_err(|_| {
+                    StoreError::DamagedIndex("the workspace id has the wrong size".to_string())
+                })
+            })
+            .transpose()
+    }
+
+    /// Writes the id of the workspace this database belongs to.
+    pub fn set_workspace_id(&mut self, workspace_id: WorkspaceId) -> Result<(), StoreError> {
+        self.connection
+            .execute(
+                "INSERT INTO meta (name, value) VALUES ('workspace_id', ?1)
+                 ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![workspace_id.0.as_bytes()],
+            )
+            .map(|_| ())
+            .map_err(database_error)
     }
 }
 
@@ -299,8 +343,97 @@ impl PageStore for SqlitePageStore {
 }
 
 /// A file system error on `path`, as a [`StoreError`].
-fn io_error(path: &Path, error: &std::io::Error) -> StoreError {
+pub(crate) fn io_error(path: &Path, error: &std::io::Error) -> StoreError {
     StoreError::Database(format!("{}: {error}", path.display()))
+}
+
+/// Whether the file at `path` is a plain (unencrypted) SQLite database.
+pub(crate) fn is_plain_database(path: &Path) -> Result<bool, StoreError> {
+    use std::io::Read;
+    let mut header = [0u8; 16];
+    let mut file = File::open(path).map_err(|error| io_error(path, &error))?;
+    match file.read_exact(&mut header) {
+        Ok(()) => Ok(header == PLAIN_SQLITE_HEADER),
+        // Shorter than a header: an empty file, never written.
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(io_error(path, &error)),
+    }
+}
+
+/// Encrypts the plain database at `path` with `key`, in place (a workspace
+/// saved before encryption existed).
+///
+/// The encrypted copy is written next to it, checked (same number of
+/// pages), and only then replaces the plain file: if anything fails, the
+/// plain file is left as it was.
+pub(crate) fn encrypt_plain_database(path: &Path, key: &WorkspaceKey) -> Result<(), StoreError> {
+    let encrypted_path = sibling(path, "encrypting");
+    remove_if_present(&encrypted_path)?;
+    let page_count = {
+        let plain = Connection::open(path).map_err(database_error)?;
+        // Everything into the main file first (the write-ahead log too).
+        plain
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(database_error)?;
+        let page_count: i64 = plain
+            .query_row("SELECT count(*) FROM pages", [], |row| row.get(0))
+            .map_err(database_error)?;
+        let version: u32 = plain
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(database_error)?;
+        plain
+            .execute(
+                "ATTACH DATABASE ?1 AS encrypted KEY ?2",
+                params![
+                    encrypted_path.to_string_lossy(),
+                    key.sqlcipher_raw_key().as_str()
+                ],
+            )
+            .map_err(database_error)?;
+        plain
+            .query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))
+            .map_err(database_error)?;
+        plain
+            .execute_batch(&format!(
+                "PRAGMA encrypted.user_version = {version}; DETACH DATABASE encrypted;"
+            ))
+            .map_err(database_error)?;
+        page_count
+    };
+    {
+        let encrypted = SqlitePageStore::open_encrypted(&encrypted_path, key)?;
+        let encrypted_count: i64 = encrypted
+            .connection
+            .query_row("SELECT count(*) FROM pages", [], |row| row.get(0))
+            .map_err(database_error)?;
+        if encrypted_count != page_count {
+            return Err(StoreError::Database(format!(
+                "the encrypted copy has {encrypted_count} pages instead of {page_count}"
+            )));
+        }
+    }
+    std::fs::rename(&encrypted_path, path).map_err(|error| io_error(path, &error))?;
+    // The plain file's log and shared memory are stale now.
+    remove_if_present(&sibling(path, "wal"))?;
+    remove_if_present(&sibling(path, "shm"))?;
+    Ok(())
+}
+
+/// `workspace.db` → `workspace.db-<suffix>` (SQLite's own naming).
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push("-");
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Deletes a file if it exists.
+fn remove_if_present(path: &Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(path, &error)),
+    }
 }
 
 /// A SQLite error, as a [`StoreError`].
@@ -457,29 +590,82 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_folder_is_created_with_its_database() {
-        let parent = tempfile::tempdir().unwrap();
-        let folder = parent.path().join("workspaces").join("first");
-        let mut store = SqlitePageStore::open_folder(&folder).unwrap();
-        let page = page_titled("Inside", None);
-        save(&mut store, &[&page]);
-        assert!(folder.join(DATABASE_FILE_NAME).is_file());
-        assert!(folder.join(LOCK_FILE_NAME).is_file());
+    fn an_encrypted_database_shows_no_text_and_needs_its_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        let page = page_titled("Secret trip to Kyoto", None);
+        {
+            let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+            save(&mut store, &[&page]);
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.starts_with(PLAIN_SQLITE_HEADER));
+        assert!(!bytes.windows(6).any(|window| window == b"Secret"));
+        assert!(!is_plain_database(&path).unwrap());
+
+        let reopened = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+        assert_eq!(reopened.load_page(page.id), Ok(Some(page.clone())));
+        let other_key = WorkspaceKey::generate().unwrap();
+        assert_eq!(
+            SqlitePageStore::open_encrypted(&path, &other_key).err(),
+            Some(StoreError::CannotDecrypt)
+        );
+        assert_eq!(
+            SqlitePageStore::open(&path).err(),
+            Some(StoreError::CannotDecrypt),
+            "without a key"
+        );
     }
 
     #[test]
-    fn a_workspace_folder_can_be_open_by_only_one_store_at_a_time() {
+    fn a_plain_database_is_encrypted_in_place_without_losing_anything() {
         let folder = tempfile::tempdir().unwrap();
-        let first = SqlitePageStore::open_folder(folder.path()).unwrap();
-        assert_eq!(
-            SqlitePageStore::open_folder(folder.path()).err(),
-            Some(StoreError::AlreadyOpen(folder.path().display().to_string()))
-        );
-        drop(first);
+        let path = folder.path().join("workspace.db");
+        let parent = page_titled("Plain parent", None);
+        let child = page_titled("Plain child", Some(parent.id));
+        {
+            let mut store = SqlitePageStore::open(&path).unwrap();
+            let children = [child.id];
+            store
+                .save_changes(&StoreChanges {
+                    saved_pages: vec![&parent, &child],
+                    removed_documents: vec![],
+                    orders: vec![(Some(parent.id), &children)],
+                })
+                .unwrap();
+        }
+        assert!(is_plain_database(&path).unwrap());
+        let index_before = SqlitePageStore::open(&path).unwrap().load_index().unwrap();
+
+        let key = WorkspaceKey::generate().unwrap();
+        encrypt_plain_database(&path, &key).unwrap();
+
+        assert!(!is_plain_database(&path).unwrap());
         assert!(
-            SqlitePageStore::open_folder(folder.path()).is_ok(),
-            "free again once the first is closed"
+            !std::fs::read(&path)
+                .unwrap()
+                .windows(5)
+                .any(|window| window == b"Plain")
         );
+        let encrypted = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+        assert_eq!(encrypted.load_index().unwrap(), index_before);
+        assert_eq!(encrypted.load_page(child.id), Ok(Some(child.clone())));
+        assert!(!sibling(&path, "encrypting").exists());
+    }
+
+    #[test]
+    fn the_workspace_id_is_kept_in_the_database() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let workspace_id = WorkspaceId::new();
+        {
+            let mut store = SqlitePageStore::open(&path).unwrap();
+            assert_eq!(store.workspace_id(), Ok(None));
+            store.set_workspace_id(workspace_id).unwrap();
+        }
+        let reopened = SqlitePageStore::open(&path).unwrap();
+        assert_eq!(reopened.workspace_id(), Ok(Some(workspace_id)));
     }
 
     #[test]
@@ -507,10 +693,17 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("workspace.db");
         std::fs::write(&path, "these are my notes, not a database".repeat(100)).unwrap();
-        assert!(matches!(
-            SqlitePageStore::open(&path),
-            Err(StoreError::Database(_))
-        ));
+        // To SQLite, a file that isn't a database looks like an encrypted one
+        // opened without its key.
+        assert_eq!(
+            SqlitePageStore::open(&path).err(),
+            Some(StoreError::CannotDecrypt)
+        );
+        let key = WorkspaceKey::generate().unwrap();
+        assert_eq!(
+            SqlitePageStore::open_encrypted(&path, &key).err(),
+            Some(StoreError::CannotDecrypt)
+        );
     }
 
     #[test]
