@@ -12,6 +12,8 @@ mod invariants;
 
 pub use invariants::InvariantError;
 
+use serde::{Deserialize, Serialize};
+
 use crate::block::{Block, BlockKind};
 use crate::ids::DocumentId;
 
@@ -33,7 +35,7 @@ use crate::ids::DocumentId;
 /// Methods take block indices and byte offsets. Passing an index out of
 /// bounds, or an offset that is not on a character boundary, is a bug in the
 /// caller and panics.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     /// Stable identifier of this page in its workspace.
     pub id: DocumentId,

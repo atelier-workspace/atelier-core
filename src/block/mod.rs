@@ -9,10 +9,12 @@ mod kind;
 
 pub use kind::BlockKind;
 
+use serde::{Deserialize, Serialize};
+
 use crate::ids::BlockId;
 
 /// One block of a page.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Block {
     /// Stable identifier: survives edits, moves and sync.
     pub id: BlockId,

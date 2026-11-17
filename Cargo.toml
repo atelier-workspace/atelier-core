@@ -8,8 +8,12 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [dependencies]
+# Turns pages into data to save, and back (`derive(Serialize, Deserialize)`).
+# The standard Rust serialization framework. MIT OR Apache-2.0.
+serde = { version = "1.0", features = ["derive"] }
 unicode-segmentation = "1.12"
-uuid = { version = "1.18", features = ["v7"] }
+# `serde`: ids can be saved like the rest of a page.
+uuid = { version = "1.18", features = ["v7", "serde"] }
 
 # Dev-dependencies are only compiled for tests, examples and benchmarks:
 # they never end up in the apps.

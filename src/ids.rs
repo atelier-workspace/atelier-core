@@ -1,5 +1,6 @@
 //! Stable identifiers of the objects of a workspace.
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Stable identifier of a block.
@@ -8,7 +9,7 @@ use uuid::Uuid;
 /// time, and any device can create one offline without ever colliding with
 /// another device. Sync relies on this: two devices can add blocks at the same
 /// time without coordinating.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BlockId(pub Uuid);
 
 impl BlockId {
@@ -29,7 +30,7 @@ impl Default for BlockId {
 ///
 /// Same format as [`BlockId`] (a UUIDv7), but a separate type so a block id
 /// can never be passed where a document id is expected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DocumentId(pub Uuid);
 
 impl DocumentId {

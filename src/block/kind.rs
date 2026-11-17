@@ -1,5 +1,7 @@
 //! Block types, and the rules that depend only on the type.
 
+use serde::{Deserialize, Serialize};
+
 use crate::ids::DocumentId;
 
 /// The type of a block.
@@ -10,7 +12,7 @@ use crate::ids::DocumentId;
 /// Types that need their own data (an image needs a file, a code block a
 /// language, a database block a database) will be added when that data is
 /// designed (see `product/features/blocks.fr.md` in the docs repository).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     /// Title of the page. Always the first block, and only the first block.
     Title,
