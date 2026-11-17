@@ -10,7 +10,7 @@
 
 use atelier_core::{
     Block, BlockKind, Caret, DocumentId, DocumentInfo, EditKind, Page, PageCaret, Workspace,
-    next_boundary, next_word_end, previous_boundary, previous_word_start,
+    decode_page, encode_page, next_boundary, next_word_end, previous_boundary, previous_word_start,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -388,6 +388,40 @@ proptest! {
         while workspace.redo(caret).is_some() {}
         prop_assert_eq!(workspace_contents(&mut workspace), end);
         prop_assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    /// Any page, saved then read back, is exactly the same page: same ids,
+    /// types, text, icon and parent (ADR 0007).
+    #[test]
+    fn any_page_saved_then_read_back_is_identical(mut page in page(), icon in proptest::option::of("[a-z👍🏽📘]{1,3}")) {
+        page.icon = icon;
+        page.parent = Some(DocumentId::new());
+        prop_assert_eq!(decode_page(&encode_page(&page)), Ok(page));
+    }
+
+    /// Damaged data never crashes the app: reading any bytes either gives
+    /// a valid page or a clear error.
+    #[test]
+    fn reading_any_bytes_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..200)) {
+        if let Ok(page) = decode_page(&bytes) {
+            prop_assert_eq!(page.validate(), Ok(()));
+        }
+    }
+
+    /// Changing one byte of a saved page never gives back a broken page:
+    /// either the change is caught, or the result is still a valid page.
+    #[test]
+    fn a_damaged_saved_page_is_refused_or_still_valid(
+        page in page(),
+        position in any::<Index>(),
+        new_byte in any::<u8>(),
+    ) {
+        let mut bytes = encode_page(&page);
+        let position = position.index(bytes.len());
+        bytes[position] = new_byte;
+        if let Ok(read_back) = decode_page(&bytes) {
+            prop_assert_eq!(read_back.validate(), Ok(()));
+        }
     }
 
     /// Enter never loses or duplicates text: the text of all blocks, read in

@@ -11,6 +11,9 @@ publish = false
 # Turns pages into data to save, and back (`derive(Serialize, Deserialize)`).
 # The standard Rust serialization framework. MIT OR Apache-2.0.
 serde = { version = "1.0", features = ["derive"] }
+# The compact binary format pages are saved in (ADR 0007). `alloc`: encode
+# into a `Vec<u8>`; no other default feature is needed. MIT OR Apache-2.0.
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 unicode-segmentation = "1.12"
 # `serde`: ids can be saved like the rest of a page.
 uuid = { version = "1.18", features = ["v7", "serde"] }
