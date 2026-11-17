@@ -64,8 +64,11 @@ pub struct StoreChanges<'workspace> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum StoreError {
     /// The database could not be opened, read or written (disk full, file
-    /// locked or not a database…). The message comes from SQLite.
+    /// locked or not a database…). The message comes from SQLite or the
+    /// file system.
     Database(String),
+    /// The workspace in this folder is already open in another app.
+    AlreadyOpen(String),
     /// The database was created by a newer version of Atelier.
     NewerDatabase {
         /// The version of the database's layout.
@@ -87,6 +90,10 @@ impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::Database(message) => write!(formatter, "the database failed: {message}"),
+            StoreError::AlreadyOpen(folder) => write!(
+                formatter,
+                "the workspace in {folder} is already open in another window"
+            ),
             StoreError::NewerDatabase { found, supported } => write!(
                 formatter,
                 "the workspace was saved by a newer version of Atelier (layout {found}, this version reads up to {supported})"

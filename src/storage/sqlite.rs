@@ -14,7 +14,17 @@
 //!
 //! SQLCipher is compiled in: step 4 of ADR 0007 adds the key that encrypts
 //! the file. Until then the file is a plain SQLite database.
+//!
+//! A workspace is a folder ([`SqlitePageStore::open_folder`]):
+//!
+//! ```text
+//! <workspace folder>/
+//! ├── workspace.db      the database
+//! ├── workspace.db-wal  recent changes, while the app is open
+//! └── workspace.lock    locked while an app has the workspace open
+//! ```
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -24,6 +34,13 @@ use crate::ids::DocumentId;
 use crate::page::Page;
 use crate::storage::{decode_page, encode_page};
 use crate::workspace::{DocumentKind, PageStore, StoreChanges, StoreError, StoredDocument};
+
+/// The database file inside a workspace folder.
+pub const DATABASE_FILE_NAME: &str = "workspace.db";
+
+/// The lock file inside a workspace folder: locked while an app has the
+/// workspace open, so a second app can't open it too (ADR 0007).
+pub const LOCK_FILE_NAME: &str = "workspace.lock";
 
 /// The version of the database layout this build writes and reads. Raised
 /// whenever a table changes, with a migration from the older versions.
@@ -65,11 +82,45 @@ fn kind_name(kind: DocumentKind) -> &'static str {
 /// ```
 pub struct SqlitePageStore {
     connection: Connection,
+    /// The locked `workspace.lock` of the folder, when opened with
+    /// [`open_folder`](Self::open_folder). The lock is released when the
+    /// store is dropped, or by the OS if the app crashes.
+    _folder_lock: Option<File>,
 }
 
 impl SqlitePageStore {
+    /// Opens the workspace saved in `folder`: creates the folder and its
+    /// database if needed, then locks the folder so that no other app can
+    /// open it at the same time (the lock lasts as long as the store).
+    ///
+    /// Fails with [`StoreError::AlreadyOpen`] if another app (or another
+    /// store in this app) has the workspace open, and like
+    /// [`open`](Self::open) otherwise.
+    pub fn open_folder(folder: &Path) -> Result<Self, StoreError> {
+        std::fs::create_dir_all(folder).map_err(|error| io_error(folder, &error))?;
+        let lock_path = folder.join(LOCK_FILE_NAME);
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|error| io_error(&lock_path, &error))?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(StoreError::AlreadyOpen(folder.display().to_string()));
+            }
+            Err(TryLockError::Error(error)) => return Err(io_error(&lock_path, &error)),
+        }
+        // Locked first: the database is never opened by two apps.
+        let mut store = Self::open(&folder.join(DATABASE_FILE_NAME))?;
+        store._folder_lock = Some(lock_file);
+        Ok(store)
+    }
+
     /// Opens the database at `path`, creating it (and its tables) if the
-    /// file doesn't exist. The folder must exist.
+    /// file doesn't exist. The folder must exist. Takes no lock: prefer
+    /// [`open_folder`](Self::open_folder) in the app.
     ///
     /// Fails if the file can't be opened or isn't a database, or if it was
     /// written by a newer Atelier.
@@ -114,7 +165,10 @@ impl SqlitePageStore {
                 });
             }
         }
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            _folder_lock: None,
+        })
     }
 }
 
@@ -242,6 +296,11 @@ impl PageStore for SqlitePageStore {
         }
         transaction.commit().map_err(database_error)
     }
+}
+
+/// A file system error on `path`, as a [`StoreError`].
+fn io_error(path: &Path, error: &std::io::Error) -> StoreError {
+    StoreError::Database(format!("{}: {error}", path.display()))
 }
 
 /// A SQLite error, as a [`StoreError`].
@@ -395,6 +454,32 @@ mod tests {
 
         assert!(matches!(result, Err(StoreError::Database(_))));
         assert_eq!(store.load_index().unwrap()[0].title, "Kept", "rolled back");
+    }
+
+    #[test]
+    fn a_workspace_folder_is_created_with_its_database() {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("workspaces").join("first");
+        let mut store = SqlitePageStore::open_folder(&folder).unwrap();
+        let page = page_titled("Inside", None);
+        save(&mut store, &[&page]);
+        assert!(folder.join(DATABASE_FILE_NAME).is_file());
+        assert!(folder.join(LOCK_FILE_NAME).is_file());
+    }
+
+    #[test]
+    fn a_workspace_folder_can_be_open_by_only_one_store_at_a_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = SqlitePageStore::open_folder(folder.path()).unwrap();
+        assert_eq!(
+            SqlitePageStore::open_folder(folder.path()).err(),
+            Some(StoreError::AlreadyOpen(folder.path().display().to_string()))
+        );
+        drop(first);
+        assert!(
+            SqlitePageStore::open_folder(folder.path()).is_ok(),
+            "free again once the first is closed"
+        );
     }
 
     #[test]

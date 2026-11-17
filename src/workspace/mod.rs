@@ -140,6 +140,8 @@ pub struct Workspace {
     deleted_documents: HashSet<DocumentId>,
     /// Whether the list of top-level documents changed since the last save.
     root_order_changed: bool,
+    /// Goes up by one with every change (see [`Workspace::revision`]).
+    revision: u64,
     /// Pages that could not be read from the store, waiting for the app to
     /// show them (see [`Workspace::take_load_errors`]).
     load_errors: Vec<StoreError>,
@@ -209,12 +211,21 @@ impl Workspace {
             unsaved_documents: HashSet::new(),
             deleted_documents: HashSet::new(),
             root_order_changed: false,
+            revision: 0,
             load_errors: Vec::new(),
             history: UndoHistory::default(),
         }
     }
 
     // --- Saving -------------------------------------------------------------
+
+    /// A number that goes up with every change to the workspace (editing,
+    /// creating, deleting, undoing), and never otherwise: opening or saving
+    /// a page leaves it as it is. The app compares it between frames to know
+    /// when to restart its "save in 1 second" timer.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 
     /// Whether something changed since the last save.
     pub fn has_unsaved_changes(&self) -> bool {
@@ -273,12 +284,14 @@ impl Workspace {
     fn mark_unsaved(&mut self, document_id: DocumentId) {
         self.deleted_documents.remove(&document_id);
         self.unsaved_documents.insert(document_id);
+        self.revision += 1;
     }
 
     /// Records that a document was deleted.
     fn mark_deleted(&mut self, document_id: DocumentId) {
         self.unsaved_documents.remove(&document_id);
         self.deleted_documents.insert(document_id);
+        self.revision += 1;
     }
 
     // --- Reading the tree ---------------------------------------------------
@@ -686,6 +699,28 @@ mod tests {
         let reopened = workspace.open_page(first).unwrap();
         assert_eq!(reopened.blocks[1].text, "kept");
         assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn the_revision_goes_up_with_changes_only() {
+        let mut workspace = Workspace::new();
+        let page_id = workspace.create_page("Draft");
+        workspace.save_changes().unwrap();
+        let after_save = workspace.revision();
+
+        workspace.open_page(page_id);
+        workspace.save_changes().unwrap();
+        assert_eq!(
+            workspace.revision(),
+            after_save,
+            "opening and saving change nothing"
+        );
+
+        workspace.edit_page(page_id, |page| page.blocks[1].text = "a".to_string());
+        assert!(workspace.revision() > after_save);
+        let after_edit = workspace.revision();
+        workspace.delete_page(page_id);
+        assert!(workspace.revision() > after_edit);
     }
 
     #[test]

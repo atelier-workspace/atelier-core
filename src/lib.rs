@@ -59,7 +59,8 @@ pub use caret::Caret;
 pub use ids::{BlockId, DocumentId};
 pub use page::{InvariantError, Page};
 pub use storage::{
-    PAGE_FORMAT_VERSION, PageFormatError, SCHEMA_VERSION, SqlitePageStore, decode_page, encode_page,
+    DATABASE_FILE_NAME, LOCK_FILE_NAME, PAGE_FORMAT_VERSION, PageFormatError, SCHEMA_VERSION,
+    SqlitePageStore, decode_page, encode_page,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use workspace::{
