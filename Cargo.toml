@@ -14,6 +14,10 @@ serde = { version = "1.0", features = ["derive"] }
 # The compact binary format pages are saved in (ADR 0007). `alloc`: encode
 # into a `Vec<u8>`; no other default feature is needed. MIT OR Apache-2.0.
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+# SQLite with SQLCipher compiled in: the encrypted database of each workspace
+# (ADR 0003, ADR 0007). Uses Apple's CommonCrypto on macOS, so no OpenSSL to
+# build. rusqlite: MIT; SQLCipher: BSD-3-Clause.
+rusqlite = { version = "0.41.1", features = ["bundled-sqlcipher"] }
 unicode-segmentation = "1.12"
 # `serde`: ids can be saved like the rest of a page.
 uuid = { version = "1.18", features = ["v7", "serde"] }
@@ -23,3 +27,5 @@ uuid = { version = "1.18", features = ["v7", "serde"] }
 [dev-dependencies]
 # Property-based testing. MIT OR Apache-2.0.
 proptest = "1.12"
+# Temporary files and folders for database tests. MIT OR Apache-2.0.
+tempfile = "3.27"

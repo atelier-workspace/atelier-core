@@ -7,15 +7,19 @@
 //!   parent, sub-pages), always in memory. It is all the sidebar,
 //!   breadcrumbs and page blocks need;
 //! - **page contents**: the blocks of a page, loaded only when it is opened,
-//!   and kept in a small cache so going back and forward is instant. Pages
-//!   leaving the cache are handed to a [`PageStore`].
+//!   and kept in a small cache so going back and forward is instant.
+//!
+//! Both live in a [`PageStore`]: the encrypted database on disk, or memory.
+//! [`Workspace::open`] reads the index from it; [`Workspace::save_changes`]
+//! writes back everything that changed since the last save, in one
+//! transaction (the app calls it 1 second after the last change, ADR 0007).
 //!
 //! Every change to a page goes through [`Workspace::edit_page`], which keeps
-//! the index in step with the page (its title, icon and sub-pages), and lets
-//! the undo history keep the page as it was.
+//! the index in step with the page (its title, icon and sub-pages), lets the
+//! undo history keep the page as it was, and marks it as unsaved.
 //!
 //! - `history`: undo and redo ([`Workspace::undo`]);
-//! - `store`: the [`PageStore`] trait and its in-memory version;
+//! - `store`: the [`PageStore`] trait, its errors and its in-memory version;
 //! - `invariants`: the rules a workspace always respects, checked by
 //!   [`Workspace::validate`].
 
@@ -25,17 +29,19 @@ mod store;
 
 pub use history::{EditKind, PageCaret};
 pub use invariants::WorkspaceError;
-pub use store::{MemoryPageStore, PageStore};
+pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocument};
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ids::DocumentId;
 use crate::page::Page;
 use history::UndoHistory;
 
-/// How many pages stay loaded at most. The open page and the last pages
+/// How many pages stay loaded, at most. The open page and the last pages
 /// visited stay in memory, so back and forward don't wait for storage; older
-/// ones are released to the store.
+/// ones are released (they are already in the store). Pages with unsaved
+/// changes are never released, so the cache can grow past this until the
+/// next save.
 const LOADED_PAGES_CAPACITY: usize = 16;
 
 /// What kind of document an index entry describes. Whiteboards and
@@ -113,7 +119,9 @@ pub struct PageDeletion {
 ///   and every other document is listed once among its parent's children
 ///   (for a page: exactly one page block in its parent points to it);
 /// - every listed id exists in the index;
-/// - following parents always ends at the top level (no cycles).
+/// - following parents always ends at the top level (no cycles);
+/// - every document with unsaved changes is loaded (so nothing unsaved is
+///   ever lost by releasing it).
 pub struct Workspace {
     /// Every document, light: always in memory.
     index: HashMap<DocumentId, DocumentInfo>,
@@ -124,26 +132,153 @@ pub struct Workspace {
     /// Loaded pages, most recently used first: the last ones are released
     /// first when the cache is full.
     recently_used: VecDeque<DocumentId>,
-    /// Where pages go when they leave the cache, and come back from.
+    /// Where documents are saved, and read back from.
     store: Box<dyn PageStore>,
+    /// Documents created or changed since the last save.
+    unsaved_documents: HashSet<DocumentId>,
+    /// Documents deleted since the last save.
+    deleted_documents: HashSet<DocumentId>,
+    /// Whether the list of top-level documents changed since the last save.
+    root_order_changed: bool,
+    /// Pages that could not be read from the store, waiting for the app to
+    /// show them (see [`Workspace::take_load_errors`]).
+    load_errors: Vec<StoreError>,
     /// Steps that can be undone and redone.
     history: UndoHistory,
 }
 
 impl Workspace {
-    /// Creates an empty workspace, which keeps its pages in memory.
-    ///
-    /// Loading an existing workspace (its index and its pages) will come with
-    /// the encrypted database store (ADR 0003).
+    /// Creates an empty workspace, which keeps its pages in memory: for the
+    /// tests and the generated workspaces. Nothing survives quitting.
     pub fn new() -> Self {
+        Self::empty(Box::new(MemoryPageStore::default()))
+    }
+
+    /// Opens the workspace saved in `store`: reads every document's index
+    /// entry (page contents are read later, when opened). An empty store
+    /// gives an empty workspace.
+    ///
+    /// Fails if the store can't be read, or if its documents don't form a
+    /// valid tree (a missing parent, a cycle…): a damaged workspace is
+    /// reported, never half opened.
+    pub fn open(store: impl PageStore + 'static) -> Result<Self, StoreError> {
+        let stored_documents = store.load_index()?;
+        let mut workspace = Self::empty(Box::new(store));
+        let mut children_by_parent: HashMap<DocumentId, Vec<DocumentId>> = HashMap::new();
+        for document in &stored_documents {
+            match document.parent {
+                None => workspace.root_documents.push(document.id),
+                Some(parent_id) => children_by_parent
+                    .entry(parent_id)
+                    .or_default()
+                    .push(document.id),
+            }
+        }
+        for document in stored_documents {
+            let children = children_by_parent.remove(&document.id).unwrap_or_default();
+            let info = DocumentInfo {
+                id: document.id,
+                kind: document.kind,
+                parent: document.parent,
+                title: document.title,
+                icon: document.icon,
+                children,
+            };
+            workspace.index.insert(info.id, info);
+        }
+        // Children listed under a parent that doesn't exist.
+        if let Some(orphan) = children_by_parent.values().flatten().next() {
+            return Err(StoreError::InconsistentIndex(
+                WorkspaceError::MisplacedDocument(*orphan),
+            ));
+        }
+        workspace
+            .validate()
+            .map_err(StoreError::InconsistentIndex)?;
+        Ok(workspace)
+    }
+
+    /// A workspace with no documents, saving to `store`.
+    fn empty(store: Box<dyn PageStore>) -> Self {
         Self {
             index: HashMap::new(),
             root_documents: Vec::new(),
             loaded_pages: HashMap::new(),
             recently_used: VecDeque::new(),
-            store: Box::new(MemoryPageStore::default()),
+            store,
+            unsaved_documents: HashSet::new(),
+            deleted_documents: HashSet::new(),
+            root_order_changed: false,
+            load_errors: Vec::new(),
             history: UndoHistory::default(),
         }
+    }
+
+    // --- Saving -------------------------------------------------------------
+
+    /// Whether something changed since the last save.
+    pub fn has_unsaved_changes(&self) -> bool {
+        !self.unsaved_documents.is_empty()
+            || !self.deleted_documents.is_empty()
+            || self.root_order_changed
+    }
+
+    /// Writes every change since the last save to the store, in one
+    /// transaction: created and changed pages, deleted documents, and the
+    /// order of pages that moved. Does nothing if nothing changed.
+    ///
+    /// If it fails, nothing was saved and the changes are kept: the next
+    /// call tries again.
+    pub fn save_changes(&mut self) -> Result<(), StoreError> {
+        if !self.has_unsaved_changes() {
+            return Ok(());
+        }
+        let saved_pages: Vec<&Page> = self
+            .unsaved_documents
+            .iter()
+            .filter_map(|document_id| self.loaded_pages.get(document_id))
+            .collect();
+        // A changed page may have gained, lost or reordered sub-pages.
+        let mut orders: Vec<(Option<DocumentId>, &[DocumentId])> = self
+            .unsaved_documents
+            .iter()
+            .filter_map(|document_id| self.index.get(document_id))
+            .map(|info| (Some(info.id), info.children.as_slice()))
+            .collect();
+        if self.root_order_changed {
+            orders.push((None, self.root_documents.as_slice()));
+        }
+        let changes = StoreChanges {
+            saved_pages,
+            removed_documents: self.deleted_documents.iter().copied().collect(),
+            orders,
+        };
+        self.store.save_changes(&changes)?;
+        self.unsaved_documents.clear();
+        self.deleted_documents.clear();
+        self.root_order_changed = false;
+        // Pages kept in memory only because they were unsaved can go now.
+        self.release_old_pages();
+        Ok(())
+    }
+
+    /// Pages that could not be read from the store since the last call (a
+    /// damaged page, a failing disk): the app shows them to the user. Such a
+    /// page stays in the sidebar but can't be opened.
+    pub fn take_load_errors(&mut self) -> Vec<StoreError> {
+        std::mem::take(&mut self.load_errors)
+    }
+
+    /// Records that a document was created or changed.
+    fn mark_unsaved(&mut self, document_id: DocumentId) {
+        self.deleted_documents.remove(&document_id);
+        self.unsaved_documents.insert(document_id);
+    }
+
+    /// Records that a document was deleted.
+    fn mark_deleted(&mut self, document_id: DocumentId) {
+        self.unsaved_documents.remove(&document_id);
+        self.deleted_documents.insert(document_id);
     }
 
     // --- Reading the tree ---------------------------------------------------
@@ -191,6 +326,7 @@ impl Workspace {
         self.remember_root_documents_before_change();
         self.remember_before_change(page_id);
         self.root_documents.push(page_id);
+        self.root_order_changed = true;
         self.add_loaded_page(page);
         page_id
     }
@@ -243,6 +379,7 @@ impl Workspace {
             None => {
                 self.remember_root_documents_before_change();
                 self.root_documents.retain(|&root_id| root_id != page_id);
+                self.root_order_changed = true;
                 None
             }
         };
@@ -274,11 +411,13 @@ impl Workspace {
         branch
     }
 
-    /// Adds a new page to the index and to the loaded pages.
+    /// Adds a new page (or one brought back by undo) to the index and to the
+    /// loaded pages, as unsaved.
     fn add_loaded_page(&mut self, page: Page) {
         let page_id = page.id;
         self.index.insert(page_id, DocumentInfo::of_page(&page));
         self.loaded_pages.insert(page_id, page);
+        self.mark_unsaved(page_id);
         self.mark_recently_used(page_id);
     }
 
@@ -309,8 +448,9 @@ impl Workspace {
     }
 
     /// Changes a page: loads it if needed, runs `edit` on it, then updates
-    /// the index from the page (title, icon, sub-pages). Returns what `edit`
-    /// returns, or `None` if there is no such page.
+    /// the index from the page (title, icon, sub-pages) and marks it as
+    /// unsaved. Returns what `edit` returns, or `None` if there is no such
+    /// page (or it can't be read).
     ///
     /// Every change to a page goes through here, so the index never falls
     /// behind:
@@ -343,18 +483,38 @@ impl Workspace {
             info.icon.clone_from(&page.icon);
             info.children = sub_pages_of(page);
         }
+        self.mark_unsaved(page_id);
         Some(edit_result)
     }
 
     /// Makes sure a page is loaded and marks it as just used. Returns `false`
-    /// if there is no such page.
+    /// if there is no such page, or if the store can't give it back (the
+    /// error is kept for [`Workspace::take_load_errors`]).
     fn load(&mut self, page_id: DocumentId) -> bool {
         if !self.index.contains_key(&page_id) {
             return false;
         }
         if !self.loaded_pages.contains_key(&page_id) {
-            let Some(page) = self.store.load_page(page_id) else {
-                return false;
+            let page = match self.store.load_page(page_id) {
+                Ok(Some(page)) if page.id == page_id => page,
+                Ok(Some(other_page)) => {
+                    self.load_errors.push(StoreError::DamagedIndex(format!(
+                        "page {} was saved under the id of page {}",
+                        other_page.id.0, page_id.0
+                    )));
+                    return false;
+                }
+                Ok(None) => {
+                    self.load_errors.push(StoreError::DamagedIndex(format!(
+                        "page {} is listed but its content is missing",
+                        page_id.0
+                    )));
+                    return false;
+                }
+                Err(error) => {
+                    self.load_errors.push(error);
+                    return false;
+                }
             };
             self.loaded_pages.insert(page_id, page);
         }
@@ -362,18 +522,28 @@ impl Workspace {
         true
     }
 
-    /// Puts a page first in the recently used list, then releases the least
-    /// recently used pages if there are too many. The page just used is first,
-    /// so it is never the one released.
+    /// Puts a page first in the recently used list, then releases old pages
+    /// if there are too many.
     fn mark_recently_used(&mut self, page_id: DocumentId) {
         self.recently_used.retain(|&used_id| used_id != page_id);
         self.recently_used.push_front(page_id);
+        self.release_old_pages();
+    }
+
+    /// Releases the least recently used pages while there are too many,
+    /// skipping pages with unsaved changes (they would be lost) and the page
+    /// used last (first in the list).
+    fn release_old_pages(&mut self) {
         while self.recently_used.len() > LOADED_PAGES_CAPACITY {
-            let Some(oldest_id) = self.recently_used.pop_back() else {
+            let oldest_saved = self
+                .recently_used
+                .iter()
+                .rposition(|used_id| !self.unsaved_documents.contains(used_id));
+            let Some(position) = oldest_saved.filter(|&position| position > 0) else {
                 break;
             };
-            if let Some(released_page) = self.loaded_pages.remove(&oldest_id) {
-                self.store.save_page(released_page);
+            if let Some(released_id) = self.recently_used.remove(position) {
+                self.loaded_pages.remove(&released_id);
             }
         }
     }
@@ -498,20 +668,45 @@ mod tests {
     }
 
     #[test]
-    fn old_pages_are_released_and_come_back_intact() {
+    fn unsaved_pages_stay_loaded_and_saved_ones_are_released() {
         let mut workspace = Workspace::new();
         let first = workspace.create_page("First");
         workspace.edit_page(first, |page| page.blocks[1].text = "kept".to_string());
         for number in 0..LOADED_PAGES_CAPACITY + 4 {
             workspace.create_page(format!("Page {number}"));
         }
+        // Nothing saved yet: releasing a page would lose it.
+        assert!(workspace.is_loaded(first), "unsaved, so kept in memory");
+        assert_eq!(workspace.validate(), Ok(()));
 
-        assert!(!workspace.is_loaded(first), "released to the store");
+        workspace.save_changes().unwrap();
+        assert!(!workspace.is_loaded(first), "saved, so released");
         assert_eq!(workspace.loaded_pages.len(), LOADED_PAGES_CAPACITY);
 
         let reopened = workspace.open_page(first).unwrap();
         assert_eq!(reopened.blocks[1].text, "kept");
         assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn changes_are_tracked_until_saved() {
+        let mut workspace = Workspace::new();
+        assert!(!workspace.has_unsaved_changes());
+        let page_id = workspace.create_page("Draft");
+        assert!(workspace.has_unsaved_changes());
+        workspace.save_changes().unwrap();
+        assert!(!workspace.has_unsaved_changes());
+
+        workspace.open_page(page_id);
+        assert!(!workspace.has_unsaved_changes(), "opening is not changing");
+        workspace.edit_page(page_id, |page| page.blocks[1].text = "x".to_string());
+        assert!(workspace.has_unsaved_changes());
+        workspace.save_changes().unwrap();
+
+        workspace.delete_page(page_id);
+        assert!(workspace.has_unsaved_changes());
+        workspace.save_changes().unwrap();
+        assert!(!workspace.has_unsaved_changes());
     }
 
     #[test]

@@ -246,7 +246,10 @@ impl Workspace {
                 exists
                     && match self.loaded_pages.get(&document_id) {
                         Some(current_page) => current_page == page,
-                        None => self.store.load_page(document_id).as_ref() == Some(page),
+                        // Not loaded means saved and unchanged: the store has it.
+                        None => {
+                            self.store.load_page(document_id).ok().flatten().as_ref() == Some(page)
+                        }
                     }
             }
         }
@@ -260,6 +263,7 @@ impl Workspace {
         if let Some(root_documents) = step.root_documents {
             opposite_step.root_documents =
                 Some(std::mem::replace(&mut self.root_documents, root_documents));
+            self.root_order_changed = true;
         }
         for (document_id, version) in step.documents {
             let replaced_version = self.take_document(document_id);
@@ -273,14 +277,17 @@ impl Workspace {
         opposite_step
     }
 
-    /// Removes a document from the workspace (index, loaded pages and store)
-    /// and returns its page, `None` if there was no such document.
+    /// Removes a document from the workspace (index and loaded pages) and
+    /// returns its page, `None` if there was no such document. The store
+    /// forgets it at the next save.
     pub(super) fn take_document(&mut self, document_id: DocumentId) -> Option<Page> {
         self.index.remove(&document_id)?;
         self.recently_used.retain(|&used_id| used_id != document_id);
         let loaded_page = self.loaded_pages.remove(&document_id);
-        let stored_page = self.store.remove_page(document_id);
-        loaded_page.or(stored_page)
+        // Not loaded means saved and unchanged: the store has it.
+        let page = loaded_page.or_else(|| self.store.load_page(document_id).ok().flatten());
+        self.mark_deleted(document_id);
+        page
     }
 }
 

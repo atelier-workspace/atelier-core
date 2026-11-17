@@ -1,0 +1,277 @@
+//! Integration tests: a workspace saved to a database file, closed and opened
+//! again, through the public API only, the way the app does (ADR 0007).
+
+use std::path::Path;
+
+use atelier_core::{
+    BlockKind, Caret, DocumentId, EditKind, PageCaret, SqlitePageStore, StoreError, Workspace,
+    WorkspaceError,
+};
+
+/// Opens (or creates) the workspace saved in `path`.
+fn open(path: &Path) -> Workspace {
+    Workspace::open(SqlitePageStore::open(path).unwrap()).unwrap()
+}
+
+/// The ids, titles and parents of every document, in sidebar order: what
+/// the user sees of the tree.
+fn tree(workspace: &Workspace) -> Vec<(DocumentId, String, Option<DocumentId>)> {
+    let mut documents = Vec::new();
+    let mut pending: Vec<DocumentId> = workspace.root_documents().iter().rev().copied().collect();
+    while let Some(document_id) = pending.pop() {
+        let info = workspace.info(document_id).unwrap();
+        documents.push((document_id, info.title.clone(), info.parent));
+        pending.extend(info.children.iter().rev());
+    }
+    documents
+}
+
+fn caret_in(page: DocumentId) -> PageCaret {
+    PageCaret {
+        page,
+        caret: Caret::new(0, 0),
+    }
+}
+
+#[test]
+fn a_user_writes_quits_and_finds_everything_back() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+
+    let (travel, japan, kyoto, inbox, tree_before, japan_page_before) = {
+        let mut workspace = open(&path);
+        let travel = workspace.create_page("Travel");
+        workspace.edit_page(travel, |page| {
+            page.icon = Some("🌍".to_string());
+            page.replace_text(1, 0..0, "Ideas for next year")
+        });
+        let japan = workspace.create_sub_page(travel, 1, "Japan").unwrap();
+        let kyoto = workspace.create_sub_page(japan, 1, "Kyoto").unwrap();
+        workspace.edit_page(japan, |page| {
+            let below = page.split(Caret::new(0, 5));
+            page.turn_into(below.block, BlockKind::Todo { checked: false });
+            page.replace_text(below.block, 0..0, "Book the ryokan 🏯");
+        });
+        let inbox = workspace.create_page("Inbox");
+        workspace.save_changes().unwrap();
+        let tree_before = tree(&workspace);
+        let japan_page_before = workspace.open_page(japan).unwrap().clone();
+        (travel, japan, kyoto, inbox, tree_before, japan_page_before)
+    };
+
+    let mut reopened = open(&path);
+    assert_eq!(reopened.validate(), Ok(()));
+    assert_eq!(reopened.root_documents(), [travel, inbox]);
+    assert_eq!(tree(&reopened), tree_before);
+    assert_eq!(reopened.info(travel).unwrap().icon.as_deref(), Some("🌍"));
+    assert_eq!(reopened.info(japan).unwrap().children, [kyoto]);
+    // Page contents are read only when opened.
+    assert!(!reopened.is_loaded(japan));
+    assert_eq!(reopened.open_page(japan), Some(&japan_page_before));
+    assert_eq!(reopened.validate(), Ok(()));
+}
+
+#[test]
+fn changes_not_saved_before_closing_are_lost() {
+    // This is why the app saves 1 second after the last change.
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let page_id = {
+        let mut workspace = open(&path);
+        let page_id = workspace.create_page("Saved title");
+        workspace.save_changes().unwrap();
+        workspace.edit_page(page_id, |page| {
+            page.blocks[0].text = "Never saved".to_string()
+        });
+        page_id
+    };
+    let reopened = open(&path);
+    assert_eq!(reopened.info(page_id).unwrap().title, "Saved title");
+}
+
+#[test]
+fn sub_pages_keep_their_order() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let (parent, order_before) = {
+        let mut workspace = open(&path);
+        let parent = workspace.create_page("Parent");
+        workspace.edit_page(parent, |page| {
+            page.replace_text(1, 0..0, "first line");
+        });
+        // Created last, but placed first (under the title).
+        let later = workspace
+            .create_sub_page(parent, 1, "Below the text")
+            .unwrap();
+        let earlier = workspace
+            .create_sub_page(parent, 0, "Right under the title")
+            .unwrap();
+        workspace.save_changes().unwrap();
+        let order = workspace.info(parent).unwrap().children.clone();
+        assert_eq!(order, [earlier, later]);
+        (parent, order)
+    };
+    let reopened = open(&path);
+    assert_eq!(reopened.info(parent).unwrap().children, order_before);
+}
+
+#[test]
+fn deleted_pages_and_their_sub_pages_stay_deleted() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let (kept, deleted, deleted_child) = {
+        let mut workspace = open(&path);
+        let kept = workspace.create_page("Kept");
+        let deleted = workspace.create_page("Deleted");
+        let deleted_child = workspace.create_sub_page(deleted, 1, "Child").unwrap();
+        workspace.save_changes().unwrap();
+        workspace.delete_page(deleted);
+        workspace.save_changes().unwrap();
+        (kept, deleted, deleted_child)
+    };
+    let mut reopened = open(&path);
+    assert_eq!(reopened.root_documents(), [kept]);
+    assert_eq!(reopened.info(deleted), None);
+    assert_eq!(reopened.open_page(deleted_child), None);
+    assert_eq!(reopened.document_count(), 1);
+}
+
+#[test]
+fn undo_and_redo_after_a_save_are_saved_too() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let mut workspace = open(&path);
+    let parent = workspace.create_page("Parent");
+    workspace.save_changes().unwrap();
+
+    workspace.start_undo_step(caret_in(parent), EditKind::Other);
+    let child = workspace.create_sub_page(parent, 1, "Child").unwrap();
+    workspace.save_changes().unwrap();
+
+    workspace.undo(caret_in(child));
+    workspace.save_changes().unwrap();
+    assert_eq!(open(&path).info(child), None, "undone, then saved");
+
+    workspace.redo(caret_in(parent));
+    workspace.save_changes().unwrap();
+    let mut reopened = open(&path);
+    assert_eq!(reopened.info(parent).unwrap().children, [child]);
+    assert!(reopened.open_page(child).is_some());
+    assert_eq!(reopened.validate(), Ok(()));
+}
+
+#[test]
+fn deleting_a_saved_page_that_is_not_loaded_can_be_undone() {
+    // The page is only in the database: undo must read it back from there.
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let page_id = {
+        let mut workspace = open(&path);
+        let page_id = workspace.create_page("Only on disk");
+        workspace.edit_page(page_id, |page| page.blocks[1].text = "content".to_string());
+        workspace.save_changes().unwrap();
+        page_id
+    };
+    let mut workspace = open(&path);
+    assert!(!workspace.is_loaded(page_id));
+    workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+    workspace.delete_page(page_id);
+    workspace.undo(caret_in(page_id));
+    workspace.save_changes().unwrap();
+
+    let mut reopened = open(&path);
+    assert_eq!(
+        reopened.open_page(page_id).unwrap().blocks[1].text,
+        "content"
+    );
+}
+
+#[test]
+fn a_damaged_page_is_reported_and_the_others_still_open() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let (damaged, healthy) = {
+        let mut workspace = open(&path);
+        let damaged = workspace.create_page("Damaged");
+        let healthy = workspace.create_page("Healthy");
+        workspace.save_changes().unwrap();
+        (damaged, healthy)
+    };
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute(
+            "UPDATE page_content SET content = x'0100ffff' WHERE id = ?1",
+            [damaged.0.as_bytes().as_slice()],
+        )
+        .unwrap();
+    drop(connection);
+
+    let mut workspace = open(&path);
+    assert_eq!(
+        workspace.info(damaged).unwrap().title,
+        "Damaged",
+        "still listed"
+    );
+    assert_eq!(workspace.open_page(damaged), None);
+    assert!(matches!(
+        workspace.take_load_errors().as_slice(),
+        [StoreError::DamagedPage(id, _)] if *id == damaged
+    ));
+    assert!(workspace.open_page(healthy).is_some());
+    assert!(workspace.take_load_errors().is_empty());
+}
+
+#[test]
+fn a_workspace_whose_pages_dont_form_a_tree_is_not_opened() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    drop(open(&path));
+    // A sub-page whose parent doesn't exist.
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute(
+            "INSERT INTO pages (id, kind, parent, position, title) VALUES (?1, 'page', ?2, 0, 'Orphan')",
+            [
+                DocumentId::new().0.as_bytes().as_slice(),
+                DocumentId::new().0.as_bytes().as_slice(),
+            ],
+        )
+        .unwrap();
+    drop(connection);
+
+    let result = Workspace::open(SqlitePageStore::open(&path).unwrap());
+    assert!(matches!(
+        result.err(),
+        Some(StoreError::InconsistentIndex(
+            WorkspaceError::MisplacedDocument(_)
+        ))
+    ));
+}
+
+#[test]
+fn hundreds_of_nested_pages_come_back_intact() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let tree_before = {
+        let mut workspace = open(&path);
+        let mut parents = vec![workspace.create_page("Root")];
+        for number in 0..500 {
+            let parent = parents[number % parents.len()];
+            let last_block = workspace.open_page(parent).unwrap().blocks.len() - 1;
+            let child = workspace
+                .create_sub_page(parent, last_block, format!("Page {number}"))
+                .unwrap();
+            parents.push(child);
+            // Save now and then, as the app does.
+            if number % 50 == 0 {
+                workspace.save_changes().unwrap();
+            }
+        }
+        workspace.save_changes().unwrap();
+        tree(&workspace)
+    };
+    let reopened = open(&path);
+    assert_eq!(reopened.document_count(), 501);
+    assert_eq!(tree(&reopened), tree_before);
+    assert_eq!(reopened.validate(), Ok(()));
+}

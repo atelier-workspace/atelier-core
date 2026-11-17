@@ -32,7 +32,7 @@
 //! | `block` | [`Block`] and [`BlockKind`] |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]) |
-//! | `storage` | Saving pages: [`encode_page`], [`decode_page`] (versioned format) |
+//! | `storage` | Saving pages: [`encode_page`], [`decode_page`] (versioned format), [`SqlitePageStore`] (the database) |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
 //!
 //! ## Text positions
@@ -58,9 +58,11 @@ pub use block::{Block, BlockKind};
 pub use caret::Caret;
 pub use ids::{BlockId, DocumentId};
 pub use page::{InvariantError, Page};
-pub use storage::{PAGE_FORMAT_VERSION, PageFormatError, decode_page, encode_page};
+pub use storage::{
+    PAGE_FORMAT_VERSION, PageFormatError, SCHEMA_VERSION, SqlitePageStore, decode_page, encode_page,
+};
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use workspace::{
     DocumentInfo, DocumentKind, EditKind, MemoryPageStore, PageCaret, PageDeletion, PageStore,
-    Workspace, WorkspaceError,
+    StoreChanges, StoreError, StoredDocument, Workspace, WorkspaceError,
 };

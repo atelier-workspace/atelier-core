@@ -29,6 +29,9 @@ pub enum WorkspaceError {
     MisplacedDocument(DocumentId),
     /// Following the parents of this document never reaches the top level.
     Cycle(DocumentId),
+    /// This document has unsaved changes but is not loaded: they would be
+    /// lost.
+    UnsavedNotLoaded(DocumentId),
 }
 
 impl fmt::Display for WorkspaceError {
@@ -51,6 +54,11 @@ impl fmt::Display for WorkspaceError {
             WorkspaceError::Cycle(document_id) => {
                 write!(formatter, "document {} is its own ancestor", document_id.0)
             }
+            WorkspaceError::UnsavedNotLoaded(document_id) => write!(
+                formatter,
+                "document {} has unsaved changes but is not loaded",
+                document_id.0
+            ),
         }
     }
 }
@@ -105,6 +113,12 @@ impl Workspace {
 
             if self.ancestors(*document_id).len() >= self.index.len() {
                 return Err(WorkspaceError::Cycle(*document_id));
+            }
+        }
+
+        for document_id in &self.unsaved_documents {
+            if !self.loaded_pages.contains_key(document_id) {
+                return Err(WorkspaceError::UnsavedNotLoaded(*document_id));
             }
         }
 

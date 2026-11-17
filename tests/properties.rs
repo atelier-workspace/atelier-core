@@ -9,8 +9,9 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    Block, BlockKind, Caret, DocumentId, DocumentInfo, EditKind, Page, PageCaret, Workspace,
-    decode_page, encode_page, next_boundary, next_word_end, previous_boundary, previous_word_start,
+    Block, BlockKind, Caret, DocumentId, DocumentInfo, EditKind, Page, PageCaret, SqlitePageStore,
+    Workspace, decode_page, encode_page, next_boundary, next_word_end, previous_boundary,
+    previous_word_start,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -137,6 +138,8 @@ enum WorkspaceOperation {
     Delete(Index),
     Undo,
     Redo,
+    /// Save every change (the app does it 1 second after the last one).
+    Save,
 }
 
 fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
@@ -150,6 +153,7 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
         any::<Index>().prop_map(WorkspaceOperation::Delete),
         Just(WorkspaceOperation::Undo),
         Just(WorkspaceOperation::Redo),
+        Just(WorkspaceOperation::Save),
     ]
 }
 
@@ -225,6 +229,9 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
         }
         WorkspaceOperation::Redo => {
             workspace.redo(caret_in(some_page));
+        }
+        WorkspaceOperation::Save => {
+            workspace.save_changes().unwrap();
         }
         _ => {}
     }
@@ -362,6 +369,34 @@ proptest! {
             prop_assert_eq!(workspace.validate(), Ok(()), "after {:?}", operation);
         }
         prop_assert_eq!(workspace.document_count(), all_documents(&workspace).len());
+    }
+
+    /// The heart of saving: after any sequence of actions (creating,
+    /// typing, deleting, undoing, saving now and then), a final save then
+    /// opening the database again gives back exactly the same workspace:
+    /// same tree, same order, same pages.
+    #[test]
+    fn any_workspace_saved_and_reopened_is_identical(
+        operations in prop::collection::vec(workspace_operation(), 1..50),
+    ) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let mut workspace = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+            prop_assert_eq!(workspace.validate(), Ok(()), "after {:?}", operation);
+        }
+        workspace.save_changes().unwrap();
+        prop_assert!(!workspace.has_unsaved_changes());
+        let before = workspace_contents(&mut workspace);
+        let root_order = workspace.root_documents().to_vec();
+        drop(workspace);
+
+        let mut reopened = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
+        prop_assert_eq!(reopened.validate(), Ok(()));
+        prop_assert_eq!(reopened.root_documents(), root_order.as_slice());
+        prop_assert_eq!(workspace_contents(&mut reopened), before);
+        prop_assert!(reopened.take_load_errors().is_empty());
     }
 
     /// Undoing every step gives back the workspace as it was before the
