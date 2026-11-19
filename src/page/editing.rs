@@ -130,12 +130,15 @@ impl Page {
     /// Backspace pressed at the very start of a block. Returns the new cursor
     /// position, or `None` when there is nothing to do (start of the title).
     ///
-    /// Like Notion, this happens in steps:
+    /// This happens in steps:
     ///
-    /// 1. a typed block (list item, heading, quote…) first turns back into a
-    ///    plain paragraph, keeping its text;
-    /// 2. a nested paragraph moves one level up;
-    /// 3. a top-level paragraph merges into the visible block above it, and
+    /// 1. if the block above is empty (and has no children), it is removed:
+    ///    the block moves up and keeps its type. It undoes Enter at the
+    ///    start of a block;
+    /// 2. a typed block (list item, heading, quote…) turns back into a
+    ///    plain paragraph, keeping its text, as in Notion;
+    /// 3. a nested paragraph moves one level up;
+    /// 4. a top-level paragraph merges into the visible block above it, and
     ///    its children follow it there.
     ///
     /// Page blocks are never deleted this way: below a page block, Backspace
@@ -143,6 +146,10 @@ impl Page {
     /// jumping over any page blocks in between (ADR 0004).
     pub fn backspace_at_start(&mut self, block_index: usize) -> Option<Caret> {
         let kind = self.blocks[block_index].kind;
+        if kind.has_text() && kind != BlockKind::Title && self.empty_block_above(block_index) {
+            self.blocks.remove(block_index - 1);
+            return Some(Caret::new(block_index - 1, 0));
+        }
         match kind {
             BlockKind::Title | BlockKind::Page { .. } => None,
             BlockKind::Paragraph if self.outdent(block_index) => Some(Caret::new(block_index, 0)),
@@ -152,6 +159,21 @@ impl Page {
                 Some(Caret::new(block_index, 0))
             }
         }
+    }
+
+    /// Whether the block right above is an empty text block with no
+    /// children (never the title), which Backspace can remove without
+    /// losing anything. A hidden block is never right above a visible one
+    /// without its closed toggle, which has children.
+    fn empty_block_above(&self, block_index: usize) -> bool {
+        let Some(above_index) = block_index.checked_sub(1) else {
+            return false;
+        };
+        let above = &self.blocks[above_index];
+        above_index > 0
+            && above.kind.has_text()
+            && above.text.is_empty()
+            && !self.has_children(above_index)
     }
 
     /// Delete key pressed at the very end of a block: pulls the next visible
@@ -424,6 +446,33 @@ mod tests {
         assert_eq!(caret, Caret::new(2, 0), "the cursor stays on the heading");
         assert_eq!(page.blocks[3].depth, 1, "the heading keeps its children");
         assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn backspace_under_an_empty_block_moves_the_block_up_with_its_type() {
+        let mut page = page_with(&[
+            (BlockKind::Title, "T"),
+            (BlockKind::Heading1, "Chapter"),
+            (BlockKind::Paragraph, "child"),
+        ]);
+        page.blocks[2].depth = 1;
+        let original = page.clone();
+        let caret = page.split(Caret::new(1, 0));
+        // Backspace undoes Enter: the heading comes back up, still a heading.
+        assert_eq!(page.backspace_at_start(caret.block), Some(Caret::new(1, 0)));
+        assert_eq!(page.blocks, original.blocks);
+    }
+
+    #[test]
+    fn backspace_does_not_remove_an_empty_block_that_has_children() {
+        let mut page = page_with(&[
+            (BlockKind::Title, "T"),
+            (BlockKind::Bulleted, ""),
+            (BlockKind::Bulleted, "child"),
+        ]);
+        page.blocks[2].depth = 1;
+        page.backspace_at_start(2);
+        assert_eq!(texts(&page), ["T", "", "child"]);
     }
 
     #[test]
