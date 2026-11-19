@@ -26,6 +26,50 @@ impl Default for BlockId {
     }
 }
 
+/// Stable identifier of a database property (a column).
+///
+/// Values are attached to this id, not to the property's name, so renaming a
+/// property keeps every value. Ordered, so a row's values can be kept sorted
+/// by property and saved in a stable order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PropertyId(pub Uuid);
+
+impl PropertyId {
+    /// Creates a new, unique identifier.
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for PropertyId {
+    /// Same as [`PropertyId::new`]: a default id is a fresh, unique one.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Stable identifier of an option of a select, multi-select or status
+/// property.
+///
+/// Values point to this id, so renaming an option or changing its color
+/// keeps every page that uses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SelectOptionId(pub Uuid);
+
+impl SelectOptionId {
+    /// Creates a new, unique identifier.
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for SelectOptionId {
+    /// Same as [`SelectOptionId::new`]: a default id is a fresh, unique one.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Stable identifier of a document: a page, a whiteboard or a database.
 ///
 /// Same format as [`BlockId`] (a UUIDv7), but a separate type so a block id
@@ -83,6 +127,19 @@ mod tests {
         let earlier = BlockId::new();
         let later = BlockId::new();
         assert!(earlier.0 < later.0);
+    }
+
+    #[test]
+    fn new_property_and_option_ids_are_unique() {
+        assert_ne!(PropertyId::new(), PropertyId::new());
+        assert_ne!(SelectOptionId::new(), SelectOptionId::new());
+    }
+
+    #[test]
+    fn property_ids_sort_by_creation_time() {
+        let earlier = PropertyId::new();
+        let later = PropertyId::new();
+        assert!(earlier < later);
     }
 
     #[test]

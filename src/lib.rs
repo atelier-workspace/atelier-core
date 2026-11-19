@@ -27,9 +27,10 @@
 //!
 //! | Module | Content |
 //! |---|---|
-//! | `ids` | [`BlockId`], [`DocumentId`], [`WorkspaceId`] |
+//! | `ids` | [`BlockId`], [`DocumentId`], [`WorkspaceId`], [`PropertyId`], [`SelectOptionId`] |
 //! | `caret` | [`Caret`], a cursor position |
 //! | `block` | [`Block`] and [`BlockKind`] |
+//! | `database` | [`Database`]: properties ([`Property`], [`PropertyType`]), values ([`PropertyValue`]), rows |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]) |
 //! | `storage` | Saving pages: [`encode_page`], [`decode_page`] (versioned format), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk) |
@@ -47,6 +48,7 @@
 mod block;
 mod caret;
 mod crypto;
+mod database;
 mod ids;
 mod page;
 mod storage;
@@ -62,7 +64,11 @@ pub use crypto::{
     InsecureFileKeyVault, KEY_LENGTH, KEYS_FORMAT_VERSION, KeyError, KeyVault, KeysFile,
     MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
 };
-pub use ids::{BlockId, DocumentId, WorkspaceId};
+pub use database::{
+    Currency, Database, DatabaseError, NumberFormat, NumberStyle, OptionColor, Property,
+    PropertyType, PropertyValue, Row, SelectOption, StatusGroup, StatusOption,
+};
+pub use ids::{BlockId, DocumentId, PropertyId, SelectOptionId, WorkspaceId};
 pub use page::{InvariantError, Page};
 pub use storage::{
     DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
