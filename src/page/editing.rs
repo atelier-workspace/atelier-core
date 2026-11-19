@@ -40,8 +40,8 @@ impl Page {
         ))
     }
 
-    /// Enter key: splits the block at the cursor, and returns the cursor at
-    /// the start of the new block.
+    /// Enter key: splits the block at the cursor, and returns the new
+    /// cursor (usually the start of the new block).
     ///
     /// The text after the cursor moves to a new block below. Its type follows
     /// Notion's rules:
@@ -55,6 +55,9 @@ impl Page {
     /// - the new block goes inside an open toggle or a block with children
     ///   (as its first child), after the whole branch of a closed toggle,
     ///   and right below otherwise;
+    /// - at the **start** of a block that has text (except the title), the
+    ///   block itself moves down, with its type and children, under a new
+    ///   empty paragraph; the cursor stays at its start;
     /// - in a database page (only a title), nothing happens.
     ///
     /// ```
@@ -92,6 +95,20 @@ impl Page {
                 Block::new(BlockKind::Paragraph, "").at_depth(new_depth),
             );
             return Caret::new(new_index, 0);
+        }
+
+        // At the start of a block, Enter pushes the whole block down (with
+        // its type and its children) under a new empty paragraph, as in
+        // Notion. The title can't move: it gets a paragraph below instead.
+        // An empty block falls through: Enter there adds a block below.
+        let at_start_of_text = caret.offset == 0 && !self.blocks[caret.block].text.is_empty();
+        if at_start_of_text && kind != BlockKind::Title {
+            let depth = self.blocks[caret.block].depth;
+            self.blocks.insert(
+                caret.block,
+                Block::new(BlockKind::Paragraph, "").at_depth(depth),
+            );
+            return Caret::new(caret.block + 1, 0);
         }
 
         let text_after_caret = self.blocks[caret.block].text.split_off(caret.offset);
@@ -383,6 +400,39 @@ mod tests {
         assert_eq!(page.blocks[2].kind, BlockKind::Paragraph);
         page.split(Caret::new(3, 4));
         assert_eq!(page.blocks[4].kind, BlockKind::Todo { checked: false });
+    }
+
+    #[test]
+    fn enter_at_the_start_of_a_block_pushes_it_down_under_an_empty_paragraph() {
+        let mut page = page_with(&[
+            (BlockKind::Title, "T"),
+            (BlockKind::Heading1, "Chapter"),
+            (BlockKind::Paragraph, "child"),
+        ]);
+        page.blocks[2].depth = 1;
+        let caret = page.split(Caret::new(1, 0));
+        assert_eq!(
+            kinds(&page),
+            [
+                BlockKind::Title,
+                BlockKind::Paragraph,
+                BlockKind::Heading1,
+                BlockKind::Paragraph
+            ]
+        );
+        assert_eq!(texts(&page), ["T", "", "Chapter", "child"]);
+        assert_eq!(caret, Caret::new(2, 0), "the cursor stays on the heading");
+        assert_eq!(page.blocks[3].depth, 1, "the heading keeps its children");
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn enter_at_the_start_of_the_title_still_adds_a_paragraph_below() {
+        let mut page = page_with(&[(BlockKind::Title, "Ma page")]);
+        let caret = page.split(Caret::new(0, 0));
+        assert_eq!(texts(&page), ["", "Ma page"]);
+        assert_eq!(kinds(&page), [BlockKind::Title, BlockKind::Paragraph]);
+        assert_eq!(caret, Caret::new(1, 0));
     }
 
     #[test]
