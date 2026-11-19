@@ -15,6 +15,7 @@ pub use invariants::InvariantError;
 use serde::{Deserialize, Serialize};
 
 use crate::block::{Block, BlockKind};
+use crate::database::{Database, PagePropertiesValues};
 use crate::ids::DocumentId;
 
 /// A page: a title block followed by content blocks.
@@ -32,6 +33,9 @@ use crate::ids::DocumentId;
 /// - No block text contains a line break.
 /// - Blocks that hold no text (dividers, page blocks) have no text.
 /// - Every block has its own id: no two blocks share one.
+/// - A database page holds only its title block (its rows are listed by the
+///   database, not by page blocks), and its database is valid.
+/// - The property values are valid.
 ///
 /// Methods take block indices and byte offsets. Passing an index out of
 /// bounds, or an offset that is not on a character boundary, is a bug in the
@@ -49,6 +53,15 @@ pub struct Page {
     /// simple; it will become private once edits go through commands that
     /// can be undone and synced.
     pub blocks: Vec<Block>,
+    /// The database this page is, `None` for an ordinary page. A database
+    /// page shows a table of its rows instead of blocks (ADR 0008).
+    pub database: Option<Database>,
+    /// The values of the page's database properties, visible or hidden
+    /// (ADR 0008). Saved apart from the blocks (`page_properties_values`
+    /// table), so a database can show its rows without loading their
+    /// content: [`encode_page`](crate::encode_page) leaves them out.
+    #[serde(skip)]
+    pub properties: PagePropertiesValues,
 }
 
 impl Page {
@@ -70,7 +83,22 @@ impl Page {
             parent: None,
             icon: None,
             blocks,
+            database: None,
+            properties: PagePropertiesValues::new(),
         }
+    }
+
+    /// Creates an empty top-level database page with a fresh id: a title and
+    /// a database with no rows.
+    pub fn new_database(title: impl Into<String>) -> Self {
+        let mut page = Self::from_blocks(vec![Block::new(BlockKind::Title, title)]);
+        page.database = Some(Database::new());
+        page
+    }
+
+    /// Whether this page is a database.
+    pub fn is_database(&self) -> bool {
+        self.database.is_some()
     }
 
     /// The page title (the text of the first block).
@@ -109,6 +137,19 @@ mod tests {
     #[test]
     fn each_new_page_gets_its_own_id() {
         assert_ne!(Page::new("A").id, Page::new("A").id);
+    }
+
+    #[test]
+    fn a_new_database_page_has_only_a_title_and_no_rows() {
+        let page = Page::new_database("Reading list");
+        assert!(page.is_database());
+        assert_eq!(page.title(), "Reading list");
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(
+            page.database.as_ref().map(|database| database.rows().len()),
+            Some(0)
+        );
+        assert_eq!(page.validate(), Ok(()));
     }
 
     #[test]

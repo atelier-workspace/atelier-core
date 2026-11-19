@@ -283,6 +283,7 @@ impl Workspace {
     pub(super) fn take_document(&mut self, document_id: DocumentId) -> Option<Page> {
         self.index.remove(&document_id)?;
         self.recently_used.retain(|&used_id| used_id != document_id);
+        self.unloaded_property_values.remove(&document_id);
         let loaded_page = self.loaded_pages.remove(&document_id);
         // Not loaded means saved and unchanged: the store has it.
         let page = loaded_page.or_else(|| self.store.load_page(document_id).ok().flatten());

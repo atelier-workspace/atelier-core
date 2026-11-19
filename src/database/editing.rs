@@ -100,6 +100,32 @@ impl Database {
         Ok(())
     }
 
+    /// Duplicates a property right after it, with the same name, type and
+    /// options, and copies its values in the pages of the database. Returns
+    /// the new property's id. Refused for the title.
+    pub fn duplicate_property<'page>(
+        &mut self,
+        property: PropertyId,
+        pages_in_database: impl IntoIterator<Item = &'page mut PagePropertiesValues>,
+    ) -> Result<PropertyId, DatabaseError> {
+        let index = self.property_index(property)?;
+        if index == 0 {
+            return Err(DatabaseError::OnlyOneTitle);
+        }
+        let mut copy = self.properties[index].clone();
+        copy.id = PropertyId::new();
+        for page in pages_in_database {
+            let Some(original) = page.entry(property).cloned() else {
+                continue;
+            };
+            let snapshot = property_snapshot(&copy, &original.value);
+            page.put(snapshot, original.value, original.edit_order, None);
+        }
+        let copy_id = copy.id;
+        self.properties.insert(index + 1, copy);
+        Ok(copy_id)
+    }
+
     /// Moves a property to another column. The title stays first: it can't
     /// be moved, and nothing can be moved before it. A position past the end
     /// moves the property to the last column.
@@ -247,12 +273,7 @@ impl Database {
         let definition = self
             .property(property)
             .ok_or(DatabaseError::UnknownProperty(property))?;
-        if !definition.kind.stores_value() {
-            return Err(DatabaseError::ReadOnlyProperty(property));
-        }
-        if !definition.kind.accepts(&value) {
-            return Err(DatabaseError::ValueNotAccepted(property));
-        }
+        definition.check_value(&value)?;
         page.set(definition, value);
         Ok(())
     }
@@ -602,6 +623,38 @@ mod tests {
                 .add_select_option(books.score, "High", OptionColor::Red),
             Err(DatabaseError::NotAnOptionProperty(books.score))
         );
+    }
+
+    #[test]
+    fn duplicating_a_property_copies_it_and_its_values_right_after_it() {
+        let mut books = books();
+        books
+            .database
+            .set_value(&mut books.dune, books.score, PropertyValue::Number(9.5))
+            .unwrap();
+        let score_index = books
+            .database
+            .properties()
+            .iter()
+            .position(|property| property.id == books.score)
+            .unwrap();
+        let copy = books
+            .database
+            .duplicate_property(books.score, [&mut books.dune])
+            .unwrap();
+        assert_eq!(books.database.properties()[score_index + 1].id, copy);
+        assert_eq!(books.database.property(copy).unwrap().name, "Score");
+        assert_eq!(
+            books.database.visible_value(&books.dune, copy),
+            Some(&PropertyValue::Number(9.5))
+        );
+        let title = books.database.title_property().id;
+        assert_eq!(
+            books.database.duplicate_property(title, []),
+            Err(DatabaseError::OnlyOneTitle)
+        );
+        assert_eq!(books.database.validate(), Ok(()));
+        assert_eq!(books.dune.validate(), Ok(()));
     }
 
     #[test]

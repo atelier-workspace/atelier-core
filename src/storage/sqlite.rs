@@ -1,17 +1,24 @@
 //! The SQLite database of a workspace (ADR 0003, ADR 0007).
 //!
-//! One file per workspace, with two tables:
+//! One file per workspace, with these tables:
 //!
 //! ```sql
-//! pages        (id, kind, parent, position, title, icon)  -- the index, read at startup
-//! page_content (id, content)                              -- a page's blocks, read when opened
-//! meta         (name, value)                              -- the workspace's id
+//! pages                  (id, kind, parent, position, title, icon)  -- the index, read at startup
+//! page_content           (id, content)          -- a page's blocks, read when opened
+//! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
+//! meta                   (name, value)          -- the workspace's id
 //! ```
+//!
+//! Property values have their own table so a database reads the values of
+//! all its rows without reading their blocks. A page without values has no
+//! row there.
 //!
 //! The workspace id is kept inside the (encrypted) database too, so a
 //! database put in the wrong folder is recognized.
 //!
-//! `content` is a page in the saved format of [`encode_page`] (versioned).
+//! `content` is a page in the saved format of [`encode_page`], and
+//! `property_values` the values in the format of [`encode_property_values`]
+//! (both versioned).
 //! Ids are stored as 16 bytes. The layout's version is SQLite's
 //! `user_version` ([`SCHEMA_VERSION`]): a database from a newer Atelier is
 //! refused rather than misread.
@@ -27,10 +34,11 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::crypto::WorkspaceKey;
+use crate::database::PagePropertiesValues;
 use crate::ids::DocumentId;
 use crate::ids::WorkspaceId;
 use crate::page::Page;
-use crate::storage::{decode_page, encode_page};
+use crate::storage::{decode_page, decode_property_values, encode_page, encode_property_values};
 use crate::workspace::{DocumentKind, PageStore, StoreChanges, StoreError, StoredDocument};
 
 /// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
@@ -39,7 +47,18 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 
 /// The version of the database layout this build writes and reads. Raised
 /// whenever a table changes, with a migration from the older versions.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// - 1: `pages`, `page_content`, `meta`;
+/// - 2: `page_properties_values` added (databases, ADR 0008).
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// The table added by layout version 2.
+const CREATE_PROPERTY_VALUES_TABLE: &str = "
+    CREATE TABLE page_properties_values (
+        id BLOB PRIMARY KEY,
+        property_values BLOB NOT NULL
+    ) WITHOUT ROWID;
+";
 
 /// The tables of layout version 1.
 const CREATE_TABLES: &str = "
@@ -62,6 +81,7 @@ const CREATE_TABLES: &str = "
 fn kind_name(kind: DocumentKind) -> &'static str {
     match kind {
         DocumentKind::Page => "page",
+        DocumentKind::Database => "database",
     }
 }
 
@@ -158,7 +178,17 @@ impl SqlitePageStore {
             0 => {
                 connection
                     .execute_batch(&format!(
-                        "BEGIN; {CREATE_TABLES} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                        "BEGIN; {CREATE_TABLES} {CREATE_PROPERTY_VALUES_TABLE} \
+                         PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                    ))
+                    .map_err(database_error)?;
+            }
+            // A workspace from before databases: add their table.
+            1 => {
+                connection
+                    .execute_batch(&format!(
+                        "BEGIN; {CREATE_PROPERTY_VALUES_TABLE} \
+                         PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
                     ))
                     .map_err(database_error)?;
             }
@@ -238,6 +268,7 @@ impl PageStore for SqlitePageStore {
             let (id, kind, parent, title, icon) = row.map_err(database_error)?;
             let kind = match kind.as_str() {
                 "page" => DocumentKind::Page,
+                "database" => DocumentKind::Database,
                 unknown => {
                     return Err(StoreError::DamagedIndex(format!(
                         "unknown kind of document \"{unknown}\""
@@ -267,11 +298,38 @@ impl PageStore for SqlitePageStore {
             )
             .optional()
             .map_err(database_error)?;
-        content
-            .map(|bytes| {
-                decode_page(&bytes).map_err(|error| StoreError::DamagedPage(page_id, error))
-            })
-            .transpose()
+        let Some(content) = content else {
+            return Ok(None);
+        };
+        let mut page =
+            decode_page(&content).map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        if let Some((_, values)) = self.load_property_values(&[page_id])?.pop() {
+            page.properties = values;
+        }
+        Ok(Some(page))
+    }
+
+    fn load_property_values(
+        &self,
+        page_ids: &[DocumentId],
+    ) -> Result<Vec<(DocumentId, PagePropertiesValues)>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT property_values FROM page_properties_values WHERE id = ?1")
+            .map_err(database_error)?;
+        let mut found = Vec::new();
+        for &page_id in page_ids {
+            let bytes: Option<Vec<u8>> = statement
+                .query_row(params![page_id.0.as_bytes()], |row| row.get(0))
+                .optional()
+                .map_err(database_error)?;
+            if let Some(bytes) = bytes {
+                let values = decode_property_values(&bytes)
+                    .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+                found.push((page_id, values));
+            }
+        }
+        Ok(found)
     }
 
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
@@ -285,10 +343,16 @@ impl PageStore for SqlitePageStore {
             let mut delete_content = transaction
                 .prepare_cached("DELETE FROM page_content WHERE id = ?1")
                 .map_err(database_error)?;
+            let mut delete_property_values = transaction
+                .prepare_cached("DELETE FROM page_properties_values WHERE id = ?1")
+                .map_err(database_error)?;
             for removed_id in &changes.removed_documents {
                 let id = removed_id.0.as_bytes();
                 delete_page.execute(params![id]).map_err(database_error)?;
                 delete_content
+                    .execute(params![id])
+                    .map_err(database_error)?;
+                delete_property_values
                     .execute(params![id])
                     .map_err(database_error)?;
             }
@@ -310,12 +374,18 @@ impl PageStore for SqlitePageStore {
                      ON CONFLICT (id) DO UPDATE SET content = excluded.content",
                 )
                 .map_err(database_error)?;
+            let mut save_property_values = transaction
+                .prepare_cached(
+                    "INSERT INTO page_properties_values (id, property_values) VALUES (?1, ?2)
+                     ON CONFLICT (id) DO UPDATE SET property_values = excluded.property_values",
+                )
+                .map_err(database_error)?;
             for page in &changes.saved_pages {
                 let id = page.id.0.as_bytes();
                 save_page
                     .execute(params![
                         id,
-                        kind_name(DocumentKind::Page),
+                        kind_name(DocumentKind::of_page(page)),
                         page.parent.map(|parent| parent.0.as_bytes().to_vec()),
                         page.title(),
                         page.icon,
@@ -324,6 +394,15 @@ impl PageStore for SqlitePageStore {
                 save_content
                     .execute(params![id, encode_page(page)])
                     .map_err(database_error)?;
+                if page.properties.entries().is_empty() {
+                    delete_property_values
+                        .execute(params![id])
+                        .map_err(database_error)?;
+                } else {
+                    save_property_values
+                        .execute(params![id, encode_property_values(&page.properties)])
+                        .map_err(database_error)?;
+                }
             }
 
             let mut set_position = transaction
@@ -686,6 +765,67 @@ mod tests {
                 supported: SCHEMA_VERSION
             })
         );
+    }
+
+    #[test]
+    fn a_workspace_from_before_databases_is_migrated_and_keeps_its_pages() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let page = page_titled("Kept", None);
+        {
+            // Layout 1: the same tables, without `page_properties_values`.
+            let mut store = SqlitePageStore::open(&path).unwrap();
+            save(&mut store, &[&page]);
+            store
+                .connection
+                .execute_batch("DROP TABLE page_properties_values; PRAGMA user_version = 1;")
+                .unwrap();
+        }
+        let store = SqlitePageStore::open(&path).unwrap();
+        let version: u32 = store
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(store.load_page(page.id), Ok(Some(page)));
+    }
+
+    #[test]
+    fn a_database_and_its_row_values_are_saved_and_read_back() {
+        let mut database_page = Page::new_database("Books");
+        let mut row = page_titled("Dune", Some(database_page.id));
+        let database = database_page.database.as_mut().unwrap();
+        database.add_row(row.id);
+        let score = database
+            .add_property("Score", crate::PropertyType::Text)
+            .unwrap();
+        database
+            .set_value(
+                &mut row.properties,
+                score,
+                crate::PropertyValue::Text("Great".into()),
+            )
+            .unwrap();
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        save(&mut store, &[&database_page, &row]);
+
+        let index = store.load_index().unwrap();
+        let database_entry = index
+            .iter()
+            .find(|entry| entry.id == database_page.id)
+            .unwrap();
+        assert_eq!(database_entry.kind, DocumentKind::Database);
+        assert_eq!(store.load_page(database_page.id), Ok(Some(database_page)));
+        assert_eq!(store.load_page(row.id), Ok(Some(row.clone())));
+        assert_eq!(
+            store.load_property_values(&[row.id]),
+            Ok(vec![(row.id, row.properties.clone())])
+        );
+
+        // Emptying the values removes them from their table.
+        row.properties = PagePropertiesValues::new();
+        save(&mut store, &[&row]);
+        assert_eq!(store.load_property_values(&[row.id]), Ok(vec![]));
     }
 
     #[test]

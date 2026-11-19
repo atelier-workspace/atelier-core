@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use super::{Database, PropertyType};
-use crate::ids::{PropertyId, SelectOptionId};
+use crate::ids::{DocumentId, PropertyId, SelectOptionId};
 
 /// Why a database operation was refused, or which rule a database breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +39,14 @@ pub enum DatabaseError {
     ValueNotAccepted(PropertyId),
     /// A page value is marked as edited after the page's latest edit.
     EditOrderOutOfRange(PropertyId),
+    /// This page is listed twice among the rows.
+    DuplicateRow(DocumentId),
+    /// No database with this id: the document doesn't exist, or it is a
+    /// page that isn't a database.
+    NotADatabase(DocumentId),
+    /// This page is not a row of a database: it has no database properties
+    /// to edit.
+    NotARow(DocumentId),
 }
 
 impl fmt::Display for DatabaseError {
@@ -73,6 +81,13 @@ impl fmt::Display for DatabaseError {
                     id.0
                 )
             }
+            DatabaseError::DuplicateRow(id) => write!(formatter, "row {:?} appears twice", id.0),
+            DatabaseError::NotADatabase(id) => {
+                write!(formatter, "document {:?} is not a database", id.0)
+            }
+            DatabaseError::NotARow(id) => {
+                write!(formatter, "page {:?} is not in a database", id.0)
+            }
         }
     }
 }
@@ -83,7 +98,8 @@ impl Database {
     /// Checks every rule of the database, and returns the first broken one:
     ///
     /// - the first property is the title, and it is the only title;
-    /// - property ids are unique, and option ids are unique in each property.
+    /// - property ids are unique, and option ids are unique in each property;
+    /// - each row is listed once.
     ///
     /// The values of each page are checked by
     /// [`PagePropertiesValues::validate`](super::PagePropertiesValues::validate).
@@ -109,6 +125,12 @@ impl Database {
                 if !seen_options.insert(option_id) {
                     return Err(DatabaseError::DuplicateOption(option_id));
                 }
+            }
+        }
+        let mut seen_rows = HashSet::new();
+        for &row in &self.rows {
+            if !seen_rows.insert(row) {
+                return Err(DatabaseError::DuplicateRow(row));
             }
         }
         Ok(())

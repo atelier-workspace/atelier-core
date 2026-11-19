@@ -18,11 +18,13 @@
 //! the index in step with the page (its title, icon and sub-pages), lets the
 //! undo history keep the page as it was, and marks it as unsaved.
 //!
+//! - `databases`: databases and their rows ([`Workspace::open_database`]);
 //! - `history`: undo and redo ([`Workspace::undo`]);
 //! - `store`: the [`PageStore`] trait, its errors and its in-memory version;
 //! - `invariants`: the rules a workspace always respects, checked by
 //!   [`Workspace::validate`].
 
+mod databases;
 mod history;
 mod invariants;
 mod store;
@@ -33,6 +35,7 @@ pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocu
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::database::PagePropertiesValues;
 use crate::ids::DocumentId;
 use crate::page::Page;
 use history::UndoHistory;
@@ -44,12 +47,25 @@ use history::UndoHistory;
 /// next save.
 const LOADED_PAGES_CAPACITY: usize = 16;
 
-/// What kind of document an index entry describes. Whiteboards and
-/// databases will be added here: they live in the same tree as pages.
+/// What kind of document an index entry describes. Whiteboards will be
+/// added here: they live in the same tree as pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentKind {
     /// A page of blocks.
     Page,
+    /// A database: a page showing a table of its rows (ADR 0008).
+    Database,
+}
+
+impl DocumentKind {
+    /// The kind of `page`: a database if it holds one.
+    pub fn of_page(page: &Page) -> Self {
+        if page.is_database() {
+            DocumentKind::Database
+        } else {
+            DocumentKind::Page
+        }
+    }
 }
 
 /// The light description of one document, always kept in memory: enough to
@@ -59,7 +75,7 @@ pub enum DocumentKind {
 pub struct DocumentInfo {
     /// The document described.
     pub id: DocumentId,
-    /// Whether it is a page (later: a whiteboard, a database).
+    /// Whether it is a page or a database (later: a whiteboard).
     pub kind: DocumentKind,
     /// The document that contains it, `None` at the top level.
     pub parent: Option<DocumentId>,
@@ -67,7 +83,8 @@ pub struct DocumentInfo {
     pub title: String,
     /// Its emoji, if it has one.
     pub icon: Option<String>,
-    /// The documents it contains, in the order of their page blocks.
+    /// The documents it contains: in the order of their page blocks for a
+    /// page, the rows in their order for a database.
     pub children: Vec<DocumentId>,
 }
 
@@ -76,7 +93,7 @@ impl DocumentInfo {
     fn of_page(page: &Page) -> Self {
         Self {
             id: page.id,
-            kind: DocumentKind::Page,
+            kind: DocumentKind::of_page(page),
             parent: page.parent,
             title: page.title().to_string(),
             icon: page.icon.clone(),
@@ -85,8 +102,12 @@ impl DocumentInfo {
     }
 }
 
-/// The sub-pages of a page, in the order of their page blocks.
+/// The sub-pages of a page: in the order of their page blocks, or the rows
+/// of a database.
 fn sub_pages_of(page: &Page) -> Vec<DocumentId> {
+    if let Some(database) = &page.database {
+        return database.rows().to_vec();
+    }
     page.blocks
         .iter()
         .filter_map(|block| block.kind.linked_page())
@@ -129,6 +150,10 @@ pub struct Workspace {
     root_documents: Vec<DocumentId>,
     /// Full contents of the pages in use.
     loaded_pages: HashMap<DocumentId, Page>,
+    /// The property values of database rows that are not loaded, read when
+    /// their database was opened. A page is never both here and in
+    /// `loaded_pages`: a loaded page holds its own values.
+    unloaded_property_values: HashMap<DocumentId, PagePropertiesValues>,
     /// Loaded pages, most recently used first: the last ones are released
     /// first when the cache is full.
     recently_used: VecDeque<DocumentId>,
@@ -164,8 +189,13 @@ impl Workspace {
     /// valid tree (a missing parent, a cycle…): a damaged workspace is
     /// reported, never half opened.
     pub fn open(store: impl PageStore + 'static) -> Result<Self, StoreError> {
+        Self::open_boxed(Box::new(store))
+    }
+
+    /// [`Workspace::open`], for a store that is already boxed.
+    fn open_boxed(store: Box<dyn PageStore>) -> Result<Self, StoreError> {
         let stored_documents = store.load_index()?;
-        let mut workspace = Self::empty(Box::new(store));
+        let mut workspace = Self::empty(store);
         let mut children_by_parent: HashMap<DocumentId, Vec<DocumentId>> = HashMap::new();
         for document in &stored_documents {
             match document.parent {
@@ -206,6 +236,7 @@ impl Workspace {
             index: HashMap::new(),
             root_documents: Vec::new(),
             loaded_pages: HashMap::new(),
+            unloaded_property_values: HashMap::new(),
             recently_used: VecDeque::new(),
             store,
             unsaved_documents: HashSet::new(),
@@ -375,8 +406,9 @@ impl Workspace {
     // --- Deleting pages -------------------------------------------------------
 
     /// Deletes a page and all its sub-pages, at every depth, and removes its
-    /// page block from its parent (or the page from the top level). Returns
-    /// what was deleted, `None` if there is no such page.
+    /// page block from its parent (or the page from the top level, or the
+    /// row from its database). Returns what was deleted, `None` if there is
+    /// no such page. A database is deleted with all its rows.
     ///
     /// Like every change, it joins the open undo step: Cmd+Z brings the
     /// whole branch back. A trash will come with storage on disk (ADR 0005).
@@ -385,8 +417,12 @@ impl Workspace {
         let deleted_documents = self.branch(page_id);
         let page_block_index = match parent {
             Some(parent_id) => self
-                .edit_page(parent_id, |parent_page| {
-                    parent_page.remove_page_block(page_id)
+                .edit_page(parent_id, |parent_page| match &mut parent_page.database {
+                    Some(database) => {
+                        database.remove_row(page_id);
+                        None
+                    }
+                    None => parent_page.remove_page_block(page_id),
                 })
                 .flatten(),
             None => {
@@ -429,6 +465,7 @@ impl Workspace {
     fn add_loaded_page(&mut self, page: Page) {
         let page_id = page.id;
         self.index.insert(page_id, DocumentInfo::of_page(&page));
+        self.unloaded_property_values.remove(&page_id);
         self.loaded_pages.insert(page_id, page);
         self.mark_unsaved(page_id);
         self.mark_recently_used(page_id);
@@ -529,6 +566,7 @@ impl Workspace {
                     return false;
                 }
             };
+            self.unloaded_property_values.remove(&page_id);
             self.loaded_pages.insert(page_id, page);
         }
         self.mark_recently_used(page_id);
@@ -555,10 +593,24 @@ impl Workspace {
             let Some(position) = oldest_saved.filter(|&position| position > 0) else {
                 break;
             };
-            if let Some(released_id) = self.recently_used.remove(position) {
-                self.loaded_pages.remove(&released_id);
+            if let Some(released_id) = self.recently_used.remove(position)
+                && let Some(released_page) = self.loaded_pages.remove(&released_id)
+                && self.is_database_row(&released_page)
+            {
+                // Its database's table still shows its values.
+                self.unloaded_property_values
+                    .insert(released_id, released_page.properties);
             }
         }
+    }
+}
+
+impl Workspace {
+    /// Whether a page is a row of a database.
+    fn is_database_row(&self, page: &Page) -> bool {
+        page.parent
+            .and_then(|parent_id| self.info(parent_id))
+            .is_some_and(|parent| parent.kind == DocumentKind::Database)
     }
 }
 

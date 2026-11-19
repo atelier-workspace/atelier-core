@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::PropertyValue;
+use super::{DatabaseError, PropertyValue};
 use crate::ids::{PropertyId, SelectOptionId};
 
 /// One property of a database: a name, a type and the type's settings.
@@ -26,6 +26,19 @@ impl Property {
             name: name.into(),
             kind,
         }
+    }
+
+    /// Checks that a page can hold `value` for this property: refused if the
+    /// property doesn't store values (title, times) or if the value doesn't
+    /// fit its type (see [`PropertyType::accepts`]).
+    pub fn check_value(&self, value: &PropertyValue) -> Result<(), DatabaseError> {
+        if !self.kind.stores_value() {
+            return Err(DatabaseError::ReadOnlyProperty(self.id));
+        }
+        if !self.kind.accepts(value) {
+            return Err(DatabaseError::ValueNotAccepted(self.id));
+        }
+        Ok(())
     }
 }
 

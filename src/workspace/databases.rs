@@ -1,0 +1,612 @@
+//! Databases in a workspace (ADR 0008): creating them, adding and editing
+//! their rows.
+//!
+//! A database is a page holding a [`Database`] (`Page::database`); its rows
+//! are its sub-pages. Like every change, these operations go through
+//! [`Workspace::edit_page`], so they are saved and undone like any edit.
+//!
+//! Opening a database ([`Workspace::open_database`]) reads the property
+//! values of all its rows, **without** their blocks: the table can show
+//! thousands of rows while only the pages the user opens are loaded. The
+//! values of rows that are not loaded are kept in
+//! `Workspace::unloaded_property_values`.
+
+use super::Workspace;
+use crate::database::{
+    Database, DatabaseError, OptionColor, PagePropertiesValues, PropertyType, PropertyValue,
+    StatusGroup,
+};
+use crate::ids::{DocumentId, PropertyId, SelectOptionId};
+use crate::page::Page;
+
+impl Workspace {
+    /// Creates an empty top-level database, listed last in the sidebar, and
+    /// returns its id. It has a single property, the title ("Name").
+    pub fn create_database(&mut self, title: impl Into<String>) -> DocumentId {
+        let database_page = Page::new_database(title);
+        let database_id = database_page.id;
+        self.remember_root_documents_before_change();
+        self.remember_before_change(database_id);
+        self.root_documents.push(database_id);
+        self.root_order_changed = true;
+        self.add_loaded_page(database_page);
+        database_id
+    }
+
+    /// Creates an empty database as a sub-page of `parent_id`, at
+    /// `block_index` (like [`Workspace::create_sub_page`], which `/database`
+    /// mirrors), and returns its id. It has a single property, the title.
+    ///
+    /// Returns `None`, and changes nothing, if the parent doesn't exist.
+    ///
+    /// # Panics
+    ///
+    /// If `block_index` is past the last block of the parent.
+    pub fn create_sub_database(
+        &mut self,
+        parent_id: DocumentId,
+        block_index: usize,
+        title: impl Into<String>,
+    ) -> Option<DocumentId> {
+        let mut database_page = Page::new_database(title);
+        database_page.parent = Some(parent_id);
+        let database_id = database_page.id;
+        self.edit_page(parent_id, |parent| {
+            parent.place_page_block(block_index, database_id)
+        })?;
+        self.remember_before_change(database_id);
+        self.add_loaded_page(database_page);
+        Some(database_id)
+    }
+
+    /// A database that is already loaded, `None` otherwise (or if the
+    /// document isn't a database). Never touches the store, so it can be
+    /// called on every frame.
+    pub fn database(&self, database_id: DocumentId) -> Option<&Database> {
+        self.loaded_pages.get(&database_id)?.database.as_ref()
+    }
+
+    /// Loads a database and the property values of all its rows (not their
+    /// blocks), and returns it. `None` if there is no such database.
+    ///
+    /// Rows whose values can't be read are shown with empty cells; the
+    /// error is kept for [`Workspace::take_load_errors`].
+    pub fn open_database(&mut self, database_id: DocumentId) -> Option<&Database> {
+        if !self.load(database_id) {
+            return None;
+        }
+        let rows = self.database(database_id)?.rows().to_vec();
+        let missing_rows: Vec<DocumentId> = rows
+            .into_iter()
+            .filter(|row_id| {
+                !self.loaded_pages.contains_key(row_id)
+                    && !self.unloaded_property_values.contains_key(row_id)
+            })
+            .collect();
+        if !missing_rows.is_empty() {
+            match self.store.load_property_values(&missing_rows) {
+                Ok(found_values) => self.unloaded_property_values.extend(found_values),
+                Err(error) => self.load_errors.push(error),
+            }
+            // Rows without saved values have empty cells.
+            for row_id in missing_rows {
+                self.unloaded_property_values.entry(row_id).or_default();
+            }
+        }
+        self.database(database_id)
+    }
+
+    /// The property values of a page, whether it is loaded or not, `None`
+    /// if they are not in memory (call [`Workspace::open_database`] first).
+    pub fn property_values(&self, page_id: DocumentId) -> Option<&PagePropertiesValues> {
+        match self.loaded_pages.get(&page_id) {
+            Some(page) => Some(&page.properties),
+            None => self.unloaded_property_values.get(&page_id),
+        }
+    }
+
+    /// Creates a page at the end of a database's rows, and returns its id.
+    /// Its cells are empty. Refused if `database_id` is not a database.
+    pub fn add_database_row(
+        &mut self,
+        database_id: DocumentId,
+        title: impl Into<String>,
+    ) -> Result<DocumentId, DatabaseError> {
+        if self.open_database(database_id).is_none() {
+            return Err(DatabaseError::NotADatabase(database_id));
+        }
+        let mut row = Page::new(title);
+        row.parent = Some(database_id);
+        let row_id = row.id;
+        self.edit_page(database_id, |database_page| {
+            if let Some(database) = &mut database_page.database {
+                database.add_row(row_id);
+            }
+        });
+        self.remember_before_change(row_id);
+        self.add_loaded_page(row);
+        Ok(row_id)
+    }
+
+    /// Adds a property (a column) at the end of a database, and returns its
+    /// id. The rows' cells stay empty. Refused if `database_id` is not a
+    /// database, or for a second title.
+    pub fn add_property(
+        &mut self,
+        database_id: DocumentId,
+        name: impl Into<String>,
+        kind: PropertyType,
+    ) -> Result<PropertyId, DatabaseError> {
+        if self.open_database(database_id).is_none() {
+            return Err(DatabaseError::NotADatabase(database_id));
+        }
+        self.edit_page(database_id, |database_page| {
+            match &mut database_page.database {
+                Some(database) => database.add_property(name, kind),
+                None => Err(DatabaseError::NotADatabase(database_id)),
+            }
+        })
+        .unwrap_or(Err(DatabaseError::NotADatabase(database_id)))
+    }
+
+    /// Adds an option to a select, multi-select or status property, and
+    /// returns its id. A status option goes in the "To-do" group. Refused if
+    /// `database_id` is not a database or the property has no options.
+    pub fn add_option(
+        &mut self,
+        database_id: DocumentId,
+        property: PropertyId,
+        name: impl Into<String>,
+        color: OptionColor,
+    ) -> Result<SelectOptionId, DatabaseError> {
+        let is_status = matches!(
+            self.open_database(database_id)
+                .ok_or(DatabaseError::NotADatabase(database_id))?
+                .property(property)
+                .ok_or(DatabaseError::UnknownProperty(property))?
+                .kind,
+            PropertyType::Status { .. }
+        );
+        self.edit_page(database_id, |database_page| {
+            match &mut database_page.database {
+                Some(database) if is_status => {
+                    database.add_status_option(property, name, color, StatusGroup::ToDo)
+                }
+                Some(database) => database.add_select_option(property, name, color),
+                None => Err(DatabaseError::NotADatabase(database_id)),
+            }
+        })
+        .unwrap_or(Err(DatabaseError::NotADatabase(database_id)))
+    }
+
+    /// Changes a database's properties with one of the [`Database`] methods
+    /// that also update the rows (rename, remove, duplicate or retype a
+    /// property; rename, recolor or remove an option…), and saves what
+    /// changed: the database, and only the rows whose values changed. One
+    /// undo step brings everything back.
+    ///
+    /// `change` gets the database and the values of all its rows. If it
+    /// fails, nothing changes. Refused if `database_id` is not a database.
+    ///
+    /// ```
+    /// use atelier_core::{PropertyType, Workspace};
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let books = workspace.create_database("Books");
+    /// let author = workspace.add_property(books, "Author", PropertyType::Text)?;
+    ///
+    /// workspace.edit_database(books, |database, rows| {
+    ///     database.rename_property(author, "Writer", rows.iter_mut())
+    /// })?;
+    ///
+    /// assert_eq!(workspace.database(books).unwrap().property(author).unwrap().name, "Writer");
+    /// # Ok::<(), atelier_core::DatabaseError>(())
+    /// ```
+    pub fn edit_database<R>(
+        &mut self,
+        database_id: DocumentId,
+        change: impl FnOnce(&mut Database, &mut [PagePropertiesValues]) -> Result<R, DatabaseError>,
+    ) -> Result<R, DatabaseError> {
+        let mut database = self
+            .open_database(database_id)
+            .ok_or(DatabaseError::NotADatabase(database_id))?
+            .clone();
+        let rows = database.rows().to_vec();
+        let mut row_values: Vec<PagePropertiesValues> = rows
+            .iter()
+            .map(|&row_id| self.property_values(row_id).cloned().unwrap_or_default())
+            .collect();
+        let result = change(&mut database, &mut row_values)?;
+        self.edit_page(database_id, |database_page| {
+            database_page.database = Some(database);
+        });
+        for (row_id, new_values) in rows.into_iter().zip(row_values) {
+            if self.property_values(row_id) != Some(&new_values) {
+                self.edit_page(row_id, |row| row.properties = new_values);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Sets the value of a row's cell. Refused if the page is not a row of a
+    /// database, if the property doesn't exist or doesn't store values
+    /// (title, times), or if the value doesn't fit its type.
+    pub fn set_property_value(
+        &mut self,
+        row_id: DocumentId,
+        property: PropertyId,
+        value: PropertyValue,
+    ) -> Result<(), DatabaseError> {
+        let definition = self
+            .database_of_row(row_id)?
+            .property(property)
+            .ok_or(DatabaseError::UnknownProperty(property))?
+            .clone();
+        definition.check_value(&value)?;
+        self.edit_page(row_id, |row| row.properties.set(&definition, value))
+            .ok_or(DatabaseError::NotARow(row_id))
+    }
+
+    /// Empties a row's cell. Refused if the page is not a row of a database,
+    /// or if the property doesn't exist.
+    pub fn clear_property_value(
+        &mut self,
+        row_id: DocumentId,
+        property: PropertyId,
+    ) -> Result<(), DatabaseError> {
+        self.database_of_row(row_id)?
+            .property(property)
+            .ok_or(DatabaseError::UnknownProperty(property))?;
+        self.edit_page(row_id, |row| row.properties.remove(property))
+            .ok_or(DatabaseError::NotARow(row_id))
+    }
+
+    /// The database a page is a row of, loaded if needed.
+    fn database_of_row(&mut self, row_id: DocumentId) -> Result<&Database, DatabaseError> {
+        let parent_id = self
+            .info(row_id)
+            .and_then(|info| info.parent)
+            .ok_or(DatabaseError::NotARow(row_id))?;
+        if !self.load(parent_id) {
+            return Err(DatabaseError::NotARow(row_id));
+        }
+        self.database(parent_id)
+            .ok_or(DatabaseError::NotARow(row_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::caret::Caret;
+    use crate::database::{NumberFormat, OptionColor};
+    use crate::workspace::{DocumentKind, EditKind, PageCaret};
+    use crate::{MemoryPageStore, SqlitePageStore};
+
+    fn score_kind() -> PropertyType {
+        PropertyType::Number {
+            format: NumberFormat::default(),
+        }
+    }
+
+    /// A workspace with a "Books" database, a "Score" column and one row.
+    fn books() -> (Workspace, DocumentId, PropertyId, DocumentId) {
+        let mut workspace = Workspace::new();
+        let books = workspace.create_database("Books");
+        let score = workspace
+            .add_property(books, "Score", score_kind())
+            .unwrap();
+        let dune = workspace.add_database_row(books, "Dune").unwrap();
+        (workspace, books, score, dune)
+    }
+
+    #[test]
+    fn a_new_database_is_listed_with_its_kind() {
+        let mut workspace = Workspace::new();
+        let books = workspace.create_database("Books");
+        let info = workspace.info(books).unwrap();
+        assert_eq!(info.kind, DocumentKind::Database);
+        assert_eq!(info.title, "Books");
+        assert_eq!(workspace.root_documents(), [books]);
+        assert_eq!(workspace.database(books).unwrap().properties().len(), 1);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_database_can_be_created_inside_a_page() {
+        let mut workspace = Workspace::new();
+        let notes = workspace.create_page("Notes");
+        let books = workspace.create_sub_database(notes, 1, "Books").unwrap();
+        assert_eq!(workspace.info(books).unwrap().kind, DocumentKind::Database);
+        assert_eq!(workspace.info(books).unwrap().parent, Some(notes));
+        assert_eq!(workspace.info(notes).unwrap().children, [books]);
+        workspace.add_database_row(books, "Dune").unwrap();
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn options_can_be_added_to_select_and_status_properties() {
+        let (mut workspace, books, score, _) = books();
+        let genres = workspace
+            .add_property(
+                books,
+                "Genres",
+                PropertyType::MultiSelect {
+                    options: Vec::new(),
+                },
+            )
+            .unwrap();
+        let novel = workspace
+            .add_option(books, genres, "Novel", OptionColor::Purple)
+            .unwrap();
+        let status = workspace
+            .add_property(books, "Status", PropertyType::status_with_default_options())
+            .unwrap();
+        let waiting = workspace
+            .add_option(books, status, "Waiting", OptionColor::Orange)
+            .unwrap();
+        let database = workspace.database(books).unwrap();
+        assert!(
+            database
+                .property(genres)
+                .unwrap()
+                .kind
+                .option_ids()
+                .contains(&novel)
+        );
+        assert!(
+            database
+                .property(status)
+                .unwrap()
+                .kind
+                .option_ids()
+                .contains(&waiting)
+        );
+        assert_eq!(
+            workspace.add_option(books, score, "High", OptionColor::Red),
+            Err(DatabaseError::NotAnOptionProperty(score))
+        );
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn editing_a_database_updates_only_the_rows_that_change() {
+        let mut workspace = Workspace::open(SqlitePageStore::open_in_memory().unwrap()).unwrap();
+        let books = workspace.create_database("Books");
+        let score = workspace
+            .add_property(books, "Score", score_kind())
+            .unwrap();
+        let dune = workspace.add_database_row(books, "Dune").unwrap();
+        let emma = workspace.add_database_row(books, "Emma").unwrap();
+        workspace
+            .set_property_value(dune, score, PropertyValue::Number(4.0))
+            .unwrap();
+        workspace.save_changes().unwrap();
+        let mut reopened = Workspace::open_boxed(workspace.store).unwrap();
+        reopened.open_database(books);
+
+        reopened
+            .edit_database(books, |database, rows| {
+                database.change_property_type(score, PropertyType::Text, rows.iter_mut())
+            })
+            .unwrap();
+        assert_eq!(
+            reopened
+                .property_values(dune)
+                .and_then(|values| values.entry(score))
+                .map(|entry| &entry.value),
+            Some(&PropertyValue::Text("4".into()))
+        );
+        // Emma had no value: her page was left alone, not even loaded.
+        assert!(!reopened.is_loaded(emma));
+        assert_eq!(reopened.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_failed_database_edit_changes_nothing() {
+        let (mut workspace, books, _, _) = books();
+        let title = workspace.database(books).unwrap().title_property().id;
+        let revision = workspace.revision();
+        assert_eq!(
+            workspace.edit_database(books, |database, rows| {
+                database.remove_property(title, rows.iter_mut())
+            }),
+            Err(DatabaseError::CannotRemoveTitle)
+        );
+        assert_eq!(workspace.revision(), revision);
+    }
+
+    #[test]
+    fn undo_brings_back_a_removed_property_and_its_values() {
+        let (mut workspace, books, score, dune) = books();
+        workspace
+            .set_property_value(dune, score, PropertyValue::Number(4.0))
+            .unwrap();
+        let caret = PageCaret {
+            page: books,
+            caret: Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, EditKind::Other);
+        workspace
+            .edit_database(books, |database, rows| {
+                database.remove_property(score, rows.iter_mut())
+            })
+            .unwrap();
+        assert!(workspace.database(books).unwrap().property(score).is_none());
+        workspace.undo(caret);
+        assert!(workspace.database(books).unwrap().property(score).is_some());
+        assert_eq!(
+            workspace
+                .property_values(dune)
+                .and_then(|values| values.entry(score))
+                .map(|entry| &entry.value),
+            Some(&PropertyValue::Number(4.0))
+        );
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn rows_are_sub_pages_of_the_database_in_order() {
+        let (mut workspace, books, _, dune) = books();
+        let emma = workspace.add_database_row(books, "Emma").unwrap();
+        assert_eq!(workspace.database(books).unwrap().rows(), [dune, emma]);
+        assert_eq!(workspace.info(books).unwrap().children, [dune, emma]);
+        assert_eq!(workspace.info(emma).unwrap().parent, Some(books));
+        assert_eq!(workspace.ancestors(emma), [books]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_row_can_only_be_added_to_a_database() {
+        let mut workspace = Workspace::new();
+        let notes = workspace.create_page("Notes");
+        assert_eq!(
+            workspace.add_database_row(notes, "Dune"),
+            Err(DatabaseError::NotADatabase(notes))
+        );
+        assert_eq!(workspace.document_count(), 1);
+    }
+
+    #[test]
+    fn setting_and_clearing_a_cell() {
+        let (mut workspace, _, score, dune) = books();
+        workspace
+            .set_property_value(dune, score, PropertyValue::Number(4.0))
+            .unwrap();
+        let values = workspace.property_values(dune).unwrap();
+        assert_eq!(
+            values.entry(score).map(|entry| &entry.value),
+            Some(&PropertyValue::Number(4.0))
+        );
+        workspace.clear_property_value(dune, score).unwrap();
+        assert_eq!(workspace.property_values(dune).unwrap().entry(score), None);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_wrong_value_or_a_page_outside_a_database_is_refused() {
+        let (mut workspace, _, score, dune) = books();
+        assert_eq!(
+            workspace.set_property_value(dune, score, PropertyValue::Checkbox(true)),
+            Err(DatabaseError::ValueNotAccepted(score))
+        );
+        let notes = workspace.create_page("Notes");
+        assert_eq!(
+            workspace.set_property_value(notes, score, PropertyValue::Number(1.0)),
+            Err(DatabaseError::NotARow(notes))
+        );
+    }
+
+    #[test]
+    fn deleting_a_row_removes_it_from_its_database() {
+        let (mut workspace, books, _, dune) = books();
+        let deletion = workspace.delete_page(dune).unwrap();
+        assert_eq!(deletion.parent, Some(books));
+        assert_eq!(deletion.page_block_index, None);
+        assert!(workspace.database(books).unwrap().rows().is_empty());
+        assert_eq!(workspace.info(dune), None);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn deleting_a_database_deletes_its_rows() {
+        let (mut workspace, books, _, dune) = books();
+        workspace.delete_page(books).unwrap();
+        assert_eq!(workspace.info(dune), None);
+        assert_eq!(workspace.document_count(), 0);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn undo_brings_back_a_deleted_row_with_its_values() {
+        let (mut workspace, books, score, dune) = books();
+        workspace
+            .set_property_value(dune, score, PropertyValue::Number(4.0))
+            .unwrap();
+        let caret = PageCaret {
+            page: books,
+            caret: Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, EditKind::Other);
+        workspace.delete_page(dune);
+        workspace.undo(caret);
+        assert_eq!(workspace.database(books).unwrap().rows(), [dune]);
+        assert_eq!(
+            workspace
+                .property_values(dune)
+                .and_then(|values| values.entry(score))
+                .map(|entry| &entry.value),
+            Some(&PropertyValue::Number(4.0))
+        );
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_saved_database_opens_with_its_values_but_without_loading_rows() {
+        let mut workspace = Workspace::open(SqlitePageStore::open_in_memory().unwrap()).unwrap();
+        let books = workspace.create_database("Books");
+        let score = workspace
+            .add_property(books, "Score", score_kind())
+            .unwrap();
+        let dune = workspace.add_database_row(books, "Dune").unwrap();
+        let emma = workspace.add_database_row(books, "Emma").unwrap();
+        workspace
+            .set_property_value(dune, score, PropertyValue::Number(4.0))
+            .unwrap();
+        workspace.save_changes().unwrap();
+        let store = workspace.store;
+
+        let mut reopened = Workspace::open_boxed(store).unwrap();
+        assert_eq!(reopened.info(books).unwrap().kind, DocumentKind::Database);
+        assert_eq!(reopened.info(books).unwrap().children, [dune, emma]);
+        reopened.open_database(books).unwrap();
+        assert!(!reopened.is_loaded(dune));
+        assert_eq!(
+            reopened
+                .property_values(dune)
+                .and_then(|values| values.entry(score))
+                .map(|entry| &entry.value),
+            Some(&PropertyValue::Number(4.0))
+        );
+        assert_eq!(reopened.property_values(emma).unwrap().entries(), []);
+        assert_eq!(reopened.validate(), Ok(()));
+
+        // Opening a row loads it, values included; editing it then works as
+        // for any page.
+        reopened.open_page(dune).unwrap();
+        reopened
+            .set_property_value(dune, score, PropertyValue::Number(5.0))
+            .unwrap();
+        assert_eq!(reopened.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_released_row_keeps_its_values_in_memory() {
+        let mut workspace = Workspace::open(MemoryPageStore::default()).unwrap();
+        let books = workspace.create_database("Books");
+        let score = workspace
+            .add_property(books, "Score", score_kind())
+            .unwrap();
+        let dune = workspace.add_database_row(books, "Dune").unwrap();
+        workspace
+            .set_property_value(dune, score, PropertyValue::Number(4.0))
+            .unwrap();
+        workspace.save_changes().unwrap();
+        // Visiting many other pages releases the row.
+        for number in 0..40 {
+            let other = workspace.create_page(format!("Page {number}"));
+            workspace.save_changes().unwrap();
+            workspace.open_page(other);
+        }
+        workspace.open_database(books);
+        assert!(!workspace.is_loaded(dune));
+        assert_eq!(
+            workspace
+                .property_values(dune)
+                .and_then(|values| values.entry(score))
+                .map(|entry| &entry.value),
+            Some(&PropertyValue::Number(4.0))
+        );
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+}

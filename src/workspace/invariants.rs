@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use super::{Workspace, sub_pages_of};
+use super::{DocumentKind, Workspace, sub_pages_of};
 use crate::ids::DocumentId;
 use crate::page::InvariantError;
 
@@ -32,6 +32,9 @@ pub enum WorkspaceError {
     /// This document has unsaved changes but is not loaded: they would be
     /// lost.
     UnsavedNotLoaded(DocumentId),
+    /// The property values of this page are kept twice: in the loaded page
+    /// and among the values of unloaded rows. One of them would go stale.
+    PropertyValuesKeptTwice(DocumentId),
 }
 
 impl fmt::Display for WorkspaceError {
@@ -57,6 +60,11 @@ impl fmt::Display for WorkspaceError {
             WorkspaceError::UnsavedNotLoaded(document_id) => write!(
                 formatter,
                 "document {} has unsaved changes but is not loaded",
+                document_id.0
+            ),
+            WorkspaceError::PropertyValuesKeptTwice(document_id) => write!(
+                formatter,
+                "the property values of page {} are kept twice",
                 document_id.0
             ),
         }
@@ -129,7 +137,11 @@ impl Workspace {
                 .index
                 .get(page_id)
                 .ok_or(WorkspaceError::MissingDocument(*page_id))?;
+            if self.unloaded_property_values.contains_key(page_id) {
+                return Err(WorkspaceError::PropertyValuesKeptTwice(*page_id));
+            }
             let agrees_with_index = page.id == *page_id
+                && DocumentKind::of_page(page) == info.kind
                 && page.parent == info.parent
                 && page.title() == info.title
                 && page.icon == info.icon

@@ -73,8 +73,9 @@ pub use ids::{BlockId, DocumentId, PropertyId, SelectOptionId, WorkspaceId};
 pub use page::{InvariantError, Page};
 pub use storage::{
     DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
-    OpenedFolder, PAGE_FORMAT_VERSION, PageFormatError, SCHEMA_VERSION, SqlitePageStore,
-    decode_page, encode_page, open_workspace_folder,
+    OpenedFolder, PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError,
+    SCHEMA_VERSION, SqlitePageStore, decode_page, decode_property_values, encode_page,
+    encode_property_values, open_workspace_folder,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use workspace::{

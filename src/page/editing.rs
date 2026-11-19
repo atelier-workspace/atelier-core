@@ -51,7 +51,8 @@ impl Page {
     /// - anything else (title, heading, quote, callout) is followed by a
     ///   paragraph;
     /// - Enter on an **empty** list item ends the list: the item turns into a
-    ///   paragraph instead of creating another empty item.
+    ///   paragraph instead of creating another empty item;
+    /// - in a database page (only a title), nothing happens.
     ///
     /// ```
     /// use atelier_core::{Caret, Page};
@@ -67,6 +68,11 @@ impl Page {
     /// assert_eq!(caret, Caret::new(2, 0)); // start of the new block
     /// ```
     pub fn split(&mut self, caret: Caret) -> Caret {
+        // A database page holds only its title: Enter there does nothing,
+        // as in Notion.
+        if self.is_database() {
+            return caret;
+        }
         let kind = self.blocks[caret.block].kind;
 
         if kind.continues_on_enter() && self.blocks[caret.block].text.is_empty() {
@@ -297,6 +303,15 @@ impl Page {
 mod tests {
     use super::*;
     use crate::test_support::{kinds, page_with, texts};
+
+    #[test]
+    fn enter_in_the_title_of_a_database_does_nothing() {
+        let mut page = Page::new_database("Books");
+        let caret = Caret::new(0, 2);
+        assert_eq!(page.split(caret), caret);
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.validate(), Ok(()));
+    }
 
     #[test]
     fn split_paragraph_in_the_middle() {

@@ -9,6 +9,7 @@ use std::fmt;
 use super::Page;
 use crate::block::BlockKind;
 use crate::caret::Caret;
+use crate::database::DatabaseError;
 
 /// A broken page invariant, reported by [`Page::validate`].
 ///
@@ -31,6 +32,12 @@ pub enum InvariantError {
     /// The block at this index has the same id as a block above it. Ids must
     /// be unique: sync and the block tree find blocks by id.
     DuplicateBlockId(usize),
+    /// A database page has blocks besides its title.
+    DatabaseWithContent,
+    /// The database of a database page breaks one of its rules.
+    InvalidDatabase(DatabaseError),
+    /// The property values of the page break one of their rules.
+    InvalidPropertyValues(DatabaseError),
 }
 
 impl fmt::Display for InvariantError {
@@ -54,6 +61,15 @@ impl fmt::Display for InvariantError {
                     formatter,
                     "block {index} has the same id as a block above it"
                 )
+            }
+            InvariantError::DatabaseWithContent => {
+                write!(formatter, "a database page has blocks besides its title")
+            }
+            InvariantError::InvalidDatabase(error) => {
+                write!(formatter, "the database is invalid: {error}")
+            }
+            InvariantError::InvalidPropertyValues(error) => {
+                write!(formatter, "the property values are invalid: {error}")
             }
         }
     }
@@ -96,6 +112,17 @@ impl Page {
                 return Err(InvariantError::UnexpectedText(index));
             }
         }
+        if let Some(database) = &self.database {
+            if self.blocks.len() > 1 {
+                return Err(InvariantError::DatabaseWithContent);
+            }
+            database
+                .validate()
+                .map_err(InvariantError::InvalidDatabase)?;
+        }
+        self.properties
+            .validate()
+            .map_err(InvariantError::InvalidPropertyValues)?;
         Ok(())
     }
 

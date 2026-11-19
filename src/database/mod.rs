@@ -1,7 +1,9 @@
 //! Databases: documents whose pages share properties (ADR 0008).
 //!
-//! A database **defines** properties (the columns of its table). Its rows
-//! are real pages of the workspace, and **the values belong to the pages**:
+//! A database **defines** properties (the columns of its table). It lives in
+//! a page of the workspace (`Page::database`), and its rows are real pages:
+//! the sub-pages of that page, in the order kept here. **The values belong
+//! to the pages**:
 //! each page keeps its values in a [`PagePropertiesValues`], wherever it is. A
 //! database shows the values its pages hold for its properties; a page that
 //! leaves keeps them, hidden, and finds them again when it comes back. A
@@ -12,6 +14,7 @@
 //! - `value`: [`PropertyValue`], one value;
 //! - `page_properties_values`: [`PagePropertiesValues`], every property value of one page, with snapshots;
 //! - `editing`: changing properties and options, setting values;
+//! - `input`: the text typed in a cell, read back as a value;
 //! - `adoption`: matching a page that enters the database;
 //! - `conversion`: turning a value into another type;
 //! - `names`: comparing names without case or accents;
@@ -21,6 +24,7 @@
 mod adoption;
 mod conversion;
 mod editing;
+mod input;
 mod invariants;
 mod names;
 mod page_properties_values;
@@ -39,7 +43,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{DocumentId, PropertyId};
 
-/// A database: the definition of its properties.
+/// A database: the definition of its properties, and the order of its rows.
+///
+/// It has no id of its own: it is held by a page (`Page::database`), whose
+/// id, title and icon are the database's.
 ///
 /// The fields are private: every change goes through a method that keeps the
 /// rules of [`Database::validate`] (a single title, first; unique ids…).
@@ -47,23 +54,39 @@ use crate::ids::{DocumentId, PropertyId};
 /// the database, which the caller passes in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Database {
-    id: DocumentId,
     properties: Vec<Property>,
+    /// The pages of the database, in their manual order (new rows go last).
+    rows: Vec<DocumentId>,
 }
 
 impl Database {
-    /// Creates a database with a fresh id and a single property, the title,
+    /// Creates a database without rows, with a single property, the title,
     /// named "Name" as in Notion.
     pub fn new() -> Self {
         Self {
-            id: DocumentId::new(),
             properties: vec![Property::new("Name", PropertyType::Title)],
+            rows: Vec::new(),
         }
     }
 
-    /// The database's id in the workspace.
-    pub fn id(&self) -> DocumentId {
-        self.id
+    /// The pages of the database, in their manual order.
+    pub fn rows(&self) -> &[DocumentId] {
+        &self.rows
+    }
+
+    /// Adds a page at the end of the rows. Only the workspace calls this, as
+    /// it also creates the page.
+    pub(crate) fn add_row(&mut self, page: DocumentId) {
+        self.rows.push(page);
+    }
+
+    /// Removes a page from the rows and returns the index it had, `None` if
+    /// it wasn't a row. Only the workspace calls this, as it also deletes or
+    /// moves the page.
+    pub(crate) fn remove_row(&mut self, page: DocumentId) -> Option<usize> {
+        let row_index = self.rows.iter().position(|&row| row == page)?;
+        self.rows.remove(row_index);
+        Some(row_index)
     }
 
     /// The properties, in column order. The first one is always the title.

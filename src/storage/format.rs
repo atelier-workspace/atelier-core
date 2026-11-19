@@ -2,10 +2,20 @@
 //! with postcard (compact binary).
 //!
 //! ```text
-//! ┌───────────────────┬──────────────────────────────────────────┐
-//! │ version (2 bytes) │ the page: id, parent, icon, blocks…      │
-//! └───────────────────┴──────────────────────────────────────────┘
+//! ┌───────────────────┬──────────────────────────────────────────────┐
+//! │ version (2 bytes) │ the page: id, parent, icon, blocks, database │
+//! └───────────────────┴──────────────────────────────────────────────┘
 //! ```
+//!
+//! A page's property values are saved apart, in the same way (a version,
+//! then postcard), by [`encode_property_values`]: a database reads them for
+//! all its rows without reading their blocks.
+//!
+//! History of the page format:
+//!
+//! - version 1: id, parent, icon, blocks;
+//! - version 2 (databases, ADR 0008): `database` added last. Version 1
+//!   pages are read as pages that are not databases.
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -23,11 +33,19 @@
 
 use std::fmt;
 
+use serde::Deserialize;
+
+use crate::block::Block;
+use crate::database::PagePropertiesValues;
+use crate::ids::DocumentId;
 use crate::page::{InvariantError, Page};
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 1;
+pub const PAGE_FORMAT_VERSION: u16 = 2;
+
+/// The version written in front of every page's saved property values.
+pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 1;
 
 /// Number of bytes taken by the version, in front of the page.
 const VERSION_LENGTH: usize = 2;
@@ -104,25 +122,74 @@ pub fn decode_page(bytes: &[u8]) -> Result<Page, PageFormatError> {
     let (version_bytes, page_bytes) = bytes.split_at(VERSION_LENGTH);
     let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
     let page: Page = match version {
-        1 => decode_version_1(page_bytes)?,
+        1 => decode_all::<PageVersion1>(page_bytes)?.into_page(),
+        2 => decode_all::<Page>(page_bytes)?,
         unknown => return Err(PageFormatError::UnknownVersion(unknown)),
     };
     page.validate().map_err(PageFormatError::InvalidPage)?;
     Ok(page)
 }
 
-/// Version 1: the page as it is today, nothing to convert. All the bytes
-/// must be used: extra bytes mean the data is damaged.
-fn decode_version_1(page_bytes: &[u8]) -> Result<Page, PageFormatError> {
-    let (page, extra_bytes) = postcard::take_from_bytes::<Page>(page_bytes)
+/// A page as version 1 saved it, before databases.
+#[derive(Deserialize)]
+struct PageVersion1 {
+    id: DocumentId,
+    parent: Option<DocumentId>,
+    icon: Option<String>,
+    blocks: Vec<Block>,
+}
+
+impl PageVersion1 {
+    /// The same page today: an ordinary page, not a database.
+    fn into_page(self) -> Page {
+        let mut page = Page::from_blocks(self.blocks);
+        page.id = self.id;
+        page.parent = self.parent;
+        page.icon = self.icon;
+        page
+    }
+}
+
+/// Decodes postcard bytes that must hold exactly one `T`: extra bytes mean
+/// the data is damaged.
+fn decode_all<'bytes, T: Deserialize<'bytes>>(bytes: &'bytes [u8]) -> Result<T, PageFormatError> {
+    let (decoded, extra_bytes) = postcard::take_from_bytes::<T>(bytes)
         .map_err(|error| PageFormatError::Damaged(error.to_string()))?;
     if !extra_bytes.is_empty() {
         return Err(PageFormatError::Damaged(format!(
-            "{} unexpected bytes after the page",
+            "{} unexpected bytes after the saved data",
             extra_bytes.len()
         )));
     }
-    Ok(page)
+    Ok(decoded)
+}
+
+/// Turns a page's property values into the bytes that are saved: the
+/// format version, then the values.
+pub fn encode_property_values(values: &PagePropertiesValues) -> Vec<u8> {
+    let mut bytes = PROPERTY_VALUES_FORMAT_VERSION.to_le_bytes().to_vec();
+    let encoded_values =
+        postcard::to_allocvec(values).expect("every part of a property value can be encoded");
+    bytes.extend_from_slice(&encoded_values);
+    bytes
+}
+
+/// Reads back property values saved by [`encode_property_values`], and
+/// checks their rules. Fails like [`decode_page`].
+pub fn decode_property_values(bytes: &[u8]) -> Result<PagePropertiesValues, PageFormatError> {
+    if bytes.len() < VERSION_LENGTH {
+        return Err(PageFormatError::TooShort);
+    }
+    let (version_bytes, values_bytes) = bytes.split_at(VERSION_LENGTH);
+    let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
+    let values: PagePropertiesValues = match version {
+        1 => decode_all(values_bytes)?,
+        unknown => return Err(PageFormatError::UnknownVersion(unknown)),
+    };
+    values.validate().map_err(|error| {
+        PageFormatError::InvalidPage(InvariantError::InvalidPropertyValues(error))
+    })?;
+    Ok(values)
 }
 
 #[cfg(test)]
@@ -180,11 +247,75 @@ mod tests {
         assert_eq!(hex, KNOWN_PAGE_BYTES);
     }
 
-    /// The bytes of `known_page()` in format version 1, in hexadecimal.
+    #[test]
+    fn a_page_saved_in_version_1_is_read_as_an_ordinary_page() {
+        let bytes: Vec<u8> = (0..VERSION_1_KNOWN_PAGE_BYTES.len())
+            .step_by(2)
+            .map(|index| {
+                u8::from_str_radix(&VERSION_1_KNOWN_PAGE_BYTES[index..index + 2], 16).unwrap()
+            })
+            .collect();
+        assert_eq!(decode_page(&bytes), Ok(known_page()));
+    }
+
+    #[test]
+    fn a_database_page_comes_back_identical() {
+        let mut page = Page::new_database("Reading list");
+        if let Some(database) = &mut page.database {
+            database.add_row(DocumentId::new());
+            database
+                .add_property("Score", crate::PropertyType::Text)
+                .unwrap();
+        }
+        assert_round_trip(&page);
+    }
+
+    #[test]
+    fn property_values_come_back_identical() {
+        let score = crate::Property::new("Score", crate::PropertyType::Text);
+        let mut values = PagePropertiesValues::new();
+        values.set(&score, crate::PropertyValue::Text("Great".into()));
+        let bytes = encode_property_values(&values);
+        assert_eq!(bytes[..2], PROPERTY_VALUES_FORMAT_VERSION.to_le_bytes());
+        assert_eq!(decode_property_values(&bytes), Ok(values));
+    }
+
+    #[test]
+    fn damaged_property_values_are_refused() {
+        let score = crate::Property::new("Score", crate::PropertyType::Text);
+        let mut values = PagePropertiesValues::new();
+        values.set(&score, crate::PropertyValue::Text("Great".into()));
+        let bytes = encode_property_values(&values);
+        for length in 0..bytes.len() {
+            assert!(
+                decode_property_values(&bytes[..length]).is_err(),
+                "cut at {length}"
+            );
+        }
+    }
+
+    /// The bytes of `known_page()` in format version 1, before databases:
+    /// they must stay readable forever.
+    const VERSION_1_KNOWN_PAGE_BYTES: &str = concat!(
+        "0100",
+        "1000000000000000000000000000000007",
+        "011000000000000000000000000000000008",
+        "0106e29c88efb88f",
+        "03",
+        "1000000000000000000000000000000001",
+        "00054b796f746f",
+        "1000000000000000000000000000000002",
+        "080104426f6f6b",
+        "1000000000000000000000000000000003",
+        "0d1000000000000000000000000000000009",
+        "00",
+    );
+
+    /// The bytes of `known_page()` in format version 2, in hexadecimal.
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "0100",                                 // format version 1
+        "0200",                                 // format version 2
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
         "0106e29c88efb88f",                     // icon: Some, then "✈️" (6 bytes)
@@ -196,6 +327,7 @@ mod tests {
         "1000000000000000000000000000000003",   // block 3: id
         "0d1000000000000000000000000000000009", // Page block (variant 13), sub-page id
         "00",                                   // no text
+        "00",                                   // database: None
     );
 
     #[test]
@@ -422,7 +554,7 @@ mod tests {
 
     #[test]
     fn version_zero_and_next_versions_are_refused() {
-        for version in [0u16, 2, u16::MAX] {
+        for version in [0u16, 3, u16::MAX] {
             let mut bytes = encode_page(&known_page());
             bytes[..2].copy_from_slice(&version.to_le_bytes());
             assert_eq!(

@@ -13,9 +13,12 @@ use std::collections::HashMap;
 use std::fmt;
 
 use super::DocumentKind;
+use crate::database::PagePropertiesValues;
 use crate::ids::DocumentId;
 use crate::page::Page;
-use crate::storage::{PageFormatError, decode_page, encode_page};
+use crate::storage::{
+    PageFormatError, decode_page, decode_property_values, encode_page, encode_property_values,
+};
 
 /// One document as the store lists it at startup: what the sidebar needs,
 /// without the content.
@@ -23,7 +26,7 @@ use crate::storage::{PageFormatError, decode_page, encode_page};
 pub struct StoredDocument {
     /// The document.
     pub id: DocumentId,
-    /// Whether it is a page (later: a whiteboard, a database).
+    /// Whether it is a page or a database (later: a whiteboard).
     pub kind: DocumentKind,
     /// The document that contains it, `None` at the top level.
     pub parent: Option<DocumentId>,
@@ -38,7 +41,7 @@ impl StoredDocument {
     pub fn of_page(page: &Page) -> Self {
         Self {
             id: page.id,
-            kind: DocumentKind::Page,
+            kind: DocumentKind::of_page(page),
             parent: page.parent,
             title: page.title().to_string(),
             icon: page.icon.clone(),
@@ -50,7 +53,8 @@ impl StoredDocument {
 /// crash in the middle never leaves the store half updated).
 #[derive(Debug, Default)]
 pub struct StoreChanges<'workspace> {
-    /// Pages created or changed: saved whole (index entry and content).
+    /// Pages created or changed: saved whole (index entry, content and
+    /// property values).
     pub saved_pages: Vec<&'workspace Page>,
     /// Documents deleted (with their content). Ids the store doesn't hold
     /// are ignored.
@@ -143,20 +147,32 @@ pub trait PageStore {
     /// saved order (the top level first is not required).
     fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError>;
 
-    /// The content of a page, `Ok(None)` if the store doesn't hold it.
+    /// The content of a page, with its property values, `Ok(None)` if the
+    /// store doesn't hold it.
     fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError>;
+
+    /// The property values of several pages, without their content: what a
+    /// database needs to show its rows. Pages without values (or unknown to
+    /// the store) are left out.
+    fn load_property_values(
+        &self,
+        page_ids: &[DocumentId],
+    ) -> Result<Vec<(DocumentId, PagePropertiesValues)>, StoreError>;
 
     /// Saves every change at once, or none of them.
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError>;
 }
 
 /// One document kept by [`MemoryPageStore`]: the same columns as the
-/// `pages` and `page_content` tables of the database.
+/// `pages`, `page_content` and `page_properties_values` tables of the
+/// database.
 #[derive(Debug)]
 struct MemoryRow {
     document: StoredDocument,
     position: usize,
     content: Vec<u8>,
+    /// `None` when the page has no property values (no row in the table).
+    property_values: Option<Vec<u8>>,
 }
 
 /// A [`PageStore`] in memory, for the tests and the generated workspaces
@@ -177,12 +193,35 @@ impl PageStore for MemoryPageStore {
     }
 
     fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError> {
-        self.rows
-            .get(&page_id)
-            .map(|row| {
-                decode_page(&row.content).map_err(|error| StoreError::DamagedPage(page_id, error))
-            })
-            .transpose()
+        let Some(row) = self.rows.get(&page_id) else {
+            return Ok(None);
+        };
+        let mut page =
+            decode_page(&row.content).map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        if let Some(bytes) = &row.property_values {
+            page.properties = decode_property_values(bytes)
+                .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        }
+        Ok(Some(page))
+    }
+
+    fn load_property_values(
+        &self,
+        page_ids: &[DocumentId],
+    ) -> Result<Vec<(DocumentId, PagePropertiesValues)>, StoreError> {
+        let mut found = Vec::new();
+        for &page_id in page_ids {
+            if let Some(bytes) = self
+                .rows
+                .get(&page_id)
+                .and_then(|row| row.property_values.as_ref())
+            {
+                let values = decode_property_values(bytes)
+                    .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+                found.push((page_id, values));
+            }
+        }
+        Ok(found)
     }
 
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
@@ -197,6 +236,8 @@ impl PageStore for MemoryPageStore {
                     document: StoredDocument::of_page(page),
                     position,
                     content: encode_page(page),
+                    property_values: (!page.properties.entries().is_empty())
+                        .then(|| encode_property_values(&page.properties)),
                 },
             );
         }
