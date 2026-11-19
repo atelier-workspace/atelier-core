@@ -1,4 +1,4 @@
-//! The tree of blocks inside a page (ADR 0004, revised on 2026-11-20).
+//! The tree of blocks inside a page (ADR 0004, revised on 2026-11-19).
 //!
 //! The blocks are kept as a flat list in reading order, each with a depth:
 //! a block's children are the blocks right after it with a greater depth.

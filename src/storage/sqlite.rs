@@ -46,21 +46,14 @@ use crate::workspace::{DocumentKind, PageStore, StoreChanges, StoreError, Stored
 const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 
 /// The version of the database layout this build writes and reads. Raised
-/// whenever a table changes, with a migration from the older versions.
+/// whenever a table changes. Until the first release, older layouts are
+/// refused rather than migrated (ADR 0009).
 ///
 /// - 1: `pages`, `page_content`, `meta`;
 /// - 2: `page_properties_values` added (databases, ADR 0008).
 pub const SCHEMA_VERSION: u32 = 2;
 
-/// The table added by layout version 2.
-const CREATE_PROPERTY_VALUES_TABLE: &str = "
-    CREATE TABLE page_properties_values (
-        id BLOB PRIMARY KEY,
-        property_values BLOB NOT NULL
-    ) WITHOUT ROWID;
-";
-
-/// The tables of layout version 1.
+/// The tables of the current layout.
 const CREATE_TABLES: &str = "
     CREATE TABLE pages (
         id BLOB PRIMARY KEY,
@@ -74,6 +67,14 @@ const CREATE_TABLES: &str = "
     CREATE TABLE page_content (
         id BLOB PRIMARY KEY,
         content BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE page_properties_values (
+        id BLOB PRIMARY KEY,
+        property_values BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE meta (
+        name TEXT PRIMARY KEY,
+        value BLOB NOT NULL
     ) WITHOUT ROWID;
 ";
 
@@ -178,21 +179,18 @@ impl SqlitePageStore {
             0 => {
                 connection
                     .execute_batch(&format!(
-                        "BEGIN; {CREATE_TABLES} {CREATE_PROPERTY_VALUES_TABLE} \
-                         PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-                    ))
-                    .map_err(database_error)?;
-            }
-            // A workspace from before databases: add their table.
-            1 => {
-                connection
-                    .execute_batch(&format!(
-                        "BEGIN; {CREATE_PROPERTY_VALUES_TABLE} \
+                        "BEGIN; {CREATE_TABLES} \
                          PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
                     ))
                     .map_err(database_error)?;
             }
             SCHEMA_VERSION => {}
+            older @ 1..SCHEMA_VERSION => {
+                return Err(StoreError::OlderPrototypeDatabase {
+                    found: older,
+                    supported: SCHEMA_VERSION,
+                });
+            }
             newer => {
                 return Err(StoreError::NewerDatabase {
                     found: newer,
@@ -200,12 +198,6 @@ impl SqlitePageStore {
                 });
             }
         }
-        // Added after layout 1 was first written: created when missing.
-        connection
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;",
-            )
-            .map_err(database_error)?;
         Ok(Self {
             connection,
             _folder_lock: None,
@@ -768,26 +760,23 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_from_before_databases_is_migrated_and_keeps_its_pages() {
+    fn a_database_from_an_older_prototype_is_refused() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("workspace.db");
-        let page = page_titled("Kept", None);
         {
-            // Layout 1: the same tables, without `page_properties_values`.
-            let mut store = SqlitePageStore::open(&path).unwrap();
-            save(&mut store, &[&page]);
+            let store = SqlitePageStore::open(&path).unwrap();
             store
                 .connection
-                .execute_batch("DROP TABLE page_properties_values; PRAGMA user_version = 1;")
+                .pragma_update(None, "user_version", 1)
                 .unwrap();
         }
-        let store = SqlitePageStore::open(&path).unwrap();
-        let version: u32 = store
-            .connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(store.load_page(page.id), Ok(Some(page)));
+        assert_eq!(
+            SqlitePageStore::open(&path).err(),
+            Some(StoreError::OlderPrototypeDatabase {
+                found: 1,
+                supported: SCHEMA_VERSION
+            })
+        );
     }
 
     #[test]

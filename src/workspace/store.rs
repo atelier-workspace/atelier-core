@@ -81,6 +81,15 @@ pub enum StoreError {
     WrongDatabase,
     /// A key could not be created, found or opened.
     Key(crate::crypto::KeyError),
+    /// The database was created by an older prototype of Atelier, in a
+    /// layout this build no longer reads (ADR 0009: no migrations before
+    /// the first release).
+    OlderPrototypeDatabase {
+        /// The version of the database's layout.
+        found: u32,
+        /// The version this build reads.
+        supported: u32,
+    },
     /// The database was created by a newer version of Atelier.
     NewerDatabase {
         /// The version of the database's layout.
@@ -113,6 +122,10 @@ impl fmt::Display for StoreError {
             StoreError::AlreadyOpen(folder) => write!(
                 formatter,
                 "the workspace in {folder} is already open in another window"
+            ),
+            StoreError::OlderPrototypeDatabase { found, supported } => write!(
+                formatter,
+                "the workspace was saved by an older prototype of Atelier (layout {found}, this version only reads {supported}): create a new workspace"
             ),
             StoreError::NewerDatabase { found, supported } => write!(
                 formatter,
@@ -337,6 +350,14 @@ mod tests {
             }
             .to_string(),
             "the workspace was saved by a newer version of Atelier (layout 3, this version reads up to 1)"
+        );
+        assert_eq!(
+            StoreError::OlderPrototypeDatabase {
+                found: 1,
+                supported: 2
+            }
+            .to_string(),
+            "the workspace was saved by an older prototype of Atelier (layout 1, this version only reads 2): create a new workspace"
         );
     }
 }

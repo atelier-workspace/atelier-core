@@ -17,8 +17,7 @@
 //! - version 2 (databases, ADR 0008): `database` added last. Version 1
 //!   pages are read as pages that are not databases;
 //! - version 3 (nested blocks, ADR 0004): each block gains `depth` (last),
-//!   and a toggle gains `open`. Older pages are read flat (every block at
-//!   depth 0), with their toggles open.
+//!   and a toggle gains `open`.
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -28,8 +27,13 @@
 //!   `BlockKind`;
 //! - a new `BlockKind` variant goes **last**;
 //! - any other change (a new field, a renamed variant…) needs a new
-//!   [`PAGE_FORMAT_VERSION`], and [`decode_page`] keeps reading the older
-//!   versions and converts them.
+//!   [`PAGE_FORMAT_VERSION`].
+//!
+//! Until the first release, older versions are **not converted** (ADR
+//! 0009): only prototypes wrote them, so [`decode_page`] refuses them with
+//! [`PageFormatError::OlderPrototype`], and a new workspace is created.
+//! From the first release on, each new version comes with the conversion
+//! of the older ones.
 //!
 //! The test `the_saved_bytes_of_a_known_page_never_change` fails as soon as
 //! one of these rules is broken by accident.
@@ -38,9 +42,7 @@ use std::fmt;
 
 use serde::Deserialize;
 
-use crate::block::{Block, BlockKind};
-use crate::database::{Database, PagePropertiesValues};
-use crate::ids::DocumentId;
+use crate::database::PagePropertiesValues;
 use crate::page::{InvariantError, Page};
 
 /// The version written in front of every saved page. Raised whenever the
@@ -61,6 +63,10 @@ const VERSION_LENGTH: usize = 2;
 pub enum PageFormatError {
     /// Fewer bytes than the version needs.
     TooShort,
+    /// Written by an older prototype of Atelier, in a format version this
+    /// build no longer reads (ADR 0009: no conversions before the first
+    /// release).
+    OlderPrototype(u16),
     /// Written by a version of the format this build doesn't know (a newer
     /// Atelier, most likely).
     UnknownVersion(u16),
@@ -77,6 +83,10 @@ impl fmt::Display for PageFormatError {
             PageFormatError::TooShort => {
                 write!(formatter, "the saved page is too short to be read")
             }
+            PageFormatError::OlderPrototype(version) => write!(
+                formatter,
+                "the page was saved by an older prototype of Atelier (format version {version}), which this version no longer reads"
+            ),
             PageFormatError::UnknownVersion(version) => write!(
                 formatter,
                 "the page was saved in format version {version}, which this version of Atelier can't read"
@@ -125,121 +135,12 @@ pub fn decode_page(bytes: &[u8]) -> Result<Page, PageFormatError> {
     let (version_bytes, page_bytes) = bytes.split_at(VERSION_LENGTH);
     let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
     let page: Page = match version {
-        1 => decode_all::<PageVersion1>(page_bytes)?.into_page(),
-        2 => decode_all::<PageVersion2>(page_bytes)?.into_page(),
-        3 => decode_all::<Page>(page_bytes)?,
+        PAGE_FORMAT_VERSION => decode_all::<Page>(page_bytes)?,
+        1..PAGE_FORMAT_VERSION => return Err(PageFormatError::OlderPrototype(version)),
         unknown => return Err(PageFormatError::UnknownVersion(unknown)),
     };
     page.validate().map_err(PageFormatError::InvalidPage)?;
     Ok(page)
-}
-
-/// A page as version 1 saved it, before databases.
-#[derive(Deserialize)]
-struct PageVersion1 {
-    id: DocumentId,
-    parent: Option<DocumentId>,
-    icon: Option<String>,
-    blocks: Vec<BlockVersion2>,
-}
-
-impl PageVersion1 {
-    /// The same page today: an ordinary page, not a database.
-    fn into_page(self) -> Page {
-        PageVersion2 {
-            id: self.id,
-            parent: self.parent,
-            icon: self.icon,
-            blocks: self.blocks,
-            database: None,
-        }
-        .into_page()
-    }
-}
-
-/// A page as version 2 saved it, before nested blocks.
-#[derive(Deserialize)]
-struct PageVersion2 {
-    id: DocumentId,
-    parent: Option<DocumentId>,
-    icon: Option<String>,
-    blocks: Vec<BlockVersion2>,
-    database: Option<Database>,
-}
-
-impl PageVersion2 {
-    /// The same page today: its blocks all at the top level.
-    fn into_page(self) -> Page {
-        let mut page = Page::from_blocks(self.blocks.into_iter().map(Block::from).collect());
-        page.id = self.id;
-        page.parent = self.parent;
-        page.icon = self.icon;
-        page.database = self.database;
-        page
-    }
-}
-
-/// A block as versions 1 and 2 saved it: no depth.
-#[derive(Deserialize)]
-struct BlockVersion2 {
-    id: crate::ids::BlockId,
-    kind: BlockKindVersion2,
-    text: String,
-}
-
-impl From<BlockVersion2> for Block {
-    /// The same block today, at the top level.
-    fn from(old: BlockVersion2) -> Self {
-        Block {
-            id: old.id,
-            kind: old.kind.into(),
-            text: old.text,
-            depth: 0,
-        }
-    }
-}
-
-/// The block types as versions 1 and 2 saved them, in the same order (the
-/// order is what postcard saves): the same as today, except that a toggle
-/// had no `open`.
-#[derive(Deserialize)]
-enum BlockKindVersion2 {
-    Title,
-    Paragraph,
-    Heading1,
-    Heading2,
-    Heading3,
-    Heading4,
-    Bulleted,
-    Numbered,
-    Todo { checked: bool },
-    Toggle,
-    Quote,
-    Callout,
-    Divider,
-    Page { page: DocumentId },
-}
-
-impl From<BlockKindVersion2> for BlockKind {
-    /// The same type today. Toggles couldn't fold yet: they come back open.
-    fn from(old: BlockKindVersion2) -> Self {
-        match old {
-            BlockKindVersion2::Title => BlockKind::Title,
-            BlockKindVersion2::Paragraph => BlockKind::Paragraph,
-            BlockKindVersion2::Heading1 => BlockKind::Heading1,
-            BlockKindVersion2::Heading2 => BlockKind::Heading2,
-            BlockKindVersion2::Heading3 => BlockKind::Heading3,
-            BlockKindVersion2::Heading4 => BlockKind::Heading4,
-            BlockKindVersion2::Bulleted => BlockKind::Bulleted,
-            BlockKindVersion2::Numbered => BlockKind::Numbered,
-            BlockKindVersion2::Todo { checked } => BlockKind::Todo { checked },
-            BlockKindVersion2::Toggle => BlockKind::Toggle { open: true },
-            BlockKindVersion2::Quote => BlockKind::Quote,
-            BlockKindVersion2::Callout => BlockKind::Callout,
-            BlockKindVersion2::Divider => BlockKind::Divider,
-            BlockKindVersion2::Page { page } => BlockKind::Page { page },
-        }
-    }
 }
 
 /// Decodes postcard bytes that must hold exactly one `T`: extra bytes mean
@@ -343,17 +244,6 @@ mod tests {
     }
 
     #[test]
-    fn a_page_saved_in_version_1_is_read_as_an_ordinary_page() {
-        let bytes: Vec<u8> = (0..VERSION_1_KNOWN_PAGE_BYTES.len())
-            .step_by(2)
-            .map(|index| {
-                u8::from_str_radix(&VERSION_1_KNOWN_PAGE_BYTES[index..index + 2], 16).unwrap()
-            })
-            .collect();
-        assert_eq!(decode_page(&bytes), Ok(flat(known_page())));
-    }
-
-    #[test]
     fn a_database_page_comes_back_identical() {
         let mut page = Page::new_database("Reading list");
         if let Some(database) = &mut page.database {
@@ -389,59 +279,16 @@ mod tests {
         }
     }
 
-    /// The bytes of `known_page()` in format version 1, before databases:
-    /// they must stay readable forever.
-    const VERSION_1_KNOWN_PAGE_BYTES: &str = concat!(
-        "0100",
-        "1000000000000000000000000000000007",
-        "011000000000000000000000000000000008",
-        "0106e29c88efb88f",
-        "03",
-        "1000000000000000000000000000000001",
-        "00054b796f746f",
-        "1000000000000000000000000000000002",
-        "080104426f6f6b",
-        "1000000000000000000000000000000003",
-        "0d1000000000000000000000000000000009",
-        "00",
-    );
-
-    /// `known_page()` as versions 1 and 2 knew it: every block at the top
-    /// level.
-    fn flat(mut page: Page) -> Page {
-        for block in &mut page.blocks {
-            block.depth = 0;
+    #[test]
+    fn pages_from_older_prototypes_are_refused() {
+        for version in 1..PAGE_FORMAT_VERSION {
+            let mut bytes = encode_page(&known_page());
+            bytes[..2].copy_from_slice(&version.to_le_bytes());
+            assert_eq!(
+                decode_page(&bytes),
+                Err(PageFormatError::OlderPrototype(version))
+            );
         }
-        page
-    }
-
-    fn bytes_from_hex(hex: &str) -> Vec<u8> {
-        (0..hex.len())
-            .step_by(2)
-            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn a_page_saved_in_version_2_is_read_flat() {
-        assert_eq!(
-            decode_page(&bytes_from_hex(VERSION_2_KNOWN_PAGE_BYTES)),
-            Ok(flat(known_page()))
-        );
-    }
-
-    #[test]
-    fn a_toggle_saved_before_folding_existed_comes_back_open() {
-        let mut bytes = bytes_from_hex(VERSION_2_KNOWN_PAGE_BYTES);
-        // Turn the to-do (variant 8, ticked) into a toggle (variant 9, no data).
-        // Its bytes: variant 8, ticked, then "Book" (length 4, then "B").
-        let todo = bytes
-            .windows(4)
-            .position(|window| window == [0x08, 0x01, 0x04, b'B'])
-            .unwrap();
-        bytes.splice(todo..todo + 2, [0x09]);
-        let page = decode_page(&bytes).unwrap();
-        assert_eq!(page.blocks[1].kind, BlockKind::Toggle { open: true });
     }
 
     #[test]
@@ -455,24 +302,6 @@ mod tests {
         ];
         assert_round_trip(&page);
     }
-
-    /// The bytes of `known_page()` in format version 2 (before nested
-    /// blocks): they must stay readable forever.
-    const VERSION_2_KNOWN_PAGE_BYTES: &str = concat!(
-        "0200",
-        "1000000000000000000000000000000007",
-        "011000000000000000000000000000000008",
-        "0106e29c88efb88f",
-        "03",
-        "1000000000000000000000000000000001",
-        "00054b796f746f",
-        "1000000000000000000000000000000002",
-        "080104426f6f6b",
-        "1000000000000000000000000000000003",
-        "0d1000000000000000000000000000000009",
-        "00",
-        "00",
-    );
 
     /// The bytes of `known_page()` in format version 3, in hexadecimal.
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
@@ -890,6 +719,7 @@ mod tests {
     fn every_error_reads_as_a_sentence() {
         let errors = [
             PageFormatError::TooShort,
+            PageFormatError::OlderPrototype(2),
             PageFormatError::UnknownVersion(3),
             PageFormatError::Damaged("unexpected end".to_string()),
             PageFormatError::InvalidPage(InvariantError::Empty),
