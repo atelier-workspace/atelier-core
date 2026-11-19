@@ -23,6 +23,8 @@
 //! the title is at depth 0, a block is at most one level deeper than the
 //! block above it, and only blocks that can have children have some.
 
+use std::ops::{Range, RangeInclusive};
+
 use super::Page;
 use crate::block::BlockKind;
 use crate::caret::Caret;
@@ -149,6 +151,67 @@ impl Page {
         }
     }
 
+    /// The depths a group of blocks can take if it moves right above the
+    /// block at `before` (indexes of the page as it is now, the number of
+    /// blocks for the very end): from the depth of the block that would be
+    /// below it (it must not adopt that block) to one level under the block
+    /// that would be above it (if that block can have children). It is the
+    /// range [`Page::move_blocks`] brings a wished depth into, so the editor
+    /// can show where a dragged group will really land.
+    ///
+    /// `group` must cover whole branches, as [`Page::group_between`] gives.
+    /// Returns `None` when the group can't go there: an empty group or one
+    /// holding the title, a place above the title, past the end or inside
+    /// the group.
+    ///
+    /// ```
+    /// use atelier_core::{Block, BlockKind, Page};
+    ///
+    /// let page = Page::from_blocks(vec![
+    ///     Block::new(BlockKind::Title, "Trip"),
+    ///     Block::new(BlockKind::Bulleted, "Kyoto"),
+    ///     Block::new(BlockKind::Bulleted, "Osaka"),
+    /// ]);
+    /// // "Osaka" dropped back under "Kyoto": its sibling, or its child.
+    /// assert_eq!(page.depths_for_move(&(2..3), 2), Some(0..=1));
+    /// ```
+    pub fn depths_for_move(
+        &self,
+        group: &Range<usize>,
+        before: usize,
+    ) -> Option<RangeInclusive<usize>> {
+        let block_count = self.blocks.len();
+        let inside_the_group = group.start < before && before < group.end;
+        if group.is_empty()
+            || group.start == 0
+            || group.end > block_count
+            || before == 0
+            || before > block_count
+            || inside_the_group
+        {
+            return None;
+        }
+        // The blocks around the new place, once the group has left it.
+        let above_index = if before == group.end {
+            group.start - 1
+        } else {
+            before - 1
+        };
+        let below_index = if before == group.start {
+            group.end
+        } else {
+            before
+        };
+        let above = &self.blocks[above_index];
+        let deepest = if above.kind.can_have_children() {
+            above.depth + 1
+        } else {
+            above.depth
+        };
+        let shallowest = self.blocks.get(below_index).map_or(0, |below| below.depth);
+        Some(shallowest..=deepest)
+    }
+
     // --- Changing the tree ------------------------------------------------------
 
     /// Tab: makes a block, with its children, the last child of the sibling
@@ -170,6 +233,33 @@ impl Page {
             block.depth += 1;
         }
         true
+    }
+
+    /// The Tab key on a block: nests it like [`Page::indent`], but only list
+    /// items and toggles ([`BlockKind::nests_with_tab`]). Returns `false`,
+    /// and changes nothing, for any other block.
+    pub fn tab(&mut self, block_index: usize) -> bool {
+        self.blocks[block_index].kind.nests_with_tab() && self.indent(block_index)
+    }
+
+    /// The Tab key on selected blocks: each top-level block of the group (its
+    /// parent outside the group) that is a list item or a toggle is nested
+    /// under the sibling above it; the others stay. Returns `true` if any
+    /// block moved.
+    pub fn tab_blocks(&mut self, group: Range<usize>) -> bool {
+        let roots: Vec<usize> = group
+            .clone()
+            .filter(|&index| {
+                self.parent_of(index)
+                    .is_none_or(|parent| parent < group.start)
+            })
+            .collect();
+        let mut changed = false;
+        // Indexes don't change: nesting only changes depths.
+        for root in roots {
+            changed |= self.tab(root);
+        }
+        changed
     }
 
     /// Shift+Tab: moves a block, with its children, one level up. Its
@@ -346,6 +436,83 @@ mod tests {
         assert_eq!(page.bullet_level(2), 0);
         assert_eq!(page.bullet_level(3), 1);
         assert_eq!(page.bullet_level(5), 2);
+    }
+
+    #[test]
+    fn a_dropped_group_can_go_between_the_block_below_and_a_child_of_the_one_above() {
+        let page = tree(&[
+            (BlockKind::Title, "T", 0),
+            (TEXT, "a", 0),
+            (TEXT, "a1", 1),
+            (TEXT, "b", 0),
+            (BlockKind::Divider, "", 0),
+            (TEXT, "c", 0),
+        ]);
+        let c = 5..6;
+        assert_eq!(
+            page.depths_for_move(&c, 2),
+            Some(1..=1),
+            "between a and its child"
+        );
+        assert_eq!(page.depths_for_move(&c, 3), Some(0..=2), "under a1");
+        assert_eq!(page.depths_for_move(&c, 5), Some(0..=0), "under a divider");
+        assert_eq!(page.depths_for_move(&c, 6), Some(0..=0), "its own place");
+        let a = 1..3;
+        assert_eq!(
+            page.depths_for_move(&a, 1),
+            Some(0..=0),
+            "the title can't have children"
+        );
+        assert_eq!(page.depths_for_move(&a, 2), None, "inside itself");
+        assert_eq!(page.depths_for_move(&a, 0), None, "above the title");
+        assert_eq!(
+            page.depths_for_move(&(0..1), 3),
+            None,
+            "the title never moves"
+        );
+    }
+
+    #[test]
+    fn tab_only_nests_lists_and_toggles() {
+        let nests = [
+            BlockKind::Bulleted,
+            BlockKind::Numbered,
+            BlockKind::Toggle { open: true },
+        ];
+        let stays = [
+            TEXT,
+            BlockKind::Heading1,
+            BlockKind::Todo { checked: false },
+            BlockKind::Quote,
+            BlockKind::Callout,
+        ];
+        for kind in nests {
+            let mut page = tree(&[(BlockKind::Title, "T", 0), (TEXT, "a", 0), (kind, "b", 0)]);
+            assert!(page.tab(2), "{kind:?}");
+            assert_eq!(page.blocks[2].depth, 1);
+        }
+        for kind in stays {
+            let mut page = tree(&[(BlockKind::Title, "T", 0), (TEXT, "a", 0), (kind, "b", 0)]);
+            assert!(!page.tab(2), "{kind:?}");
+            assert_eq!(page.blocks[2].depth, 0);
+        }
+    }
+
+    #[test]
+    fn tab_on_a_group_nests_only_its_lists_and_toggles() {
+        const BULLET: BlockKind = BlockKind::Bulleted;
+        let mut page = tree(&[
+            (BlockKind::Title, "T", 0),
+            (BULLET, "a", 0),
+            (BULLET, "b", 0),
+            (TEXT, "c", 0),
+            (BULLET, "d", 0),
+        ]);
+        assert!(page.tab_blocks(2..5));
+        assert_eq!(depths(&page), [0, 0, 1, 0, 1]);
+        assert_eq!(page.validate(), Ok(()));
+        let mut only_text = tree(&[(BlockKind::Title, "T", 0), (TEXT, "a", 0), (TEXT, "b", 0)]);
+        assert!(!only_text.tab_blocks(2..3));
     }
 
     #[test]

@@ -177,6 +177,16 @@ impl BlockKind {
         self.has_text() && self != BlockKind::Title
     }
 
+    /// Whether Tab nests blocks of this type under the block above: list
+    /// items and toggles only. Other blocks get children by Enter inside a
+    /// toggle or a list item, or by drag and drop.
+    pub fn nests_with_tab(self) -> bool {
+        matches!(
+            self,
+            BlockKind::Bulleted | BlockKind::Numbered | BlockKind::Toggle { .. }
+        )
+    }
+
     /// Whether this is a toggle whose children are hidden.
     pub fn is_closed_toggle(self) -> bool {
         self == BlockKind::Toggle { open: false }

@@ -9,9 +9,9 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    Block, BlockKind, BlockPlace, Caret, DocumentId, DocumentInfo, EditKind, Page, PageCaret, SqlitePageStore,
-    Workspace, decode_page, encode_page, next_boundary, next_word_end, previous_boundary,
-    previous_word_start,
+    Block, BlockKind, BlockPlace, Caret, DocumentId, DocumentInfo, EditKind, Page, PageCaret,
+    SqlitePageStore, Workspace, decode_page, encode_page, next_boundary, next_word_end,
+    previous_boundary, previous_word_start,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -107,7 +107,10 @@ enum Op {
     /// Cmd+D on selected blocks.
     DuplicateBlocks,
     /// Drag and drop of selected blocks.
-    MoveBlocks { before: Index, depth: usize },
+    MoveBlocks {
+        before: Index,
+        depth: usize,
+    },
     /// Tab on selected blocks.
     IndentBlocks,
     /// Shift+Tab on selected blocks.
@@ -336,7 +339,7 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
             page.toggle_todo(caret.block);
             None
         }
-        Op::Indent => page.indent(caret.block).then_some(caret),
+        Op::Indent => page.tab(caret.block).then_some(caret),
         Op::Outdent => page.outdent(caret.block).then_some(caret),
         Op::ToggleOpen => Some(page.toggle_open(caret.block, caret)),
         Op::TypeAnywhere(typed) => {
@@ -350,11 +353,17 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
         }
         Op::MoveBlocks { before, depth } => {
             let before = before.index(page.blocks.len() + 1);
-            page.move_blocks(group, BlockPlace { before, depth: *depth });
+            page.move_blocks(
+                group,
+                BlockPlace {
+                    before,
+                    depth: *depth,
+                },
+            );
             None
         }
         Op::IndentBlocks => {
-            page.indent_blocks(group);
+            page.tab_blocks(group);
             None
         }
         Op::OutdentBlocks => {
@@ -779,6 +788,30 @@ proptest! {
         }
         prop_assert_eq!(sorted_ids(&page.blocks), ids_before);
         prop_assert_eq!(page.validate(), Ok(()));
+    }
+
+    /// The depths the editor shows for a drop are those a move gives: the
+    /// group's shallowest block lands at the wished depth, brought within
+    /// `depths_for_move`, and a move is refused exactly where there is no
+    /// such range.
+    #[test]
+    fn a_move_lands_at_a_depth_that_depths_for_move_allows(
+        page in page(),
+        anchor in any::<Index>(),
+        focus in any::<Index>(),
+        before in any::<Index>(),
+        depth in 0..6usize,
+    ) {
+        let mut page = page;
+        let group = page.group_between(anchor.index(page.blocks.len()), focus.index(page.blocks.len()));
+        let before = before.index(page.blocks.len() + 1);
+        let allowed = page.depths_for_move(&group, before);
+        let moved = page.move_blocks(group, BlockPlace { before, depth });
+        prop_assert_eq!(allowed.is_some(), moved.is_some());
+        if let (Some(allowed), Some(moved)) = (allowed, moved) {
+            let landed = page.blocks[moved].iter().map(|block| block.depth).min().unwrap();
+            prop_assert_eq!(landed, depth.clamp(*allowed.start(), *allowed.end()));
+        }
     }
 
     /// Deleting a group removes exactly its blocks, except page blocks.
