@@ -6,12 +6,16 @@
 //! - `editing`: what the keyboard does (typing, Enter, Backspace, Markdown
 //!   shortcuts, "Turn into…");
 //! - `tree`: blocks nested in blocks (depths, toggles, Tab and Shift+Tab);
+//! - `groups`: several selected blocks at once (delete, duplicate, move,
+//!   indent, "Turn into…");
 //! - `invariants`: the rules a page always respects, and how to check them.
 
 mod editing;
+mod groups;
 mod invariants;
 mod tree;
 
+pub use groups::BlockPlace;
 pub use invariants::InvariantError;
 
 use serde::{Deserialize, Serialize};

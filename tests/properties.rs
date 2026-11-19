@@ -9,7 +9,7 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    Block, BlockKind, Caret, DocumentId, DocumentInfo, EditKind, Page, PageCaret, SqlitePageStore,
+    Block, BlockKind, BlockPlace, Caret, DocumentId, DocumentInfo, EditKind, Page, PageCaret, SqlitePageStore,
     Workspace, decode_page, encode_page, next_boundary, next_word_end, previous_boundary,
     previous_word_start,
 };
@@ -102,6 +102,18 @@ enum Op {
     Outdent,
     /// Click on a toggle's arrow.
     ToggleOpen,
+    /// Delete on selected blocks (from the cursor's block to another one).
+    DeleteBlocks,
+    /// Cmd+D on selected blocks.
+    DuplicateBlocks,
+    /// Drag and drop of selected blocks.
+    MoveBlocks { before: Index, depth: usize },
+    /// Tab on selected blocks.
+    IndentBlocks,
+    /// Shift+Tab on selected blocks.
+    OutdentBlocks,
+    /// "Turn into" on selected blocks.
+    TurnBlocksInto(BlockKind),
     /// Type at the start of *any* block, dividers included. The editor never
     /// does this, but the core must not break if another app does.
     TypeAnywhere(String),
@@ -121,6 +133,12 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Outdent),
         1 => Just(Op::ToggleOpen),
         1 => text().prop_map(Op::TypeAnywhere),
+        1 => Just(Op::DeleteBlocks),
+        1 => Just(Op::DuplicateBlocks),
+        2 => (any::<Index>(), 0..5usize).prop_map(|(before, depth)| Op::MoveBlocks { before, depth }),
+        1 => Just(Op::IndentBlocks),
+        1 => Just(Op::OutdentBlocks),
+        1 => any_kind().prop_map(Op::TurnBlocksInto),
     ]
 }
 
@@ -286,6 +304,8 @@ fn pick_caret(page: &Page, block: Index, offset: Index) -> Caret {
 fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
     let caret = pick_caret(page, step.block, step.offset);
     let text = &page.blocks[caret.block].text;
+    // A block selection, from the cursor's block to any block.
+    let group = page.group_between(caret.block, step.selection_end.index(page.blocks.len()));
     match &step.op {
         Op::Type(typed) => {
             let after_typing = page.replace_text(caret.block, caret.offset..caret.offset, typed)?;
@@ -323,17 +343,50 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
             let any_block_index = step.block.index(page.blocks.len());
             page.replace_text(any_block_index, 0..0, typed)
         }
+        Op::DeleteBlocks => page.delete_blocks(group),
+        Op::DuplicateBlocks => {
+            page.duplicate_blocks(group);
+            None
+        }
+        Op::MoveBlocks { before, depth } => {
+            let before = before.index(page.blocks.len() + 1);
+            page.move_blocks(group, BlockPlace { before, depth: *depth });
+            None
+        }
+        Op::IndentBlocks => {
+            page.indent_blocks(group);
+            None
+        }
+        Op::OutdentBlocks => {
+            page.outdent_blocks(group);
+            None
+        }
+        Op::TurnBlocksInto(kind) => {
+            page.turn_blocks_into(group, *kind);
+            None
+        }
     }
 }
 
-/// The page blocks of a page, in order: editing must never change them
-/// (only their depth, when the blocks around them move).
+/// The page blocks of a page, sorted by id: editing must never create,
+/// delete or change them. Only their depth changes when the blocks around
+/// them move, and their order when they are moved (drag and drop).
 fn page_blocks(page: &Page) -> Vec<Block> {
-    page.blocks
+    let mut page_blocks: Vec<Block> = page
+        .blocks
         .iter()
         .filter(|block| block.kind.linked_page().is_some())
         .map(|block| block.clone().at_depth(0))
-        .collect()
+        .collect();
+    page_blocks.sort_by_key(|block| block.id.0);
+    page_blocks
+}
+
+/// The ids of a page's blocks, sorted.
+fn sorted_ids(blocks: &[Block]) -> Vec<uuid::Uuid> {
+    let mut ids: Vec<uuid::Uuid> = blocks.iter().map(|block| block.id.0).collect();
+    ids.sort_unstable();
+    ids
 }
 
 /// Every character of a page, sorted: used to check that an operation
@@ -703,5 +756,72 @@ proptest! {
             let depths = |page: &Page| page.blocks.iter().map(|block| block.depth).collect::<Vec<_>>();
             prop_assert_eq!(depths(&page), depths(&before));
         }
+    }
+
+    /// A moved group neither loses nor gains a block, keeps its own order,
+    /// and the page stays valid, wherever it is dropped.
+    #[test]
+    fn moving_a_group_keeps_every_block(
+        page in page(),
+        anchor in any::<Index>(),
+        focus in any::<Index>(),
+        before in any::<Index>(),
+        depth in 0..6usize,
+    ) {
+        let mut page = page;
+        let group = page.group_between(anchor.index(page.blocks.len()), focus.index(page.blocks.len()));
+        let group_ids: Vec<_> = page.blocks[group.clone()].iter().map(|block| block.id).collect();
+        let ids_before = sorted_ids(&page.blocks);
+        let before = before.index(page.blocks.len() + 1);
+        if let Some(moved) = page.move_blocks(group, BlockPlace { before, depth }) {
+            let moved_ids: Vec<_> = page.blocks[moved].iter().map(|block| block.id).collect();
+            prop_assert_eq!(moved_ids, group_ids);
+        }
+        prop_assert_eq!(sorted_ids(&page.blocks), ids_before);
+        prop_assert_eq!(page.validate(), Ok(()));
+    }
+
+    /// Deleting a group removes exactly its blocks, except page blocks.
+    #[test]
+    fn deleting_a_group_removes_exactly_its_text_blocks(
+        page in page(),
+        anchor in any::<Index>(),
+        focus in any::<Index>(),
+    ) {
+        let mut page = page;
+        let group = page.group_between(anchor.index(page.blocks.len()), focus.index(page.blocks.len()));
+        let kept: Vec<Block> = page
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(index, block)| !group.contains(index) || block.kind.linked_page().is_some())
+            .map(|(_, block)| block.clone())
+            .collect();
+        page.delete_blocks(group);
+        let ids = |blocks: &[Block]| blocks.iter().map(|block| block.id).collect::<Vec<_>>();
+        prop_assert_eq!(ids(&page.blocks), ids(&kept));
+        prop_assert_eq!(page.validate(), Ok(()));
+    }
+
+    /// Duplicating a group adds one copy of each of its text blocks, with
+    /// the same text, right after it.
+    #[test]
+    fn duplicating_a_group_adds_a_copy_of_its_text(
+        page in page(),
+        anchor in any::<Index>(),
+        focus in any::<Index>(),
+    ) {
+        let mut page = page;
+        let group = page.group_between(anchor.index(page.blocks.len()), focus.index(page.blocks.len()));
+        let texts: Vec<String> = page.blocks[group.clone()]
+            .iter()
+            .filter(|block| block.kind.linked_page().is_none())
+            .map(|block| block.text.clone())
+            .collect();
+        if let Some(copies) = page.duplicate_blocks(group) {
+            let copied: Vec<String> = page.blocks[copies].iter().map(|block| block.text.clone()).collect();
+            prop_assert_eq!(copied, texts);
+        }
+        prop_assert_eq!(page.validate(), Ok(()));
     }
 }
