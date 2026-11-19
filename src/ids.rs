@@ -29,8 +29,7 @@ impl Default for BlockId {
 /// Stable identifier of a database property (a column).
 ///
 /// Values are attached to this id, not to the property's name, so renaming a
-/// property keeps every value. Ordered, so a row's values can be kept sorted
-/// by property and saved in a stable order.
+/// property keeps every value. Ordered by creation time, like every UUIDv7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PropertyId(pub Uuid);
 

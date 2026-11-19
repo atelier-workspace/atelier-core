@@ -30,7 +30,7 @@
 //! | `ids` | [`BlockId`], [`DocumentId`], [`WorkspaceId`], [`PropertyId`], [`SelectOptionId`] |
 //! | `caret` | [`Caret`], a cursor position |
 //! | `block` | [`Block`] and [`BlockKind`] |
-//! | `database` | [`Database`]: properties ([`Property`], [`PropertyType`]), values ([`PropertyValue`]), rows |
+//! | `database` | [`Database`]: properties ([`Property`], [`PropertyType`]); the values of each page ([`PagePropertiesValues`], [`PropertyValue`]); matching a page that enters a database |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]) |
 //! | `storage` | Saving pages: [`encode_page`], [`decode_page`] (versioned format), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk) |
@@ -65,8 +65,9 @@ pub use crypto::{
     MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
 };
 pub use database::{
-    Currency, Database, DatabaseError, NumberFormat, NumberStyle, OptionColor, Property,
-    PropertyType, PropertyValue, Row, SelectOption, StatusGroup, StatusOption,
+    Currency, Database, DatabaseError, NumberFormat, NumberStyle, OptionColor,
+    PagePropertiesValues, PageProperty, Property, PropertyType, PropertyValue, SelectOption,
+    StatusGroup, StatusOption,
 };
 pub use ids::{BlockId, DocumentId, PropertyId, SelectOptionId, WorkspaceId};
 pub use page::{InvariantError, Page};

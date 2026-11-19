@@ -195,6 +195,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "tempfile",
+ "unicode-normalization",
  "unicode-segmentation",
  "uuid",
  "zeroize",

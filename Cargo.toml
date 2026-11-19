@@ -31,6 +31,10 @@ zeroize = { version = "1.9.1", features = ["derive"] }
 # (ADR 0003, ADR 0007). Uses Apple's CommonCrypto on macOS, so no OpenSSL to
 # build. rusqlite: MIT; SQLCipher: BSD-3-Clause.
 rusqlite = { version = "0.41.1", features = ["bundled-sqlcipher"] }
+# Compares names without accents ("État" = "etat") when a page entering a
+# database is matched to its properties (ADR 0008). MIT OR Apache-2.0, with
+# the Unicode-3.0 license for its character tables.
+unicode-normalization = "0.1.26"
 unicode-segmentation = "1.12"
 # `serde`: ids can be saved like the rest of a page.
 uuid = { version = "1.18", features = ["v7", "serde"] }

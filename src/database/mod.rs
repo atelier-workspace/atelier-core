@@ -1,81 +1,63 @@
 //! Databases: documents whose pages share properties (ADR 0008).
 //!
-//! A database defines its **properties** once (the columns of its table);
-//! each of its **rows** is a real page of the workspace, and holds a value
-//! for each property. The pages themselves (title, blocks) live in the
-//! workspace like any page: the database keeps what is specific to it, the
-//! properties and the values of every row, so a table can be drawn, sorted
-//! and filtered without loading a single page.
+//! A database **defines** properties (the columns of its table). Its rows
+//! are real pages of the workspace, and **the values belong to the pages**:
+//! each page keeps its values in a [`PagePropertiesValues`], wherever it is. A
+//! database shows the values its pages hold for its properties; a page that
+//! leaves keeps them, hidden, and finds them again when it comes back. A
+//! page entering a database is matched to its properties
+//! ([`Database::adopt`]).
 //!
 //! - `property`: [`Property`], [`PropertyType`] and their settings;
-//! - `value`: [`PropertyValue`], the value of one property in one page;
-//! - `editing`: adding, renaming, moving and removing properties and
-//!   options, adding rows, setting values;
-//! - `invariants`: the rules a database always respects, checked by
+//! - `value`: [`PropertyValue`], one value;
+//! - `page_properties_values`: [`PagePropertiesValues`], every property value of one page, with snapshots;
+//! - `editing`: changing properties and options, setting values;
+//! - `adoption`: matching a page that enters the database;
+//! - `conversion`: turning a value into another type;
+//! - `names`: comparing names without case or accents;
+//! - `invariants`: the rules of a database, checked by
 //!   [`Database::validate`].
 
+mod adoption;
+mod conversion;
 mod editing;
 mod invariants;
+mod names;
+mod page_properties_values;
 mod property;
 mod value;
 
 pub use invariants::DatabaseError;
+pub use page_properties_values::{PagePropertiesValues, PageProperty};
 pub use property::{
     Currency, NumberFormat, NumberStyle, OptionColor, Property, PropertyType, SelectOption,
     StatusGroup, StatusOption,
 };
 pub use value::PropertyValue;
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{DocumentId, PropertyId};
 
-/// A database: its properties, and the values of each of its pages.
+/// A database: the definition of its properties.
 ///
 /// The fields are private: every change goes through a method that keeps the
-/// rules of [`Database::validate`] (a single title, first; values matching
-/// their property's type; options that exist…).
+/// rules of [`Database::validate`] (a single title, first; unique ids…).
+/// Methods that change a property also update the values of the pages in
+/// the database, which the caller passes in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Database {
     id: DocumentId,
     properties: Vec<Property>,
-    rows: Vec<Row>,
-}
-
-/// One page of a database, and its values.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Row {
-    /// The page this row is: its title and blocks live in the workspace.
-    pub page: DocumentId,
-    /// The value of each property, by property. A property without an entry
-    /// is an empty cell.
-    values: BTreeMap<PropertyId, PropertyValue>,
-}
-
-impl Row {
-    fn new(page: DocumentId) -> Self {
-        Self {
-            page,
-            values: BTreeMap::new(),
-        }
-    }
-
-    /// The value of a property in this row, if the cell isn't empty.
-    pub fn value(&self, property: PropertyId) -> Option<&PropertyValue> {
-        self.values.get(&property)
-    }
 }
 
 impl Database {
-    /// Creates an empty database with a fresh id and a single property, the
-    /// title, named "Name" as in Notion.
+    /// Creates a database with a fresh id and a single property, the title,
+    /// named "Name" as in Notion.
     pub fn new() -> Self {
         Self {
             id: DocumentId::new(),
             properties: vec![Property::new("Name", PropertyType::Title)],
-            rows: Vec::new(),
         }
     }
 
@@ -101,19 +83,27 @@ impl Database {
         &self.properties[0]
     }
 
-    /// The rows, in their manual order (views can sort them differently).
-    pub fn rows(&self) -> &[Row] {
-        &self.rows
+    /// Whether this database shows a page's value: one of its properties has
+    /// the value's id and accepts it. Otherwise the value is hidden (the page
+    /// got it elsewhere, or the property changed type): it stays in the page,
+    /// out of sight, and exports, sharing and AI don't see it.
+    pub fn is_visible(&self, page_property: &PageProperty) -> bool {
+        self.property(page_property.property.id)
+            .is_some_and(|property| {
+                property.kind.stores_value() && property.kind.accepts(&page_property.value)
+            })
     }
 
-    /// The row of this page, if the page belongs to the database.
-    pub fn row(&self, page: DocumentId) -> Option<&Row> {
-        self.rows.iter().find(|row| row.page == page)
-    }
-
-    /// The value of a property in a page, if the cell isn't empty.
-    pub fn value(&self, page: DocumentId, property: PropertyId) -> Option<&PropertyValue> {
-        self.row(page)?.value(property)
+    /// The value this database shows for a property of a page, if the cell
+    /// isn't empty.
+    pub fn visible_value<'page>(
+        &self,
+        page: &'page PagePropertiesValues,
+        property: PropertyId,
+    ) -> Option<&'page PropertyValue> {
+        page.entry(property)
+            .filter(|page_property| self.is_visible(page_property))
+            .map(|page_property| &page_property.value)
     }
 }
 
@@ -134,7 +124,23 @@ mod tests {
         assert_eq!(database.properties().len(), 1);
         assert_eq!(database.title_property().name, "Name");
         assert_eq!(database.title_property().kind, PropertyType::Title);
-        assert!(database.rows().is_empty());
         assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn values_of_other_databases_are_hidden() {
+        let mut first = Database::new();
+        let state = first.add_property("State", PropertyType::Text).unwrap();
+        let mut page = PagePropertiesValues::new();
+        first
+            .set_value(&mut page, state, PropertyValue::Text("Draft".into()))
+            .unwrap();
+        let entry = page.entry(state).unwrap();
+        assert!(first.is_visible(entry));
+        assert!(!Database::new().is_visible(entry));
+        assert_eq!(
+            first.visible_value(&page, state),
+            Some(&PropertyValue::Text("Draft".into()))
+        );
     }
 }
