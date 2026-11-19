@@ -5,10 +5,12 @@
 //!
 //! - `editing`: what the keyboard does (typing, Enter, Backspace, Markdown
 //!   shortcuts, "Turn into…");
+//! - `tree`: blocks nested in blocks (depths, toggles, Tab and Shift+Tab);
 //! - `invariants`: the rules a page always respects, and how to check them.
 
 mod editing;
 mod invariants;
+mod tree;
 
 pub use invariants::InvariantError;
 
@@ -33,6 +35,9 @@ use crate::ids::DocumentId;
 /// - No block text contains a line break.
 /// - Blocks that hold no text (dividers, page blocks) have no text.
 /// - Every block has its own id: no two blocks share one.
+/// - The blocks form a tree (see the `tree` module): the title is at depth
+///   0, and a block is at most one level deeper than the block above it,
+///   which must then be able to have children.
 /// - A database page holds only its title block (its rows are listed by the
 ///   database, not by page blocks), and its database is valid.
 /// - The property values are valid.
@@ -107,15 +112,22 @@ impl Page {
     }
 
     /// Number displayed in front of a numbered list item: 1 plus the number
-    /// of numbered items directly above it. Any other block in between
-    /// restarts the count, like in Notion.
+    /// of numbered siblings directly above it (their children are skipped).
+    /// Any other sibling in between restarts the count, and each level of a
+    /// nested list counts on its own, like in Notion.
     pub fn list_number(&self, block_index: usize) -> usize {
-        let numbered_items_above = self.blocks[..block_index]
-            .iter()
-            .rev()
-            .take_while(|block| block.kind == BlockKind::Numbered)
-            .count();
-        numbered_items_above + 1
+        let depth = self.blocks[block_index].depth;
+        let mut numbered_siblings_above = 0;
+        for block in self.blocks[..block_index].iter().rev() {
+            if block.depth > depth {
+                continue;
+            }
+            if block.depth < depth || block.kind != BlockKind::Numbered {
+                break;
+            }
+            numbered_siblings_above += 1;
+        }
+        numbered_siblings_above + 1
     }
 }
 

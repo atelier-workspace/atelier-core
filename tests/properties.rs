@@ -38,7 +38,7 @@ fn any_kind() -> impl Strategy<Value = BlockKind> {
         Just(BlockKind::Bulleted),
         Just(BlockKind::Numbered),
         any::<bool>().prop_map(|checked| BlockKind::Todo { checked }),
-        Just(BlockKind::Toggle),
+        any::<bool>().prop_map(|open| BlockKind::Toggle { open }),
         Just(BlockKind::Quote),
         Just(BlockKind::Callout),
         Just(BlockKind::Divider),
@@ -49,23 +49,35 @@ fn any_kind() -> impl Strategy<Value = BlockKind> {
 }
 
 /// A random but *valid* page: a title, then up to 8 blocks of any type except
-/// `Title`. Line breaks are removed and dividers are empty, so the page
+/// `Title`, nested at random. Line breaks are removed, dividers are empty
+/// and each block is at most as deep as the block above allows, so the page
 /// respects every invariant before we start editing it.
 fn page() -> impl Strategy<Value = Page> {
     let content_kind = any_kind().prop_filter("only one title", |kind| *kind != BlockKind::Title);
-    (text(), prop::collection::vec((content_kind, text()), 0..8)).prop_map(|(title, blocks)| {
-        let mut page = Page::new(title.replace('\n', " "));
-        page.blocks.pop();
-        for (kind, text) in blocks {
-            let text = if kind.has_text() {
-                text.replace('\n', " ")
-            } else {
-                String::new()
-            };
-            page.blocks.push(Block::new(kind, text));
-        }
-        page
-    })
+    (
+        text(),
+        prop::collection::vec((content_kind, text(), 0..4usize), 0..8),
+    )
+        .prop_map(|(title, blocks)| {
+            let mut page = Page::new(title.replace('\n', " "));
+            page.blocks.pop();
+            for (kind, text, wanted_depth) in blocks {
+                let text = if kind.has_text() {
+                    text.replace('\n', " ")
+                } else {
+                    String::new()
+                };
+                let above = page.blocks.last().expect("the title is there");
+                let deepest_allowed = if above.kind.can_have_children() {
+                    above.depth + 1
+                } else {
+                    above.depth
+                };
+                page.blocks
+                    .push(Block::new(kind, text).at_depth(wanted_depth.min(deepest_allowed)));
+            }
+            page
+        })
 }
 
 /// One editing action, as the editor would perform it.
@@ -84,6 +96,12 @@ enum Op {
     TurnInto(BlockKind),
     InsertAfter(BlockKind),
     ToggleTodo,
+    /// Tab.
+    Indent,
+    /// Shift+Tab.
+    Outdent,
+    /// Click on a toggle's arrow.
+    ToggleOpen,
     /// Type at the start of *any* block, dividers included. The editor never
     /// does this, but the core must not break if another app does.
     TypeAnywhere(String),
@@ -99,6 +117,9 @@ fn op() -> impl Strategy<Value = Op> {
         1 => any_kind().prop_map(Op::TurnInto),
         1 => any_kind().prop_map(Op::InsertAfter),
         1 => Just(Op::ToggleTodo),
+        2 => Just(Op::Indent),
+        1 => Just(Op::Outdent),
+        1 => Just(Op::ToggleOpen),
         1 => text().prop_map(Op::TypeAnywhere),
     ]
 }
@@ -248,11 +269,12 @@ fn boundaries(text: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Picks a cursor position in a block that can hold text, as the editor
-/// would. Every page has at least its title, so there is always one.
+/// Picks a cursor position in a visible block that can hold text, as the
+/// editor would. Every page has at least its title, so there is always one.
 fn pick_caret(page: &Page, block: Index, offset: Index) -> Caret {
+    let hidden = page.hidden_blocks();
     let text_blocks: Vec<usize> = (0..page.blocks.len())
-        .filter(|&index| page.blocks[index].kind.has_text())
+        .filter(|&index| page.blocks[index].kind.has_text() && !hidden[index])
         .collect();
     let block_index = *block.get(&text_blocks);
     let offset = *offset.get(&boundaries(&page.blocks[block_index].text));
@@ -294,6 +316,9 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
             page.toggle_todo(caret.block);
             None
         }
+        Op::Indent => page.indent(caret.block).then_some(caret),
+        Op::Outdent => page.outdent(caret.block).then_some(caret),
+        Op::ToggleOpen => Some(page.toggle_open(caret.block, caret)),
         Op::TypeAnywhere(typed) => {
             let any_block_index = step.block.index(page.blocks.len());
             page.replace_text(any_block_index, 0..0, typed)
@@ -301,22 +326,26 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
     }
 }
 
-/// The page blocks of a page, in order: editing must never change them.
+/// The page blocks of a page, in order: editing must never change them
+/// (only their depth, when the blocks around them move).
 fn page_blocks(page: &Page) -> Vec<Block> {
     page.blocks
         .iter()
         .filter(|block| block.kind.linked_page().is_some())
-        .cloned()
+        .map(|block| block.clone().at_depth(0))
         .collect()
 }
 
-/// All the text of a page, concatenated: used to check that an operation
-/// neither loses nor invents text.
-fn all_text(page: &Page) -> String {
-    page.blocks
+/// Every character of a page, sorted: used to check that an operation
+/// neither loses nor invents text, wherever it moves it.
+fn sorted_characters(page: &Page) -> Vec<char> {
+    let mut characters: Vec<char> = page
+        .blocks
         .iter()
-        .map(|block| block.text.as_str())
-        .collect()
+        .flat_map(|block| block.text.chars())
+        .collect();
+    characters.sort_unstable();
+    characters
 }
 
 // --- Properties -------------------------------------------------------------
@@ -336,6 +365,13 @@ proptest! {
                 prop_assert!(
                     page.is_valid_caret(caret),
                     "invalid caret {:?} after {:?}", caret, step.op
+                );
+                // TypeAnywhere types in hidden blocks on purpose: only the
+                // editor's own actions must keep the cursor in sight.
+                let typed_anywhere = matches!(step.op, Op::TypeAnywhere(_));
+                prop_assert!(
+                    typed_anywhere || !page.is_hidden(caret.block),
+                    "caret {:?} hidden in a closed toggle after {:?}", caret, step.op
                 );
             }
         }
@@ -553,14 +589,18 @@ proptest! {
         }
     }
 
-    /// Enter never loses or duplicates text: the text of all blocks, read in
-    /// order, is the same before and after a split.
+    /// Enter never loses or invents text: the page holds the same
+    /// characters before and after a split. (Not always in the same order
+    /// in the list: Enter in a closed toggle puts the rest of its text in a
+    /// new toggle *after* the hidden children, which stay with the first
+    /// part, as in Notion. Found by this property, on a closed toggle "#"
+    /// hiding "é".)
     #[test]
     fn split_preserves_all_text(mut page in page(), block in any::<Index>(), offset in any::<Index>()) {
         let caret = pick_caret(&page, block, offset);
-        let text_before = all_text(&page);
+        let characters_before = sorted_characters(&page);
         page.split(caret);
-        prop_assert_eq!(all_text(&page), text_before);
+        prop_assert_eq!(sorted_characters(&page), characters_before);
     }
 
     /// Enter then Backspace in a paragraph is a perfect round trip: same
@@ -623,17 +663,45 @@ proptest! {
         prop_assert!(word_end >= offset);
     }
 
-    /// Numbering starts at 1 and counts up through consecutive numbered items.
+    /// Numbering starts at 1 and counts up through consecutive numbered
+    /// siblings: the children in between are skipped, and each level counts
+    /// on its own.
     #[test]
-    fn list_numbers_count_consecutive_items(page in page()) {
+    fn list_numbers_count_consecutive_siblings(page in page()) {
         for index in 1..page.blocks.len() {
+            let depth = page.blocks[index].depth;
+            let previous_sibling = (0..index)
+                .rev()
+                .find(|&above| page.blocks[above].depth <= depth)
+                .filter(|&above| page.blocks[above].depth == depth);
             let number = page.list_number(index);
-            let previous_is_numbered = page.blocks[index - 1].kind == BlockKind::Numbered;
-            if previous_is_numbered {
-                prop_assert_eq!(number, page.list_number(index - 1) + 1);
-            } else {
-                prop_assert_eq!(number, 1);
+            match previous_sibling {
+                Some(sibling) if page.blocks[sibling].kind == BlockKind::Numbered => {
+                    prop_assert_eq!(number, page.list_number(sibling) + 1);
+                }
+                _ => prop_assert_eq!(number, 1),
             }
+        }
+    }
+
+    /// Tab then Shift+Tab on the same block gives back the same tree when
+    /// the block is the last of its siblings (otherwise Shift+Tab adopts the
+    /// siblings below, as in Notion).
+    #[test]
+    fn indent_then_outdent_of_a_last_sibling_is_a_round_trip(page in page(), block in any::<Index>()) {
+        let mut page = page;
+        let index = block.index(page.blocks.len());
+        let branch_end = page.subtree_end(index);
+        let is_last_sibling = page
+            .blocks
+            .get(branch_end)
+            .is_none_or(|below| below.depth < page.blocks[index].depth);
+        let before = page.clone();
+        if is_last_sibling && page.indent(index) {
+            prop_assert!(page.outdent(index));
+            // A closed toggle above may have been opened: compare depths.
+            let depths = |page: &Page| page.blocks.iter().map(|block| block.depth).collect::<Vec<_>>();
+            prop_assert_eq!(depths(&page), depths(&before));
         }
     }
 }

@@ -32,6 +32,10 @@ pub enum InvariantError {
     /// The block at this index has the same id as a block above it. Ids must
     /// be unique: sync and the block tree find blocks by id.
     DuplicateBlockId(usize),
+    /// The block at this index is deeper than the tree allows: the title is
+    /// at depth 0, and a block is at most one level deeper than the block
+    /// above it, which must then be able to have children.
+    MisplacedDepth(usize),
     /// A database page has blocks besides its title.
     DatabaseWithContent,
     /// The database of a database page breaks one of its rules.
@@ -61,6 +65,9 @@ impl fmt::Display for InvariantError {
                     formatter,
                     "block {index} has the same id as a block above it"
                 )
+            }
+            InvariantError::MisplacedDepth(index) => {
+                write!(formatter, "block {index} is deeper than the tree allows")
             }
             InvariantError::DatabaseWithContent => {
                 write!(formatter, "a database page has blocks besides its title")
@@ -110,6 +117,14 @@ impl Page {
             }
             if !block.kind.has_text() && !block.text.is_empty() {
                 return Err(InvariantError::UnexpectedText(index));
+            }
+            let deepest_allowed = match index.checked_sub(1).map(|above| &self.blocks[above]) {
+                None => 0,
+                Some(above) if above.kind.can_have_children() => above.depth + 1,
+                Some(above) => above.depth,
+            };
+            if block.depth > deepest_allowed {
+                return Err(InvariantError::MisplacedDepth(index));
             }
         }
         if let Some(database) = &self.database {
@@ -170,6 +185,13 @@ mod tests {
         for (page, expected) in cases {
             assert_eq!(page.validate(), Err(expected));
         }
+        let mut too_deep = page_with(&[(BlockKind::Title, ""), (BlockKind::Paragraph, "a")]);
+        too_deep.blocks[1].depth = 1;
+        assert_eq!(
+            too_deep.validate(),
+            Err(InvariantError::MisplacedDepth(1)),
+            "the title can't have children"
+        );
     }
 
     #[test]

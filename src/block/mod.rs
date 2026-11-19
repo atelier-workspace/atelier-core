@@ -1,6 +1,7 @@
 //! Blocks: the building pieces of a page.
 //!
-//! A [`Block`] holds an id, a type ([`BlockKind`]) and its text. Rules that
+//! A [`Block`] holds an id, a type ([`BlockKind`]), its text and its depth
+//! in the page's tree of blocks (see [`Page`](crate::Page)). Rules that
 //! depend only on the type (its label, its Markdown shortcut, whether Enter
 //! continues it) live in `kind`; rules that involve several blocks (splitting,
 //! merging) belong to the page.
@@ -23,6 +24,10 @@ pub struct Block {
     /// The block's text, on a single logical line: it never contains a line
     /// break. Long text wraps visually when drawn, but stays one line here.
     pub text: String,
+    /// How deep the block is in the page's tree: 0 at the top level, 1 for
+    /// the children of a top-level block, and so on. A block's children are
+    /// the blocks right after it with a greater depth (ADR 0004).
+    pub depth: usize,
 }
 
 impl Block {
@@ -32,7 +37,14 @@ impl Block {
             id: BlockId::new(),
             kind,
             text: text.into(),
+            depth: 0,
         }
+    }
+
+    /// The same block, at `depth` in the tree.
+    pub fn at_depth(mut self, depth: usize) -> Self {
+        self.depth = depth;
+        self
     }
 }
 

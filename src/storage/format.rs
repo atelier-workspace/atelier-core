@@ -15,7 +15,10 @@
 //!
 //! - version 1: id, parent, icon, blocks;
 //! - version 2 (databases, ADR 0008): `database` added last. Version 1
-//!   pages are read as pages that are not databases.
+//!   pages are read as pages that are not databases;
+//! - version 3 (nested blocks, ADR 0004): each block gains `depth` (last),
+//!   and a toggle gains `open`. Older pages are read flat (every block at
+//!   depth 0), with their toggles open.
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -35,14 +38,14 @@ use std::fmt;
 
 use serde::Deserialize;
 
-use crate::block::Block;
-use crate::database::PagePropertiesValues;
+use crate::block::{Block, BlockKind};
+use crate::database::{Database, PagePropertiesValues};
 use crate::ids::DocumentId;
 use crate::page::{InvariantError, Page};
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 2;
+pub const PAGE_FORMAT_VERSION: u16 = 3;
 
 /// The version written in front of every page's saved property values.
 pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 1;
@@ -123,7 +126,8 @@ pub fn decode_page(bytes: &[u8]) -> Result<Page, PageFormatError> {
     let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
     let page: Page = match version {
         1 => decode_all::<PageVersion1>(page_bytes)?.into_page(),
-        2 => decode_all::<Page>(page_bytes)?,
+        2 => decode_all::<PageVersion2>(page_bytes)?.into_page(),
+        3 => decode_all::<Page>(page_bytes)?,
         unknown => return Err(PageFormatError::UnknownVersion(unknown)),
     };
     page.validate().map_err(PageFormatError::InvalidPage)?;
@@ -136,17 +140,105 @@ struct PageVersion1 {
     id: DocumentId,
     parent: Option<DocumentId>,
     icon: Option<String>,
-    blocks: Vec<Block>,
+    blocks: Vec<BlockVersion2>,
 }
 
 impl PageVersion1 {
     /// The same page today: an ordinary page, not a database.
     fn into_page(self) -> Page {
-        let mut page = Page::from_blocks(self.blocks);
+        PageVersion2 {
+            id: self.id,
+            parent: self.parent,
+            icon: self.icon,
+            blocks: self.blocks,
+            database: None,
+        }
+        .into_page()
+    }
+}
+
+/// A page as version 2 saved it, before nested blocks.
+#[derive(Deserialize)]
+struct PageVersion2 {
+    id: DocumentId,
+    parent: Option<DocumentId>,
+    icon: Option<String>,
+    blocks: Vec<BlockVersion2>,
+    database: Option<Database>,
+}
+
+impl PageVersion2 {
+    /// The same page today: its blocks all at the top level.
+    fn into_page(self) -> Page {
+        let mut page = Page::from_blocks(self.blocks.into_iter().map(Block::from).collect());
         page.id = self.id;
         page.parent = self.parent;
         page.icon = self.icon;
+        page.database = self.database;
         page
+    }
+}
+
+/// A block as versions 1 and 2 saved it: no depth.
+#[derive(Deserialize)]
+struct BlockVersion2 {
+    id: crate::ids::BlockId,
+    kind: BlockKindVersion2,
+    text: String,
+}
+
+impl From<BlockVersion2> for Block {
+    /// The same block today, at the top level.
+    fn from(old: BlockVersion2) -> Self {
+        Block {
+            id: old.id,
+            kind: old.kind.into(),
+            text: old.text,
+            depth: 0,
+        }
+    }
+}
+
+/// The block types as versions 1 and 2 saved them, in the same order (the
+/// order is what postcard saves): the same as today, except that a toggle
+/// had no `open`.
+#[derive(Deserialize)]
+enum BlockKindVersion2 {
+    Title,
+    Paragraph,
+    Heading1,
+    Heading2,
+    Heading3,
+    Heading4,
+    Bulleted,
+    Numbered,
+    Todo { checked: bool },
+    Toggle,
+    Quote,
+    Callout,
+    Divider,
+    Page { page: DocumentId },
+}
+
+impl From<BlockKindVersion2> for BlockKind {
+    /// The same type today. Toggles couldn't fold yet: they come back open.
+    fn from(old: BlockKindVersion2) -> Self {
+        match old {
+            BlockKindVersion2::Title => BlockKind::Title,
+            BlockKindVersion2::Paragraph => BlockKind::Paragraph,
+            BlockKindVersion2::Heading1 => BlockKind::Heading1,
+            BlockKindVersion2::Heading2 => BlockKind::Heading2,
+            BlockKindVersion2::Heading3 => BlockKind::Heading3,
+            BlockKindVersion2::Heading4 => BlockKind::Heading4,
+            BlockKindVersion2::Bulleted => BlockKind::Bulleted,
+            BlockKindVersion2::Numbered => BlockKind::Numbered,
+            BlockKindVersion2::Todo { checked } => BlockKind::Todo { checked },
+            BlockKindVersion2::Toggle => BlockKind::Toggle { open: true },
+            BlockKindVersion2::Quote => BlockKind::Quote,
+            BlockKindVersion2::Callout => BlockKind::Callout,
+            BlockKindVersion2::Divider => BlockKind::Divider,
+            BlockKindVersion2::Page { page } => BlockKind::Page { page },
+        }
     }
 }
 
@@ -206,6 +298,7 @@ mod tests {
             id: BlockId(Uuid::from_u128(number)),
             kind,
             text: text.to_string(),
+            depth: 0,
         };
         let mut page = Page::from_blocks(vec![
             block(1, BlockKind::Title, "Kyoto"),
@@ -218,6 +311,8 @@ mod tests {
                 "",
             ),
         ]);
+        // The page block is a child of the to-do.
+        page.blocks[2].depth = 1;
         page.id = DocumentId(Uuid::from_u128(7));
         page.parent = Some(DocumentId(Uuid::from_u128(8)));
         page.icon = Some("✈️".to_string());
@@ -255,7 +350,7 @@ mod tests {
                 u8::from_str_radix(&VERSION_1_KNOWN_PAGE_BYTES[index..index + 2], 16).unwrap()
             })
             .collect();
-        assert_eq!(decode_page(&bytes), Ok(known_page()));
+        assert_eq!(decode_page(&bytes), Ok(flat(known_page())));
     }
 
     #[test]
@@ -311,22 +406,93 @@ mod tests {
         "00",
     );
 
-    /// The bytes of `known_page()` in format version 2, in hexadecimal.
+    /// `known_page()` as versions 1 and 2 knew it: every block at the top
+    /// level.
+    fn flat(mut page: Page) -> Page {
+        for block in &mut page.blocks {
+            block.depth = 0;
+        }
+        page
+    }
+
+    fn bytes_from_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_page_saved_in_version_2_is_read_flat() {
+        assert_eq!(
+            decode_page(&bytes_from_hex(VERSION_2_KNOWN_PAGE_BYTES)),
+            Ok(flat(known_page()))
+        );
+    }
+
+    #[test]
+    fn a_toggle_saved_before_folding_existed_comes_back_open() {
+        let mut bytes = bytes_from_hex(VERSION_2_KNOWN_PAGE_BYTES);
+        // Turn the to-do (variant 8, ticked) into a toggle (variant 9, no data).
+        // Its bytes: variant 8, ticked, then "Book" (length 4, then "B").
+        let todo = bytes
+            .windows(4)
+            .position(|window| window == [0x08, 0x01, 0x04, b'B'])
+            .unwrap();
+        bytes.splice(todo..todo + 2, [0x09]);
+        let page = decode_page(&bytes).unwrap();
+        assert_eq!(page.blocks[1].kind, BlockKind::Toggle { open: true });
+    }
+
+    #[test]
+    fn nested_blocks_and_closed_toggles_come_back_identical() {
+        let mut page = Page::new("Nested");
+        page.blocks = vec![
+            Block::new(BlockKind::Title, "Nested"),
+            Block::new(BlockKind::Toggle { open: false }, "toggle"),
+            Block::new(BlockKind::Bulleted, "child").at_depth(1),
+            Block::new(BlockKind::Paragraph, "grandchild").at_depth(2),
+        ];
+        assert_round_trip(&page);
+    }
+
+    /// The bytes of `known_page()` in format version 2 (before nested
+    /// blocks): they must stay readable forever.
+    const VERSION_2_KNOWN_PAGE_BYTES: &str = concat!(
+        "0200",
+        "1000000000000000000000000000000007",
+        "011000000000000000000000000000000008",
+        "0106e29c88efb88f",
+        "03",
+        "1000000000000000000000000000000001",
+        "00054b796f746f",
+        "1000000000000000000000000000000002",
+        "080104426f6f6b",
+        "1000000000000000000000000000000003",
+        "0d1000000000000000000000000000000009",
+        "00",
+        "00",
+    );
+
+    /// The bytes of `known_page()` in format version 3, in hexadecimal.
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "0200",                                 // format version 2
+        "0300",                                 // format version 3
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
         "0106e29c88efb88f",                     // icon: Some, then "✈️" (6 bytes)
         "03",                                   // 3 blocks
         "1000000000000000000000000000000001",   // block 1: id
         "00054b796f746f",                       // Title (variant 0), "Kyoto"
+        "00",                                   // depth 0
         "1000000000000000000000000000000002",   // block 2: id
         "080104426f6f6b",                       // To-do (variant 8), ticked, "Book"
+        "00",                                   // depth 0
         "1000000000000000000000000000000003",   // block 3: id
         "0d1000000000000000000000000000000009", // Page block (variant 13), sub-page id
         "00",                                   // no text
+        "01",                                   // depth 1: inside the to-do
         "00",                                   // database: None
     );
 
@@ -418,7 +584,7 @@ mod tests {
             BlockKind::Bulleted,
             BlockKind::Numbered,
             BlockKind::Todo { checked: false },
-            BlockKind::Toggle,
+            BlockKind::Toggle { open: true },
             BlockKind::Quote,
             BlockKind::Callout,
             BlockKind::Divider,
@@ -437,7 +603,7 @@ mod tests {
                     BlockKind::Bulleted => 6,
                     BlockKind::Numbered => 7,
                     BlockKind::Todo { .. } => 8,
-                    BlockKind::Toggle => 9,
+                    BlockKind::Toggle { .. } => 9,
                     BlockKind::Quote => 10,
                     BlockKind::Callout => 11,
                     BlockKind::Divider => 12,
@@ -554,7 +720,7 @@ mod tests {
 
     #[test]
     fn version_zero_and_next_versions_are_refused() {
-        for version in [0u16, 3, u16::MAX] {
+        for version in [0u16, 4, u16::MAX] {
             let mut bytes = encode_page(&known_page());
             bytes[..2].copy_from_slice(&version.to_le_bytes());
             assert_eq!(

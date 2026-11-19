@@ -50,8 +50,11 @@ impl Page {
     ///   unticked);
     /// - anything else (title, heading, quote, callout) is followed by a
     ///   paragraph;
-    /// - Enter on an **empty** list item ends the list: the item turns into a
-    ///   paragraph instead of creating another empty item;
+    /// - Enter on an **empty** list item ends the list: a nested item moves
+    ///   one level up, a top-level item turns into a paragraph;
+    /// - the new block goes inside an open toggle or a block with children
+    ///   (as its first child), after the whole branch of a closed toggle,
+    ///   and right below otherwise;
     /// - in a database page (only a title), nothing happens.
     ///
     /// ```
@@ -76,42 +79,56 @@ impl Page {
         let kind = self.blocks[caret.block].kind;
 
         if kind.continues_on_enter() && self.blocks[caret.block].text.is_empty() {
-            self.blocks[caret.block].kind = BlockKind::Paragraph;
+            if !self.outdent(caret.block) {
+                self.blocks[caret.block].kind = BlockKind::Paragraph;
+            }
             return Caret::new(caret.block, 0);
         }
 
+        let (new_index, new_depth) = self.position_after(caret.block);
         if !kind.has_text() {
-            self.blocks
-                .insert(caret.block + 1, Block::new(BlockKind::Paragraph, ""));
-            return Caret::new(caret.block + 1, 0);
+            self.blocks.insert(
+                new_index,
+                Block::new(BlockKind::Paragraph, "").at_depth(new_depth),
+            );
+            return Caret::new(new_index, 0);
         }
 
         let text_after_caret = self.blocks[caret.block].text.split_off(caret.offset);
         let new_kind = match kind {
             BlockKind::Todo { .. } => BlockKind::Todo { checked: false },
+            // Inside an open toggle, Enter writes its content, as in Notion.
+            BlockKind::Toggle { open: true } => BlockKind::Paragraph,
+            BlockKind::Toggle { open: false } => BlockKind::Toggle { open: true },
             list_kind if list_kind.continues_on_enter() => list_kind,
             _ => BlockKind::Paragraph,
         };
-        self.blocks
-            .insert(caret.block + 1, Block::new(new_kind, text_after_caret));
-        Caret::new(caret.block + 1, 0)
+        self.blocks.insert(
+            new_index,
+            Block::new(new_kind, text_after_caret).at_depth(new_depth),
+        );
+        Caret::new(new_index, 0)
     }
 
     /// Backspace pressed at the very start of a block. Returns the new cursor
     /// position, or `None` when there is nothing to do (start of the title).
     ///
-    /// Like Notion, this happens in two steps:
+    /// Like Notion, this happens in steps:
     ///
     /// 1. a typed block (list item, heading, quote…) first turns back into a
     ///    plain paragraph, keeping its text;
-    /// 2. a paragraph merges into the block above it.
+    /// 2. a nested paragraph moves one level up;
+    /// 3. a top-level paragraph merges into the visible block above it, and
+    ///    its children follow it there.
     ///
     /// Page blocks are never deleted this way: below a page block, Backspace
     /// only moves the cursor to the end of the nearest text block above,
     /// jumping over any page blocks in between (ADR 0004).
     pub fn backspace_at_start(&mut self, block_index: usize) -> Option<Caret> {
-        match self.blocks[block_index].kind {
+        let kind = self.blocks[block_index].kind;
+        match kind {
             BlockKind::Title | BlockKind::Page { .. } => None,
+            BlockKind::Paragraph if self.outdent(block_index) => Some(Caret::new(block_index, 0)),
             BlockKind::Paragraph | BlockKind::Divider => self.merge_into_previous(block_index),
             _ => {
                 self.blocks[block_index].kind = BlockKind::Paragraph;
@@ -120,22 +137,22 @@ impl Page {
         }
     }
 
-    /// Delete key pressed at the very end of a block: pulls the next block's
-    /// text into this one. Returns `None` on the last block.
+    /// Delete key pressed at the very end of a block: pulls the next visible
+    /// block's text into this one. Returns `None` on the last block.
     pub fn delete_at_end(&mut self, block_index: usize) -> Option<Caret> {
-        if block_index + 1 >= self.blocks.len() {
-            return None;
-        }
+        let next_index = self.next_visible(block_index)?;
         let length_before = self.blocks[block_index].text.len();
-        self.merge_into_previous(block_index + 1).map(|_| {
+        self.merge_into_previous(next_index).map(|_| {
             let offset = length_before.min(self.blocks[block_index].text.len());
             Caret::new(block_index, offset)
         })
     }
 
-    /// Appends the text of a block to the block above it, removes it, and
-    /// returns the cursor at the junction. Dividers have no text, so they are
-    /// simply removed instead.
+    /// Appends the text of a block to the visible block above it, removes
+    /// it, and returns the cursor at the junction. Dividers have no text, so
+    /// they are simply removed instead. The children of a removed block
+    /// become children of the block it merged into (or move up, if that
+    /// block can't have children).
     ///
     /// Page blocks are protected: a page block is never merged away, and when
     /// the block above is a page block, nothing changes and the cursor jumps
@@ -144,7 +161,8 @@ impl Page {
         if block_index == 0 || self.blocks[block_index].kind.linked_page().is_some() {
             return None;
         }
-        let previous_index = block_index - 1;
+        // The block above on screen: blocks inside a closed toggle are skipped.
+        let previous_index = self.previous_visible(block_index)?;
 
         if self.blocks[previous_index].kind.linked_page().is_some() {
             // The title holds text, so there is always a block to land on.
@@ -158,21 +176,33 @@ impl Page {
         // Text cannot be merged into a divider: remove the divider instead.
         if !self.blocks[previous_index].kind.has_text() {
             self.blocks.remove(previous_index);
-            return Some(Caret::new(previous_index, 0));
+            self.normalize_depths();
+            let caret_block = block_index - 1;
+            return Some(Caret::new(caret_block, 0));
         }
         // A divider being merged just disappears; the cursor goes to the end
         // of the block above.
         if !self.blocks[block_index].kind.has_text() {
             self.blocks.remove(block_index);
+            self.normalize_depths();
             let end_of_previous = self.blocks[previous_index].text.len();
             return Some(Caret::new(previous_index, end_of_previous));
         }
 
+        // The children of the merged block are re-attached under the block
+        // it merges into.
+        let children_end = self.subtree_end(block_index);
+        let removed_depth = self.blocks[block_index].depth;
+        let new_parent_depth = self.blocks[previous_index].depth;
+        for child in &mut self.blocks[block_index + 1..children_end] {
+            child.depth = child.depth - removed_depth + new_parent_depth;
+        }
         let removed_block = self.blocks.remove(block_index);
         let junction = self.blocks[previous_index].text.len();
         self.blocks[previous_index]
             .text
             .push_str(&removed_block.text);
+        self.normalize_depths();
         Some(Caret::new(previous_index, junction))
     }
 
@@ -196,9 +226,12 @@ impl Page {
             block.text.replace_range(..caret.offset, "");
             block.kind = BlockKind::Divider;
             let text_after_shortcut = std::mem::take(&mut block.text);
+            // The paragraph below takes the text, and the children: a
+            // divider can't have any.
+            let depth = block.depth;
             self.blocks.insert(
                 caret.block + 1,
-                Block::new(BlockKind::Paragraph, text_after_shortcut),
+                Block::new(BlockKind::Paragraph, text_after_shortcut).at_depth(depth),
             );
             return Some(Caret::new(caret.block + 1, 0));
         }
@@ -232,9 +265,11 @@ impl Page {
             let block = &mut self.blocks[block_index];
             let moved_text = std::mem::take(&mut block.text);
             block.kind = BlockKind::Divider;
+            // The paragraph below takes the text, and the children.
+            let depth = block.depth;
             self.blocks.insert(
                 block_index + 1,
-                Block::new(BlockKind::Paragraph, moved_text),
+                Block::new(BlockKind::Paragraph, moved_text).at_depth(depth),
             );
             return Some(Caret::new(block_index + 1, 0));
         }
@@ -254,13 +289,17 @@ impl Page {
         if kind == BlockKind::Title || kind.linked_page().is_some() {
             return None;
         }
-        self.blocks.insert(block_index + 1, Block::new(kind, ""));
+        let (new_index, depth) = self.position_after(block_index);
+        self.blocks
+            .insert(new_index, Block::new(kind, "").at_depth(depth));
         if kind == BlockKind::Divider {
-            self.blocks
-                .insert(block_index + 2, Block::new(BlockKind::Paragraph, ""));
-            return Some(Caret::new(block_index + 2, 0));
+            self.blocks.insert(
+                new_index + 1,
+                Block::new(BlockKind::Paragraph, "").at_depth(depth),
+            );
+            return Some(Caret::new(new_index + 1, 0));
         }
-        Some(Caret::new(block_index + 1, 0))
+        Some(Caret::new(new_index, 0))
     }
 
     /// Puts a page block for `sub_page` at `block_index`, and returns the
@@ -269,14 +308,18 @@ impl Page {
     /// below it. Only the workspace calls this, as it also creates the page.
     pub(crate) fn place_page_block(&mut self, block_index: usize, sub_page: DocumentId) -> usize {
         let page_block_kind = BlockKind::Page { page: sub_page };
-        let target = &mut self.blocks[block_index];
-        if target.kind == BlockKind::Paragraph && target.text.is_empty() {
-            target.kind = page_block_kind;
+        let target = &self.blocks[block_index];
+        if target.kind == BlockKind::Paragraph
+            && target.text.is_empty()
+            && !self.has_children(block_index)
+        {
+            self.blocks[block_index].kind = page_block_kind;
             return block_index;
         }
+        let (new_index, depth) = self.position_after(block_index);
         self.blocks
-            .insert(block_index + 1, Block::new(page_block_kind, ""));
-        block_index + 1
+            .insert(new_index, Block::new(page_block_kind, "").at_depth(depth));
+        new_index
     }
 
     /// Removes the page block of `sub_page` and returns the index it had, or
@@ -288,6 +331,7 @@ impl Page {
             .iter()
             .position(|block| block.kind.linked_page() == Some(sub_page))?;
         self.blocks.remove(block_index);
+        self.normalize_depths();
         Some(block_index)
     }
 
@@ -342,16 +386,121 @@ mod tests {
     }
 
     #[test]
-    fn split_toggle_continues_but_callout_does_not() {
+    fn enter_in_an_open_toggle_writes_inside_it() {
         let mut page = page_with(&[
             (BlockKind::Title, ""),
-            (BlockKind::Toggle, "Details"),
+            (BlockKind::Toggle { open: true }, "Details"),
             (BlockKind::Callout, "Note"),
         ]);
-        page.split(Caret::new(1, 7));
-        assert_eq!(page.blocks[2].kind, BlockKind::Toggle);
+        let caret = page.split(Caret::new(1, 7));
+        assert_eq!(caret, Caret::new(2, 0));
+        assert_eq!(page.blocks[2].kind, BlockKind::Paragraph);
+        assert_eq!(page.blocks[2].depth, 1, "first child of the toggle");
         page.split(Caret::new(3, 4));
         assert_eq!(page.blocks[4].kind, BlockKind::Paragraph);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn enter_on_a_closed_toggle_adds_a_toggle_after_its_branch() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Toggle { open: false }, "Details"),
+            (BlockKind::Paragraph, "hidden"),
+        ]);
+        page.blocks[2].depth = 1;
+        let caret = page.split(Caret::new(1, 7));
+        assert_eq!(caret, Caret::new(3, 0));
+        assert_eq!(page.blocks[3].kind, BlockKind::Toggle { open: true });
+        assert_eq!(page.blocks[3].depth, 0);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn enter_at_the_end_of_a_bullet_with_children_adds_its_first_child() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Bulleted, "parent"),
+            (BlockKind::Bulleted, "child"),
+        ]);
+        page.blocks[2].depth = 1;
+        let caret = page.split(Caret::new(1, 6));
+        assert_eq!(caret, Caret::new(2, 0));
+        assert_eq!(page.blocks[2].depth, 1);
+        assert_eq!(page.blocks[2].kind, BlockKind::Bulleted);
+    }
+
+    #[test]
+    fn enter_on_an_empty_nested_item_moves_it_up_first() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Bulleted, "parent"),
+            (BlockKind::Bulleted, ""),
+        ]);
+        page.blocks[2].depth = 1;
+        page.split(Caret::new(2, 0));
+        assert_eq!(page.blocks[2].depth, 0);
+        assert_eq!(page.blocks[2].kind, BlockKind::Bulleted);
+        page.split(Caret::new(2, 0));
+        assert_eq!(page.blocks[2].kind, BlockKind::Paragraph);
+    }
+
+    #[test]
+    fn backspace_moves_a_nested_paragraph_up_before_merging() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Bulleted, "parent"),
+            (BlockKind::Paragraph, "child"),
+        ]);
+        page.blocks[2].depth = 1;
+        assert_eq!(page.backspace_at_start(2), Some(Caret::new(2, 0)));
+        assert_eq!(page.blocks[2].depth, 0);
+        assert_eq!(page.backspace_at_start(2), Some(Caret::new(1, 6)));
+        assert_eq!(texts(&page), ["", "parentchild"]);
+    }
+
+    #[test]
+    fn merged_blocks_hand_their_children_to_the_block_above() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Paragraph, "above"),
+            (BlockKind::Paragraph, "merged"),
+            (BlockKind::Bulleted, "child"),
+        ]);
+        page.blocks[3].depth = 1;
+        page.backspace_at_start(2);
+        assert_eq!(texts(&page), ["", "abovemerged", "child"]);
+        assert_eq!(page.parent_of(2), Some(1));
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn backspace_skips_the_hidden_children_of_a_closed_toggle() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Toggle { open: false }, "toggle"),
+            (BlockKind::Paragraph, "hidden"),
+            (BlockKind::Paragraph, "below"),
+        ]);
+        page.blocks[2].depth = 1;
+        assert_eq!(page.backspace_at_start(3), Some(Caret::new(1, 6)));
+        assert_eq!(texts(&page), ["", "togglebelow", "hidden"]);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn numbered_lists_count_each_level_on_its_own() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Numbered, "one"),
+            (BlockKind::Numbered, "one.one"),
+            (BlockKind::Numbered, "one.two"),
+            (BlockKind::Numbered, "two"),
+        ]);
+        page.blocks[2].depth = 1;
+        page.blocks[3].depth = 1;
+        let numbers: Vec<usize> = (1..5).map(|index| page.list_number(index)).collect();
+        assert_eq!(numbers, [1, 1, 2, 2]);
     }
 
     #[test]
@@ -508,7 +657,7 @@ mod tests {
             ("- ", BlockKind::Bulleted),
             ("1. ", BlockKind::Numbered),
             ("| ", BlockKind::Callout),
-            ("> ", BlockKind::Toggle),
+            ("> ", BlockKind::Toggle { open: true }),
             ("[] ", BlockKind::Todo { checked: false }),
             ("\" ", BlockKind::Quote),
         ] {

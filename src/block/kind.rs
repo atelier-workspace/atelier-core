@@ -36,10 +36,12 @@ pub enum BlockKind {
         /// Whether the checkbox is ticked.
         checked: bool,
     },
-    /// Toggle list item: a line that can fold its content (`> ` shortcut, as
-    /// in Notion). Until blocks can be nested, it behaves like a list item
-    /// with a disclosure arrow.
-    Toggle,
+    /// Toggle list item: a line that folds its children (`> ` shortcut, as
+    /// in Notion). Its children are hidden while it is closed.
+    Toggle {
+        /// Whether its children are shown. Saved with the page.
+        open: bool,
+    },
     /// Quotation (`" ` shortcut).
     Quote,
     /// Highlighted note with an icon, to make a piece of text stand out
@@ -71,7 +73,7 @@ impl BlockKind {
         BlockKind::Bulleted,
         BlockKind::Numbered,
         BlockKind::Todo { checked: false },
-        BlockKind::Toggle,
+        BlockKind::Toggle { open: true },
         BlockKind::Quote,
         BlockKind::Callout,
         BlockKind::Divider,
@@ -92,7 +94,7 @@ impl BlockKind {
             BlockKind::Bulleted => "Bulleted list",
             BlockKind::Numbered => "Numbered list",
             BlockKind::Todo { .. } => "To-do",
-            BlockKind::Toggle => "Toggle list",
+            BlockKind::Toggle { .. } => "Toggle list",
             BlockKind::Quote => "Quote",
             BlockKind::Callout => "Callout",
             BlockKind::Divider => "Divider",
@@ -113,7 +115,7 @@ impl BlockKind {
             BlockKind::Bulleted => "bullet ul",
             BlockKind::Numbered => "ol",
             BlockKind::Todo { .. } => "todo checkbox task",
-            BlockKind::Toggle => "toggle collapse fold",
+            BlockKind::Toggle { .. } => "toggle collapse fold",
             BlockKind::Quote => "blockquote citation",
             BlockKind::Callout => "callout note tip",
             BlockKind::Divider => "hr line separator",
@@ -135,7 +137,7 @@ impl BlockKind {
             BlockKind::Todo { .. } => Some("[]"),
             BlockKind::Quote => Some("\""),
             BlockKind::Divider => Some("---"),
-            BlockKind::Toggle => Some(">"),
+            BlockKind::Toggle { .. } => Some(">"),
             BlockKind::Callout => Some("|"),
             BlockKind::Title | BlockKind::Paragraph | BlockKind::Page { .. } => None,
         }
@@ -156,7 +158,7 @@ impl BlockKind {
             "[] " | "[ ] " => Some(BlockKind::Todo { checked: false }),
             "[x] " => Some(BlockKind::Todo { checked: true }),
             "\" " => Some(BlockKind::Quote),
-            "> " => Some(BlockKind::Toggle),
+            "> " => Some(BlockKind::Toggle { open: true }),
             "| " => Some(BlockKind::Callout),
             _ => None,
         }
@@ -166,6 +168,18 @@ impl BlockKind {
     /// blocks don't; the cursor never stops on them.
     pub fn has_text(self) -> bool {
         !matches!(self, BlockKind::Divider | BlockKind::Page { .. })
+    }
+
+    /// Whether blocks of this type can have children (nested blocks): every
+    /// block holding text, except the title (it is the page itself).
+    /// Dividers and page blocks can't.
+    pub fn can_have_children(self) -> bool {
+        self.has_text() && self != BlockKind::Title
+    }
+
+    /// Whether this is a toggle whose children are hidden.
+    pub fn is_closed_toggle(self) -> bool {
+        self == BlockKind::Toggle { open: false }
     }
 
     /// The sub-page a page block opens, `None` for every other type.
@@ -181,7 +195,10 @@ impl BlockKind {
     pub(crate) fn continues_on_enter(self) -> bool {
         matches!(
             self,
-            BlockKind::Bulleted | BlockKind::Numbered | BlockKind::Todo { .. } | BlockKind::Toggle
+            BlockKind::Bulleted
+                | BlockKind::Numbered
+                | BlockKind::Todo { .. }
+                | BlockKind::Toggle { .. }
         )
     }
 }
@@ -246,7 +263,7 @@ mod tests {
                 BlockKind::Bulleted,
                 BlockKind::Numbered,
                 BlockKind::Todo { checked: false },
-                BlockKind::Toggle,
+                BlockKind::Toggle { open: true },
             ]
         );
     }
