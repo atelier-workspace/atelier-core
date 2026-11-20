@@ -65,6 +65,11 @@ pub struct Page {
     /// The database this page is, `None` for an ordinary page. A database
     /// page shows a table of its rows instead of blocks (ADR 0008).
     pub database: Option<Database>,
+    /// When the page was moved to the trash (seconds since 1970, UTC),
+    /// `None` if it isn't there (ADR 0011). A trashed page keeps its
+    /// `parent`, where it is restored to, but its parent no longer lists it.
+    /// Its sub-pages are in the trash with it, without a date of their own.
+    pub trashed_at: Option<u64>,
     /// The values of the page's database properties, visible or hidden
     /// (ADR 0008). Saved apart from the blocks (`page_properties_values`
     /// table), so a database can show its rows without loading their
@@ -93,6 +98,7 @@ impl Page {
             icon: None,
             blocks,
             database: None,
+            trashed_at: None,
             properties: PagePropertiesValues::new(),
         }
     }

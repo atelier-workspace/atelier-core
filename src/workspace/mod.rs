@@ -22,12 +22,14 @@
 //! - `history`: undo and redo ([`Workspace::undo`]);
 //! - `store`: the [`PageStore`] trait, its errors and its in-memory version;
 //! - `invariants`: the rules a workspace always respects, checked by
-//!   [`Workspace::validate`].
+//!   [`Workspace::validate`];
+//! - `trash`: the trash ([`Workspace::move_to_trash`], ADR 0011).
 
 mod databases;
 mod history;
 mod invariants;
 mod store;
+mod trash;
 
 pub use history::{EditKind, PageCaret};
 pub use invariants::WorkspaceError;
@@ -86,6 +88,10 @@ pub struct DocumentInfo {
     /// The documents it contains: in the order of their page blocks for a
     /// page, the rows in their order for a database.
     pub children: Vec<DocumentId>,
+    /// When it was moved to the trash, `None` if it isn't there. A trashed
+    /// document keeps its `parent` (where it goes back when restored), but
+    /// is listed neither there nor at the top level (ADR 0011).
+    pub trashed_at: Option<u64>,
 }
 
 impl DocumentInfo {
@@ -98,6 +104,7 @@ impl DocumentInfo {
             title: page.title().to_string(),
             icon: page.icon.clone(),
             children: sub_pages_of(page),
+            trashed_at: page.trashed_at,
         }
     }
 }
@@ -114,8 +121,9 @@ fn sub_pages_of(page: &Page) -> Vec<DocumentId> {
         .collect()
 }
 
-/// What [`Workspace::delete_page`] removed, so the app can update what it
-/// shows (leave a deleted page, move the cursor up in the parent).
+/// What [`Workspace::delete_page`] or [`Workspace::move_to_trash`] took out
+/// of the tree, so the app can update what it shows (leave a deleted page,
+/// move the cursor up in the parent).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageDeletion {
     /// The parent of the deleted page, `None` if it was a top-level page.
@@ -123,7 +131,7 @@ pub struct PageDeletion {
     /// The index the page block had in the parent, `None` for a top-level
     /// page.
     pub page_block_index: Option<usize>,
-    /// The deleted page and its sub-pages, at every depth.
+    /// The page and its sub-pages, at every depth.
     pub deleted_documents: Vec<DocumentId>,
 }
 
@@ -138,7 +146,8 @@ pub struct PageDeletion {
 ///   title, icon, sub-pages);
 /// - each top-level document is listed once among the top-level documents,
 ///   and every other document is listed once among its parent's children
-///   (for a page: exactly one page block in its parent points to it);
+///   (for a page: exactly one page block in its parent points to it),
+///   except documents in the trash, listed nowhere;
 /// - every listed id exists in the index;
 /// - following parents always ends at the top level (no cycles);
 /// - every document with unsaved changes is loaded (so nothing unsaved is
@@ -198,6 +207,11 @@ impl Workspace {
         let mut workspace = Self::empty(store);
         let mut children_by_parent: HashMap<DocumentId, Vec<DocumentId>> = HashMap::new();
         for document in &stored_documents {
+            // A trashed document is listed nowhere: the trash finds it by
+            // its date (see `Workspace::trash`).
+            if document.trashed_at.is_some() {
+                continue;
+            }
             match document.parent {
                 None => workspace.root_documents.push(document.id),
                 Some(parent_id) => children_by_parent
@@ -215,6 +229,7 @@ impl Workspace {
                 title: document.title,
                 icon: document.icon,
                 children,
+                trashed_at: document.trashed_at,
             };
             workspace.index.insert(info.id, info);
         }
@@ -345,16 +360,23 @@ impl Workspace {
     /// The documents containing `document_id`, from the top level down to
     /// its parent: what a breadcrumb shows before the document itself. Empty
     /// for a top-level document or an unknown id.
+    ///
+    /// A page in the trash is cut off from where it was: the ancestors stop
+    /// at the trashed page.
     pub fn ancestors(&self, document_id: DocumentId) -> Vec<DocumentId> {
         let mut ancestors = Vec::new();
-        let mut next_parent = self.info(document_id).and_then(|info| info.parent);
+        let parent_unless_trashed = |info: &DocumentInfo| match info.trashed_at {
+            Some(_) => None,
+            None => info.parent,
+        };
+        let mut next_parent = self.info(document_id).and_then(parent_unless_trashed);
         while let Some(parent_id) = next_parent {
             // A cycle is a bug that `validate` reports; never loop forever.
             if ancestors.len() >= self.index.len() {
                 break;
             }
             ancestors.push(parent_id);
-            next_parent = self.info(parent_id).and_then(|info| info.parent);
+            next_parent = self.info(parent_id).and_then(parent_unless_trashed);
         }
         ancestors.reverse();
         ancestors
@@ -405,17 +427,45 @@ impl Workspace {
 
     // --- Deleting pages -------------------------------------------------------
 
-    /// Deletes a page and all its sub-pages, at every depth, and removes its
-    /// page block from its parent (or the page from the top level, or the
-    /// row from its database). Returns what was deleted, `None` if there is
-    /// no such page. A database is deleted with all its rows.
+    /// Deletes a page and all its sub-pages for good, at every depth, and
+    /// removes its page block from its parent (or the page from the top
+    /// level, or the row from its database). A page in the trash is already
+    /// out of the tree: it is just deleted. Returns what was deleted, `None`
+    /// if there is no such page. A database is deleted with all its rows.
     ///
-    /// Like every change, it joins the open undo step: Cmd+Z brings the
-    /// whole branch back. A trash will come with storage on disk (ADR 0005).
+    /// The app uses [`Workspace::move_to_trash`] first (ADR 0011). Like
+    /// every change, it joins the open undo step: Cmd+Z brings the whole
+    /// branch back, until the app quits.
     pub fn delete_page(&mut self, page_id: DocumentId) -> Option<PageDeletion> {
-        let parent = self.info(page_id)?.parent;
+        let info = self.info(page_id)?;
+        let parent = info.parent;
+        let in_the_tree = info.trashed_at.is_none();
         let deleted_documents = self.branch(page_id);
-        let page_block_index = match parent {
+        let page_block_index = if in_the_tree {
+            self.detach_from_parent(page_id, parent)
+        } else {
+            None
+        };
+        for &document_id in &deleted_documents {
+            self.remember_before_change(document_id);
+            self.take_document(document_id);
+        }
+        Some(PageDeletion {
+            parent,
+            page_block_index,
+            deleted_documents,
+        })
+    }
+
+    /// Takes a page out of the tree: removes its page block from its parent
+    /// (returning the index it had), its row from its database, or the page
+    /// from the top level.
+    fn detach_from_parent(
+        &mut self,
+        page_id: DocumentId,
+        parent: Option<DocumentId>,
+    ) -> Option<usize> {
+        match parent {
             Some(parent_id) => self
                 .edit_page(parent_id, |parent_page| match &mut parent_page.database {
                     Some(database) => {
@@ -431,16 +481,7 @@ impl Workspace {
                 self.root_order_changed = true;
                 None
             }
-        };
-        for &document_id in &deleted_documents {
-            self.remember_before_change(document_id);
-            self.take_document(document_id);
         }
-        Some(PageDeletion {
-            parent,
-            page_block_index,
-            deleted_documents,
-        })
     }
 
     /// A document and everything under it, parents before their children.
@@ -532,6 +573,9 @@ impl Workspace {
             }
             info.icon.clone_from(&page.icon);
             info.children = sub_pages_of(page);
+            // Moving to the trash and restoring change these.
+            info.parent = page.parent;
+            info.trashed_at = page.trashed_at;
         }
         self.mark_unsaved(page_id);
         Some(edit_result)

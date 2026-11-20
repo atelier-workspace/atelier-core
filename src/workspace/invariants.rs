@@ -85,7 +85,7 @@ impl Workspace {
                 .index
                 .get(root_id)
                 .ok_or(WorkspaceError::MissingDocument(*root_id))?;
-            if info.parent.is_some() {
+            if info.parent.is_some() || info.trashed_at.is_some() {
                 return Err(WorkspaceError::MisplacedDocument(*root_id));
             }
         }
@@ -96,9 +96,23 @@ impl Workspace {
                     .index
                     .get(child_id)
                     .ok_or(WorkspaceError::MissingDocument(*child_id))?;
-                if child.parent != Some(*document_id) {
+                if child.parent != Some(*document_id) || child.trashed_at.is_some() {
                     return Err(WorkspaceError::MisplacedDocument(*child_id));
                 }
+            }
+
+            // A trashed document is listed nowhere, and its parent may be
+            // gone (deleted for good while it was in the trash).
+            if info.trashed_at.is_some() {
+                let listed_at_top = self.root_documents.contains(document_id);
+                let listed_in_parent = info
+                    .parent
+                    .and_then(|parent_id| self.index.get(&parent_id))
+                    .is_some_and(|parent| parent.children.contains(document_id));
+                if info.id != *document_id || listed_at_top || listed_in_parent {
+                    return Err(WorkspaceError::MisplacedDocument(*document_id));
+                }
+                continue;
             }
 
             let listings = match info.parent {
@@ -145,6 +159,7 @@ impl Workspace {
                 && page.parent == info.parent
                 && page.title() == info.title
                 && page.icon == info.icon
+                && page.trashed_at == info.trashed_at
                 && sub_pages_of(page) == info.children;
             if !agrees_with_index {
                 return Err(WorkspaceError::PageOutOfSync(*page_id));

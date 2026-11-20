@@ -184,6 +184,11 @@ enum WorkspaceOperation {
     TypeInTitle(Index, String),
     Open(Index),
     Delete(Index),
+    /// Move a page to the trash (the app's "Delete").
+    MoveToTrash(Index),
+    /// Restore a page of the trash.
+    Restore(Index),
+    EmptyTrash,
     Undo,
     Redo,
     /// Save every change (the app does it 1 second after the last one).
@@ -199,6 +204,9 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
             .prop_map(|(page, text)| WorkspaceOperation::TypeInTitle(page, text)),
         any::<Index>().prop_map(WorkspaceOperation::Open),
         any::<Index>().prop_map(WorkspaceOperation::Delete),
+        any::<Index>().prop_map(WorkspaceOperation::MoveToTrash),
+        any::<Index>().prop_map(WorkspaceOperation::Restore),
+        Just(WorkspaceOperation::EmptyTrash),
         Just(WorkspaceOperation::Undo),
         Just(WorkspaceOperation::Redo),
         Just(WorkspaceOperation::Save),
@@ -206,9 +214,16 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
 }
 
 /// Every document of a workspace, parents before their children.
+/// Every document: the tree from the top level, then the trash, each
+/// trashed page with its sub-pages.
 fn all_documents(workspace: &Workspace) -> Vec<DocumentId> {
     let mut documents = Vec::new();
-    let mut pending: Vec<DocumentId> = workspace.root_documents().iter().rev().copied().collect();
+    let mut pending: Vec<DocumentId> = workspace
+        .trash()
+        .into_iter()
+        .rev()
+        .chain(workspace.root_documents().iter().rev().copied())
+        .collect();
     while let Some(document_id) = pending.pop() {
         documents.push(document_id);
         if let Some(info) = workspace.info(document_id) {
@@ -271,6 +286,21 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
             let page_id = *page.get(&documents);
             workspace.start_undo_step(caret_in(page_id), EditKind::Other);
             workspace.delete_page(page_id).unwrap();
+        }
+        WorkspaceOperation::MoveToTrash(page) if !documents.is_empty() => {
+            let page_id = *page.get(&documents);
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            // Refused for a page already in the trash: nothing to check.
+            workspace.move_to_trash(page_id);
+        }
+        WorkspaceOperation::Restore(page) if !workspace.trash().is_empty() => {
+            let page_id = *page.get(&workspace.trash());
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            workspace.restore(page_id).unwrap();
+        }
+        WorkspaceOperation::EmptyTrash => {
+            workspace.start_undo_step(caret_in(some_page), EditKind::Other);
+            workspace.empty_trash();
         }
         WorkspaceOperation::Undo => {
             workspace.undo(caret_in(some_page));
@@ -890,6 +920,46 @@ proptest! {
                 prop_assert_eq!(&page.blocks, &before.blocks);
             }
         }
+    }
+
+    /// Moving a page to the trash then restoring it keeps every document,
+    /// and brings the page back under the same parent (at its end).
+    #[test]
+    fn a_page_moved_to_the_trash_and_restored_keeps_its_place_and_its_family(
+        operations in prop::collection::vec(workspace_operation(), 1..30),
+        page in any::<Index>(),
+    ) {
+        let mut workspace = Workspace::new();
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        // Pages in the tree, not inside the trash.
+        let in_the_tree: Vec<DocumentId> = all_documents(&workspace)
+            .into_iter()
+            .filter(|&document_id| !workspace.is_in_trash(document_id))
+            .collect();
+        if in_the_tree.is_empty() {
+            return Ok(());
+        }
+        let page_id = *page.get(&in_the_tree);
+        let parent = workspace.info(page_id).unwrap().parent;
+        let documents_before = {
+            let mut documents = all_documents(&workspace);
+            documents.sort_unstable_by_key(|document_id| document_id.0);
+            documents
+        };
+        prop_assert!(workspace.move_to_trash(page_id).is_some());
+        prop_assert_eq!(workspace.validate(), Ok(()));
+        prop_assert_eq!(workspace.restore(page_id), Some(parent));
+        prop_assert_eq!(workspace.validate(), Ok(()));
+        let mut documents_after = all_documents(&workspace);
+        documents_after.sort_unstable_by_key(|document_id| document_id.0);
+        prop_assert_eq!(documents_after, documents_before);
+        let listed_last = match parent {
+            Some(parent_id) => workspace.info(parent_id).unwrap().children.last().copied(),
+            None => workspace.root_documents().last().copied(),
+        };
+        prop_assert_eq!(listed_last, Some(page_id));
     }
 
     /// Deleting a group removes exactly its blocks, except page blocks.

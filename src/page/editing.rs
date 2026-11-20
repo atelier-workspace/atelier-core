@@ -361,6 +361,14 @@ impl Page {
         new_index
     }
 
+    /// Adds a page block for `sub_page` at the very end of the page, at the
+    /// top level: where a page restored from the trash comes back. Only the
+    /// workspace calls this, as it also restores the sub-page.
+    pub(crate) fn append_page_block(&mut self, sub_page: DocumentId) {
+        self.blocks
+            .push(Block::new(BlockKind::Page { page: sub_page }, ""));
+    }
+
     /// Removes the page block of `sub_page` and returns the index it had, or
     /// `None` if this page has no block for it. Only the workspace calls
     /// this, as it also deletes the sub-page.

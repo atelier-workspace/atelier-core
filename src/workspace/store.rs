@@ -34,6 +34,9 @@ pub struct StoredDocument {
     pub title: String,
     /// Its emoji, if it has one.
     pub icon: Option<String>,
+    /// When it was moved to the trash, `None` if it isn't there (see
+    /// [`Page::trashed_at`]).
+    pub trashed_at: Option<u64>,
 }
 
 impl StoredDocument {
@@ -45,6 +48,7 @@ impl StoredDocument {
             parent: page.parent,
             title: page.title().to_string(),
             icon: page.icon.clone(),
+            trashed_at: page.trashed_at,
         }
     }
 }
