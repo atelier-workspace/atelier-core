@@ -228,6 +228,19 @@ impl Page {
             })
     }
 
+    /// The block menu's "Font": draws every block of `range` that holds
+    /// text in `font`. Returns whether any block changed.
+    pub fn set_font(&mut self, range: Range<usize>, font: crate::block::BlockFont) -> bool {
+        let mut changed = false;
+        for block in &mut self.blocks[range] {
+            if block.kind.has_text() && block.font != font {
+                block.font = font;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Puts `style` on `range` of a block's text, or takes it off, whatever
     /// it was: what the editor does to text typed after Cmd+B without a
     /// selection. Does nothing in a block that can't have styles, or for an
@@ -607,5 +620,58 @@ mod link_tests {
         ] {
             assert!(!is_openable_address(address), "{address}");
         }
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+    use crate::block::{Block, BlockFont, BlockKind};
+    use crate::caret::Caret;
+
+    fn serif_page() -> Page {
+        Page::from_blocks(vec![
+            Block::new(BlockKind::Title, "T"),
+            Block::new(BlockKind::Paragraph, "serif text").in_font(BlockFont::Serif),
+            Block::new(BlockKind::Paragraph, "sans text"),
+        ])
+    }
+
+    #[test]
+    fn enter_continues_the_font_of_the_block() {
+        let mut page = serif_page();
+        page.split(Caret::new(1, 5));
+        assert_eq!(page.blocks[2].text, " text");
+        assert_eq!(page.blocks[2].font, BlockFont::Serif);
+        // At the start of the block: the new empty block above too.
+        page.split(Caret::new(1, 0));
+        assert_eq!(page.blocks[1].font, BlockFont::Serif);
+    }
+
+    #[test]
+    fn a_merged_block_takes_the_font_of_the_block_it_joins() {
+        let mut page = serif_page();
+        page.backspace_at_start(2);
+        assert_eq!(page.blocks[1].text, "serif textsans text");
+        assert_eq!(page.blocks[1].font, BlockFont::Serif);
+    }
+
+    #[test]
+    fn a_font_goes_on_every_text_block_of_a_range() {
+        let mut page = serif_page();
+        page.blocks.push(Block::new(BlockKind::Divider, ""));
+        assert!(page.set_font(1..4, BlockFont::Sans));
+        assert_eq!(page.blocks[1].font, BlockFont::Sans);
+        assert!(!page.set_font(1..3, BlockFont::Sans), "nothing to change");
+        assert!(page.set_font(2..3, BlockFont::Serif));
+        assert_eq!(page.blocks[2].font, BlockFont::Serif);
+        assert_eq!(page.blocks[1].font, BlockFont::Sans);
+    }
+
+    #[test]
+    fn the_font_is_saved_with_the_page() {
+        let page = serif_page();
+        let read_back = crate::storage::decode_page(&crate::storage::encode_page(&page)).unwrap();
+        assert_eq!(read_back.blocks[1].font, BlockFont::Serif);
     }
 }

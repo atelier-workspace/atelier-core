@@ -9,10 +9,10 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    Block, BlockKind, BlockPlace, Caret, DocumentId, DocumentInfo, EditKind, Page, PageCaret,
-    SqlitePageStore, TextStyle, Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks,
-    decode_page, encode_blocks, encode_page, next_boundary, next_word_end, previous_boundary,
-    previous_word_start,
+    Block, BlockFont, BlockKind, BlockPlace, Caret, DocumentId, DocumentInfo, EditKind, Page,
+    PageCaret, SqlitePageStore, TextStyle, Workspace, blocks_from_markdown, blocks_to_markdown,
+    decode_blocks, decode_page, encode_blocks, encode_page, next_boundary, next_word_end,
+    previous_boundary, previous_word_start,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -145,6 +145,8 @@ enum Op {
     CopyPaste,
     /// Cmd+B, Cmd+I…: a style on the selected text, or off it.
     ToggleStyle(TextStyle),
+    /// The block menu's "Font" on selected blocks.
+    SetFont(bool),
     /// Cmd+Shift+Up on selected blocks.
     MoveBlocksUp,
     /// Cmd+Shift+Down on selected blocks.
@@ -179,6 +181,7 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (any::<Index>(), 0..5usize).prop_map(|(before, depth)| Op::MoveBlocks { before, depth }),
         1 => Just(Op::CopyPaste),
         2 => any_style().prop_map(Op::ToggleStyle),
+        1 => any::<bool>().prop_map(Op::SetFont),
         1 => Just(Op::MoveBlocksUp),
         1 => Just(Op::MoveBlocksDown),
         1 => Just(Op::IndentBlocks),
@@ -441,6 +444,15 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
             let selection_end = *step.selection_end.get(&boundaries(text));
             let range = caret.offset.min(selection_end)..caret.offset.max(selection_end);
             page.toggle_style(caret.block, range, style);
+            None
+        }
+        Op::SetFont(serif) => {
+            let font = if *serif {
+                BlockFont::Serif
+            } else {
+                BlockFont::Sans
+            };
+            page.set_font(group, font);
             None
         }
         Op::CopyPaste => {

@@ -112,10 +112,15 @@ impl Page {
         // An empty block falls through: Enter there adds a block below.
         let at_start_of_text = caret.offset == 0 && !self.blocks[caret.block].text.is_empty();
         if at_start_of_text && kind != BlockKind::Title {
-            let depth = self.blocks[caret.block].depth;
+            let (depth, font) = (
+                self.blocks[caret.block].depth,
+                self.blocks[caret.block].font,
+            );
             self.blocks.insert(
                 caret.block,
-                Block::new(BlockKind::Paragraph, "").at_depth(depth),
+                Block::new(BlockKind::Paragraph, "")
+                    .at_depth(depth)
+                    .in_font(font),
             );
             return Caret::new(caret.block + 1, 0);
         }
@@ -134,7 +139,8 @@ impl Page {
             new_index,
             Block::new(new_kind, text_after_caret)
                 .at_depth(new_depth)
-                .with_marks(marks_after_caret),
+                .with_marks(marks_after_caret)
+                .in_font(self.blocks[caret.block].font),
         );
         Caret::new(new_index, 0)
     }

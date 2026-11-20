@@ -34,6 +34,34 @@ pub struct Block {
     /// The styles of the text (bold, italic…), normalized (see the `marks`
     /// module). Always empty in a title or a code block.
     pub marks: Vec<TextMark>,
+    /// The font family the block's text is drawn in (ADR 0013, step 2). A
+    /// code block is always drawn in a fixed-width font, whatever this is.
+    pub font: BlockFont,
+}
+
+/// The font family of a block's text. New fonts go last: saved pages store
+/// a font by its position in this list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlockFont {
+    /// The interface's sans-serif font (Inter in the desktop app).
+    #[default]
+    Sans,
+    /// A serif font, for reading long text (Source Serif in the desktop
+    /// app).
+    Serif,
+}
+
+impl BlockFont {
+    /// Every font, in menu order.
+    pub const ALL: [BlockFont; 2] = [BlockFont::Sans, BlockFont::Serif];
+
+    /// Name shown to the user.
+    pub fn label(self) -> &'static str {
+        match self {
+            BlockFont::Sans => "Sans serif",
+            BlockFont::Serif => "Serif",
+        }
+    }
 }
 
 impl Block {
@@ -45,7 +73,14 @@ impl Block {
             text: text.into(),
             depth: 0,
             marks: Vec::new(),
+            font: BlockFont::Sans,
         }
+    }
+
+    /// The same block, drawn in `font`.
+    pub fn in_font(mut self, font: BlockFont) -> Self {
+        self.font = font;
+        self
     }
 
     /// A copy of this block with a fresh id: same type, text, styles and
