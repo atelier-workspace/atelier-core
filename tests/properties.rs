@@ -10,7 +10,7 @@
 
 use atelier_core::{
     Block, BlockKind, BlockPlace, Caret, DocumentId, DocumentInfo, EditKind, Page, PageCaret,
-    SqlitePageStore, Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks,
+    SqlitePageStore, TextStyle, Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks,
     decode_page, encode_blocks, encode_page, next_boundary, next_word_end, previous_boundary,
     previous_word_start,
 };
@@ -58,12 +58,20 @@ fn page() -> impl Strategy<Value = Page> {
     let content_kind = any_kind().prop_filter("only one title", |kind| *kind != BlockKind::Title);
     (
         text(),
-        prop::collection::vec((content_kind, text(), 0..4usize), 0..8),
+        prop::collection::vec(
+            (
+                content_kind,
+                text(),
+                0..4usize,
+                prop::collection::vec((any::<Index>(), any::<Index>(), any_style()), 0..3),
+            ),
+            0..8,
+        ),
     )
         .prop_map(|(title, blocks)| {
             let mut page = Page::new(title.replace('\n', " "));
             page.blocks.pop();
-            for (kind, text, wanted_depth) in blocks {
+            for (kind, text, wanted_depth, styles) in blocks {
                 let text = if kind.has_text() {
                     text.replace('\n', " ")
                 } else {
@@ -77,9 +85,28 @@ fn page() -> impl Strategy<Value = Page> {
                 };
                 page.blocks
                     .push(Block::new(kind, text).at_depth(wanted_depth.min(deepest_allowed)));
+                // Styles on random pieces of the text, through the page's
+                // own function so they are valid.
+                let block_index = page.blocks.len() - 1;
+                for (start, end, style) in styles {
+                    let offsets = boundaries(&page.blocks[block_index].text);
+                    let (start, end) = (*start.get(&offsets), *end.get(&offsets));
+                    page.toggle_style(block_index, start.min(end)..start.max(end), &style);
+                }
             }
             page
         })
+}
+
+/// Any text style.
+fn any_style() -> impl Strategy<Value = TextStyle> {
+    prop_oneof![
+        Just(TextStyle::Bold),
+        Just(TextStyle::Italic),
+        Just(TextStyle::Underline),
+        Just(TextStyle::Strikethrough),
+        Just(TextStyle::Code),
+    ]
 }
 
 /// One editing action, as the editor would perform it.
@@ -115,6 +142,8 @@ enum Op {
     },
     /// Copy the selected blocks, then paste them at the cursor.
     CopyPaste,
+    /// Cmd+B, Cmd+I…: a style on the selected text, or off it.
+    ToggleStyle(TextStyle),
     /// Cmd+Shift+Up on selected blocks.
     MoveBlocksUp,
     /// Cmd+Shift+Down on selected blocks.
@@ -148,6 +177,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::DuplicateBlocks),
         2 => (any::<Index>(), 0..5usize).prop_map(|(before, depth)| Op::MoveBlocks { before, depth }),
         1 => Just(Op::CopyPaste),
+        2 => any_style().prop_map(Op::ToggleStyle),
         1 => Just(Op::MoveBlocksUp),
         1 => Just(Op::MoveBlocksDown),
         1 => Just(Op::IndentBlocks),
@@ -401,6 +431,12 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
                     depth: *depth,
                 },
             );
+            None
+        }
+        Op::ToggleStyle(style) => {
+            let selection_end = *step.selection_end.get(&boundaries(text));
+            let range = caret.offset.min(selection_end)..caret.offset.max(selection_end);
+            page.toggle_style(caret.block, range, style);
             None
         }
         Op::CopyPaste => {

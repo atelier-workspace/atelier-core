@@ -6,6 +6,7 @@
 //! - `editing`: what the keyboard does (typing, Enter, Backspace, Markdown
 //!   shortcuts, "Turn into…");
 //! - `tree`: blocks nested in blocks (depths, toggles, Tab and Shift+Tab);
+//! - `styles`: bold, italic… on the text (Cmd+B and the others);
 //! - `groups`: several selected blocks at once (delete, duplicate, move,
 //!   indent, "Turn into…");
 //! - `invariants`: the rules a page always respects, and how to check them.
@@ -13,6 +14,7 @@
 mod editing;
 mod groups;
 mod invariants;
+mod styles;
 mod tree;
 
 pub use groups::BlockPlace;

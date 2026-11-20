@@ -8,6 +8,7 @@ use std::fmt;
 
 use super::Page;
 use crate::block::BlockKind;
+use crate::block::marks;
 use crate::caret::Caret;
 use crate::database::DatabaseError;
 
@@ -37,6 +38,10 @@ pub enum InvariantError {
     /// at depth 0, and a block is at most one level deeper than the block
     /// above it, which must then be able to have children.
     MisplacedDepth(usize),
+    /// The styles of the block at this index are broken (outside its text,
+    /// inside a character, not normalized), or the block can't have any (a
+    /// title, a code block).
+    InvalidStyles(usize),
     /// A database page has blocks besides its title.
     DatabaseWithContent,
     /// The database of a database page breaks one of its rules.
@@ -69,6 +74,9 @@ impl fmt::Display for InvariantError {
             }
             InvariantError::MisplacedDepth(index) => {
                 write!(formatter, "block {index} is deeper than the tree allows")
+            }
+            InvariantError::InvalidStyles(index) => {
+                write!(formatter, "the text styles of block {index} are broken")
             }
             InvariantError::DatabaseWithContent => {
                 write!(formatter, "a database page has blocks besides its title")
@@ -119,6 +127,10 @@ impl Page {
             }
             if !block.kind.has_text() && !block.text.is_empty() {
                 return Err(InvariantError::UnexpectedText(index));
+            }
+            let styles_allowed = block.kind.holds_styles() || block.marks.is_empty();
+            if !styles_allowed || !marks::are_valid(&block.marks, &block.text) {
+                return Err(InvariantError::InvalidStyles(index));
             }
             let deepest_allowed = match index.checked_sub(1).map(|above| &self.blocks[above]) {
                 None => 0,

@@ -1,0 +1,348 @@
+//! Text styles inside a block (ADR 0013): bold, italic, underline,
+//! strikethrough, inline code, and later links, mentions and equations.
+//!
+//! A block's text stays plain text; its styles are **marks** beside it,
+//! each one a byte range of the text and a [`TextStyle`]. The cursor, words,
+//! text input and search keep working on plain text; only the marks have to
+//! follow when the text changes, which the functions here do:
+//!
+//! - [`shift_for_replacement`]: typing, deleting and pasting move the marks
+//!   after the change, and typing right after bold text continues it;
+//! - [`split_off`] and [`append`]: Enter splits a block's marks, a merge
+//!   joins them;
+//! - [`set_style`]: Cmd+B and the others put a style on a range, or take it
+//!   off.
+//!
+//! Marks are kept **normalized** ([`normalize`]): no empty mark, two marks
+//! of the same style never overlap nor touch (they are one mark), and they
+//! are sorted. `Page::validate` checks it.
+
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+
+/// A style of a piece of text. New styles go last: saved pages store a
+/// style by its position in this list.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TextStyle {
+    /// Bold (Cmd+B).
+    Bold,
+    /// Italic (Cmd+I).
+    Italic,
+    /// Underlined (Cmd+U).
+    Underline,
+    /// Struck through (Cmd+Shift+S).
+    Strikethrough,
+    /// Inline code, in a fixed-width font (Cmd+E).
+    Code,
+}
+
+impl TextStyle {
+    /// Whether text typed right after a piece of text with this style takes
+    /// it too, as in every text editor. Inline code doesn't: typing after
+    /// `code` gets back to plain text, as in Notion.
+    pub fn continues_when_typing(&self) -> bool {
+        !matches!(self, TextStyle::Code)
+    }
+}
+
+/// A style on a range of a block's text, in bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextMark {
+    /// The styled bytes of the text; never empty, always on character
+    /// boundaries.
+    pub range: Range<usize>,
+    /// The style.
+    pub style: TextStyle,
+}
+
+impl TextMark {
+    /// A mark of `style` on `range`.
+    pub fn new(range: Range<usize>, style: TextStyle) -> Self {
+        Self { range, style }
+    }
+}
+
+/// Sorts the marks, removes the empty ones, and joins those of the same
+/// style that overlap or touch.
+pub(crate) fn normalize(marks: &mut Vec<TextMark>) {
+    marks.retain(|mark| !mark.range.is_empty());
+    marks.sort_by(|first, second| {
+        (&first.style, first.range.start).cmp(&(&second.style, second.range.start))
+    });
+    let mut joined: Vec<TextMark> = Vec::with_capacity(marks.len());
+    for mark in marks.drain(..) {
+        match joined.last_mut() {
+            Some(previous)
+                if previous.style == mark.style && mark.range.start <= previous.range.end =>
+            {
+                previous.range.end = previous.range.end.max(mark.range.end);
+            }
+            _ => joined.push(mark),
+        }
+    }
+    joined.sort_by(|first, second| {
+        (first.range.start, first.range.end, &first.style).cmp(&(
+            second.range.start,
+            second.range.end,
+            &second.style,
+        ))
+    });
+    *marks = joined;
+}
+
+/// Whether marks are normalized (see [`normalize`]) and fit `text`: inside
+/// it, on character boundaries.
+pub(crate) fn are_valid(marks: &[TextMark], text: &str) -> bool {
+    let fits = marks.iter().all(|mark| {
+        mark.range.start < mark.range.end
+            && mark.range.end <= text.len()
+            && text.is_char_boundary(mark.range.start)
+            && text.is_char_boundary(mark.range.end)
+    });
+    let mut normalized = marks.to_vec();
+    normalize(&mut normalized);
+    fits && normalized == marks
+}
+
+/// Moves the marks after the bytes `replaced` were replaced by
+/// `inserted_length` bytes of new text. Marks after the change move with
+/// it; the parts of marks inside the replaced bytes go. Text inserted right
+/// at the end of a mark takes its style if it continues when typing (see
+/// [`TextStyle::continues_when_typing`]); text inserted at its start doesn't.
+pub(crate) fn shift_for_replacement(
+    marks: &mut Vec<TextMark>,
+    replaced: Range<usize>,
+    inserted_length: usize,
+) {
+    let inserted_end = replaced.start + inserted_length;
+    let moved = |position: usize| {
+        if position >= replaced.end {
+            position - replaced.end + inserted_end
+        } else {
+            position.min(replaced.start)
+        }
+    };
+    for mark in marks.iter_mut() {
+        let new_start = if mark.range.start >= replaced.start && mark.range.start < replaced.end {
+            // The beginning of the mark was replaced: the new text isn't
+            // styled.
+            inserted_end
+        } else {
+            moved(mark.range.start)
+        };
+        let ends_where_text_goes = mark.range.start < replaced.start
+            && mark.range.end >= replaced.start
+            && mark.range.end <= replaced.end;
+        let new_end = if ends_where_text_goes {
+            // The mark ended inside the change, or right where text goes:
+            // over the new text if its style continues, before it if not.
+            if mark.style.continues_when_typing() {
+                inserted_end
+            } else {
+                replaced.start
+            }
+        } else {
+            moved(mark.range.end)
+        };
+        mark.range = new_start..new_end.max(new_start);
+    }
+    normalize(marks);
+}
+
+/// Splits the marks at byte `at` of the text (Enter): returns the marks of
+/// the text after it, counted from its start; `marks` keeps the rest.
+pub(crate) fn split_off(marks: &mut Vec<TextMark>, at: usize) -> Vec<TextMark> {
+    let mut after = Vec::new();
+    for mark in marks.iter_mut() {
+        if mark.range.end > at {
+            let start_after = mark.range.start.max(at) - at;
+            after.push(TextMark::new(
+                start_after..mark.range.end - at,
+                mark.style.clone(),
+            ));
+            mark.range.end = mark.range.end.min(at).max(mark.range.start);
+        }
+    }
+    normalize(marks);
+    normalize(&mut after);
+    after
+}
+
+/// Adds the marks of a text joined at byte `offset` of this one (a merge).
+pub(crate) fn append(marks: &mut Vec<TextMark>, joined_marks: Vec<TextMark>, offset: usize) {
+    marks.extend(joined_marks.into_iter().map(|mark| {
+        TextMark::new(
+            mark.range.start + offset..mark.range.end + offset,
+            mark.style,
+        )
+    }));
+    normalize(marks);
+}
+
+/// Puts `style` on `range` (`on`), or takes it off (the marks of that style
+/// are cut around the range).
+pub(crate) fn set_style(
+    marks: &mut Vec<TextMark>,
+    range: Range<usize>,
+    style: &TextStyle,
+    on: bool,
+) {
+    if on {
+        marks.push(TextMark::new(range, style.clone()));
+    } else {
+        let mut kept = Vec::with_capacity(marks.len() + 1);
+        for mark in marks.drain(..) {
+            let overlaps = mark.range.start < range.end && range.start < mark.range.end;
+            if mark.style != *style || !overlaps {
+                kept.push(mark);
+                continue;
+            }
+            if mark.range.start < range.start {
+                kept.push(TextMark::new(
+                    mark.range.start..range.start,
+                    mark.style.clone(),
+                ));
+            }
+            if range.end < mark.range.end {
+                kept.push(TextMark::new(range.end..mark.range.end, mark.style));
+            }
+        }
+        *marks = kept;
+    }
+    normalize(marks);
+}
+
+/// Whether every byte of `range` has `style` (marks being normalized, one
+/// mark of that style must hold the whole range).
+pub(crate) fn covers(marks: &[TextMark], range: &Range<usize>, style: &TextStyle) -> bool {
+    marks.iter().any(|mark| {
+        mark.style == *style && mark.range.start <= range.start && range.end <= mark.range.end
+    })
+}
+
+/// The styles that text typed at byte `offset` takes (what the editor shows
+/// as active): those of a mark around it, or ending right there if they
+/// continue when typing.
+pub(crate) fn styles_at(marks: &[TextMark], offset: usize) -> Vec<TextStyle> {
+    let mut styles: Vec<TextStyle> = marks
+        .iter()
+        .filter(|mark| {
+            let inside = mark.range.start < offset && offset < mark.range.end;
+            let at_end = mark.range.start < offset
+                && offset == mark.range.end
+                && mark.style.continues_when_typing();
+            inside || at_end
+        })
+        .map(|mark| mark.style.clone())
+        .collect();
+    styles.sort();
+    styles.dedup();
+    styles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use TextStyle::{Bold, Code, Italic};
+
+    fn mark(range: Range<usize>, style: TextStyle) -> TextMark {
+        TextMark::new(range, style)
+    }
+
+    #[test]
+    fn normalizing_joins_touching_marks_of_a_style_and_drops_empty_ones() {
+        let mut marks = vec![
+            mark(4..6, Bold),
+            mark(0..4, Bold),
+            mark(2..2, Italic),
+            mark(1..3, Italic),
+        ];
+        normalize(&mut marks);
+        assert_eq!(marks, [mark(0..6, Bold), mark(1..3, Italic)]);
+        assert!(are_valid(&marks, "abcdef"));
+        assert!(
+            !are_valid(&[mark(0..2, Bold), mark(2..3, Bold)], "abc"),
+            "touching"
+        );
+        assert!(!are_valid(&[mark(0..7, Bold)], "abc"), "past the text");
+        assert!(!are_valid(&[mark(0..1, Bold)], "é"), "inside a character");
+    }
+
+    #[test]
+    fn typing_after_bold_continues_it_but_not_after_code() {
+        // "ab" bold, "cd" code, in "abcdX".
+        let mut marks = vec![mark(0..2, Bold), mark(2..4, Code)];
+        shift_for_replacement(&mut marks, 2..2, 1);
+        assert_eq!(
+            marks,
+            [mark(0..3, Bold), mark(3..5, Code)],
+            "typed after \"ab\""
+        );
+        shift_for_replacement(&mut marks, 5..5, 1);
+        assert_eq!(
+            marks,
+            [mark(0..3, Bold), mark(3..5, Code)],
+            "typed after the code"
+        );
+    }
+
+    #[test]
+    fn typing_at_the_start_of_a_mark_moves_it() {
+        let mut marks = vec![mark(2..4, Bold)];
+        shift_for_replacement(&mut marks, 2..2, 3);
+        assert_eq!(marks, [mark(5..7, Bold)]);
+    }
+
+    #[test]
+    fn deleting_text_shrinks_or_removes_the_marks_in_it() {
+        let mut marks = vec![mark(0..4, Bold), mark(6..8, Italic), mark(9..10, Code)];
+        // Delete bytes 2..7: the end of the bold and the start of the italic.
+        shift_for_replacement(&mut marks, 2..7, 0);
+        assert_eq!(
+            marks,
+            [mark(0..2, Bold), mark(2..3, Italic), mark(4..5, Code)]
+        );
+        shift_for_replacement(&mut marks, 0..5, 0);
+        assert!(marks.is_empty(), "everything deleted");
+    }
+
+    #[test]
+    fn splitting_cuts_the_marks_that_cross_the_cursor() {
+        let mut marks = vec![mark(0..2, Italic), mark(1..5, Bold)];
+        let after = split_off(&mut marks, 3);
+        assert_eq!(marks, [mark(0..2, Italic), mark(1..3, Bold)]);
+        assert_eq!(after, [mark(0..2, Bold)]);
+    }
+
+    #[test]
+    fn appending_shifts_the_joined_marks_and_joins_them() {
+        let mut marks = vec![mark(0..3, Bold)];
+        append(&mut marks, vec![mark(0..2, Bold), mark(1..2, Code)], 3);
+        assert_eq!(marks, [mark(0..5, Bold), mark(4..5, Code)]);
+    }
+
+    #[test]
+    fn a_style_put_on_then_taken_off_a_range_cuts_the_mark_around_it() {
+        let mut marks = Vec::new();
+        set_style(&mut marks, 0..6, &Bold, true);
+        assert!(covers(&marks, &(1..4), &Bold));
+        set_style(&mut marks, 2..4, &Bold, false);
+        assert_eq!(marks, [mark(0..2, Bold), mark(4..6, Bold)]);
+        assert!(!covers(&marks, &(1..4), &Bold));
+    }
+
+    #[test]
+    fn typed_text_takes_the_styles_around_the_cursor() {
+        let marks = vec![mark(0..3, Bold), mark(3..5, Code), mark(1..4, Italic)];
+        assert_eq!(styles_at(&marks, 0), [], "before everything");
+        assert_eq!(styles_at(&marks, 2), [Bold, Italic]);
+        assert_eq!(
+            styles_at(&marks, 3),
+            [Bold, Italic],
+            "at the end of the bold"
+        );
+        assert_eq!(styles_at(&marks, 5), [], "after the code");
+    }
+}

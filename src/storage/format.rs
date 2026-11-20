@@ -18,7 +18,8 @@
 //!   pages are read as pages that are not databases;
 //! - version 3 (nested blocks, ADR 0004): each block gains `depth` (last),
 //!   and a toggle gains `open`;
-//! - version 4 (the trash, ADR 0011): `trashed_at` added after `database`.
+//! - version 4 (the trash, ADR 0011): `trashed_at` added after `database`;
+//! - version 5 (text styles, ADR 0013): each block gains `marks` (last).
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -48,7 +49,7 @@ use crate::page::{InvariantError, Page};
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 4;
+pub const PAGE_FORMAT_VERSION: u16 = 5;
 
 /// The version written in front of every page's saved property values.
 pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 1;
@@ -201,6 +202,7 @@ mod tests {
             kind,
             text: text.to_string(),
             depth: 0,
+            marks: Vec::new(),
         };
         let mut page = Page::from_blocks(vec![
             block(1, BlockKind::Title, "Kyoto"),
@@ -311,11 +313,11 @@ mod tests {
         assert_round_trip(&page);
     }
 
-    /// The bytes of `known_page()` in format version 4, in hexadecimal.
+    /// The bytes of `known_page()` in format version 5, in hexadecimal.
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "0400",                                 // format version 4
+        "0500",                                 // format version 5
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
         "0106e29c88efb88f",                     // icon: Some, then "✈️" (6 bytes)
@@ -323,13 +325,16 @@ mod tests {
         "1000000000000000000000000000000001",   // block 1: id
         "00054b796f746f",                       // Title (variant 0), "Kyoto"
         "00",                                   // depth 0
+        "00",                                   // no styles
         "1000000000000000000000000000000002",   // block 2: id
         "080104426f6f6b",                       // To-do (variant 8), ticked, "Book"
         "00",                                   // depth 0
+        "00",                                   // no styles
         "1000000000000000000000000000000003",   // block 3: id
         "0d1000000000000000000000000000000009", // Page block (variant 13), sub-page id
         "00",                                   // no text
         "01",                                   // depth 1: inside the to-do
+        "00",                                   // no styles
         "00",                                   // database: None
         "00",                                   // trashed_at: None
     );
@@ -560,7 +565,7 @@ mod tests {
 
     #[test]
     fn version_zero_and_next_versions_are_refused() {
-        for version in [0u16, 5, u16::MAX] {
+        for version in [0u16, 6, u16::MAX] {
             let mut bytes = encode_page(&known_page());
             bytes[..2].copy_from_slice(&version.to_le_bytes());
             assert_eq!(

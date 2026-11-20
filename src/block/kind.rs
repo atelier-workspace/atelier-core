@@ -190,6 +190,12 @@ impl BlockKind {
         self.has_text() && !matches!(self, BlockKind::Title | BlockKind::Code)
     }
 
+    /// Whether the text of this type may have styles (bold, italic…):
+    /// every type with text, but the title and code.
+    pub fn holds_styles(self) -> bool {
+        self.has_text() && !matches!(self, BlockKind::Title | BlockKind::Code)
+    }
+
     /// Whether the text of this type may hold line breaks (`\n`): only code.
     /// Every other block is one paragraph of text.
     pub fn holds_line_breaks(self) -> bool {

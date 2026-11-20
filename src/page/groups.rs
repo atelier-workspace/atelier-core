@@ -163,7 +163,7 @@ impl Page {
         let mut pasted: Vec<Block> = blocks
             .into_iter()
             .filter(|block| block.kind != BlockKind::Title && block.kind.linked_page().is_none())
-            .map(|block| Block::new(block.kind, block.text).at_depth(block.depth))
+            .map(|block| block.copy_with_new_id())
             .collect();
         if pasted.is_empty() {
             return None;
@@ -222,7 +222,7 @@ impl Page {
         let copies: Vec<Block> = self.blocks[group.clone()]
             .iter()
             .filter(|block| block.kind.linked_page().is_none())
-            .map(|block| Block::new(block.kind, block.text.clone()).at_depth(block.depth))
+            .map(Block::copy_with_new_id)
             .collect();
         if copies.is_empty() {
             return None;
@@ -407,6 +407,10 @@ impl Page {
         for block in &mut self.blocks[group.clone()] {
             if block.kind.has_text() && block.kind != new_kind {
                 block.kind = new_kind;
+                // A code block has no styles.
+                if !new_kind.holds_styles() {
+                    block.marks.clear();
+                }
                 changed = true;
             }
         }

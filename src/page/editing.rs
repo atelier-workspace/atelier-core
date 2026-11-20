@@ -7,6 +7,7 @@
 use std::ops::Range;
 
 use super::Page;
+use crate::block::marks;
 use crate::block::{Block, BlockKind};
 use crate::caret::Caret;
 use crate::ids::DocumentId;
@@ -40,6 +41,7 @@ impl Page {
             new_text.replace(['\n', '\r'], " ")
         };
         block.text.replace_range(range.clone(), &inserted_text);
+        marks::shift_for_replacement(&mut block.marks, range.clone(), inserted_text.len());
         Some(Caret::new(block_index, range.start + inserted_text.len()))
     }
 
@@ -119,6 +121,7 @@ impl Page {
         }
 
         let text_after_caret = self.blocks[caret.block].text.split_off(caret.offset);
+        let marks_after_caret = marks::split_off(&mut self.blocks[caret.block].marks, caret.offset);
         let new_kind = match kind {
             BlockKind::Todo { .. } => BlockKind::Todo { checked: false },
             // Inside an open toggle, Enter writes its content, as in Notion.
@@ -129,7 +132,9 @@ impl Page {
         };
         self.blocks.insert(
             new_index,
-            Block::new(new_kind, text_after_caret).at_depth(new_depth),
+            Block::new(new_kind, text_after_caret)
+                .at_depth(new_depth)
+                .with_marks(marks_after_caret),
         );
         Caret::new(new_index, 0)
     }
@@ -254,7 +259,12 @@ impl Page {
         } else {
             removed_block.text.replace('\n', " ")
         };
-        self.blocks[previous_index].text.push_str(&merged_text);
+        let target = &mut self.blocks[previous_index];
+        target.text.push_str(&merged_text);
+        // The styles come along, where the target can have styles.
+        if target.kind.holds_styles() {
+            marks::append(&mut target.marks, removed_block.marks, junction);
+        }
         self.normalize_depths();
         Some(Caret::new(previous_index, junction))
     }
@@ -325,33 +335,36 @@ impl Page {
         let typed_prefix = &block.text[..caret.offset];
 
         if Some(typed_prefix) == BlockKind::Divider.markdown_shortcut() {
+            self.replace_text(caret.block, 0..caret.offset, "");
             let block = &mut self.blocks[caret.block];
-            block.text.replace_range(..caret.offset, "");
             block.kind = BlockKind::Divider;
             let text_after_shortcut = std::mem::take(&mut block.text);
+            let marks_after_shortcut = std::mem::take(&mut block.marks);
             // The paragraph below takes the text, and the children: a
             // divider can't have any.
             let depth = block.depth;
             self.blocks.insert(
                 caret.block + 1,
-                Block::new(BlockKind::Paragraph, text_after_shortcut).at_depth(depth),
+                Block::new(BlockKind::Paragraph, text_after_shortcut)
+                    .at_depth(depth)
+                    .with_marks(marks_after_shortcut),
             );
             return Some(Caret::new(caret.block + 1, 0));
         }
 
         if Some(typed_prefix) == BlockKind::Code.markdown_shortcut() {
+            self.replace_text(caret.block, 0..caret.offset, "");
             let block = &mut self.blocks[caret.block];
-            block.text.replace_range(..caret.offset, "");
             block.kind = BlockKind::Code;
+            block.marks.clear();
             // A code block can't have children: they move up.
             self.normalize_depths();
             return Some(Caret::new(caret.block, 0));
         }
 
         let new_kind = BlockKind::from_markdown_prefix(typed_prefix)?;
-        let block = &mut self.blocks[caret.block];
-        block.text.replace_range(..caret.offset, "");
-        block.kind = new_kind;
+        self.replace_text(caret.block, 0..caret.offset, "");
+        self.blocks[caret.block].kind = new_kind;
         Some(Caret::new(caret.block, 0))
     }
 
@@ -376,18 +389,26 @@ impl Page {
         if new_kind == BlockKind::Divider {
             let block = &mut self.blocks[block_index];
             let moved_text = std::mem::take(&mut block.text);
+            let moved_marks = std::mem::take(&mut block.marks);
             block.kind = BlockKind::Divider;
             // The paragraph below takes the text, and the children.
             let depth = block.depth;
             self.blocks.insert(
                 block_index + 1,
-                Block::new(BlockKind::Paragraph, moved_text).at_depth(depth),
+                Block::new(BlockKind::Paragraph, moved_text)
+                    .at_depth(depth)
+                    .with_marks(moved_marks),
             );
             // Lines of code become one paragraph each.
             self.split_lines_into_blocks(block_index + 1);
             return Some(Caret::new(block_index + 1, 0));
         }
-        self.blocks[block_index].kind = new_kind;
+        let block = &mut self.blocks[block_index];
+        block.kind = new_kind;
+        // A title or a code block has no styles.
+        if !new_kind.holds_styles() {
+            block.marks.clear();
+        }
         self.split_lines_into_blocks(block_index);
         // A code block can't have children: they move up.
         self.normalize_depths();

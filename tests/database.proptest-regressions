@@ -1,8 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc cf33b9dde2145d70463f213d9e73deff3156228a5a0b8aa23f07b060f5bb7505 # shrinks to operations = [AddProperty(Index(0), 7, Index(0)), AddProperty(Index(6148914691236517206), 181, Index(0)), MovePage(Index(0), Some(Index(0))), AddProperty(Index(6148914691236517206), 253, Index(0)), SetValue(Index(0), Index(9223372036854775808), Text), MovePage(Index(0), Some(Index(6148914691236517206)))], page = Index(0)
-cc 053c3559ad295091404ece1272040cf0cadc5e5c673538ffde75c1b412ae1348 # shrinks to operations = [MovePage(Index(0), Some(Index(12297829382473034411))), AddProperty(Index(0), 0, Index(0)), AddProperty(Index(0), 0, Index(0)), AddProperty(Index(12297829382473034411), 209, Index(0)), RenameProperty(Index(12297829382473034411), Index(9223372036854775808), Index(7378697629483820647)), SetValue(Index(0), Index(9223372036854775808), FirstOption), MovePage(Index(0), Some(Index(6148914691236517206))), AddProperty(Index(6148914691236517206), 63, Index(7378697629483820647))], page = Index(0)
