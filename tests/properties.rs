@@ -814,6 +814,27 @@ proptest! {
         }
     }
 
+    /// A drag never goes deeper than a move could, and always has somewhere
+    /// to go where a move has.
+    #[test]
+    fn drag_depths_are_a_part_of_move_depths(
+        page in page(),
+        anchor in any::<Index>(),
+        focus in any::<Index>(),
+        before in any::<Index>(),
+    ) {
+        let group = page.group_between(anchor.index(page.blocks.len()), focus.index(page.blocks.len()));
+        let before = before.index(page.blocks.len() + 1);
+        let move_depths = page.depths_for_move(&group, before);
+        let drag_depths = page.depths_for_drag(&group, before);
+        prop_assert_eq!(move_depths.is_some(), drag_depths.is_some());
+        if let (Some(move_depths), Some(drag_depths)) = (move_depths, drag_depths) {
+            prop_assert_eq!(drag_depths.start(), move_depths.start());
+            prop_assert!(drag_depths.end() <= move_depths.end());
+            prop_assert!(drag_depths.start() <= drag_depths.end());
+        }
+    }
+
     /// Deleting a group removes exactly its blocks, except page blocks.
     #[test]
     fn deleting_a_group_removes_exactly_its_text_blocks(

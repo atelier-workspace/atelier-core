@@ -192,11 +192,7 @@ impl Page {
             return None;
         }
         // The blocks around the new place, once the group has left it.
-        let above_index = if before == group.end {
-            group.start - 1
-        } else {
-            before - 1
-        };
+        let above_index = Self::index_above_drop(group, before);
         let below_index = if before == group.start {
             group.end
         } else {
@@ -210,6 +206,39 @@ impl Page {
         };
         let shallowest = self.blocks.get(below_index).map_or(0, |below| below.depth);
         Some(shallowest..=deepest)
+    }
+
+    /// The depths a group dragged by the mouse can take right above the
+    /// block at `before`: those of [`Page::depths_for_move`], but, like Tab,
+    /// only list items and toggles may become a child of the block above
+    /// ([`BlockKind::nests_with_tab`], decided by the group's first block).
+    /// Other blocks go at most beside the block above, unless the tree puts
+    /// them deeper (dropped between a block and its first child).
+    ///
+    /// Returns `None` where the group can't go, as `depths_for_move`.
+    pub fn depths_for_drag(
+        &self,
+        group: &Range<usize>,
+        before: usize,
+    ) -> Option<RangeInclusive<usize>> {
+        let allowed = self.depths_for_move(group, before)?;
+        if self.blocks[group.start].kind.nests_with_tab() {
+            return Some(allowed);
+        }
+        let above_depth = self.blocks[Self::index_above_drop(group, before)].depth;
+        let deepest = above_depth.max(*allowed.start());
+        Some(*allowed.start()..=deepest)
+    }
+
+    /// The block that will be right above a moved group, once the group has
+    /// left its place (indexes of the page before the move). The caller has
+    /// checked that the place is valid.
+    fn index_above_drop(group: &Range<usize>, before: usize) -> usize {
+        if before == group.end {
+            group.start - 1
+        } else {
+            before - 1
+        }
     }
 
     // --- Changing the tree ------------------------------------------------------
@@ -436,6 +465,29 @@ mod tests {
         assert_eq!(page.bullet_level(2), 0);
         assert_eq!(page.bullet_level(3), 1);
         assert_eq!(page.bullet_level(5), 2);
+    }
+
+    #[test]
+    fn dragging_nests_only_lists_and_toggles_under_the_block_above() {
+        const BULLET: BlockKind = BlockKind::Bulleted;
+        let page = tree(&[
+            (BlockKind::Title, "T", 0),
+            (OPEN, "toggle", 0),
+            (TEXT, "inside", 1),
+            (TEXT, "p", 0),
+            (BULLET, "bullet", 0),
+            (TEXT, "text", 0),
+        ]);
+        let bullet = 4..5;
+        let text = 5..6;
+        // Under "p": a bullet may become its child, a paragraph may not.
+        assert_eq!(page.depths_for_drag(&bullet, 4), Some(0..=1));
+        assert_eq!(page.depths_for_drag(&text, 4), Some(0..=0));
+        // Under "inside": the paragraph may stay in the toggle, beside it.
+        assert_eq!(page.depths_for_drag(&text, 3), Some(0..=1));
+        // Between the toggle and its child, the tree puts it inside anyway.
+        assert_eq!(page.depths_for_drag(&text, 2), Some(1..=1));
+        assert_eq!(page.depths_for_drag(&text, 0), None);
     }
 
     #[test]
