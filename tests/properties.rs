@@ -111,6 +111,10 @@ enum Op {
         before: Index,
         depth: usize,
     },
+    /// Cmd+Shift+Up on selected blocks.
+    MoveBlocksUp,
+    /// Cmd+Shift+Down on selected blocks.
+    MoveBlocksDown,
     /// Tab on selected blocks.
     IndentBlocks,
     /// Shift+Tab on selected blocks.
@@ -139,6 +143,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::DeleteBlocks),
         1 => Just(Op::DuplicateBlocks),
         2 => (any::<Index>(), 0..5usize).prop_map(|(before, depth)| Op::MoveBlocks { before, depth }),
+        1 => Just(Op::MoveBlocksUp),
+        1 => Just(Op::MoveBlocksDown),
         1 => Just(Op::IndentBlocks),
         1 => Just(Op::OutdentBlocks),
         1 => any_kind().prop_map(Op::TurnBlocksInto),
@@ -360,6 +366,14 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
                     depth: *depth,
                 },
             );
+            None
+        }
+        Op::MoveBlocksUp => {
+            page.move_blocks_up(group);
+            None
+        }
+        Op::MoveBlocksDown => {
+            page.move_blocks_down(group);
             None
         }
         Op::IndentBlocks => {
@@ -832,6 +846,49 @@ proptest! {
             prop_assert_eq!(drag_depths.start(), move_depths.start());
             prop_assert!(drag_depths.end() <= move_depths.end());
             prop_assert!(drag_depths.start() <= drag_depths.end());
+        }
+    }
+
+    /// Cmd+Shift+Up then Cmd+Shift+Down gives the page back when the group
+    /// jumped over a sibling (rather than leaving its parent) and starts at
+    /// its shallowest level, and a move never loses or gains a block. (A
+    /// group that starts deeper than it ends can't keep its shape above a
+    /// deep sibling: found by this property, see
+    /// `a_group_that_ends_shallower_moves_up_inside_the_branch_above`.)
+    #[test]
+    fn moving_up_over_a_sibling_then_down_is_a_round_trip(
+        page in page(),
+        anchor in any::<Index>(),
+        focus in any::<Index>(),
+    ) {
+        let mut page = page;
+        let group = page.group_between(anchor.index(page.blocks.len()), focus.index(page.blocks.len()));
+        // Only the title drawn: nothing to move.
+        if group.is_empty() {
+            return Ok(());
+        }
+        let first_depth = page.blocks[group.start].depth;
+        // The nearest block above at the same depth or shallower: a sibling
+        // when it is at the same depth (and isn't the title).
+        let above = (0..group.start).rev().find(|&index| page.blocks[index].depth <= first_depth);
+        let has_previous_sibling = above
+            .is_some_and(|index| index > 0 && page.blocks[index].depth == first_depth);
+        let starts_at_its_shallowest = page.blocks[group.clone()]
+            .iter()
+            .all(|block| block.depth >= first_depth);
+        let before = page.clone();
+        let ids_before = sorted_ids(&page.blocks);
+        let moved_start = group.start;
+        if let Some(moved) = page.move_blocks_up(group) {
+            prop_assert_eq!(sorted_ids(&page.blocks), ids_before);
+            prop_assert_eq!(page.validate(), Ok(()));
+            // A hidden group (the editor never moves one) opens the closed
+            // toggle around its new place.
+            let visible = !before.is_hidden(moved_start);
+            if has_previous_sibling && starts_at_its_shallowest && visible {
+                prop_assert!(page.move_blocks_down(moved).is_some());
+                prop_assert_eq!(&page.blocks, &before.blocks);
+            }
         }
     }
 

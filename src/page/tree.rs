@@ -60,7 +60,7 @@ impl Page {
 
     /// The sibling right above a block (same parent), `None` if it is the
     /// first child.
-    fn previous_sibling(&self, block_index: usize) -> Option<usize> {
+    pub(super) fn previous_sibling(&self, block_index: usize) -> Option<usize> {
         let depth = self.blocks[block_index].depth;
         let above = (0..block_index)
             .rev()
