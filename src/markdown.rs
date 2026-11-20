@@ -35,7 +35,7 @@
 //! A mention of a page is written as `@` and the page's title
 //! ([`blocks_to_markdown_with_titles`]); Markdown read back has no mentions.
 
-use crate::block::{Block, BlockKind, MENTION_CHARACTER, TextMark, TextStyle};
+use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::ids::DocumentId;
 use crate::page::Page;
 
@@ -107,7 +107,7 @@ pub fn blocks_to_markdown_with_titles(
         if block.kind != BlockKind::Numbered {
             next_numbers[depth] = 1;
         }
-        let text = with_mention_titles(
+        let text = with_inline_objects(
             &styled_text(&block.text, &block.marks),
             &block.marks,
             title_of,
@@ -142,7 +142,7 @@ pub fn blocks_from_markdown(markdown: &str) -> Vec<Block> {
             continue;
         }
         // Mention characters come only from mentions made in Atelier.
-        let line = &line.replace(MENTION_CHARACTER, "");
+        let line = &line.replace(INLINE_OBJECT_CHARACTER, "");
         let content = line.trim();
         let indentation = indentation_width(line);
         while indentation_levels
@@ -192,30 +192,89 @@ fn style_markers(style: &TextStyle) -> Option<(String, String)> {
         TextStyle::Strikethrough => same("~~"),
         TextStyle::Code => same("`"),
         TextStyle::Link { url } => Some(("[".to_string(), format!("]({url})"))),
-        TextStyle::Underline | TextStyle::Mention { .. } => None,
+        // Objects are written by `with_inline_objects`.
+        TextStyle::Underline | TextStyle::Mention { .. } | TextStyle::Equation { .. } => None,
     }
 }
 
-/// Replaces each mention character of a line by `@` and its page's title,
-/// in the order of the block's mentions.
-fn with_mention_titles(
+/// Replaces each object character of a line, in the order of the block's
+/// objects: a mention by `@` and its page's title, an equation by its
+/// source between dollars (`$x^2$`).
+fn with_inline_objects(
     line: &str,
     marks: &[TextMark],
     title_of: &dyn Fn(DocumentId) -> String,
 ) -> String {
-    let mut titles = marks
-        .iter()
-        .filter_map(|mark| mark.style.mentioned_page())
-        .map(|page| format!("@{}", title_of(page)));
+    let mut objects = marks.iter().filter_map(|mark| match &mark.style {
+        TextStyle::Mention { page } => Some(format!("@{}", title_of(*page))),
+        TextStyle::Equation { latex } => Some(format!("${latex}$")),
+        _ => None,
+    });
     line.chars()
         .map(|character| {
-            if character == MENTION_CHARACTER {
-                titles.next().unwrap_or_default()
+            if character == INLINE_OBJECT_CHARACTER {
+                objects.next().unwrap_or_default()
             } else {
                 character.to_string()
             }
         })
         .collect()
+}
+
+/// Reads inline equations (`$x^2$`) in a line: returns the line with an
+/// object character in place of each, and their sources in order. As in
+/// Pandoc, the opening `$` is followed by a non-space, the closing one
+/// preceded by a non-space and not followed by a digit, so `$5 and $6`
+/// stays text; `\$` is a dollar, and code spans are left alone.
+fn text_and_equations(line: &str) -> (String, Vec<String>) {
+    let mut text = String::with_capacity(line.len());
+    let mut sources = Vec::new();
+    let mut in_code = false;
+    let mut position = 0;
+    while position < line.len() {
+        let rest = &line[position..];
+        let character = rest.chars().next().unwrap_or_default();
+        if character == '`' {
+            in_code = !in_code;
+        }
+        let escaped = line[..position].ends_with('\\');
+        let opens = character == '$'
+            && !in_code
+            && !escaped
+            && rest[1..]
+                .chars()
+                .next()
+                .is_some_and(|next| !next.is_whitespace() && next != '$');
+        let closing = opens.then(|| closing_dollar(&rest[1..])).flatten();
+        match closing {
+            Some(source_length) => {
+                sources.push(rest[1..1 + source_length].to_string());
+                text.push(INLINE_OBJECT_CHARACTER);
+                position += 1 + source_length + 1;
+            }
+            None => {
+                text.push(character);
+                position += character.len_utf8();
+            }
+        }
+    }
+    (text, sources)
+}
+
+/// The length of an equation's source in `after_opening` (what follows an
+/// opening `$`), up to the first `$` that can close it.
+fn closing_dollar(after_opening: &str) -> Option<usize> {
+    after_opening
+        .char_indices()
+        .filter(|&(_, character)| character == '$')
+        .map(|(index, _)| index)
+        .find(|&index| {
+            let before = after_opening[..index].chars().next_back();
+            let after = after_opening[index + 1..].chars().next();
+            index > 0
+                && before.is_some_and(|character| !character.is_whitespace() && character != '\\')
+                && !after.is_some_and(|character| character.is_ascii_digit())
+        })
 }
 
 /// A block's text with its styles written as Markdown markers. Marks that
@@ -336,8 +395,10 @@ struct MarkerToken {
 /// without the markers that pair up, and the styles they make. Markers
 /// that don't pair up stay in the text.
 fn text_and_styles(line: &str) -> (String, Vec<TextMark>) {
-    // Links first: their text may hold style markers, read next.
-    let (without_links, links) = text_and_links(line);
+    // Equations first: their sources hold `_` and `*` that aren't styles.
+    let (without_equations, equation_sources) = text_and_equations(line);
+    // Links next: their text may hold style markers, read last.
+    let (without_links, links) = text_and_links(&without_equations);
     let markdown = without_links.as_str();
     let tokens = marker_tokens(markdown);
     // Pairs of tokens (opening, closing) that make a style.
@@ -394,6 +455,18 @@ fn text_and_styles(line: &str) -> (String, Vec<TextMark>) {
             link.style,
         )
     }));
+    // Each object character left is an equation's, in order.
+    let equation_characters = text.match_indices(INLINE_OBJECT_CHARACTER);
+    marks.extend(
+        equation_characters
+            .zip(equation_sources)
+            .map(|((start, character), latex)| {
+                TextMark::new(
+                    start..start + character.len(),
+                    TextStyle::Equation { latex },
+                )
+            }),
+    );
     crate::block::marks::normalize(&mut marks);
     (text, marks)
 }
@@ -804,8 +877,11 @@ mod tests {
     #[test]
     fn mentions_are_written_as_the_page_title() {
         let page = DocumentId::new();
-        let block = Block::new(BlockKind::Paragraph, format!("see {MENTION_CHARACTER} now"))
-            .with_marks(vec![TextMark::new(4..7, TextStyle::Mention { page })]);
+        let block = Block::new(
+            BlockKind::Paragraph,
+            format!("see {INLINE_OBJECT_CHARACTER} now"),
+        )
+        .with_marks(vec![TextMark::new(4..7, TextStyle::Mention { page })]);
         let title_of = |mentioned: DocumentId| {
             assert_eq!(mentioned, page);
             "Kyoto".to_string()
@@ -814,8 +890,77 @@ mod tests {
             blocks_to_markdown_with_titles(&[block], &title_of),
             "see @Kyoto now"
         );
-        let read_back = blocks_from_markdown(&format!("a{MENTION_CHARACTER}b"));
+        let read_back = blocks_from_markdown(&format!("a{INLINE_OBJECT_CHARACTER}b"));
         assert_eq!(read_back[0].text, "ab", "no stray mention character");
+    }
+
+    #[test]
+    fn equations_are_written_and_read_back_between_dollars() {
+        let block = Block::new(
+            BlockKind::Paragraph,
+            format!("so {INLINE_OBJECT_CHARACTER} and **{INLINE_OBJECT_CHARACTER}**"),
+        )
+        .with_marks(vec![
+            TextMark::new(
+                3..6,
+                TextStyle::Equation {
+                    latex: "x_1 * y_2".to_string(),
+                },
+            ),
+            TextMark::new(
+                11..14,
+                TextStyle::Equation {
+                    latex: "z".to_string(),
+                },
+            ),
+        ]);
+        let markdown = blocks_to_markdown(std::slice::from_ref(&block));
+        assert_eq!(markdown, "so $x_1 * y_2$ and **$z$**");
+        let read_back = &blocks_from_markdown(&markdown)[0];
+        assert_eq!(
+            read_back.text,
+            format!("so {INLINE_OBJECT_CHARACTER} and {INLINE_OBJECT_CHARACTER}")
+        );
+        assert_eq!(
+            read_back.marks,
+            [
+                TextMark::new(
+                    3..6,
+                    TextStyle::Equation {
+                        latex: "x_1 * y_2".to_string()
+                    }
+                ),
+                TextMark::new(11..14, TextStyle::Bold),
+                TextMark::new(
+                    11..14,
+                    TextStyle::Equation {
+                        latex: "z".to_string()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn dollars_that_are_not_equations_stay_text() {
+        for line in [
+            "costs $5 and $6",
+            "a $ b $ c",
+            "`$x$` in code",
+            "escaped \\$x$",
+            "lone $",
+            "$$",
+        ] {
+            let block = &blocks_from_markdown(line)[0];
+            assert_eq!(block.text, line.replace('`', ""), "{line}");
+            assert!(
+                block
+                    .marks
+                    .iter()
+                    .all(|mark| mark.style.equation_source().is_none()),
+                "{line}"
+            );
+        }
     }
 
     #[test]

@@ -36,7 +36,7 @@ impl Page {
             return None;
         }
         // Only `insert_mention` puts mention characters in a text.
-        let new_text = new_text.replace(crate::block::MENTION_CHARACTER, "");
+        let new_text = new_text.replace(crate::block::INLINE_OBJECT_CHARACTER, "");
         let inserted_text = if block.kind.holds_line_breaks() {
             new_text.replace("\r\n", "\n").replace('\r', "\n")
         } else {

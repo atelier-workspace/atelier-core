@@ -11,7 +11,7 @@ mod kind;
 pub(crate) mod marks;
 
 pub use kind::BlockKind;
-pub use marks::{MENTION_CHARACTER, TextMark, TextStyle};
+pub use marks::{INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 
 use serde::{Deserialize, Serialize};
 
@@ -93,11 +93,18 @@ impl Block {
     }
 
     /// Removes every style from the text, for a block becoming a kind that
-    /// can't have any (code). Mentions go entirely: without its mark, a
-    /// mention character would mean nothing.
+    /// can't have any (code, or text merged into the title). An equation
+    /// becomes its LaTeX source; a mention goes entirely, since its page's
+    /// title isn't known here.
     pub fn clear_styles(&mut self) {
-        self.marks.clear();
-        self.text.retain(|character| character != MENTION_CHARACTER);
+        let marks = std::mem::take(&mut self.marks);
+        // From the end, so the objects still to replace don't move.
+        for mark in marks.iter().rev() {
+            if mark.style.is_inline_object() {
+                let source = mark.style.equation_source().unwrap_or_default();
+                self.text.replace_range(mark.range.clone(), source);
+            }
+        }
     }
 
     /// The same block, with these styles on its text.

@@ -10,7 +10,7 @@
 
 use atelier_core::{
     Block, BlockFont, BlockKind, BlockPlace, Caret, DocumentId, DocumentInfo, EditKind,
-    MENTION_CHARACTER, Page, PageCaret, SqlitePageStore, TextStyle, Workspace,
+    INLINE_OBJECT_CHARACTER, Page, PageCaret, SqlitePageStore, TextStyle, Workspace,
     blocks_from_markdown, blocks_to_markdown, decode_blocks, decode_page, encode_blocks,
     encode_page, next_boundary, next_word_end, previous_boundary, previous_word_start,
 };
@@ -23,7 +23,7 @@ use proptest::sample::Index;
 /// a skin-tone modifier, which form one grapheme together), spaces, line
 /// breaks, and the characters used by Markdown shortcuts and the `/` menu.
 fn text() -> impl Strategy<Value = String> {
-    "[abé👍🏽 \n#*_~`\\-\\[\\]x>/1.]{0,12}"
+    "[abé👍🏽 \n#*_~`$\\-\\[\\]x>/1.]{0,12}"
 }
 
 /// Any block type, including `Title` and page blocks: some properties check
@@ -162,6 +162,13 @@ enum Op {
     TypeAnywhere(String),
     /// Mention a page at the cursor (the `@` menu).
     Mention,
+    /// Put an equation of this source at the cursor.
+    Equation(String),
+    /// Cmd+Shift+E on the selection.
+    TurnIntoEquation,
+    /// Change the source of an equation at the cursor, if any (blank
+    /// removes it).
+    SetEquation(String),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -190,6 +197,9 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::OutdentBlocks),
         1 => any_kind().prop_map(Op::TurnBlocksInto),
         1 => Just(Op::Mention),
+        1 => text().prop_map(Op::Equation),
+        1 => Just(Op::TurnIntoEquation),
+        1 => text().prop_map(Op::SetEquation),
     ]
 }
 
@@ -409,9 +419,12 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
             let after_shortcut = page
                 .apply_markdown_shortcut(after_typing)
                 .unwrap_or(after_typing);
+            let after_inline_shortcut = page
+                .apply_inline_shortcut(after_shortcut)
+                .unwrap_or(after_shortcut);
             Some(
-                page.apply_inline_shortcut(after_shortcut)
-                    .unwrap_or(after_shortcut),
+                page.apply_equation_shortcut(after_inline_shortcut)
+                    .unwrap_or(after_inline_shortcut),
             )
         }
         Op::ReplaceSelection(typed) => {
@@ -500,6 +513,13 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
             None
         }
         Op::Mention => page.insert_mention(caret, DocumentId::new()),
+        Op::Equation(latex) => page.insert_equation(caret, latex),
+        Op::TurnIntoEquation => {
+            let selection_end = *step.selection_end.get(&boundaries(text));
+            let range = caret.offset.min(selection_end)..caret.offset.max(selection_end);
+            page.turn_into_equation(caret.block, range)
+        }
+        Op::SetEquation(latex) => page.set_equation(caret.block, caret.offset, latex),
     }
 }
 
@@ -700,7 +720,7 @@ proptest! {
         page.blocks.pop();
         for text in texts {
             // Line breaks and lone mention characters make a page invalid.
-            let text = text.replace(['\n', '\r', MENTION_CHARACTER], " ");
+            let text = text.replace(['\n', '\r', INLINE_OBJECT_CHARACTER], " ");
             page.blocks.push(Block::new(BlockKind::Paragraph, text));
         }
         prop_assert_eq!(decode_page(&encode_page(&page)), Ok(page));

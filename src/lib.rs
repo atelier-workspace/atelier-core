@@ -60,7 +60,7 @@ mod workspace;
 #[cfg(test)]
 mod test_support;
 
-pub use block::{Block, BlockFont, BlockKind, MENTION_CHARACTER, TextMark, TextStyle};
+pub use block::{Block, BlockFont, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 pub use caret::Caret;
 pub use clipboard::{decode_blocks, encode_blocks};
 pub use crypto::{

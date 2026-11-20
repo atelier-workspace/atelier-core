@@ -1,5 +1,6 @@
 //! Text styles inside a block (ADR 0013): bold, italic, underline,
-//! strikethrough, inline code, and later links, mentions and equations.
+//! strikethrough, inline code, links, and the inline objects (page
+//! mentions and equations).
 //!
 //! A block's text stays plain text; its styles are **marks** beside it,
 //! each one a byte range of the text and a [`TextStyle`]. The cursor, words,
@@ -23,11 +24,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::DocumentId;
 
-/// The character that stands for a mention in a block's text (U+FFFC,
-/// "object replacement character"): one character for the cursor, drawn
-/// as the mentioned page's current title. Only `Page::insert_mention` puts
-/// one in a text; typed or pasted ones are removed.
-pub const MENTION_CHARACTER: char = '\u{FFFC}';
+/// The character that stands for an inline object in a block's text: a
+/// page mention or an equation (U+FFFC, "object replacement character").
+/// It is one character for the cursor, and its mark says what it is; the
+/// app draws the page's title or the equation in its place. Only
+/// `Page::insert_mention` and the equation functions put one in a text;
+/// typed or pasted ones are removed.
+pub const INLINE_OBJECT_CHARACTER: char = '\u{FFFC}';
 
 /// A style of a piece of text. New styles go last: saved pages store a
 /// style by its position in this list.
@@ -50,10 +53,17 @@ pub enum TextStyle {
         url: String,
     },
     /// A mention of a page (`@Page`), on exactly one
-    /// [`MENTION_CHARACTER`]. Two mentions side by side stay two marks.
+    /// [`INLINE_OBJECT_CHARACTER`]. Two mentions side by side stay two marks.
     Mention {
         /// The mentioned page. It may have been deleted since.
         page: DocumentId,
+    },
+    /// An inline equation (Cmd+Shift+E), on exactly one
+    /// [`INLINE_OBJECT_CHARACTER`]: its LaTeX source. Two equations side
+    /// by side stay two marks.
+    Equation {
+        /// The LaTeX source, on one line, never empty (`x^2 + y^2`).
+        latex: String,
     },
 }
 
@@ -64,8 +74,26 @@ impl TextStyle {
     pub fn continues_when_typing(&self) -> bool {
         !matches!(
             self,
-            TextStyle::Code | TextStyle::Link { .. } | TextStyle::Mention { .. }
+            TextStyle::Code
+                | TextStyle::Link { .. }
+                | TextStyle::Mention { .. }
+                | TextStyle::Equation { .. }
         )
+    }
+
+    /// Whether this style makes an inline object (a mention, an equation):
+    /// it sits on exactly one [`INLINE_OBJECT_CHARACTER`], and only the
+    /// functions making objects create it.
+    pub fn is_inline_object(&self) -> bool {
+        matches!(self, TextStyle::Mention { .. } | TextStyle::Equation { .. })
+    }
+
+    /// The LaTeX source of an equation, `None` for other styles.
+    pub fn equation_source(&self) -> Option<&str> {
+        match self {
+            TextStyle::Equation { latex } => Some(latex),
+            _ => None,
+        }
     }
 
     /// The page this style mentions, `None` for other styles.
@@ -108,8 +136,8 @@ pub(crate) fn normalize(marks: &mut Vec<TextMark>) {
     });
     let mut joined: Vec<TextMark> = Vec::with_capacity(marks.len());
     for mark in marks.drain(..) {
-        // Two mentions side by side are two mentions, never one.
-        let joins = mark.style.mentioned_page().is_none();
+        // Two objects side by side are two objects, never one.
+        let joins = !mark.style.is_inline_object();
         match joined.last_mut() {
             Some(previous)
                 if joins
@@ -142,25 +170,34 @@ pub(crate) fn are_valid(marks: &[TextMark], text: &str) -> bool {
     });
     let mut normalized = marks.to_vec();
     normalize(&mut normalized);
-    // Each mention is on exactly one mention character, and each mention
-    // character has exactly one mention.
-    let mention_ranges: Vec<&Range<usize>> = marks
+    // Each object is on exactly one object character, and each object
+    // character has exactly one object. An equation is never empty.
+    let object_ranges: Vec<&Range<usize>> = marks
         .iter()
-        .filter(|mark| mark.style.mentioned_page().is_some())
+        .filter(|mark| mark.style.is_inline_object())
         .map(|mark| &mark.range)
         .collect();
-    let mentions_fit = mention_ranges.iter().all(|range| {
+    let objects_fit = object_ranges.iter().all(|range| {
         text.get((*range).clone())
-            .is_some_and(|mentioned| mentioned.chars().eq([MENTION_CHARACTER]))
+            .is_some_and(|object| object.chars().eq([INLINE_OBJECT_CHARACTER]))
     });
-    let every_character_mentioned = text.match_indices(MENTION_CHARACTER).all(|(start, _)| {
-        mention_ranges
-            .iter()
-            .filter(|range| range.start == start)
-            .count()
-            == 1
-    });
-    fits && normalized == marks && mentions_fit && every_character_mentioned
+    let every_character_an_object =
+        text.match_indices(INLINE_OBJECT_CHARACTER)
+            .all(|(start, _)| {
+                object_ranges
+                    .iter()
+                    .filter(|range| range.start == start)
+                    .count()
+                    == 1
+            });
+    let equations_have_a_source = marks
+        .iter()
+        .filter_map(|mark| mark.style.equation_source())
+        .all(|latex| !latex.trim().is_empty() && !latex.contains(['\n', '\r']));
+    fits && normalized == marks
+        && objects_fit
+        && every_character_an_object
+        && equations_have_a_source
 }
 
 /// Moves the marks after the bytes `replaced` were replaced by

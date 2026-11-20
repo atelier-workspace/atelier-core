@@ -13,7 +13,9 @@
 //! - `invariants`: the rules a page always respects, and how to check them.
 
 mod editing;
+mod equations;
 mod groups;
+mod inline_objects;
 mod invariants;
 mod mentions;
 mod styles;

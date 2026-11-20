@@ -90,8 +90,8 @@ impl Page {
         style: &TextStyle,
     ) -> Option<bool> {
         let block = &mut self.blocks[block_index];
-        // Mentions are made by `insert_mention` only.
-        if range.is_empty() || !block.kind.holds_styles() || style.mentioned_page().is_some() {
+        // Mentions and equations are made by their own functions only.
+        if range.is_empty() || !block.kind.holds_styles() || style.is_inline_object() {
             return None;
         }
         assert!(
@@ -254,8 +254,7 @@ impl Page {
         on: bool,
     ) {
         let block = &mut self.blocks[block_index];
-        let is_mention = style.mentioned_page().is_some();
-        if !is_mention
+        if !style.is_inline_object()
             && !range.is_empty()
             && block.kind.holds_styles()
             && range.end <= block.text.len()

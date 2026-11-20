@@ -1,6 +1,7 @@
 //! Mentions of pages in the text (`@Page`, ADR 0013 step 3).
 //!
-//! A mention is one [`MENTION_CHARACTER`] in a block's text, with a
+//! A mention is an inline object (see `inline_objects`): one
+//! [`INLINE_OBJECT_CHARACTER`] in a block's text, with a
 //! `TextStyle::Mention` mark on it naming the page. The cursor, deleting,
 //! Enter and merges treat it as one character, so a mention is never cut;
 //! the app draws it as the page's current title, so renaming the page
@@ -8,7 +9,7 @@
 //! workspace's index ([`Page::mentioned_pages`]), for the backlinks.
 
 use super::Page;
-use crate::block::{MENTION_CHARACTER, TextStyle, marks};
+use crate::block::TextStyle;
 use crate::caret::Caret;
 use crate::ids::DocumentId;
 
@@ -17,26 +18,7 @@ impl Page {
     /// the cursor right after it. Returns `None`, and changes nothing, in a
     /// block whose text can't have styles (the title, code).
     pub fn insert_mention(&mut self, caret: Caret, page: DocumentId) -> Option<Caret> {
-        if !self.blocks[caret.block].kind.holds_styles() {
-            return None;
-        }
-        let block = &mut self.blocks[caret.block];
-        let mut character = [0; 4];
-        let inserted: &str = MENTION_CHARACTER.encode_utf8(&mut character);
-        // Inserted directly: `replace_text` removes mention characters.
-        block.text.insert_str(caret.offset, inserted);
-        let mention = caret.offset..caret.offset + inserted.len();
-        marks::shift_for_replacement(&mut block.marks, caret.offset..caret.offset, inserted.len());
-        // A style continuing over the mention (bold before it) stays, but
-        // nothing else than the mention may be on its character's place
-        // as a mention.
-        marks::set_style(
-            &mut block.marks,
-            mention.clone(),
-            &TextStyle::Mention { page },
-            true,
-        );
-        Some(Caret::new(caret.block, mention.end))
+        self.insert_inline_object(caret, TextStyle::Mention { page })
     }
 
     /// Removes every mention of the `deleted` pages from the text: the
@@ -81,7 +63,7 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::{Block, BlockKind, TextMark};
+    use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark};
 
     fn page_with_text(text: &str) -> Page {
         Page::from_blocks(vec![
@@ -92,7 +74,7 @@ mod tests {
 
     fn mention(at: usize, page: DocumentId) -> TextMark {
         TextMark::new(
-            at..at + MENTION_CHARACTER.len_utf8(),
+            at..at + INLINE_OBJECT_CHARACTER.len_utf8(),
             TextStyle::Mention { page },
         )
     }
@@ -102,7 +84,10 @@ mod tests {
         let kyoto = DocumentId::new();
         let mut page = page_with_text("see  now");
         let caret = page.insert_mention(Caret::new(1, 4), kyoto).unwrap();
-        assert_eq!(page.blocks[1].text, format!("see {MENTION_CHARACTER} now"));
+        assert_eq!(
+            page.blocks[1].text,
+            format!("see {INLINE_OBJECT_CHARACTER} now")
+        );
         assert_eq!(page.blocks[1].marks, [mention(4, kyoto)]);
         assert_eq!(caret, Caret::new(1, 7));
         assert_eq!(page.mentioned_pages(), [kyoto]);
@@ -145,7 +130,7 @@ mod tests {
     #[test]
     fn typed_or_pasted_mention_characters_are_removed() {
         let mut page = page_with_text("");
-        page.replace_text(1, 0..0, &format!("a{MENTION_CHARACTER}b"));
+        page.replace_text(1, 0..0, &format!("a{INLINE_OBJECT_CHARACTER}b"));
         assert_eq!(page.blocks[1].text, "ab");
         assert_eq!(page.validate(), Ok(()));
     }
@@ -223,7 +208,7 @@ mod tests {
         let caret = page.insert_mention(caret, osaka).unwrap();
         page.insert_mention(caret, kyoto);
         page.remove_mentions_of(&[kyoto]);
-        assert_eq!(page.blocks[1].text, format!("a{MENTION_CHARACTER}b"));
+        assert_eq!(page.blocks[1].text, format!("a{INLINE_OBJECT_CHARACTER}b"));
         assert_eq!(page.blocks[1].marks, [mention(1, osaka)]);
         assert_eq!(page.validate(), Ok(()));
     }
@@ -231,7 +216,7 @@ mod tests {
     #[test]
     fn a_mention_character_without_its_mark_is_refused() {
         let mut page = page_with_text("");
-        page.blocks[1].text = MENTION_CHARACTER.to_string();
+        page.blocks[1].text = INLINE_OBJECT_CHARACTER.to_string();
         assert_eq!(
             page.validate(),
             Err(crate::page::InvariantError::InvalidStyles(1))
