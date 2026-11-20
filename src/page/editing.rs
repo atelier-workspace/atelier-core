@@ -35,6 +35,8 @@ impl Page {
         if !block.kind.has_text() {
             return None;
         }
+        // Only `insert_mention` puts mention characters in a text.
+        let new_text = new_text.replace(crate::block::MENTION_CHARACTER, "");
         let inserted_text = if block.kind.holds_line_breaks() {
             new_text.replace("\r\n", "\n").replace('\r', "\n")
         } else {
@@ -257,8 +259,13 @@ impl Page {
         for child in &mut self.blocks[block_index + 1..children_end] {
             child.depth = child.depth - removed_depth + new_parent_depth;
         }
-        let removed_block = self.blocks.remove(block_index);
+        let mut removed_block = self.blocks.remove(block_index);
         let junction = self.blocks[previous_index].text.len();
+        // Merged into the title or code, the text loses its styles, and
+        // its mentions.
+        if !self.blocks[previous_index].kind.holds_styles() {
+            removed_block.clear_styles();
+        }
         // Lines of code merged into a one-line block are joined by spaces.
         let merged_text = if self.blocks[previous_index].kind.holds_line_breaks() {
             removed_block.text
@@ -362,7 +369,7 @@ impl Page {
             self.replace_text(caret.block, 0..caret.offset, "");
             let block = &mut self.blocks[caret.block];
             block.kind = BlockKind::Code;
-            block.marks.clear();
+            block.clear_styles();
             // A code block can't have children: they move up.
             self.normalize_depths();
             return Some(Caret::new(caret.block, 0));
@@ -413,7 +420,7 @@ impl Page {
         block.kind = new_kind;
         // A title or a code block has no styles.
         if !new_kind.holds_styles() {
-            block.marks.clear();
+            block.clear_styles();
         }
         self.split_lines_into_blocks(block_index);
         // A code block can't have children: they move up.

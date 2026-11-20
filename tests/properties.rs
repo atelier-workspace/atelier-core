@@ -9,10 +9,10 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    Block, BlockFont, BlockKind, BlockPlace, Caret, DocumentId, DocumentInfo, EditKind, Page,
-    PageCaret, SqlitePageStore, TextStyle, Workspace, blocks_from_markdown, blocks_to_markdown,
-    decode_blocks, decode_page, encode_blocks, encode_page, next_boundary, next_word_end,
-    previous_boundary, previous_word_start,
+    Block, BlockFont, BlockKind, BlockPlace, Caret, DocumentId, DocumentInfo, EditKind,
+    MENTION_CHARACTER, Page, PageCaret, SqlitePageStore, TextStyle, Workspace,
+    blocks_from_markdown, blocks_to_markdown, decode_blocks, decode_page, encode_blocks,
+    encode_page, next_boundary, next_word_end, previous_boundary, previous_word_start,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -160,6 +160,8 @@ enum Op {
     /// Type at the start of *any* block, dividers included. The editor never
     /// does this, but the core must not break if another app does.
     TypeAnywhere(String),
+    /// Mention a page at the cursor (the `@` menu).
+    Mention,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -187,6 +189,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::IndentBlocks),
         1 => Just(Op::OutdentBlocks),
         1 => any_kind().prop_map(Op::TurnBlocksInto),
+        1 => Just(Op::Mention),
     ]
 }
 
@@ -480,6 +483,7 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
             page.turn_blocks_into(group, *kind);
             None
         }
+        Op::Mention => page.insert_mention(caret, DocumentId::new()),
     }
 }
 
@@ -679,7 +683,9 @@ proptest! {
         let mut page = Page::new("Title");
         page.blocks.pop();
         for text in texts {
-            page.blocks.push(Block::new(BlockKind::Paragraph, text.replace(['\n', '\r'], " ")));
+            // Line breaks and lone mention characters make a page invalid.
+            let text = text.replace(['\n', '\r', MENTION_CHARACTER], " ");
+            page.blocks.push(Block::new(BlockKind::Paragraph, text));
         }
         prop_assert_eq!(decode_page(&encode_page(&page)), Ok(page));
     }

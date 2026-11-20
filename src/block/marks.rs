@@ -21,6 +21,14 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ids::DocumentId;
+
+/// The character that stands for a mention in a block's text (U+FFFC,
+/// "object replacement character"): one character for the cursor, drawn
+/// as the mentioned page's current title. Only `Page::insert_mention` puts
+/// one in a text; typed or pasted ones are removed.
+pub const MENTION_CHARACTER: char = '\u{FFFC}';
+
 /// A style of a piece of text. New styles go last: saved pages store a
 /// style by its position in this list.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -41,6 +49,12 @@ pub enum TextStyle {
         /// Where the link goes, as typed or pasted (`https://…`).
         url: String,
     },
+    /// A mention of a page (`@Page`), on exactly one
+    /// [`MENTION_CHARACTER`]. Two mentions side by side stay two marks.
+    Mention {
+        /// The mentioned page. It may have been deleted since.
+        page: DocumentId,
+    },
 }
 
 impl TextStyle {
@@ -48,7 +62,18 @@ impl TextStyle {
     /// it too, as in every text editor. Inline code and links don't: typing
     /// after them gets back to plain text, as in Notion.
     pub fn continues_when_typing(&self) -> bool {
-        !matches!(self, TextStyle::Code | TextStyle::Link { .. })
+        !matches!(
+            self,
+            TextStyle::Code | TextStyle::Link { .. } | TextStyle::Mention { .. }
+        )
+    }
+
+    /// The page this style mentions, `None` for other styles.
+    pub fn mentioned_page(&self) -> Option<DocumentId> {
+        match self {
+            TextStyle::Mention { page } => Some(*page),
+            _ => None,
+        }
     }
 
     /// Whether this is a link, whatever its address.
@@ -83,9 +108,13 @@ pub(crate) fn normalize(marks: &mut Vec<TextMark>) {
     });
     let mut joined: Vec<TextMark> = Vec::with_capacity(marks.len());
     for mark in marks.drain(..) {
+        // Two mentions side by side are two mentions, never one.
+        let joins = mark.style.mentioned_page().is_none();
         match joined.last_mut() {
             Some(previous)
-                if previous.style == mark.style && mark.range.start <= previous.range.end =>
+                if joins
+                    && previous.style == mark.style
+                    && mark.range.start <= previous.range.end =>
             {
                 previous.range.end = previous.range.end.max(mark.range.end);
             }
@@ -113,7 +142,25 @@ pub(crate) fn are_valid(marks: &[TextMark], text: &str) -> bool {
     });
     let mut normalized = marks.to_vec();
     normalize(&mut normalized);
-    fits && normalized == marks
+    // Each mention is on exactly one mention character, and each mention
+    // character has exactly one mention.
+    let mention_ranges: Vec<&Range<usize>> = marks
+        .iter()
+        .filter(|mark| mark.style.mentioned_page().is_some())
+        .map(|mark| &mark.range)
+        .collect();
+    let mentions_fit = mention_ranges.iter().all(|range| {
+        text.get((*range).clone())
+            .is_some_and(|mentioned| mentioned.chars().eq([MENTION_CHARACTER]))
+    });
+    let every_character_mentioned = text.match_indices(MENTION_CHARACTER).all(|(start, _)| {
+        mention_ranges
+            .iter()
+            .filter(|range| range.start == start)
+            .count()
+            == 1
+    });
+    fits && normalized == marks && mentions_fit && every_character_mentioned
 }
 
 /// Moves the marks after the bytes `replaced` were replaced by

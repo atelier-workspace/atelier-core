@@ -3,7 +3,7 @@
 //! One file per workspace, with these tables:
 //!
 //! ```sql
-//! pages                  (id, kind, parent, position, title, icon, trashed_at)  -- the index, read at startup
+//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions)  -- the index, read at startup
 //! page_content           (id, content)          -- a page's blocks, read when opened
 //! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
 //! meta                   (name, value)          -- the workspace's id
@@ -51,8 +51,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 ///
 /// - 1: `pages`, `page_content`, `meta`;
 /// - 2: `page_properties_values` added (databases, ADR 0008);
-/// - 3: `pages.trashed_at` added (the trash, ADR 0011).
-pub const SCHEMA_VERSION: u32 = 3;
+/// - 3: `pages.trashed_at` added (the trash, ADR 0011);
+/// - 4: `pages.mentions` added (the mentioned pages' ids, 16 bytes each,
+///   for the backlinks, ADR 0013).
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// The tables of the current layout.
 const CREATE_TABLES: &str = "
@@ -63,7 +65,8 @@ const CREATE_TABLES: &str = "
         position INTEGER NOT NULL,
         title TEXT NOT NULL,
         icon TEXT,
-        trashed_at INTEGER
+        trashed_at INTEGER,
+        mentions BLOB NOT NULL
     ) WITHOUT ROWID;
     CREATE INDEX pages_by_parent ON pages (parent, position);
     CREATE TABLE page_content (
@@ -245,7 +248,7 @@ impl PageStore for SqlitePageStore {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT id, kind, parent, title, icon, trashed_at FROM pages \
+                "SELECT id, kind, parent, title, icon, trashed_at, mentions FROM pages \
                  ORDER BY parent, position",
             )
             .map_err(database_error)?;
@@ -258,12 +261,14 @@ impl PageStore for SqlitePageStore {
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Vec<u8>>(6)?,
                 ))
             })
             .map_err(database_error)?;
         let mut documents = Vec::new();
         for row in rows {
-            let (id, kind, parent, title, icon, trashed_at) = row.map_err(database_error)?;
+            let (id, kind, parent, title, icon, trashed_at, mentions) =
+                row.map_err(database_error)?;
             let kind = match kind.as_str() {
                 "page" => DocumentKind::Page,
                 "database" => DocumentKind::Database,
@@ -283,6 +288,10 @@ impl PageStore for SqlitePageStore {
                 icon,
                 // A date before 1970 would be damage: read as 1970.
                 trashed_at: trashed_at.map(|seconds| u64::try_from(seconds).unwrap_or(0)),
+                mentions: mentions
+                    .chunks(16)
+                    .map(document_id_from_bytes)
+                    .collect::<Result<_, _>>()?,
             });
         }
         Ok(documents)
@@ -361,12 +370,12 @@ impl PageStore for SqlitePageStore {
             // until their parent's order is written below.
             let mut save_page = transaction
                 .prepare_cached(
-                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at)
-                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)
+                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)
                      ON CONFLICT (id) DO UPDATE SET
                         kind = excluded.kind, parent = excluded.parent,
                         title = excluded.title, icon = excluded.icon,
-                        trashed_at = excluded.trashed_at",
+                        trashed_at = excluded.trashed_at, mentions = excluded.mentions",
                 )
                 .map_err(database_error)?;
             let mut save_content = transaction
@@ -392,6 +401,10 @@ impl PageStore for SqlitePageStore {
                         page.icon,
                         page.trashed_at
                             .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
+                        page.mentioned_pages()
+                            .iter()
+                            .flat_map(|mentioned| *mentioned.0.as_bytes())
+                            .collect::<Vec<u8>>(),
                     ])
                     .map_err(database_error)?;
                 save_content

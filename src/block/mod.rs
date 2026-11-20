@@ -11,7 +11,7 @@ mod kind;
 pub(crate) mod marks;
 
 pub use kind::BlockKind;
-pub use marks::{TextMark, TextStyle};
+pub use marks::{MENTION_CHARACTER, TextMark, TextStyle};
 
 use serde::{Deserialize, Serialize};
 
@@ -90,6 +90,14 @@ impl Block {
             id: BlockId::new(),
             ..self.clone()
         }
+    }
+
+    /// Removes every style from the text, for a block becoming a kind that
+    /// can't have any (code). Mentions go entirely: without its mark, a
+    /// mention character would mean nothing.
+    pub fn clear_styles(&mut self) {
+        self.marks.clear();
+        self.text.retain(|character| character != MENTION_CHARACTER);
     }
 
     /// The same block, with these styles on its text.

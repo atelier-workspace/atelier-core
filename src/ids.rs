@@ -73,7 +73,7 @@ impl Default for SelectOptionId {
 ///
 /// Same format as [`BlockId`] (a UUIDv7), but a separate type so a block id
 /// can never be passed where a document id is expected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DocumentId(pub Uuid);
 
 impl DocumentId {

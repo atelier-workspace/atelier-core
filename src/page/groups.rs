@@ -409,7 +409,7 @@ impl Page {
                 block.kind = new_kind;
                 // A code block has no styles.
                 if !new_kind.holds_styles() {
-                    block.marks.clear();
+                    block.clear_styles();
                 }
                 changed = true;
             }

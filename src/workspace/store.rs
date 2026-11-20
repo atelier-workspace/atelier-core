@@ -37,6 +37,8 @@ pub struct StoredDocument {
     /// When it was moved to the trash, `None` if it isn't there (see
     /// [`Page::trashed_at`]).
     pub trashed_at: Option<u64>,
+    /// The pages it mentions (see [`Page::mentioned_pages`]).
+    pub mentions: Vec<DocumentId>,
 }
 
 impl StoredDocument {
@@ -49,6 +51,7 @@ impl StoredDocument {
             title: page.title().to_string(),
             icon: page.icon.clone(),
             trashed_at: page.trashed_at,
+            mentions: page.mentioned_pages(),
         }
     }
 }

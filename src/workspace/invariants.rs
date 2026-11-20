@@ -160,6 +160,7 @@ impl Workspace {
                 && page.title() == info.title
                 && page.icon == info.icon
                 && page.trashed_at == info.trashed_at
+                && page.mentioned_pages() == info.mentions
                 && sub_pages_of(page) == info.children;
             if !agrees_with_index {
                 return Err(WorkspaceError::PageOutOfSync(*page_id));

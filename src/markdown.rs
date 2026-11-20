@@ -31,8 +31,12 @@
 //! carries the blocks): Markdown has no underline, so it is left out; and
 //! styles that cross without nesting (bold on "abc", italic on "bcd") are
 //! written nested but may not be read back exactly.
+//!
+//! A mention of a page is written as `@` and the page's title
+//! ([`blocks_to_markdown_with_titles`]); Markdown read back has no mentions.
 
-use crate::block::{Block, BlockKind, TextMark, TextStyle};
+use crate::block::{Block, BlockKind, MENTION_CHARACTER, TextMark, TextStyle};
+use crate::ids::DocumentId;
 use crate::page::Page;
 
 /// Writes blocks as Markdown, one line per block. The shallowest blocks
@@ -49,6 +53,15 @@ use crate::page::Page;
 /// assert_eq!(blocks_to_markdown(&blocks), "## Trip\n- Kyoto\n  - [x] temples");
 /// ```
 pub fn blocks_to_markdown(blocks: &[Block]) -> String {
+    blocks_to_markdown_with_titles(blocks, &|_| "page".to_string())
+}
+
+/// Writes blocks as Markdown, like [`blocks_to_markdown`], with each
+/// mention written as `@` and the title `title_of` gives for its page.
+pub fn blocks_to_markdown_with_titles(
+    blocks: &[Block],
+    title_of: &dyn Fn(DocumentId) -> String,
+) -> String {
     let shallowest = blocks.iter().map(|block| block.depth).min().unwrap_or(0);
     // The number of the next numbered item at each depth: a numbered list
     // restarts after anything else at its depth.
@@ -94,7 +107,11 @@ pub fn blocks_to_markdown(blocks: &[Block]) -> String {
         if block.kind != BlockKind::Numbered {
             next_numbers[depth] = 1;
         }
-        let text = styled_text(&block.text, &block.marks);
+        let text = with_mention_titles(
+            &styled_text(&block.text, &block.marks),
+            &block.marks,
+            title_of,
+        );
         lines.push(format!("{indentation}{marker}{text}"));
     }
     lines.join("\n")
@@ -124,6 +141,9 @@ pub fn blocks_from_markdown(markdown: &str) -> Vec<Block> {
         if content.is_empty() {
             continue;
         }
+        // Mention characters come only from mentions made in Atelier.
+        let line = &line.replace(MENTION_CHARACTER, "");
+        let content = line.trim();
         let indentation = indentation_width(line);
         while indentation_levels
             .last()
@@ -172,8 +192,30 @@ fn style_markers(style: &TextStyle) -> Option<(String, String)> {
         TextStyle::Strikethrough => same("~~"),
         TextStyle::Code => same("`"),
         TextStyle::Link { url } => Some(("[".to_string(), format!("]({url})"))),
-        TextStyle::Underline => None,
+        TextStyle::Underline | TextStyle::Mention { .. } => None,
     }
+}
+
+/// Replaces each mention character of a line by `@` and its page's title,
+/// in the order of the block's mentions.
+fn with_mention_titles(
+    line: &str,
+    marks: &[TextMark],
+    title_of: &dyn Fn(DocumentId) -> String,
+) -> String {
+    let mut titles = marks
+        .iter()
+        .filter_map(|mark| mark.style.mentioned_page())
+        .map(|page| format!("@{}", title_of(page)));
+    line.chars()
+        .map(|character| {
+            if character == MENTION_CHARACTER {
+                titles.next().unwrap_or_default()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
 }
 
 /// A block's text with its styles written as Markdown markers. Marks that
@@ -757,6 +799,23 @@ mod tests {
             assert_eq!(block.text, line, "{line}");
             assert!(block.marks.is_empty(), "{line}");
         }
+    }
+
+    #[test]
+    fn mentions_are_written_as_the_page_title() {
+        let page = DocumentId::new();
+        let block = Block::new(BlockKind::Paragraph, format!("see {MENTION_CHARACTER} now"))
+            .with_marks(vec![TextMark::new(4..7, TextStyle::Mention { page })]);
+        let title_of = |mentioned: DocumentId| {
+            assert_eq!(mentioned, page);
+            "Kyoto".to_string()
+        };
+        assert_eq!(
+            blocks_to_markdown_with_titles(&[block], &title_of),
+            "see @Kyoto now"
+        );
+        let read_back = blocks_from_markdown(&format!("a{MENTION_CHARACTER}b"));
+        assert_eq!(read_back[0].text, "ab", "no stray mention character");
     }
 
     #[test]

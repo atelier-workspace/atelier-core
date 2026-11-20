@@ -90,7 +90,8 @@ impl Page {
         style: &TextStyle,
     ) -> Option<bool> {
         let block = &mut self.blocks[block_index];
-        if range.is_empty() || !block.kind.holds_styles() {
+        // Mentions are made by `insert_mention` only.
+        if range.is_empty() || !block.kind.holds_styles() || style.mentioned_page().is_some() {
             return None;
         }
         assert!(
@@ -253,7 +254,12 @@ impl Page {
         on: bool,
     ) {
         let block = &mut self.blocks[block_index];
-        if !range.is_empty() && block.kind.holds_styles() && range.end <= block.text.len() {
+        let is_mention = style.mentioned_page().is_some();
+        if !is_mention
+            && !range.is_empty()
+            && block.kind.holds_styles()
+            && range.end <= block.text.len()
+        {
             marks::set_style(&mut block.marks, range, style, on);
         }
     }

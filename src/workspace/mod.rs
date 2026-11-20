@@ -92,6 +92,9 @@ pub struct DocumentInfo {
     /// document keeps its `parent` (where it goes back when restored), but
     /// is listed neither there nor at the top level (ADR 0011).
     pub trashed_at: Option<u64>,
+    /// The pages it mentions (`@Page`), once each, in reading order: what
+    /// [`Workspace::backlinks`] reads, without loading any page.
+    pub mentions: Vec<DocumentId>,
 }
 
 impl DocumentInfo {
@@ -105,6 +108,7 @@ impl DocumentInfo {
             icon: page.icon.clone(),
             children: sub_pages_of(page),
             trashed_at: page.trashed_at,
+            mentions: page.mentioned_pages(),
         }
     }
 }
@@ -230,6 +234,7 @@ impl Workspace {
                 icon: document.icon,
                 children,
                 trashed_at: document.trashed_at,
+                mentions: document.mentions,
             };
             workspace.index.insert(info.id, info);
         }
@@ -345,6 +350,49 @@ impl Workspace {
     /// The index entry of a document, `None` if there is no such document.
     pub fn info(&self, document_id: DocumentId) -> Option<&DocumentInfo> {
         self.index.get(&document_id)
+    }
+
+    /// The pages that mention `page_id` (`@Page`), by title, leaving out
+    /// pages in the trash and the page itself: the "Backlinks" of a page.
+    /// It reads the index only, so pages that are not loaded count too.
+    pub fn backlinks(&self, page_id: DocumentId) -> Vec<DocumentId> {
+        let mut mentioning: Vec<&DocumentInfo> = self
+            .index
+            .values()
+            .filter(|info| {
+                info.id != page_id && info.mentions.contains(&page_id) && !self.is_in_trash(info.id)
+            })
+            .collect();
+        mentioning.sort_by(|first, second| {
+            first
+                .title
+                .to_lowercase()
+                .cmp(&second.title.to_lowercase())
+                .then(first.id.cmp(&second.id))
+        });
+        mentioning.into_iter().map(|info| info.id).collect()
+    }
+
+    /// The documents whose title contains `query`, ignoring case, for the
+    /// `@` menu: titles starting with it first, then the others, each group
+    /// by title. Documents in the trash are left out; an empty query
+    /// matches every other document.
+    pub fn documents_matching(&self, query: &str) -> Vec<DocumentId> {
+        let query = query.to_lowercase();
+        let mut matching: Vec<(bool, String, DocumentId)> = self
+            .index
+            .values()
+            .filter(|info| !self.is_in_trash(info.id))
+            .filter_map(|info| {
+                let title = info.title.to_lowercase();
+                let starts_with_query = title.starts_with(&query);
+                let matches = starts_with_query || title.contains(&query);
+                matches.then_some((!starts_with_query, title, info.id))
+            })
+            .collect();
+        // `false` sorts first: the titles starting with the query.
+        matching.sort();
+        matching.into_iter().map(|(_, _, id)| id).collect()
     }
 
     /// Top-level documents, in sidebar order.
@@ -576,6 +624,7 @@ impl Workspace {
             // Moving to the trash and restoring change these.
             info.parent = page.parent;
             info.trashed_at = page.trashed_at;
+            info.mentions = page.mentioned_pages();
         }
         self.mark_unsaved(page_id);
         Some(edit_result)
@@ -681,6 +730,71 @@ impl Default for Workspace {
 mod tests {
     use super::*;
     use crate::block::{Block, BlockKind};
+
+    /// Puts a mention of `mentioned` at the start of `page_id`'s first
+    /// paragraph.
+    fn mention(workspace: &mut Workspace, page_id: DocumentId, mentioned: DocumentId) {
+        workspace.edit_page(page_id, |page| {
+            page.insert_mention(crate::caret::Caret::new(1, 0), mentioned)
+        });
+    }
+
+    #[test]
+    fn backlinks_list_the_pages_mentioning_a_page_by_title() {
+        let mut workspace = Workspace::new();
+        let kyoto = workspace.create_page("Kyoto");
+        let travel = workspace.create_page("travel");
+        let budget = workspace.create_page("Budget");
+        let _unrelated = workspace.create_page("Unrelated");
+        mention(&mut workspace, travel, kyoto);
+        mention(&mut workspace, budget, kyoto);
+        assert_eq!(workspace.info(travel).unwrap().mentions, [kyoto]);
+        assert_eq!(workspace.backlinks(kyoto), [budget, travel]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn backlinks_leave_out_the_page_itself_and_pages_in_the_trash() {
+        let mut workspace = Workspace::new();
+        let kyoto = workspace.create_page("Kyoto");
+        let travel = workspace.create_page("Travel");
+        mention(&mut workspace, kyoto, kyoto);
+        mention(&mut workspace, travel, kyoto);
+        workspace.move_to_trash(travel).unwrap();
+        assert!(workspace.backlinks(kyoto).is_empty());
+        workspace.restore(travel).unwrap();
+        assert_eq!(workspace.backlinks(kyoto), [travel]);
+    }
+
+    #[test]
+    fn deleting_a_mention_removes_the_backlink() {
+        let mut workspace = Workspace::new();
+        let kyoto = workspace.create_page("Kyoto");
+        let travel = workspace.create_page("Travel");
+        mention(&mut workspace, travel, kyoto);
+        workspace.edit_page(travel, |page| {
+            let mention_end = page.blocks[1].text.len();
+            page.replace_text(1, 0..mention_end, "")
+        });
+        assert!(workspace.backlinks(kyoto).is_empty());
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn documents_matching_a_query_put_titles_starting_with_it_first() {
+        let mut workspace = Workspace::new();
+        let osaka = workspace.create_page("Trip to Osaka");
+        let kyoto = workspace.create_page("Trip to Kyoto");
+        let trips = workspace.create_page("trips");
+        let budget = workspace.create_page("Budget");
+        let old_trip = workspace.create_page("Old trip");
+        workspace.move_to_trash(old_trip).unwrap();
+        assert_eq!(workspace.documents_matching("TRIP"), [kyoto, osaka, trips]);
+        assert_eq!(workspace.documents_matching("to"), [kyoto, osaka]);
+        assert_eq!(workspace.documents_matching("").len(), 4);
+        assert!(workspace.documents_matching("zzz").is_empty());
+        assert!(workspace.documents_matching("").contains(&budget));
+    }
 
     #[test]
     fn a_new_workspace_is_empty_and_valid() {

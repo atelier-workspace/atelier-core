@@ -60,7 +60,7 @@ mod workspace;
 #[cfg(test)]
 mod test_support;
 
-pub use block::{Block, BlockFont, BlockKind, TextMark, TextStyle};
+pub use block::{Block, BlockFont, BlockKind, MENTION_CHARACTER, TextMark, TextStyle};
 pub use caret::Caret;
 pub use clipboard::{decode_blocks, encode_blocks};
 pub use crypto::{
@@ -73,7 +73,7 @@ pub use database::{
     StatusGroup, StatusOption,
 };
 pub use ids::{BlockId, DocumentId, PropertyId, SelectOptionId, WorkspaceId};
-pub use markdown::{blocks_from_markdown, blocks_to_markdown};
+pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{BlockPlace, InvariantError, Page, is_openable_address};
 pub use storage::{
     DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,

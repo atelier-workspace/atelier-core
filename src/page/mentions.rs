@@ -1,0 +1,205 @@
+//! Mentions of pages in the text (`@Page`, ADR 0013 step 3).
+//!
+//! A mention is one [`MENTION_CHARACTER`] in a block's text, with a
+//! `TextStyle::Mention` mark on it naming the page. The cursor, deleting,
+//! Enter and merges treat it as one character, so a mention is never cut;
+//! the app draws it as the page's current title, so renaming the page
+//! renames every mention of it. Which pages a page mentions is kept in the
+//! workspace's index ([`Page::mentioned_pages`]), for the backlinks.
+
+use super::Page;
+use crate::block::{MENTION_CHARACTER, TextStyle, marks};
+use crate::caret::Caret;
+use crate::ids::DocumentId;
+
+impl Page {
+    /// Puts a mention of `page` at the cursor (the `@` menu), and returns
+    /// the cursor right after it. Returns `None`, and changes nothing, in a
+    /// block whose text can't have styles (the title, code).
+    pub fn insert_mention(&mut self, caret: Caret, page: DocumentId) -> Option<Caret> {
+        if !self.blocks[caret.block].kind.holds_styles() {
+            return None;
+        }
+        let block = &mut self.blocks[caret.block];
+        let mut character = [0; 4];
+        let inserted: &str = MENTION_CHARACTER.encode_utf8(&mut character);
+        // Inserted directly: `replace_text` removes mention characters.
+        block.text.insert_str(caret.offset, inserted);
+        let mention = caret.offset..caret.offset + inserted.len();
+        marks::shift_for_replacement(&mut block.marks, caret.offset..caret.offset, inserted.len());
+        // A style continuing over the mention (bold before it) stays, but
+        // nothing else than the mention may be on its character's place
+        // as a mention.
+        marks::set_style(
+            &mut block.marks,
+            mention.clone(),
+            &TextStyle::Mention { page },
+            true,
+        );
+        Some(Caret::new(caret.block, mention.end))
+    }
+
+    /// Every page mentioned in this page, once each, in reading order: what
+    /// the workspace keeps for the backlinks.
+    pub fn mentioned_pages(&self) -> Vec<DocumentId> {
+        let mut mentioned = Vec::new();
+        for block in &self.blocks {
+            for mark in &block.marks {
+                if let Some(page) = mark.style.mentioned_page()
+                    && !mentioned.contains(&page)
+                {
+                    mentioned.push(page);
+                }
+            }
+        }
+        mentioned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::{Block, BlockKind, TextMark};
+
+    fn page_with_text(text: &str) -> Page {
+        Page::from_blocks(vec![
+            Block::new(BlockKind::Title, "T"),
+            Block::new(BlockKind::Paragraph, text),
+        ])
+    }
+
+    fn mention(at: usize, page: DocumentId) -> TextMark {
+        TextMark::new(
+            at..at + MENTION_CHARACTER.len_utf8(),
+            TextStyle::Mention { page },
+        )
+    }
+
+    #[test]
+    fn a_mention_is_one_character_with_its_mark() {
+        let kyoto = DocumentId::new();
+        let mut page = page_with_text("see  now");
+        let caret = page.insert_mention(Caret::new(1, 4), kyoto).unwrap();
+        assert_eq!(page.blocks[1].text, format!("see {MENTION_CHARACTER} now"));
+        assert_eq!(page.blocks[1].marks, [mention(4, kyoto)]);
+        assert_eq!(caret, Caret::new(1, 7));
+        assert_eq!(page.mentioned_pages(), [kyoto]);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn backspace_after_a_mention_deletes_all_of_it() {
+        let kyoto = DocumentId::new();
+        let mut page = page_with_text("ab");
+        let caret = page.insert_mention(Caret::new(1, 1), kyoto).unwrap();
+        let start = crate::text::previous_boundary(&page.blocks[1].text, caret.offset);
+        page.replace_text(1, start..caret.offset, "");
+        assert_eq!(page.blocks[1].text, "ab");
+        assert!(page.blocks[1].marks.is_empty());
+        assert!(page.mentioned_pages().is_empty());
+    }
+
+    #[test]
+    fn typing_right_after_a_mention_is_plain_text() {
+        let kyoto = DocumentId::new();
+        let mut page = page_with_text("");
+        let caret = page.insert_mention(Caret::new(1, 0), kyoto).unwrap();
+        page.replace_text(1, caret.offset..caret.offset, "!");
+        assert_eq!(page.blocks[1].marks, [mention(0, kyoto)]);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn two_mentions_of_a_page_side_by_side_stay_two() {
+        let kyoto = DocumentId::new();
+        let mut page = page_with_text("");
+        let caret = page.insert_mention(Caret::new(1, 0), kyoto).unwrap();
+        page.insert_mention(caret, kyoto);
+        assert_eq!(page.blocks[1].marks, [mention(0, kyoto), mention(3, kyoto)]);
+        assert_eq!(page.mentioned_pages(), [kyoto], "listed once");
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn typed_or_pasted_mention_characters_are_removed() {
+        let mut page = page_with_text("");
+        page.replace_text(1, 0..0, &format!("a{MENTION_CHARACTER}b"));
+        assert_eq!(page.blocks[1].text, "ab");
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn mentions_go_with_their_text_through_enter_and_merges() {
+        let (kyoto, osaka) = (DocumentId::new(), DocumentId::new());
+        let mut page = page_with_text("ab");
+        let caret = page.insert_mention(Caret::new(1, 1), kyoto).unwrap();
+        page.insert_mention(Caret::new(1, caret.offset + 1), osaka);
+        // "a" Kyoto "b" Osaka: Enter after "b".
+        page.split(Caret::new(1, caret.offset + 1));
+        assert_eq!(page.blocks[1].marks, [mention(1, kyoto)]);
+        assert_eq!(page.blocks[2].marks, [mention(0, osaka)]);
+        assert_eq!(page.validate(), Ok(()));
+        page.backspace_at_start(2);
+        assert_eq!(page.mentioned_pages(), [kyoto, osaka]);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn no_mention_in_a_title_or_code() {
+        let mut page = Page::from_blocks(vec![
+            Block::new(BlockKind::Title, "T"),
+            Block::new(BlockKind::Code, "x"),
+        ]);
+        assert_eq!(
+            page.insert_mention(Caret::new(0, 0), DocumentId::new()),
+            None
+        );
+        assert_eq!(
+            page.insert_mention(Caret::new(1, 0), DocumentId::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mention_merged_into_the_title_is_dropped() {
+        let mut page = page_with_text("ab");
+        page.insert_mention(Caret::new(1, 1), DocumentId::new());
+        page.delete_at_end(0);
+        assert_eq!(page.blocks[0].text, "Tab");
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_mention_turned_into_code_is_dropped() {
+        let mut page = page_with_text("ab");
+        page.insert_mention(Caret::new(1, 1), DocumentId::new());
+        let mut other = page.clone();
+        page.turn_into(1, BlockKind::Code);
+        assert_eq!(page.blocks[1].text, "ab");
+        assert_eq!(page.validate(), Ok(()));
+        let group = other.group_between(1, 1);
+        other.turn_blocks_into(group, BlockKind::Code);
+        assert_eq!(other.blocks[1].text, "ab");
+        assert_eq!(other.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_mention_turned_into_code_by_its_shortcut_is_dropped() {
+        let mut page = page_with_text("``");
+        page.insert_mention(Caret::new(1, 2), DocumentId::new());
+        let caret = page.replace_text(1, 2..2, "`").unwrap();
+        page.apply_markdown_shortcut(caret);
+        assert_eq!(page.blocks[1].kind, BlockKind::Code);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_mention_character_without_its_mark_is_refused() {
+        let mut page = page_with_text("");
+        page.blocks[1].text = MENTION_CHARACTER.to_string();
+        assert_eq!(
+            page.validate(),
+            Err(crate::page::InvariantError::InvalidStyles(1))
+        );
+    }
+}

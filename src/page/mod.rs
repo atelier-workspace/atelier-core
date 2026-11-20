@@ -7,6 +7,7 @@
 //!   shortcuts, "Turn into…");
 //! - `tree`: blocks nested in blocks (depths, toggles, Tab and Shift+Tab);
 //! - `styles`: bold, italic… on the text (Cmd+B and the others);
+//! - `mentions`: `@Page` mentions in the text;
 //! - `groups`: several selected blocks at once (delete, duplicate, move,
 //!   indent, "Turn into…");
 //! - `invariants`: the rules a page always respects, and how to check them.
@@ -14,6 +15,7 @@
 mod editing;
 mod groups;
 mod invariants;
+mod mentions;
 mod styles;
 mod tree;
 

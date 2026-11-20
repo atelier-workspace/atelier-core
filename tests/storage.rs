@@ -222,6 +222,23 @@ fn a_damaged_page_is_reported_and_the_others_still_open() {
 }
 
 #[test]
+fn backlinks_come_back_without_loading_the_pages() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let (kyoto, travel) = {
+        let mut workspace = open(&path);
+        let kyoto = workspace.create_page("Kyoto");
+        let travel = workspace.create_page("Travel");
+        workspace.edit_page(travel, |page| page.insert_mention(Caret::new(1, 0), kyoto));
+        workspace.save_changes().unwrap();
+        (kyoto, travel)
+    };
+    let workspace = open(&path);
+    assert_eq!(workspace.backlinks(kyoto), [travel]);
+    assert!(workspace.page(travel).is_none(), "read from the index only");
+}
+
+#[test]
 fn a_workspace_whose_pages_dont_form_a_tree_is_not_opened() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("workspace.db");
@@ -230,7 +247,7 @@ fn a_workspace_whose_pages_dont_form_a_tree_is_not_opened() {
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute(
-            "INSERT INTO pages (id, kind, parent, position, title) VALUES (?1, 'page', ?2, 0, 'Orphan')",
+            "INSERT INTO pages (id, kind, parent, position, title, mentions) VALUES (?1, 'page', ?2, 0, 'Orphan', x'')",
             [
                 DocumentId::new().0.as_bytes().as_slice(),
                 DocumentId::new().0.as_bytes().as_slice(),
