@@ -19,6 +19,7 @@ mod tree;
 
 pub use groups::BlockPlace;
 pub use invariants::InvariantError;
+pub use styles::is_openable_address;
 
 use serde::{Deserialize, Serialize};
 

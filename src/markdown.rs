@@ -20,10 +20,19 @@
 //! item (its children indented under it) and a callout as a quote. Copying
 //! inside Atelier loses nothing: the clipboard also carries the blocks
 //! themselves (see the `clipboard` module). Page blocks are left out: a
-//! sub-page has one place. Text formatting (`**bold**`…) stays as typed,
-//! until blocks hold formatted text.
+//! sub-page has one place.
+//!
+//! Text styles are written inline (ADR 0013): `**bold**`, `*italic*`,
+//! `~~struck~~`, `` `code` ``, `[link](https://…)`, and read back the same
+//! way (`_italic_` too). A marker only opens before text and only closes
+//! after text, as in Markdown, so `2 * 3 * 4` stays as typed.
+//!
+//! Two limits, which copying inside Atelier doesn't have (the clipboard also
+//! carries the blocks): Markdown has no underline, so it is left out; and
+//! styles that cross without nesting (bold on "abc", italic on "bcd") are
+//! written nested but may not be read back exactly.
 
-use crate::block::{Block, BlockKind};
+use crate::block::{Block, BlockKind, TextMark, TextStyle};
 use crate::page::Page;
 
 /// Writes blocks as Markdown, one line per block. The shallowest blocks
@@ -85,7 +94,8 @@ pub fn blocks_to_markdown(blocks: &[Block]) -> String {
         if block.kind != BlockKind::Numbered {
             next_numbers[depth] = 1;
         }
-        lines.push(format!("{indentation}{marker}{}", block.text));
+        let text = styled_text(&block.text, &block.marks);
+        lines.push(format!("{indentation}{marker}{text}"));
     }
     lines.join("\n")
 }
@@ -134,8 +144,13 @@ pub fn blocks_from_markdown(markdown: &str) -> Vec<Block> {
             blocks.push(Block::new(BlockKind::Code, code_lines.join("\n")).at_depth(depth));
             continue;
         }
-        let (kind, text) = kind_and_text(content);
-        blocks.push(Block::new(kind, text).at_depth(depth));
+        let (kind, marked_text) = kind_and_text(content);
+        let (text, marks) = if kind.holds_styles() {
+            text_and_styles(&marked_text)
+        } else {
+            (marked_text, Vec::new())
+        };
+        blocks.push(Block::new(kind, text).at_depth(depth).with_marks(marks));
     }
     // A title in front lets the page rules repair the depths, then goes.
     let mut page = Page::from_blocks(
@@ -145,6 +160,254 @@ pub fn blocks_from_markdown(markdown: &str) -> Vec<Block> {
     );
     page.normalize_depths();
     page.blocks.split_off(1)
+}
+
+/// The Markdown markers that open and close a style: `None` for underline
+/// (Markdown has none).
+fn style_markers(style: &TextStyle) -> Option<(String, String)> {
+    let same = |marker: &str| Some((marker.to_string(), marker.to_string()));
+    match style {
+        TextStyle::Bold => same("**"),
+        TextStyle::Italic => same("*"),
+        TextStyle::Strikethrough => same("~~"),
+        TextStyle::Code => same("`"),
+        TextStyle::Link { url } => Some(("[".to_string(), format!("]({url})"))),
+        TextStyle::Underline => None,
+    }
+}
+
+/// A block's text with its styles written as Markdown markers. Marks that
+/// cross instead of nesting are closed and opened again around the
+/// crossing, so the markers always nest.
+fn styled_text(text: &str, marks: &[TextMark]) -> String {
+    // Each written mark with its opening and closing markers.
+    let written: Vec<(&TextMark, String, String)> = marks
+        .iter()
+        .filter_map(|mark| {
+            style_markers(&mark.style).map(|(opening, closing)| (mark, opening, closing))
+        })
+        .collect();
+    if written.is_empty() {
+        return text.to_string();
+    }
+    let mut boundaries: Vec<usize> = written
+        .iter()
+        .flat_map(|(mark, _, _)| [mark.range.start, mark.range.end])
+        .chain([0, text.len()])
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut result = String::with_capacity(text.len() + written.len() * 4);
+    // The marks open at this point of the text (indexes into `written`),
+    // outermost first.
+    let mut open: Vec<usize> = Vec::new();
+    for window in boundaries.windows(2) {
+        let (from, to) = (window[0], window[1]);
+        // The marks over this piece of text.
+        let mut wanted: Vec<usize> = (0..written.len())
+            .filter(|&index| {
+                let range = &written[index].0.range;
+                range.start <= from && to <= range.end
+            })
+            .collect();
+        // Marks already open stay outermost (in their order), so they are
+        // not closed for nothing; the new ones open inside, longest first.
+        wanted.sort_by_key(|&index| {
+            let open_position = open.iter().position(|&open_index| open_index == index);
+            (
+                open_position.unwrap_or(usize::MAX),
+                std::cmp::Reverse(written[index].0.range.end),
+            )
+        });
+        // Keep the open marks that are still wanted, in order; close the
+        // rest (and anything opened after them).
+        let kept = open
+            .iter()
+            .zip(&wanted)
+            .take_while(|(open_index, wanted_index)| open_index == wanted_index)
+            .count();
+        for index in open.drain(kept..).rev() {
+            result.push_str(&written[index].2);
+        }
+        for &index in &wanted[kept..] {
+            result.push_str(&written[index].1);
+            open.push(index);
+        }
+        result.push_str(&text[from..to]);
+    }
+    for index in open.drain(..).rev() {
+        result.push_str(&written[index].2);
+    }
+    result
+}
+
+/// Reads Markdown links (`[text](https://…)`) in a line: returns the line
+/// with only the text of each link, and a link mark over it. A bracket
+/// without a valid address after it stays text.
+fn text_and_links(line: &str) -> (String, Vec<TextMark>) {
+    let mut text = String::with_capacity(line.len());
+    let mut links = Vec::new();
+    let mut rest = line;
+    while let Some(opening) = rest.find('[') {
+        let after_opening = &rest[opening + 1..];
+        let link = after_opening.find("](").and_then(|middle| {
+            let label = &after_opening[..middle];
+            let after_middle = &after_opening[middle + 2..];
+            let closing = after_middle.find(')')?;
+            let url = &after_middle[..closing];
+            let valid = !label.is_empty() && !url.is_empty() && !url.contains(char::is_whitespace);
+            valid.then(|| (label, url, opening + 1 + middle + 2 + closing + 1))
+        });
+        match link {
+            Some((label, url, link_length)) => {
+                text.push_str(&rest[..opening]);
+                let start = text.len();
+                text.push_str(label);
+                links.push(TextMark::new(
+                    start..text.len(),
+                    TextStyle::Link {
+                        url: url.to_string(),
+                    },
+                ));
+                rest = &rest[link_length..];
+            }
+            None => {
+                text.push_str(&rest[..=opening]);
+                rest = &rest[opening + 1..];
+            }
+        }
+    }
+    text.push_str(rest);
+    (text, links)
+}
+
+/// A marker that may open or close a style in Markdown text.
+struct MarkerToken {
+    /// Where it is in the Markdown text, in bytes.
+    range: std::ops::Range<usize>,
+    style: TextStyle,
+    can_open: bool,
+    can_close: bool,
+}
+
+/// Reads Markdown style markers in a line of text: returns the text
+/// without the markers that pair up, and the styles they make. Markers
+/// that don't pair up stay in the text.
+fn text_and_styles(line: &str) -> (String, Vec<TextMark>) {
+    // Links first: their text may hold style markers, read next.
+    let (without_links, links) = text_and_links(line);
+    let markdown = without_links.as_str();
+    let tokens = marker_tokens(markdown);
+    // Pairs of tokens (opening, closing) that make a style.
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut openers: Vec<usize> = Vec::new();
+    for (token_index, token) in tokens.iter().enumerate() {
+        let matching_opener = openers
+            .iter()
+            .rposition(|&opener| tokens[opener].style == token.style);
+        match matching_opener {
+            Some(position) if token.can_close => {
+                pairs.push((openers[position], token_index));
+                // Openers between the two never close: they stay text.
+                openers.truncate(position);
+            }
+            _ if token.can_open => openers.push(token_index),
+            _ => {}
+        }
+    }
+    let mut removed: Vec<&std::ops::Range<usize>> = pairs
+        .iter()
+        .flat_map(|&(opener, closer)| [&tokens[opener].range, &tokens[closer].range])
+        .collect();
+    removed.sort_by_key(|range| range.start);
+    // Where a byte of the Markdown text lands in the text without markers.
+    let output_offset = |position: usize| {
+        position
+            - removed
+                .iter()
+                .filter(|range| range.end <= position)
+                .map(|range| range.len())
+                .sum::<usize>()
+    };
+    let mut text = String::with_capacity(markdown.len());
+    let mut copied_up_to = 0;
+    for range in &removed {
+        text.push_str(&markdown[copied_up_to..range.start]);
+        copied_up_to = range.end;
+    }
+    text.push_str(&markdown[copied_up_to..]);
+    let mut marks: Vec<TextMark> = pairs
+        .iter()
+        .map(|&(opener, closer)| {
+            TextMark::new(
+                output_offset(tokens[opener].range.end)..output_offset(tokens[closer].range.start),
+                tokens[opener].style.clone(),
+            )
+        })
+        .collect();
+    // The links move with the markers removed before them.
+    marks.extend(links.into_iter().map(|link| {
+        TextMark::new(
+            output_offset(link.range.start)..output_offset(link.range.end),
+            link.style,
+        )
+    }));
+    crate::block::marks::normalize(&mut marks);
+    (text, marks)
+}
+
+/// The style markers of a line, in order. Inside `` `code` ``, other
+/// markers are plain text. A marker can open if text follows it, and close
+/// if text precedes it; `_` only around a word, never inside one.
+fn marker_tokens(markdown: &str) -> Vec<MarkerToken> {
+    let mut tokens = Vec::new();
+    let mut in_code = false;
+    let mut position = 0;
+    while position < markdown.len() {
+        let rest = &markdown[position..];
+        let found = if rest.starts_with('`') {
+            Some(("`", TextStyle::Code))
+        } else if in_code {
+            None
+        } else if rest.starts_with("**") {
+            Some(("**", TextStyle::Bold))
+        } else if rest.starts_with("~~") {
+            Some(("~~", TextStyle::Strikethrough))
+        } else if rest.starts_with('*') {
+            Some(("*", TextStyle::Italic))
+        } else if rest.starts_with('_') {
+            Some(("_", TextStyle::Italic))
+        } else {
+            None
+        };
+        let Some((marker, style)) = found else {
+            position += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        let before = markdown[..position].chars().next_back();
+        let after = markdown[position + marker.len()..].chars().next();
+        let mut can_open = after.is_some_and(|character| !character.is_whitespace());
+        let mut can_close = before.is_some_and(|character| !character.is_whitespace());
+        if marker == "_" {
+            // `snake_case` stays text.
+            can_open &= !before.is_some_and(char::is_alphanumeric);
+            can_close &= !after.is_some_and(char::is_alphanumeric);
+        }
+        if style == TextStyle::Code {
+            // Code opens and closes at any backtick.
+            can_open = !in_code;
+            can_close = in_code;
+            in_code = !in_code;
+        }
+        tokens.push(MarkerToken {
+            range: position..position + marker.len(),
+            style,
+            can_open,
+            can_close,
+        });
+        position += marker.len();
+    }
+    tokens
 }
 
 /// A line without its first `width` columns of indentation (a code line
@@ -382,6 +645,118 @@ mod tests {
             kinds_texts_depths(&blocks),
             [(BlockKind::Code, "let a = 1;\n- not a list", 0)]
         );
+    }
+
+    fn styled(text: &str, marks: &[(std::ops::Range<usize>, TextStyle)]) -> Block {
+        Block::new(BlockKind::Paragraph, text).with_marks(
+            marks
+                .iter()
+                .map(|(range, style)| TextMark::new(range.clone(), style.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn styles_are_written_as_markers_and_underline_is_left_out() {
+        let block = styled(
+            "bold italic code struck under",
+            &[
+                (0..4, TextStyle::Bold),
+                (5..11, TextStyle::Italic),
+                (12..16, TextStyle::Code),
+                (17..23, TextStyle::Strikethrough),
+                (24..29, TextStyle::Underline),
+            ],
+        );
+        assert_eq!(
+            blocks_to_markdown(&[block]),
+            "**bold** *italic* `code` ~~struck~~ under"
+        );
+    }
+
+    #[test]
+    fn crossing_styles_are_written_nested() {
+        // "abcd": bold on "abc", italic on "bcd". Written nested, they need
+        // a run of four `*`, which this reader doesn't split back (full
+        // Markdown readers have special rules for such runs): crossing
+        // styles only come back exactly through Atelier's own clipboard.
+        let block = styled(
+            "abcd",
+            &[(0..3, TextStyle::Bold), (1..4, TextStyle::Italic)],
+        );
+        assert_eq!(blocks_to_markdown(&[block]), "**a*bc****d*");
+    }
+
+    #[test]
+    fn markers_are_read_back_as_styles() {
+        let blocks = blocks_from_markdown("- **bold**, *it*, _it_, ~~gone~~ and `a*b*c`");
+        let block = &blocks[0];
+        assert_eq!(block.kind, BlockKind::Bulleted);
+        assert_eq!(block.text, "bold, it, it, gone and a*b*c");
+        let styles: Vec<(&str, &TextStyle)> = block
+            .marks
+            .iter()
+            .map(|mark| (&block.text[mark.range.clone()], &mark.style))
+            .collect();
+        assert_eq!(
+            styles,
+            [
+                ("bold", &TextStyle::Bold),
+                ("it", &TextStyle::Italic),
+                ("it", &TextStyle::Italic),
+                ("gone", &TextStyle::Strikethrough),
+                ("a*b*c", &TextStyle::Code),
+            ]
+        );
+    }
+
+    #[test]
+    fn markers_that_pair_up_with_nothing_stay_text() {
+        for line in [
+            "2 * 3 * 4",
+            "a ** b",
+            "snake_case_name",
+            "unclosed *star",
+            "`open code",
+        ] {
+            let block = &blocks_from_markdown(line)[0];
+            assert_eq!(block.text, line, "{line}");
+            assert!(block.marks.is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn code_blocks_and_headings_read_markers_their_own_way() {
+        let blocks = blocks_from_markdown("# A **big** title\n```\n**not bold**\n```");
+        assert_eq!(blocks[0].text, "A big title");
+        assert_eq!(blocks[0].marks.len(), 1);
+        assert_eq!(blocks[1].text, "**not bold**", "code keeps its markers");
+        assert!(blocks[1].marks.is_empty());
+    }
+
+    #[test]
+    fn links_are_written_and_read_back_with_their_styles() {
+        let link = TextStyle::Link {
+            url: "https://a.org".to_string(),
+        };
+        let block = styled(
+            "see the docs",
+            &[(4..12, link.clone()), (8..12, TextStyle::Bold)],
+        );
+        let markdown = blocks_to_markdown(std::slice::from_ref(&block));
+        assert_eq!(markdown, "see [the **docs**](https://a.org)");
+        let read_back = &blocks_from_markdown(&markdown)[0];
+        assert_eq!(read_back.text, "see the docs");
+        assert_eq!(read_back.marks, block.marks);
+    }
+
+    #[test]
+    fn brackets_without_an_address_stay_text() {
+        for line in ["[todo] later", "[a](b c)", "[](https://a.org)", "a [b"] {
+            let block = &blocks_from_markdown(line)[0];
+            assert_eq!(block.text, line, "{line}");
+            assert!(block.marks.is_empty(), "{line}");
+        }
     }
 
     #[test]

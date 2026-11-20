@@ -74,7 +74,7 @@ pub use database::{
 };
 pub use ids::{BlockId, DocumentId, PropertyId, SelectOptionId, WorkspaceId};
 pub use markdown::{blocks_from_markdown, blocks_to_markdown};
-pub use page::{BlockPlace, InvariantError, Page};
+pub use page::{BlockPlace, InvariantError, Page, is_openable_address};
 pub use storage::{
     DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
     OpenedFolder, PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError,

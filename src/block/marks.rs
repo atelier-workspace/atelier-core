@@ -35,14 +35,25 @@ pub enum TextStyle {
     Strikethrough,
     /// Inline code, in a fixed-width font (Cmd+E).
     Code,
+    /// A link to a web address (Cmd+K). Two links side by side with
+    /// different addresses stay two marks.
+    Link {
+        /// Where the link goes, as typed or pasted (`https://…`).
+        url: String,
+    },
 }
 
 impl TextStyle {
     /// Whether text typed right after a piece of text with this style takes
-    /// it too, as in every text editor. Inline code doesn't: typing after
-    /// `code` gets back to plain text, as in Notion.
+    /// it too, as in every text editor. Inline code and links don't: typing
+    /// after them gets back to plain text, as in Notion.
     pub fn continues_when_typing(&self) -> bool {
-        !matches!(self, TextStyle::Code)
+        !matches!(self, TextStyle::Code | TextStyle::Link { .. })
+    }
+
+    /// Whether this is a link, whatever its address.
+    pub fn is_link(&self) -> bool {
+        matches!(self, TextStyle::Link { .. })
     }
 }
 

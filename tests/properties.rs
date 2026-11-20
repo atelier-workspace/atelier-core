@@ -23,7 +23,7 @@ use proptest::sample::Index;
 /// a skin-tone modifier, which form one grapheme together), spaces, line
 /// breaks, and the characters used by Markdown shortcuts and the `/` menu.
 fn text() -> impl Strategy<Value = String> {
-    "[abé👍🏽 \n#*\\-\\[\\]x>/1.]{0,12}"
+    "[abé👍🏽 \n#*_~`\\-\\[\\]x>/1.]{0,12}"
 }
 
 /// Any block type, including `Title` and page blocks: some properties check
@@ -106,6 +106,7 @@ fn any_style() -> impl Strategy<Value = TextStyle> {
         Just(TextStyle::Underline),
         Just(TextStyle::Strikethrough),
         Just(TextStyle::Code),
+        "https://[a-c]{1,3}\\.org".prop_map(|url| TextStyle::Link { url }),
     ]
 }
 
@@ -383,9 +384,12 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
     match &step.op {
         Op::Type(typed) => {
             let after_typing = page.replace_text(caret.block, caret.offset..caret.offset, typed)?;
+            let after_shortcut = page
+                .apply_markdown_shortcut(after_typing)
+                .unwrap_or(after_typing);
             Some(
-                page.apply_markdown_shortcut(after_typing)
-                    .unwrap_or(after_typing),
+                page.apply_inline_shortcut(after_shortcut)
+                    .unwrap_or(after_shortcut),
             )
         }
         Op::ReplaceSelection(typed) => {
