@@ -39,6 +39,28 @@ impl Page {
         Some(Caret::new(caret.block, mention.end))
     }
 
+    /// Removes every mention of the `deleted` pages from the text: the
+    /// workspace calls it when pages are deleted for good. The text around
+    /// each mention stays as it was.
+    pub fn remove_mentions_of(&mut self, deleted: &[DocumentId]) {
+        for block_index in 0..self.blocks.len() {
+            let removed: Vec<_> = self.blocks[block_index]
+                .marks
+                .iter()
+                .filter(|mark| {
+                    mark.style
+                        .mentioned_page()
+                        .is_some_and(|page| deleted.contains(&page))
+                })
+                .map(|mark| mark.range.clone())
+                .collect();
+            // From the end, so the ranges still to remove don't move.
+            for range in removed.into_iter().rev() {
+                self.replace_text(block_index, range, "");
+            }
+        }
+    }
+
     /// Every page mentioned in this page, once each, in reading order: what
     /// the workspace keeps for the backlinks.
     pub fn mentioned_pages(&self) -> Vec<DocumentId> {
@@ -190,6 +212,19 @@ mod tests {
         let caret = page.replace_text(1, 2..2, "`").unwrap();
         page.apply_markdown_shortcut(caret);
         assert_eq!(page.blocks[1].kind, BlockKind::Code);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn mentions_of_deleted_pages_are_removed_and_the_others_stay() {
+        let (kyoto, osaka) = (DocumentId::new(), DocumentId::new());
+        let mut page = page_with_text("ab");
+        let caret = page.insert_mention(Caret::new(1, 1), kyoto).unwrap();
+        let caret = page.insert_mention(caret, osaka).unwrap();
+        page.insert_mention(caret, kyoto);
+        page.remove_mentions_of(&[kyoto]);
+        assert_eq!(page.blocks[1].text, format!("a{MENTION_CHARACTER}b"));
+        assert_eq!(page.blocks[1].marks, [mention(1, osaka)]);
         assert_eq!(page.validate(), Ok(()));
     }
 

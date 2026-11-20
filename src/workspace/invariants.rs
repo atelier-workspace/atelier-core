@@ -20,8 +20,9 @@ pub enum WorkspaceError {
     /// A loaded page disagrees with its index entry (id, parent, title,
     /// icon or sub-pages).
     PageOutOfSync(DocumentId),
-    /// This id is listed (as a top-level document, a parent or a child) but
-    /// isn't in the index.
+    /// This id is listed (as a top-level document, a parent or a child) or
+    /// mentioned, but isn't in the index: a page deleted for good takes its
+    /// mentions with it.
     MissingDocument(DocumentId),
     /// This document isn't listed exactly once where it belongs: among the
     /// top-level documents if it has no parent, among its parent's children
@@ -99,6 +100,14 @@ impl Workspace {
                 if child.parent != Some(*document_id) || child.trashed_at.is_some() {
                     return Err(WorkspaceError::MisplacedDocument(*child_id));
                 }
+            }
+
+            if let Some(missing) = info
+                .mentions
+                .iter()
+                .find(|mentioned| !self.index.contains_key(mentioned))
+            {
+                return Err(WorkspaceError::MissingDocument(*missing));
             }
 
             // A trashed document is listed nowhere, and its parent may be

@@ -230,6 +230,9 @@ enum WorkspaceOperation {
     MoveToTrash(Index),
     /// Restore a page of the trash.
     Restore(Index),
+    /// Mention the second page in the first one's first text that can
+    /// hold styles.
+    Mention(Index, Index),
     EmptyTrash,
     Undo,
     Redo,
@@ -248,6 +251,8 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
         any::<Index>().prop_map(WorkspaceOperation::Delete),
         any::<Index>().prop_map(WorkspaceOperation::MoveToTrash),
         any::<Index>().prop_map(WorkspaceOperation::Restore),
+        (any::<Index>(), any::<Index>())
+            .prop_map(|(page, mentioned)| WorkspaceOperation::Mention(page, mentioned)),
         Just(WorkspaceOperation::EmptyTrash),
         Just(WorkspaceOperation::Undo),
         Just(WorkspaceOperation::Redo),
@@ -339,6 +344,17 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
             let page_id = *page.get(&workspace.trash());
             workspace.start_undo_step(caret_in(page_id), EditKind::Other);
             workspace.restore(page_id).unwrap();
+        }
+        WorkspaceOperation::Mention(page, mentioned) if !documents.is_empty() => {
+            let page_id = *page.get(&documents);
+            let mentioned_id = *mentioned.get(&documents);
+            let blocks = &workspace.open_page(page_id).unwrap().blocks;
+            if let Some(block_index) = blocks.iter().position(|block| block.kind.holds_styles()) {
+                workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+                workspace.edit_page(page_id, |page| {
+                    page.insert_mention(Caret::new(block_index, 0), mentioned_id)
+                });
+            }
         }
         WorkspaceOperation::EmptyTrash => {
             workspace.start_undo_step(caret_in(some_page), EditKind::Other);

@@ -498,11 +498,28 @@ impl Workspace {
             self.remember_before_change(document_id);
             self.take_document(document_id);
         }
+        self.remove_mentions_of(&deleted_documents);
         Some(PageDeletion {
             parent,
             page_block_index,
             deleted_documents,
         })
+    }
+
+    /// Removes the mentions of pages deleted for good from every page that
+    /// still has some, in the trash too: nothing points to a page that is
+    /// gone. These edits join the undo step of the deletion, so undo brings
+    /// the mentions back with the pages.
+    fn remove_mentions_of(&mut self, deleted: &[DocumentId]) {
+        let mentioning: Vec<DocumentId> = self
+            .index
+            .values()
+            .filter(|info| info.mentions.iter().any(|page| deleted.contains(page)))
+            .map(|info| info.id)
+            .collect();
+        for page_id in mentioning {
+            self.edit_page(page_id, |page| page.remove_mentions_of(deleted));
+        }
     }
 
     /// Takes a page out of the tree: removes its page block from its parent
@@ -764,6 +781,46 @@ mod tests {
         assert!(workspace.backlinks(kyoto).is_empty());
         workspace.restore(travel).unwrap();
         assert_eq!(workspace.backlinks(kyoto), [travel]);
+    }
+
+    #[test]
+    fn deleting_a_page_for_good_removes_its_mentions_everywhere() {
+        let mut workspace = Workspace::new();
+        let kyoto = workspace.create_page("Kyoto");
+        let osaka = workspace.create_page("Osaka");
+        let travel = workspace.create_page("Travel");
+        let old_notes = workspace.create_page("Old notes");
+        mention(&mut workspace, travel, osaka);
+        mention(&mut workspace, travel, kyoto);
+        mention(&mut workspace, old_notes, kyoto);
+        workspace.move_to_trash(old_notes).unwrap();
+        workspace.move_to_trash(kyoto).unwrap();
+        // In the trash, the mentions stay: the page can come back.
+        assert_eq!(workspace.info(travel).unwrap().mentions, [kyoto, osaka]);
+
+        workspace.empty_trash();
+        assert_eq!(workspace.info(travel).unwrap().mentions, [osaka]);
+        assert_eq!(workspace.page(travel).unwrap().mentioned_pages(), [osaka]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn undo_brings_back_a_deleted_page_and_its_mentions() {
+        let mut workspace = Workspace::new();
+        let kyoto = workspace.create_page("Kyoto");
+        let travel = workspace.create_page("Travel");
+        mention(&mut workspace, travel, kyoto);
+        let caret = crate::PageCaret {
+            page: travel,
+            caret: crate::caret::Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, crate::EditKind::Other);
+        workspace.delete_page(kyoto).unwrap();
+        assert!(workspace.info(travel).unwrap().mentions.is_empty());
+        workspace.undo(caret);
+        assert_eq!(workspace.info(travel).unwrap().mentions, [kyoto]);
+        assert_eq!(workspace.backlinks(kyoto), [travel]);
+        assert_eq!(workspace.validate(), Ok(()));
     }
 
     #[test]
