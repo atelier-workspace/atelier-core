@@ -1,4 +1,4 @@
-@../docs/CLAUDE.md
+@../atelier-docs/CLAUDE.md
 
 # atelier-core specifics
 

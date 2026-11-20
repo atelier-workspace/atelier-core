@@ -1,6 +1,6 @@
 # atelier-core
 
-The core of [Atelier](../docs/README.md), a free, native, local-first
+The core of [Atelier](../atelier-docs/README.md), a free, native, local-first
 alternative to Notion.
 
 This library holds the logic and has **no user interface**: the apps
@@ -10,7 +10,7 @@ Markdown shortcuts, "Turn into…", groups of selected blocks), the workspace
 (the tree of pages, undo and redo, the trash, databases), and storage
 (pages saved in an encrypted SQLite database, keys in the system keychain).
 
-**To launch Atelier**, see `atelier-desktop` (`../desktop/README.md`): every
+**To launch Atelier**, see `atelier-desktop` (`../atelier-desktop/README.md`): every
 launch option is listed there. The core itself has no program to run, only
 tests.
 
@@ -48,4 +48,4 @@ PROPTEST_CASES=10000 cargo test --release --test properties
 ## Documentation
 
 Specs, roadmap, architecture and decisions live in the `atelier-docs`
-repository (`../docs` when the repositories are cloned side by side).
+repository (`../atelier-docs` when the repositories are cloned side by side).
