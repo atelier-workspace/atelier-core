@@ -303,7 +303,16 @@ impl Database {
             return;
         };
         for page in pages_in_database {
-            page.update(definition, |_| ValueChange::Keep);
+            // A value kept from an older type of the property (hidden, ADR
+            // 0008) keeps its own snapshot: the new definition would not
+            // accept it.
+            let same_type = page.entry(property).is_some_and(|entry| {
+                std::mem::discriminant(&entry.property.kind)
+                    == std::mem::discriminant(&definition.kind)
+            });
+            if same_type {
+                page.update(definition, |_| ValueChange::Keep);
+            }
         }
     }
 
@@ -423,6 +432,39 @@ mod tests {
         let entry = books.dune.entry(books.score).unwrap();
         assert_eq!(entry.value, PropertyValue::Number(9.0));
         assert_eq!(entry.property.name, "Rating");
+    }
+
+    #[test]
+    fn a_value_kept_from_an_older_type_keeps_its_own_type_when_renamed() {
+        // Found by the property tests: Dune left the database with a score,
+        // the score became a "Created time" meanwhile, and Dune came back
+        // with its old number, kept hidden (ADR 0008). Renaming the property
+        // gave that number the "Created time" type: an invalid page.
+        let mut books = books();
+        books
+            .database
+            .set_value(&mut books.dune, books.score, PropertyValue::Number(9.0))
+            .unwrap();
+        let no_page_in_the_database: [&mut PagePropertiesValues; 0] = [];
+        books
+            .database
+            .change_property_type(
+                books.score,
+                PropertyType::CreatedTime,
+                no_page_in_the_database,
+            )
+            .unwrap();
+        books
+            .database
+            .rename_property(books.score, "Added", [&mut books.dune])
+            .unwrap();
+        assert_eq!(books.dune.validate(), Ok(()));
+        let entry = books.dune.entry(books.score).unwrap();
+        assert_eq!(
+            entry.value,
+            PropertyValue::Number(9.0),
+            "the old value stays"
+        );
     }
 
     #[test]
