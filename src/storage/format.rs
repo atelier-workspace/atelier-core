@@ -427,6 +427,7 @@ mod tests {
             BlockKind::Callout,
             BlockKind::Divider,
             BlockKind::Page { page: sub_page },
+            BlockKind::Code,
         ];
         kinds
             .into_iter()
@@ -446,6 +447,7 @@ mod tests {
                     BlockKind::Callout => 11,
                     BlockKind::Divider => 12,
                     BlockKind::Page { .. } => 13,
+                    BlockKind::Code => 14,
                 };
                 (kind, saved_number)
             })

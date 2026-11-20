@@ -47,9 +47,11 @@
 
 mod block;
 mod caret;
+mod clipboard;
 mod crypto;
 mod database;
 mod ids;
+mod markdown;
 mod page;
 mod storage;
 mod text;
@@ -60,6 +62,7 @@ mod test_support;
 
 pub use block::{Block, BlockKind};
 pub use caret::Caret;
+pub use clipboard::{decode_blocks, encode_blocks};
 pub use crypto::{
     InsecureFileKeyVault, KEY_LENGTH, KEYS_FORMAT_VERSION, KeyError, KeyVault, KeysFile,
     MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
@@ -70,6 +73,7 @@ pub use database::{
     StatusGroup, StatusOption,
 };
 pub use ids::{BlockId, DocumentId, PropertyId, SelectOptionId, WorkspaceId};
+pub use markdown::{blocks_from_markdown, blocks_to_markdown};
 pub use page::{BlockPlace, InvariantError, Page};
 pub use storage::{
     DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,

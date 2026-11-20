@@ -9,9 +9,13 @@ use crate::ids::DocumentId;
 /// Adding a type means handling it in every `match` on `BlockKind`, in the
 /// core and in the apps: the compiler lists each place to update.
 ///
-/// Types that need their own data (an image needs a file, a code block a
-/// language, a database block a database) will be added when that data is
-/// designed (see `product/features/blocks.fr.md` in the docs repository).
+/// Types that need their own data (an image needs a file, a database block
+/// a database, a code block its language for highlighting) will get it when
+/// that data is designed (see `product/features/blocks.fr.md` in the docs
+/// repository).
+///
+/// A new type always goes **last**: a saved page stores a type by its
+/// position in this list, so pages saved before keep their meaning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     /// Title of the page. Always the first block, and only the first block.
@@ -57,6 +61,10 @@ pub enum BlockKind {
         /// The sub-page this block opens.
         page: DocumentId,
     },
+    /// Code, in a fixed-width font (```` ``` ```` shortcut). The only type
+    /// whose text holds line breaks: Enter adds a line, Enter on an empty
+    /// last line leaves the block. It has no children.
+    Code,
 }
 
 impl BlockKind {
@@ -64,7 +72,7 @@ impl BlockKind {
     /// order. `Title` is excluded: a page has exactly one title. `Page` is
     /// excluded too: a page block needs a page, which only the
     /// [`Workspace`](crate::Workspace) can create.
-    pub const MENU: [BlockKind; 12] = [
+    pub const MENU: [BlockKind; 13] = [
         BlockKind::Paragraph,
         BlockKind::Heading1,
         BlockKind::Heading2,
@@ -76,6 +84,7 @@ impl BlockKind {
         BlockKind::Toggle { open: true },
         BlockKind::Quote,
         BlockKind::Callout,
+        BlockKind::Code,
         BlockKind::Divider,
     ];
 
@@ -99,6 +108,7 @@ impl BlockKind {
             BlockKind::Callout => "Callout",
             BlockKind::Divider => "Divider",
             BlockKind::Page { .. } => "Page",
+            BlockKind::Code => "Code",
         }
     }
 
@@ -120,12 +130,13 @@ impl BlockKind {
             BlockKind::Callout => "callout note tip",
             BlockKind::Divider => "hr line separator",
             BlockKind::Page { .. } => "page subpage document",
+            BlockKind::Code => "code snippet program monospace",
         }
     }
 
     /// Markdown shortcut that creates this type, as shown in the `/` menu.
     /// Typed at the start of a paragraph and followed by a space (except
-    /// `---`, which needs no space).
+    /// `---` and ```` ``` ````, which need no space).
     pub fn markdown_shortcut(self) -> Option<&'static str> {
         match self {
             BlockKind::Heading1 => Some("#"),
@@ -139,6 +150,7 @@ impl BlockKind {
             BlockKind::Divider => Some("---"),
             BlockKind::Toggle { .. } => Some(">"),
             BlockKind::Callout => Some("|"),
+            BlockKind::Code => Some("```"),
             BlockKind::Title | BlockKind::Paragraph | BlockKind::Page { .. } => None,
         }
     }
@@ -146,7 +158,8 @@ impl BlockKind {
     /// The type created by a Markdown prefix typed at the start of a
     /// paragraph, space included (`"## "` → [`BlockKind::Heading2`]).
     /// Accepts a few alternative spellings (`* `, `[ ] `, `[x] `).
-    /// The divider shortcut, which has no space, is handled by the page.
+    /// The divider and code shortcuts, which have no space, are handled by
+    /// the page.
     pub(crate) fn from_markdown_prefix(prefix: &str) -> Option<BlockKind> {
         match prefix {
             "# " => Some(BlockKind::Heading1),
@@ -171,10 +184,16 @@ impl BlockKind {
     }
 
     /// Whether blocks of this type can have children (nested blocks): every
-    /// block holding text, except the title (it is the page itself).
-    /// Dividers and page blocks can't.
+    /// block holding text, except the title (it is the page itself) and
+    /// code. Dividers and page blocks can't.
     pub fn can_have_children(self) -> bool {
-        self.has_text() && self != BlockKind::Title
+        self.has_text() && !matches!(self, BlockKind::Title | BlockKind::Code)
+    }
+
+    /// Whether the text of this type may hold line breaks (`\n`): only code.
+    /// Every other block is one paragraph of text.
+    pub fn holds_line_breaks(self) -> bool {
+        self == BlockKind::Code
     }
 
     /// Whether Tab nests blocks of this type under the block above: list
@@ -237,7 +256,7 @@ mod tests {
             let Some(shortcut) = kind.markdown_shortcut() else {
                 continue;
             };
-            if kind == BlockKind::Divider {
+            if matches!(kind, BlockKind::Divider | BlockKind::Code) {
                 continue;
             }
             let created = BlockKind::from_markdown_prefix(&format!("{shortcut} "));
@@ -259,6 +278,17 @@ mod tests {
         for prefix in ["#", "##### ", "2. ", "-", "text "] {
             assert_eq!(BlockKind::from_markdown_prefix(prefix), None, "{prefix:?}");
         }
+    }
+
+    #[test]
+    fn only_code_holds_line_breaks_and_it_has_no_children() {
+        let multi_line: Vec<BlockKind> = BlockKind::MENU
+            .into_iter()
+            .filter(|kind| kind.holds_line_breaks())
+            .collect();
+        assert_eq!(multi_line, [BlockKind::Code]);
+        assert!(BlockKind::Code.has_text());
+        assert!(!BlockKind::Code.can_have_children());
     }
 
     #[test]

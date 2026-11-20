@@ -16,8 +16,10 @@ impl Page {
     /// returns the cursor position right after the inserted text.
     ///
     /// This is the single entry point for typing, deleting and pasting. Line
-    /// breaks in `new_text` become spaces, because a block holds a single line
-    /// (pasting several paragraphs as several blocks will come later).
+    /// breaks in `new_text` become spaces, because a block holds a single
+    /// line, except in a code block, which keeps them (as `\n`, whatever the
+    /// line ends of the pasted text). Pasting several lines as several blocks
+    /// is [`Page::paste_blocks`].
     ///
     /// Returns `None`, and changes nothing, when the block cannot hold text
     /// (a divider). Found by the property tests: without this check, typing
@@ -32,12 +34,13 @@ impl Page {
         if !block.kind.has_text() {
             return None;
         }
-        let single_line_text = new_text.replace(['\n', '\r'], " ");
-        block.text.replace_range(range.clone(), &single_line_text);
-        Some(Caret::new(
-            block_index,
-            range.start + single_line_text.len(),
-        ))
+        let inserted_text = if block.kind.holds_line_breaks() {
+            new_text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            new_text.replace(['\n', '\r'], " ")
+        };
+        block.text.replace_range(range.clone(), &inserted_text);
+        Some(Caret::new(block_index, range.start + inserted_text.len()))
     }
 
     /// Enter key: splits the block at the cursor, and returns the new
@@ -80,6 +83,10 @@ impl Page {
             return caret;
         }
         let kind = self.blocks[caret.block].kind;
+
+        if kind == BlockKind::Code {
+            return self.enter_in_code(caret);
+        }
 
         if kind.continues_on_enter() && self.blocks[caret.block].text.is_empty() {
             if !self.outdent(caret.block) {
@@ -152,6 +159,9 @@ impl Page {
         }
         match kind {
             BlockKind::Title | BlockKind::Page { .. } => None,
+            // Lines of code can't go into a paragraph: only an empty code
+            // block turns back into text.
+            BlockKind::Code if !self.blocks[block_index].text.is_empty() => None,
             BlockKind::Paragraph if self.outdent(block_index) => Some(Caret::new(block_index, 0)),
             BlockKind::Paragraph | BlockKind::Divider => self.merge_into_previous(block_index),
             _ => {
@@ -238,11 +248,65 @@ impl Page {
         }
         let removed_block = self.blocks.remove(block_index);
         let junction = self.blocks[previous_index].text.len();
-        self.blocks[previous_index]
-            .text
-            .push_str(&removed_block.text);
+        // Lines of code merged into a one-line block are joined by spaces.
+        let merged_text = if self.blocks[previous_index].kind.holds_line_breaks() {
+            removed_block.text
+        } else {
+            removed_block.text.replace('\n', " ")
+        };
+        self.blocks[previous_index].text.push_str(&merged_text);
         self.normalize_depths();
         Some(Caret::new(previous_index, junction))
+    }
+
+    /// Enter inside a code block: a new line, at the cursor. On an empty
+    /// last line, the code block ends instead: that line goes, and a
+    /// paragraph follows the block, with the cursor in it.
+    fn enter_in_code(&mut self, caret: Caret) -> Caret {
+        let text = &self.blocks[caret.block].text;
+        let on_empty_last_line = caret.offset == text.len() && text.ends_with('\n');
+        if on_empty_last_line {
+            self.blocks[caret.block].text.pop();
+            let (new_index, depth) = self.position_after(caret.block);
+            self.blocks.insert(
+                new_index,
+                Block::new(BlockKind::Paragraph, "").at_depth(depth),
+            );
+            return Caret::new(new_index, 0);
+        }
+        self.blocks[caret.block].text.insert(caret.offset, '\n');
+        Caret::new(caret.block, caret.offset + 1)
+    }
+
+    /// Tab inside a code block: four spaces at the cursor. Returns `None`,
+    /// and changes nothing, outside code (Tab then nests the block, see
+    /// [`Page::tab`]).
+    pub fn tab_in_code(&mut self, caret: Caret) -> Option<Caret> {
+        if self.blocks[caret.block].kind != BlockKind::Code {
+            return None;
+        }
+        self.replace_text(caret.block, caret.offset..caret.offset, "    ")
+    }
+
+    /// A block whose text has line breaks but whose type can't hold them
+    /// (code just turned into another type) becomes one block per line, of
+    /// the same type and depth. Returns how many blocks it now takes.
+    pub(crate) fn split_lines_into_blocks(&mut self, block_index: usize) -> usize {
+        let block = &self.blocks[block_index];
+        if block.kind.holds_line_breaks() || !block.text.contains('\n') {
+            return 1;
+        }
+        let (kind, depth) = (block.kind, block.depth);
+        let mut lines: Vec<String> = block.text.split('\n').map(str::to_string).collect();
+        self.blocks[block_index].text = lines.remove(0);
+        let line_count = lines.len();
+        self.blocks.splice(
+            block_index + 1..block_index + 1,
+            lines
+                .into_iter()
+                .map(|line| Block::new(kind, line).at_depth(depth)),
+        );
+        1 + line_count
     }
 
     /// Markdown shortcuts, checked by the app after every insertion (each
@@ -273,6 +337,15 @@ impl Page {
                 Block::new(BlockKind::Paragraph, text_after_shortcut).at_depth(depth),
             );
             return Some(Caret::new(caret.block + 1, 0));
+        }
+
+        if Some(typed_prefix) == BlockKind::Code.markdown_shortcut() {
+            let block = &mut self.blocks[caret.block];
+            block.text.replace_range(..caret.offset, "");
+            block.kind = BlockKind::Code;
+            // A code block can't have children: they move up.
+            self.normalize_depths();
+            return Some(Caret::new(caret.block, 0));
         }
 
         let new_kind = BlockKind::from_markdown_prefix(typed_prefix)?;
@@ -310,9 +383,14 @@ impl Page {
                 block_index + 1,
                 Block::new(BlockKind::Paragraph, moved_text).at_depth(depth),
             );
+            // Lines of code become one paragraph each.
+            self.split_lines_into_blocks(block_index + 1);
             return Some(Caret::new(block_index + 1, 0));
         }
         self.blocks[block_index].kind = new_kind;
+        self.split_lines_into_blocks(block_index);
+        // A code block can't have children: they move up.
+        self.normalize_depths();
         Some(Caret::new(block_index, self.blocks[block_index].text.len()))
     }
 
@@ -393,7 +471,134 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page::InvariantError;
     use crate::test_support::{kinds, page_with, texts};
+
+    // --- Code blocks ----------------------------------------------------------
+
+    const CODE: BlockKind = BlockKind::Code;
+    const TEXT: BlockKind = BlockKind::Paragraph;
+
+    #[test]
+    fn only_code_blocks_may_hold_line_breaks() {
+        let code = page_with(&[(BlockKind::Title, "T"), (CODE, "a\nb")]);
+        assert_eq!(code.validate(), Ok(()));
+        let text = page_with(&[(BlockKind::Title, "T"), (TEXT, "a\nb")]);
+        assert_eq!(text.validate(), Err(InvariantError::LineBreak(1)));
+        let carriage_return = page_with(&[(BlockKind::Title, "T"), (CODE, "a\rb")]);
+        assert_eq!(
+            carriage_return.validate(),
+            Err(InvariantError::LineBreak(1))
+        );
+    }
+
+    #[test]
+    fn three_backticks_start_a_code_block() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (TEXT, "```")]);
+        let caret = page.apply_markdown_shortcut(Caret::new(1, 3));
+        assert_eq!(caret, Some(Caret::new(1, 0)));
+        assert_eq!(kinds(&page), [BlockKind::Title, CODE]);
+        assert_eq!(texts(&page), ["T", ""]);
+    }
+
+    #[test]
+    fn enter_in_code_adds_a_line() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (CODE, "ab")]);
+        let caret = page.split(Caret::new(1, 1));
+        assert_eq!(texts(&page), ["T", "a\nb"]);
+        assert_eq!(caret, Caret::new(1, 2));
+        // At the start too: a line above, not a block.
+        let caret = page.split(Caret::new(1, 0));
+        assert_eq!(texts(&page), ["T", "\na\nb"]);
+        assert_eq!(caret, Caret::new(1, 1));
+    }
+
+    #[test]
+    fn enter_on_an_empty_last_line_leaves_the_code_block() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (CODE, "ab\n")]);
+        let caret = page.split(Caret::new(1, 3));
+        assert_eq!(kinds(&page), [BlockKind::Title, CODE, TEXT]);
+        assert_eq!(texts(&page), ["T", "ab", ""]);
+        assert_eq!(caret, Caret::new(2, 0));
+    }
+
+    #[test]
+    fn text_pasted_in_code_keeps_its_lines() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (CODE, ""), (TEXT, "")]);
+        let caret = page.replace_text(1, 0..0, "x\r\ny\rz");
+        assert_eq!(
+            texts(&page)[1],
+            "x\ny\nz",
+            "Windows and old Mac line ends too"
+        );
+        assert_eq!(caret, Some(Caret::new(1, 5)));
+        page.replace_text(2, 0..0, "x\ny");
+        assert_eq!(texts(&page)[2], "x y", "other blocks stay one line");
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn tab_in_code_inserts_four_spaces() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (CODE, "ab"), (TEXT, "c")]);
+        assert_eq!(page.tab_in_code(Caret::new(1, 1)), Some(Caret::new(1, 5)));
+        assert_eq!(texts(&page)[1], "a    b");
+        assert_eq!(page.tab_in_code(Caret::new(2, 0)), None, "not code");
+    }
+
+    #[test]
+    fn backspace_at_the_start_of_code_only_empties_it_into_text() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (TEXT, "p"), (CODE, "a\nb")]);
+        assert_eq!(
+            page.backspace_at_start(2),
+            None,
+            "code with lines stays as it is"
+        );
+        assert_eq!(texts(&page), ["T", "p", "a\nb"]);
+        let mut empty = page_with(&[(BlockKind::Title, "T"), (TEXT, "p"), (CODE, "")]);
+        assert_eq!(empty.backspace_at_start(2), Some(Caret::new(2, 0)));
+        assert_eq!(kinds(&empty)[2], TEXT);
+    }
+
+    #[test]
+    fn code_turned_into_another_type_puts_each_line_in_its_own_block() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (CODE, "a\nb\nc"), (TEXT, "after")]);
+        page.turn_into(1, BlockKind::Bulleted);
+        assert_eq!(texts(&page), ["T", "a", "b", "c", "after"]);
+        assert_eq!(kinds(&page)[1..4], [BlockKind::Bulleted; 3]);
+        assert_eq!(page.validate(), Ok(()));
+        let mut divider = page_with(&[(BlockKind::Title, "T"), (CODE, "a\nb")]);
+        divider.turn_into(1, BlockKind::Divider);
+        assert_eq!(texts(&divider), ["T", "", "a", "b"]);
+        assert_eq!(divider.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_block_turned_into_code_hands_its_children_up() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (TEXT, "p"), (TEXT, "child")]);
+        page.blocks[2].depth = 1;
+        page.turn_into(1, CODE);
+        assert_eq!(page.blocks[2].depth, 0);
+        assert_eq!(page.validate(), Ok(()));
+        let mut shortcut = page_with(&[(BlockKind::Title, "T"), (TEXT, "```"), (TEXT, "child")]);
+        shortcut.blocks[2].depth = 1;
+        shortcut.apply_markdown_shortcut(Caret::new(1, 3));
+        assert_eq!(shortcut.validate(), Ok(()));
+    }
+
+    #[test]
+    fn code_merged_into_text_joins_its_lines_with_spaces() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (TEXT, "p"), (CODE, "a\nb")]);
+        page.delete_at_end(1);
+        assert_eq!(texts(&page), ["T", "pa b"]);
+        assert_eq!(page.validate(), Ok(()));
+        let mut into_code = page_with(&[(BlockKind::Title, "T"), (CODE, "x\ny"), (CODE, "a\nb")]);
+        into_code.delete_at_end(1);
+        assert_eq!(
+            texts(&into_code),
+            ["T", "x\nya\nb"],
+            "code into code keeps its lines"
+        );
+    }
 
     #[test]
     fn enter_in_the_title_of_a_database_does_nothing() {

@@ -10,8 +10,9 @@
 
 use atelier_core::{
     Block, BlockKind, BlockPlace, Caret, DocumentId, DocumentInfo, EditKind, Page, PageCaret,
-    SqlitePageStore, Workspace, decode_page, encode_page, next_boundary, next_word_end,
-    previous_boundary, previous_word_start,
+    SqlitePageStore, Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks,
+    decode_page, encode_blocks, encode_page, next_boundary, next_word_end, previous_boundary,
+    previous_word_start,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -45,6 +46,7 @@ fn any_kind() -> impl Strategy<Value = BlockKind> {
         Just(BlockKind::Page {
             page: DocumentId::new()
         }),
+        Just(BlockKind::Code),
     ]
 }
 
@@ -111,6 +113,8 @@ enum Op {
         before: Index,
         depth: usize,
     },
+    /// Copy the selected blocks, then paste them at the cursor.
+    CopyPaste,
     /// Cmd+Shift+Up on selected blocks.
     MoveBlocksUp,
     /// Cmd+Shift+Down on selected blocks.
@@ -143,6 +147,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::DeleteBlocks),
         1 => Just(Op::DuplicateBlocks),
         2 => (any::<Index>(), 0..5usize).prop_map(|(before, depth)| Op::MoveBlocks { before, depth }),
+        1 => Just(Op::CopyPaste),
         1 => Just(Op::MoveBlocksUp),
         1 => Just(Op::MoveBlocksDown),
         1 => Just(Op::IndentBlocks),
@@ -398,6 +403,11 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
             );
             None
         }
+        Op::CopyPaste => {
+            let copied = decode_blocks(&encode_blocks(&page.blocks[group])).unwrap();
+            page.paste_blocks(caret.block, copied)
+                .map(|(_, caret)| caret)
+        }
         Op::MoveBlocksUp => {
             page.move_blocks_up(group);
             None
@@ -440,6 +450,25 @@ fn sorted_ids(blocks: &[Block]) -> Vec<uuid::Uuid> {
     let mut ids: Vec<uuid::Uuid> = blocks.iter().map(|block| block.id.0).collect();
     ids.sort_unstable();
     ids
+}
+
+/// The block types that Markdown can hold (no toggle, callout, title or
+/// page block), code included (between fences).
+fn markdown_kind() -> impl Strategy<Value = BlockKind> {
+    prop_oneof![
+        Just(BlockKind::Paragraph),
+        Just(BlockKind::Heading1),
+        Just(BlockKind::Heading2),
+        Just(BlockKind::Heading3),
+        Just(BlockKind::Heading4),
+        Just(BlockKind::Bulleted),
+        Just(BlockKind::Numbered),
+        Just(BlockKind::Todo { checked: false }),
+        Just(BlockKind::Todo { checked: true }),
+        Just(BlockKind::Quote),
+        Just(BlockKind::Divider),
+        Just(BlockKind::Code),
+    ]
 }
 
 /// Every character of a page, sorted: used to check that an operation
@@ -703,10 +732,17 @@ proptest! {
     /// hiding "é".)
     #[test]
     fn split_preserves_all_text(mut page in page(), block in any::<Index>(), offset in any::<Index>()) {
+        // Line breaks aside: Enter in a code block adds one, or removes an
+        // empty last line to leave the block (found by this property).
+        let characters_but_line_breaks = |page: &Page| {
+            let mut characters = sorted_characters(page);
+            characters.retain(|&character| character != '\n');
+            characters
+        };
         let caret = pick_caret(&page, block, offset);
-        let characters_before = sorted_characters(&page);
+        let characters_before = characters_but_line_breaks(&page);
         page.split(caret);
-        prop_assert_eq!(sorted_characters(&page), characters_before);
+        prop_assert_eq!(characters_but_line_breaks(&page), characters_before);
     }
 
     /// Enter then Backspace in a paragraph is a perfect round trip: same
@@ -960,6 +996,43 @@ proptest! {
             None => workspace.root_documents().last().copied(),
         };
         prop_assert_eq!(listed_last, Some(page_id));
+    }
+
+    /// Blocks copied in Atelier come back identical from the clipboard.
+    #[test]
+    fn copied_blocks_come_back_identical(page in page()) {
+        prop_assert_eq!(decode_blocks(&encode_blocks(&page.blocks)), Some(page.blocks.clone()));
+    }
+
+    /// Blocks of the types Markdown has, with plain text, written as
+    /// Markdown then read back give the same types, texts and nesting.
+    #[test]
+    fn blocks_written_as_markdown_are_read_back_the_same(
+        lines in prop::collection::vec((markdown_kind(), "[a-zé][a-zé ]{0,10}[a-zé]", 0..4usize), 1..12),
+    ) {
+        let blocks: Vec<Block> = lines
+            .into_iter()
+            .map(|(kind, text, depth)| {
+                let text = if kind == BlockKind::Divider { String::new() } else { text };
+                Block::new(kind, text).at_depth(depth)
+            })
+            .collect();
+        // Depths the tree allows, as a page would have them: at most one
+        // level under a block that can have children.
+        let mut blocks = blocks;
+        for index in 0..blocks.len() {
+            let deepest = match index.checked_sub(1).map(|above| &blocks[above]) {
+                None => 0,
+                Some(above) if above.kind.can_have_children() => above.depth + 1,
+                Some(above) => above.depth,
+            };
+            blocks[index].depth = blocks[index].depth.min(deepest);
+        }
+        let read_back = blocks_from_markdown(&blocks_to_markdown(&blocks));
+        let shape = |blocks: &[Block]| {
+            blocks.iter().map(|block| (block.kind, block.text.clone(), block.depth)).collect::<Vec<_>>()
+        };
+        prop_assert_eq!(shape(&read_back), shape(&blocks));
     }
 
     /// Deleting a group removes exactly its blocks, except page blocks.

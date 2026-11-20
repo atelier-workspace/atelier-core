@@ -8,6 +8,7 @@
 //! keeps the page valid:
 //!
 //! - [`Page::delete_blocks`] removes a group;
+//! - [`Page::paste_blocks`] puts copied (or Markdown) blocks in the page;
 //! - [`Page::duplicate_blocks`] copies it right below itself;
 //! - [`Page::move_blocks`] moves it anywhere, at any depth that keeps the tree
 //!   valid (drag and drop, and the base of Cmd+Shift+arrows);
@@ -141,6 +142,75 @@ impl Page {
             landing_index,
             self.blocks[landing_index].text.len(),
         ))
+    }
+
+    /// Pastes blocks (copied in Atelier, or read from Markdown) where Enter
+    /// would put a new block after the cursor's block: an empty paragraph
+    /// without children there is replaced instead. The blocks keep how they
+    /// are nested among themselves, their shallowest at the depth of that
+    /// place, and get new ids; titles and page blocks are left out (a page
+    /// has one title, a sub-page one place). Returns where they went and
+    /// the cursor at the end of the last one, `None` (nothing changes) when
+    /// there is nothing to paste or the page is a database.
+    pub fn paste_blocks(
+        &mut self,
+        caret_block: usize,
+        blocks: Vec<Block>,
+    ) -> Option<(Range<usize>, Caret)> {
+        if self.is_database() {
+            return None;
+        }
+        let mut pasted: Vec<Block> = blocks
+            .into_iter()
+            .filter(|block| block.kind != BlockKind::Title && block.kind.linked_page().is_none())
+            .map(|block| Block::new(block.kind, block.text).at_depth(block.depth))
+            .collect();
+        if pasted.is_empty() {
+            return None;
+        }
+        let caret_block = caret_block.min(self.blocks.len() - 1);
+        let target = &self.blocks[caret_block];
+        let replaces_empty_paragraph = caret_block > 0
+            && target.kind == BlockKind::Paragraph
+            && target.text.is_empty()
+            && !self.has_children(caret_block);
+        let (insert_at, depth) = if replaces_empty_paragraph {
+            let depth = target.depth;
+            self.blocks.remove(caret_block);
+            (caret_block, depth)
+        } else {
+            self.position_after(caret_block)
+        };
+        let shallowest = pasted.iter().map(|block| block.depth).min().unwrap_or(0);
+        for block in &mut pasted {
+            block.depth = block.depth - shallowest + depth;
+        }
+        let pasted_count = pasted.len();
+        self.blocks.splice(insert_at..insert_at, pasted);
+        // The pasted blocks may start deeper than the place allows.
+        self.normalize_depths();
+        self.reveal(insert_at);
+        let range = insert_at..insert_at + pasted_count;
+        // The last pasted block that can hold the cursor and can be seen
+        // (not inside a pasted closed toggle).
+        let last_text_block = range
+            .clone()
+            .rev()
+            .find(|&index| self.blocks[index].kind.has_text() && !self.is_hidden(index));
+        let caret = match last_text_block {
+            Some(index) => Caret::new(index, self.blocks[index].text.len()),
+            // Only dividers were pasted: an empty paragraph after them
+            // holds the cursor, as after a divider from the `/` menu.
+            None => {
+                let depth = self.blocks[range.start].depth;
+                self.blocks.insert(
+                    range.end,
+                    Block::new(BlockKind::Paragraph, "").at_depth(depth),
+                );
+                Caret::new(range.end, 0)
+            }
+        };
+        Some((range, caret))
     }
 
     /// Cmd+D on selected blocks: copies the group right below itself, with
@@ -334,12 +404,19 @@ impl Page {
             return false;
         };
         let mut changed = false;
-        for block in &mut self.blocks[group] {
+        for block in &mut self.blocks[group.clone()] {
             if block.kind.has_text() && block.kind != new_kind {
                 block.kind = new_kind;
                 changed = true;
             }
         }
+        // Lines of code become one block each: from the last block up, so
+        // the indexes of the blocks still to split don't move.
+        for index in group.rev() {
+            self.split_lines_into_blocks(index);
+        }
+        // A code block can't have children: they move up.
+        self.normalize_depths();
         changed
     }
 }
@@ -415,6 +492,111 @@ mod tests {
         assert_eq!(page.blocks[1].kind.linked_page(), Some(sub_page));
         let mut only_a_page_block = page.clone();
         assert_eq!(only_a_page_block.delete_blocks(1..2), None);
+    }
+
+    #[test]
+    fn pasted_blocks_go_where_enter_would_put_a_block_with_new_ids() {
+        let mut page = sample();
+        let copied: Vec<Block> = page.blocks[1..3].to_vec();
+        // After "b": its next sibling.
+        let (range, caret) = page.paste_blocks(4, copied.clone()).unwrap();
+        assert_eq!(range, 5..7);
+        assert_eq!(&outline(&page)[5..7], [("a", 0), ("a1", 1)]);
+        assert_ne!(page.blocks[5].id, copied[0].id, "new ids");
+        assert_eq!(caret, Caret::new(6, 2), "end of the last pasted block");
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn after_pasting_a_closed_toggle_the_cursor_stays_in_sight() {
+        let mut page = sample();
+        let blocks = vec![
+            Block::new(BlockKind::Toggle { open: false }, "toggle"),
+            Block::new(TEXT, "hidden").at_depth(1),
+        ];
+        let (range, caret) = page.paste_blocks(5, blocks).unwrap();
+        assert_eq!(range, 6..8);
+        assert_eq!(
+            caret,
+            Caret::new(6, 6),
+            "end of the toggle, not its hidden child"
+        );
+        assert!(!page.is_hidden(caret.block));
+    }
+
+    #[test]
+    fn pasting_only_a_divider_adds_a_paragraph_for_the_cursor() {
+        let mut page = tree(&[(TITLE, "T", 0), (BlockKind::Divider, "", 0)]);
+        let (range, caret) = page
+            .paste_blocks(0, vec![Block::new(BlockKind::Divider, "")])
+            .unwrap();
+        assert_eq!(range, 1..2);
+        assert_eq!(page.blocks[2].kind, BlockKind::Paragraph);
+        assert_eq!(caret, Caret::new(2, 0));
+        assert!(page.is_valid_caret(caret));
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn pasting_on_an_empty_paragraph_replaces_it_at_its_depth() {
+        let mut page = tree(&[
+            (TITLE, "T", 0),
+            (BlockKind::Bulleted, "list", 0),
+            (TEXT, "", 1),
+        ]);
+        let blocks = vec![
+            Block::new(BlockKind::Bulleted, "x").at_depth(4),
+            Block::new(BlockKind::Bulleted, "y").at_depth(5),
+        ];
+        let (range, _) = page.paste_blocks(2, blocks).unwrap();
+        assert_eq!(range, 2..4);
+        assert_eq!(outline(&page)[1..], [("list", 0), ("x", 1), ("y", 2)]);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn pasting_inside_the_title_puts_the_blocks_first() {
+        let mut page = sample();
+        let (range, _) = page
+            .paste_blocks(0, vec![Block::new(BlockKind::Quote, "q")])
+            .unwrap();
+        assert_eq!(range, 1..2);
+        assert_eq!(page.blocks[1].kind, BlockKind::Quote);
+    }
+
+    #[test]
+    fn titles_and_page_blocks_are_not_pasted() {
+        let mut page = sample();
+        let before = page.clone();
+        let blocks = vec![
+            Block::new(TITLE, "another title"),
+            Block::new(
+                BlockKind::Page {
+                    page: crate::ids::DocumentId::new(),
+                },
+                "",
+            ),
+        ];
+        assert_eq!(page.paste_blocks(1, blocks), None);
+        assert_eq!(page, before);
+        let mut database = Page::new_database("Books");
+        assert_eq!(
+            database.paste_blocks(0, vec![Block::new(TEXT, "a")]),
+            None,
+            "a database holds only its title"
+        );
+    }
+
+    #[test]
+    fn turning_selected_code_into_text_splits_its_lines() {
+        let mut page = tree(&[
+            (TITLE, "T", 0),
+            (BlockKind::Code, "a\nb", 0),
+            (BlockKind::Code, "c", 0),
+        ]);
+        assert!(page.turn_blocks_into(1..3, TEXT));
+        assert_eq!(outline(&page), [("T", 0), ("a", 0), ("b", 0), ("c", 0)]);
+        assert_eq!(page.validate(), Ok(()));
     }
 
     #[test]

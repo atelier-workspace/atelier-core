@@ -24,7 +24,8 @@ pub enum InvariantError {
     FirstBlockNotTitle,
     /// A second title was found at this block index.
     ExtraTitle(usize),
-    /// The text of the block at this index contains a line break.
+    /// The text of the block at this index contains a line break: a
+    /// carriage return, or a line feed outside a code block.
     LineBreak(usize),
     /// The block at this index has text, but its type holds none (a divider
     /// or a page block).
@@ -112,7 +113,8 @@ impl Page {
             if index > 0 && block.kind == BlockKind::Title {
                 return Err(InvariantError::ExtraTitle(index));
             }
-            if block.text.contains(['\n', '\r']) {
+            let misplaced_line_break = block.text.contains('\n') && !block.kind.holds_line_breaks();
+            if misplaced_line_break || block.text.contains('\r') {
                 return Err(InvariantError::LineBreak(index));
             }
             if !block.kind.has_text() && !block.text.is_empty() {
