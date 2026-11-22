@@ -31,6 +31,7 @@
 //! | `caret` | [`Caret`], a cursor position |
 //! | `block` | [`Block`] and [`BlockKind`] |
 //! | `database` | [`Database`]: properties ([`Property`], [`PropertyType`]); the values of each page ([`PagePropertiesValues`], [`PropertyValue`]); matching a page that enters a database |
+//! | `dates` | [`CalendarDate`], [`TimeOfDay`]: dates in the text, typed with `@` |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]) |
 //! | `storage` | Saving pages: [`encode_page`], [`decode_page`] (versioned format), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk) |
@@ -50,6 +51,7 @@ mod caret;
 mod clipboard;
 mod crypto;
 mod database;
+mod dates;
 mod ids;
 mod markdown;
 mod page;
@@ -72,6 +74,7 @@ pub use database::{
     PagePropertiesValues, PageProperty, Property, PropertyType, PropertyValue, SelectOption,
     StatusGroup, StatusOption,
 };
+pub use dates::{CalendarDate, TimeOfDay};
 pub use ids::{BlockId, DocumentId, PropertyId, SelectOptionId, WorkspaceId};
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{BlockPlace, InvariantError, Page, is_openable_address};

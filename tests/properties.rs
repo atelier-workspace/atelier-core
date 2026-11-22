@@ -9,9 +9,9 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    Block, BlockFont, BlockKind, BlockPlace, Caret, DocumentId, DocumentInfo, EditKind,
-    INLINE_OBJECT_CHARACTER, Page, PageCaret, SqlitePageStore, TextStyle, Workspace,
-    blocks_from_markdown, blocks_to_markdown, decode_blocks, decode_page, encode_blocks,
+    Block, BlockFont, BlockKind, BlockPlace, CalendarDate, Caret, DocumentId, DocumentInfo,
+    EditKind, INLINE_OBJECT_CHARACTER, Page, PageCaret, SqlitePageStore, TextStyle, TimeOfDay,
+    Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks, decode_page, encode_blocks,
     encode_page, next_boundary, next_word_end, previous_boundary, previous_word_start,
 };
 use proptest::prelude::*;
@@ -98,6 +98,20 @@ fn page() -> impl Strategy<Value = Page> {
         })
 }
 
+/// Any valid date, with a time or not.
+fn any_date() -> impl Strategy<Value = CalendarDate> {
+    (
+        1..=9999i16,
+        1..=12u8,
+        1..=31u8,
+        proptest::option::of((0..24u8, 0..60u8)),
+    )
+        .prop_filter_map("a day of the calendar", |(year, month, day, time)| {
+            let time = time.and_then(|(hour, minute)| TimeOfDay::new(hour, minute));
+            CalendarDate::new(year, month, day).map(|date| date.with_time(time))
+        })
+}
+
 /// Any text style.
 fn any_style() -> impl Strategy<Value = TextStyle> {
     prop_oneof![
@@ -169,6 +183,10 @@ enum Op {
     /// Change the source of an equation at the cursor, if any (blank
     /// removes it).
     SetEquation(String),
+    /// Put a date at the cursor (the `@` menu).
+    Date(CalendarDate),
+    /// Change the date at the cursor, if any (`None` removes it).
+    SetDate(Option<CalendarDate>),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -200,6 +218,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => text().prop_map(Op::Equation),
         1 => Just(Op::TurnIntoEquation),
         1 => text().prop_map(Op::SetEquation),
+        1 => any_date().prop_map(Op::Date),
+        1 => proptest::option::of(any_date()).prop_map(Op::SetDate),
     ]
 }
 
@@ -520,6 +540,8 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
             page.turn_into_equation(caret.block, range)
         }
         Op::SetEquation(latex) => page.set_equation(caret.block, caret.offset, latex),
+        Op::Date(date) => page.insert_date(caret, *date),
+        Op::SetDate(date) => page.set_date(caret.block, caret.offset, *date),
     }
 }
 
@@ -1171,5 +1193,25 @@ proptest! {
             prop_assert_eq!(copied, texts);
         }
         prop_assert_eq!(page.validate(), Ok(()));
+    }
+
+    /// A date written out (`2026-12-25 17:00`, as Markdown and the date
+    /// panel write it) reads back as the same date, whatever today is.
+    #[test]
+    fn a_written_date_reads_back_the_same(date in any_date(), today in any_date()) {
+        prop_assert_eq!(CalendarDate::parse(&date.to_string(), today), Some(date));
+    }
+
+    /// Reading any typed text never panics, and only ever gives valid
+    /// dates; their label is never empty.
+    #[test]
+    fn reading_any_typed_text_gives_valid_dates_or_none(
+        typed in "(in|next|last|at|dec|25|25th|2026-12-25|5|pm|am|5:30|17:45|monday|today|yesterday|9999|years|[a-z0-9:]{1,4}| ){0,6}",
+        today in any_date(),
+    ) {
+        if let Some(date) = CalendarDate::parse(&typed, today) {
+            prop_assert!(date.is_valid());
+            prop_assert!(!date.label(today).is_empty());
+        }
     }
 }

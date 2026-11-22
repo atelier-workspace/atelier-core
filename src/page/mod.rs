@@ -8,10 +8,14 @@
 //! - `tree`: blocks nested in blocks (depths, toggles, Tab and Shift+Tab);
 //! - `styles`: bold, italic… on the text (Cmd+B and the others);
 //! - `mentions`: `@Page` mentions in the text;
+//! - `equations`: inline equations (Cmd+Shift+E, `$$x^2$$`);
+//! - `dates`: dates in the text (`@tomorrow`);
+//! - `inline_objects`: what mentions, equations and dates share;
 //! - `groups`: several selected blocks at once (delete, duplicate, move,
 //!   indent, "Turn into…");
 //! - `invariants`: the rules a page always respects, and how to check them.
 
+mod dates;
 mod editing;
 mod equations;
 mod groups;

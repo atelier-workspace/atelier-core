@@ -33,7 +33,9 @@
 //! written nested but may not be read back exactly.
 //!
 //! A mention of a page is written as `@` and the page's title
-//! ([`blocks_to_markdown_with_titles`]); Markdown read back has no mentions.
+//! ([`blocks_to_markdown_with_titles`]), and a date in ISO form
+//! (`2026-12-25`, ADR 0014); Markdown read back has no mentions and no
+//! dates, only that text.
 
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::ids::DocumentId;
@@ -193,13 +195,16 @@ fn style_markers(style: &TextStyle) -> Option<(String, String)> {
         TextStyle::Code => same("`"),
         TextStyle::Link { url } => Some(("[".to_string(), format!("]({url})"))),
         // Objects are written by `with_inline_objects`.
-        TextStyle::Underline | TextStyle::Mention { .. } | TextStyle::Equation { .. } => None,
+        TextStyle::Underline
+        | TextStyle::Mention { .. }
+        | TextStyle::Equation { .. }
+        | TextStyle::Date { .. } => None,
     }
 }
 
 /// Replaces each object character of a line, in the order of the block's
 /// objects: a mention by `@` and its page's title, an equation by its
-/// source between dollars (`$x^2$`).
+/// source between dollars (`$x^2$`), a date in ISO form (`2026-12-25`).
 fn with_inline_objects(
     line: &str,
     marks: &[TextMark],
@@ -208,6 +213,7 @@ fn with_inline_objects(
     let mut objects = marks.iter().filter_map(|mark| match &mark.style {
         TextStyle::Mention { page } => Some(format!("@{}", title_of(*page))),
         TextStyle::Equation { latex } => Some(format!("${latex}$")),
+        TextStyle::Date { date } => Some(date.to_string()),
         _ => None,
     });
     line.chars()
@@ -872,6 +878,24 @@ mod tests {
             assert_eq!(block.text, line, "{line}");
             assert!(block.marks.is_empty(), "{line}");
         }
+    }
+
+    #[test]
+    fn dates_are_written_in_iso_form() {
+        let christmas = crate::CalendarDate::new(2026, 12, 25).unwrap();
+        let evening = christmas.with_time(crate::TimeOfDay::new(17, 5));
+        let block = Block::new(
+            BlockKind::Paragraph,
+            format!("from {INLINE_OBJECT_CHARACTER} to {INLINE_OBJECT_CHARACTER}"),
+        )
+        .with_marks(vec![
+            TextMark::new(5..8, TextStyle::Date { date: christmas }),
+            TextMark::new(12..15, TextStyle::Date { date: evening }),
+        ]);
+        assert_eq!(
+            blocks_to_markdown(&[block]),
+            "from 2026-12-25 to 2026-12-25 17:05"
+        );
     }
 
     #[test]

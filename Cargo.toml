@@ -36,6 +36,10 @@ rusqlite = { version = "0.41.1", features = ["bundled-sqlcipher"] }
 # the Unicode-3.0 license for its character tables.
 unicode-normalization = "0.1.26"
 unicode-segmentation = "1.12"
+# Calendar arithmetic for dates in the text (ADR 0014): weekdays, "next
+# monday", month lengths, and today's date in the system time zone. By the
+# author of `regex`. Unlicense OR MIT.
+jiff = "1.0.2"
 # `serde`: ids can be saved like the rest of a page.
 uuid = { version = "1.18", features = ["v7", "serde"] }
 

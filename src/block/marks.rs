@@ -1,6 +1,6 @@
 //! Text styles inside a block (ADR 0013): bold, italic, underline,
 //! strikethrough, inline code, links, and the inline objects (page
-//! mentions and equations).
+//! mentions, equations and dates).
 //!
 //! A block's text stays plain text; its styles are **marks** beside it,
 //! each one a byte range of the text and a [`TextStyle`]. The cursor, words,
@@ -22,14 +22,15 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use crate::dates::CalendarDate;
 use crate::ids::DocumentId;
 
 /// The character that stands for an inline object in a block's text: a
-/// page mention or an equation (U+FFFC, "object replacement character").
-/// It is one character for the cursor, and its mark says what it is; the
-/// app draws the page's title or the equation in its place. Only
-/// `Page::insert_mention` and the equation functions put one in a text;
-/// typed or pasted ones are removed.
+/// page mention, an equation or a date (U+FFFC, "object replacement
+/// character"). It is one character for the cursor, and its mark says what
+/// it is; the app draws the page's title, the equation or the date in its
+/// place. Only `Page::insert_mention`, `Page::insert_date` and the equation
+/// functions put one in a text; typed or pasted ones are removed.
 pub const INLINE_OBJECT_CHARACTER: char = '\u{FFFC}';
 
 /// A style of a piece of text. New styles go last: saved pages store a
@@ -65,6 +66,12 @@ pub enum TextStyle {
         /// The LaTeX source, on one line, never empty (`x^2 + y^2`).
         latex: String,
     },
+    /// A date (`@tomorrow`, ADR 0014), on exactly one
+    /// [`INLINE_OBJECT_CHARACTER`]. Two dates side by side stay two marks.
+    Date {
+        /// The day, with a time or not; always a valid date.
+        date: CalendarDate,
+    },
 }
 
 impl TextStyle {
@@ -78,14 +85,39 @@ impl TextStyle {
                 | TextStyle::Link { .. }
                 | TextStyle::Mention { .. }
                 | TextStyle::Equation { .. }
+                | TextStyle::Date { .. }
         )
     }
 
-    /// Whether this style makes an inline object (a mention, an equation):
-    /// it sits on exactly one [`INLINE_OBJECT_CHARACTER`], and only the
-    /// functions making objects create it.
+    /// Whether this style makes an inline object (a mention, an equation,
+    /// a date): it sits on exactly one [`INLINE_OBJECT_CHARACTER`], and
+    /// only the functions making objects create it.
     pub fn is_inline_object(&self) -> bool {
-        matches!(self, TextStyle::Mention { .. } | TextStyle::Equation { .. })
+        matches!(
+            self,
+            TextStyle::Mention { .. } | TextStyle::Equation { .. } | TextStyle::Date { .. }
+        )
+    }
+
+    /// The text an inline object leaves when its block can't keep styles
+    /// (turned into code, merged into the title): an equation its source,
+    /// a date its ISO form (`2026-12-25`). `None` for a mention, which goes
+    /// (the core doesn't know how the app names pages), and for the other
+    /// styles.
+    pub fn text_without_object(&self) -> Option<String> {
+        match self {
+            TextStyle::Equation { latex } => Some(latex.clone()),
+            TextStyle::Date { date } => Some(date.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The date of a date object, `None` for other styles.
+    pub fn date(&self) -> Option<CalendarDate> {
+        match self {
+            TextStyle::Date { date } => Some(*date),
+            _ => None,
+        }
     }
 
     /// The LaTeX source of an equation, `None` for other styles.
@@ -171,7 +203,8 @@ pub(crate) fn are_valid(marks: &[TextMark], text: &str) -> bool {
     let mut normalized = marks.to_vec();
     normalize(&mut normalized);
     // Each object is on exactly one object character, and each object
-    // character has exactly one object. An equation is never empty.
+    // character has exactly one object. An equation is never empty, and a
+    // date is a day of the calendar.
     let object_ranges: Vec<&Range<usize>> = marks
         .iter()
         .filter(|mark| mark.style.is_inline_object())
@@ -194,10 +227,15 @@ pub(crate) fn are_valid(marks: &[TextMark], text: &str) -> bool {
         .iter()
         .filter_map(|mark| mark.style.equation_source())
         .all(|latex| !latex.trim().is_empty() && !latex.contains(['\n', '\r']));
+    let dates_are_valid = marks
+        .iter()
+        .filter_map(|mark| mark.style.date())
+        .all(CalendarDate::is_valid);
     fits && normalized == marks
         && objects_fit
         && every_character_an_object
         && equations_have_a_source
+        && dates_are_valid
 }
 
 /// Moves the marks after the bytes `replaced` were replaced by
