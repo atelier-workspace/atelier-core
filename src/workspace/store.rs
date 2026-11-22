@@ -13,11 +13,13 @@ use std::collections::HashMap;
 use std::fmt;
 
 use super::DocumentKind;
+use super::WorkspaceSettings;
 use crate::database::PagePropertiesValues;
 use crate::ids::DocumentId;
 use crate::page::Page;
 use crate::storage::{
-    PageFormatError, decode_page, decode_property_values, encode_page, encode_property_values,
+    PageFormatError, decode_page, decode_property_values, decode_settings, encode_page,
+    encode_property_values, encode_settings,
 };
 
 /// One document as the store lists it at startup: what the sidebar needs,
@@ -69,6 +71,8 @@ pub struct StoreChanges<'workspace> {
     /// The order of the documents under a parent (`None`: the top level),
     /// for every parent whose list may have changed.
     pub orders: Vec<(Option<DocumentId>, &'workspace [DocumentId])>,
+    /// The workspace's settings, when they changed.
+    pub settings: Option<&'workspace WorkspaceSettings>,
 }
 
 /// Why the store could not read or write.
@@ -179,8 +183,19 @@ pub trait PageStore {
         page_ids: &[DocumentId],
     ) -> Result<Vec<(DocumentId, PagePropertiesValues)>, StoreError>;
 
+    /// The workspace's settings, `Ok(None)` if they were never saved (a new
+    /// workspace keeps the defaults). Damaged settings are reported as a
+    /// damaged index.
+    fn load_settings(&self) -> Result<Option<WorkspaceSettings>, StoreError>;
+
     /// Saves every change at once, or none of them.
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError>;
+}
+
+/// Settings read back from `bytes`, a damaged index if they can't be.
+pub(crate) fn settings_from_bytes(bytes: &[u8]) -> Result<WorkspaceSettings, StoreError> {
+    decode_settings(bytes)
+        .map_err(|error| StoreError::DamagedIndex(format!("the settings can't be read: {error}")))
 }
 
 /// One document kept by [`MemoryPageStore`]: the same columns as the
@@ -203,6 +218,8 @@ struct MemoryRow {
 #[derive(Debug, Default)]
 pub struct MemoryPageStore {
     rows: HashMap<DocumentId, MemoryRow>,
+    /// The saved settings, in their saved format, like on disk.
+    settings: Option<Vec<u8>>,
 }
 
 impl PageStore for MemoryPageStore {
@@ -244,7 +261,17 @@ impl PageStore for MemoryPageStore {
         Ok(found)
     }
 
+    fn load_settings(&self) -> Result<Option<WorkspaceSettings>, StoreError> {
+        self.settings
+            .as_deref()
+            .map(settings_from_bytes)
+            .transpose()
+    }
+
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
+        if let Some(settings) = changes.settings {
+            self.settings = Some(encode_settings(settings));
+        }
         for removed_id in &changes.removed_documents {
             self.rows.remove(removed_id);
         }
@@ -337,6 +364,7 @@ mod tests {
                 saved_pages: vec![&first, &second, &third],
                 removed_documents: vec![],
                 orders: vec![(None, &order)],
+                settings: None,
             })
             .unwrap();
         let ids: Vec<DocumentId> = store

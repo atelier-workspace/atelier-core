@@ -59,13 +59,33 @@ impl TimeOfDay {
 
     /// Whether the time is one [`TimeOfDay::new`] accepts. Always true,
     /// except for a time read from a damaged saved page.
-    fn is_valid(self) -> bool {
+    pub(crate) fn is_valid(self) -> bool {
         Self::new(self.hour, self.minute).is_some()
     }
 
+    /// The time of day `typed` means, read like the time after a date
+    /// (`8am`, `7:30 pm`, `17:45`, `noon`, `at midnight`); `None` when it
+    /// isn't one. A bare number (`8`) isn't a time.
+    ///
+    /// ```
+    /// use atelier_core::TimeOfDay;
+    ///
+    /// assert_eq!(TimeOfDay::parse("7:30 PM"), TimeOfDay::new(19, 30));
+    /// assert_eq!(TimeOfDay::parse("8"), None);
+    /// ```
+    pub fn parse(typed: &str) -> Option<Self> {
+        let lowercase = typed.to_lowercase();
+        let mut words: Vec<&str> = lowercase.split_whitespace().collect();
+        let time = take_time(&mut words)?;
+        match words.as_slice() {
+            [] | ["at"] => Some(time),
+            _ => None,
+        }
+    }
+
     /// On a 12-hour clock, as English labels write it: `5:00 PM`,
-    /// `12:05 AM`.
-    fn label(self) -> String {
+    /// `12:05 AM`. [`TimeOfDay::parse`] reads it back.
+    pub fn label(self) -> String {
         let period = if self.hour < 12 { "AM" } else { "PM" };
         let hour = match self.hour % 12 {
             0 => 12,
@@ -671,6 +691,18 @@ mod tests {
         for typed in ["kyoto", "zzz", "dec zz", "meeting at 5"] {
             assert!(!CalendarDate::may_become_a_date(typed), "{typed:?}");
         }
+    }
+
+    #[test]
+    fn a_time_alone_is_read_and_its_label_read_back() {
+        assert_eq!(TimeOfDay::parse("8am"), TimeOfDay::new(8, 0));
+        assert_eq!(TimeOfDay::parse(" at 7:30 PM "), TimeOfDay::new(19, 30));
+        assert_eq!(TimeOfDay::parse("noon"), TimeOfDay::new(12, 0));
+        for typed in ["", "8", "tomorrow 8am", "8am tomorrow", "25:00"] {
+            assert_eq!(TimeOfDay::parse(typed), None, "{typed:?}");
+        }
+        let evening = TimeOfDay::new(21, 5).unwrap();
+        assert_eq!(TimeOfDay::parse(&evening.label()), Some(evening));
     }
 
     #[test]

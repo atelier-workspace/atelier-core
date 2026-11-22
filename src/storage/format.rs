@@ -9,7 +9,8 @@
 //!
 //! A page's property values are saved apart, in the same way (a version,
 //! then postcard), by [`encode_property_values`]: a database reads them for
-//! all its rows without reading their blocks.
+//! all its rows without reading their blocks. The workspace's settings are
+//! saved the same way too (`encode_settings`).
 //!
 //! History of the page format:
 //!
@@ -47,6 +48,7 @@ use serde::Deserialize;
 
 use crate::database::PagePropertiesValues;
 use crate::page::{InvariantError, Page};
+use crate::workspace::WorkspaceSettings;
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
@@ -54,6 +56,10 @@ pub const PAGE_FORMAT_VERSION: u16 = 6;
 
 /// The version written in front of every page's saved property values.
 pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 1;
+
+/// The version written in front of the saved settings of a workspace.
+/// Raised whenever `WorkspaceSettings` changes shape (a new setting).
+const SETTINGS_FORMAT_VERSION: u16 = 1;
 
 /// Number of bytes taken by the version, in front of the page.
 const VERSION_LENGTH: usize = 2;
@@ -186,6 +192,36 @@ pub fn decode_property_values(bytes: &[u8]) -> Result<PagePropertiesValues, Page
         PageFormatError::InvalidPage(InvariantError::InvalidPropertyValues(error))
     })?;
     Ok(values)
+}
+
+/// Turns a workspace's settings into bytes to save: the version, then
+/// postcard.
+pub(crate) fn encode_settings(settings: &WorkspaceSettings) -> Vec<u8> {
+    let mut bytes = SETTINGS_FORMAT_VERSION.to_le_bytes().to_vec();
+    let encoded_settings = postcard::to_allocvec(settings).expect("every setting can be encoded");
+    bytes.extend_from_slice(&encoded_settings);
+    bytes
+}
+
+/// Reads back settings saved by [`encode_settings`]. Fails like
+/// [`decode_page`], and on a setting out of its range (a time of day of
+/// 25:00).
+pub(crate) fn decode_settings(bytes: &[u8]) -> Result<WorkspaceSettings, PageFormatError> {
+    if bytes.len() < VERSION_LENGTH {
+        return Err(PageFormatError::TooShort);
+    }
+    let (version_bytes, settings_bytes) = bytes.split_at(VERSION_LENGTH);
+    let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
+    let settings: WorkspaceSettings = match version {
+        SETTINGS_FORMAT_VERSION => decode_all(settings_bytes)?,
+        unknown => return Err(PageFormatError::UnknownVersion(unknown)),
+    };
+    if !settings.is_valid() {
+        return Err(PageFormatError::Damaged(
+            "a setting is out of its range".to_string(),
+        ));
+    }
+    Ok(settings)
 }
 
 #[cfg(test)]

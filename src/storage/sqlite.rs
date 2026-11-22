@@ -6,7 +6,7 @@
 //! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions)  -- the index, read at startup
 //! page_content           (id, content)          -- a page's blocks, read when opened
 //! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
-//! meta                   (name, value)          -- the workspace's id
+//! meta                   (name, value)          -- the workspace's id and settings
 //! ```
 //!
 //! Property values have their own table so a database reads the values of
@@ -14,7 +14,9 @@
 //! row there.
 //!
 //! The workspace id is kept inside the (encrypted) database too, so a
-//! database put in the wrong folder is recognized.
+//! database put in the wrong folder is recognized. The workspace's
+//! settings are a `meta` row named `settings`, in their own versioned
+//! format: a new setting changes that format, not the tables.
 //!
 //! `content` is a page in the saved format of [`encode_page`], and
 //! `property_values` the values in the format of [`encode_property_values`]
@@ -38,8 +40,12 @@ use crate::database::PagePropertiesValues;
 use crate::ids::DocumentId;
 use crate::ids::WorkspaceId;
 use crate::page::Page;
+use crate::storage::encode_settings;
 use crate::storage::{decode_page, decode_property_values, encode_page, encode_property_values};
-use crate::workspace::{DocumentKind, PageStore, StoreChanges, StoreError, StoredDocument};
+use crate::workspace::{
+    DocumentKind, PageStore, StoreChanges, StoreError, StoredDocument, WorkspaceSettings,
+    settings_from_bytes,
+};
 
 /// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
 /// starts with random-looking bytes instead.
@@ -341,11 +347,33 @@ impl PageStore for SqlitePageStore {
         Ok(found)
     }
 
+    fn load_settings(&self) -> Result<Option<WorkspaceSettings>, StoreError> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'settings'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        bytes.as_deref().map(settings_from_bytes).transpose()
+    }
+
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
         // Everything happens in one transaction: if anything fails, nothing
         // is written (the transaction is rolled back when dropped).
         let transaction = self.connection.transaction().map_err(database_error)?;
         {
+            if let Some(settings) = changes.settings {
+                transaction
+                    .execute(
+                        "INSERT INTO meta (name, value) VALUES ('settings', ?1)
+                         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                        params![encode_settings(settings)],
+                    )
+                    .map_err(database_error)?;
+            }
             let mut delete_page = transaction
                 .prepare_cached("DELETE FROM pages WHERE id = ?1")
                 .map_err(database_error)?;
@@ -637,6 +665,7 @@ mod tests {
                 saved_pages: vec![&top, &first, &second, &third],
                 removed_documents: vec![],
                 orders: vec![(Some(top.id), &order), (None, &roots)],
+                settings: None,
             })
             .unwrap();
         let children: Vec<DocumentId> = store
@@ -661,6 +690,39 @@ mod tests {
         let reopened = SqlitePageStore::open(&path).unwrap();
         assert_eq!(reopened.load_page(page.id), Ok(Some(page.clone())));
         assert_eq!(reopened.load_index().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn settings_are_kept_in_the_database() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        assert_eq!(store.load_settings(), Ok(None), "never saved");
+        let settings = WorkspaceSettings {
+            default_reminder_time: crate::TimeOfDay::new(7, 15).unwrap(),
+        };
+        store
+            .save_changes(&StoreChanges {
+                settings: Some(&settings),
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(store.load_settings(), Ok(Some(settings)));
+    }
+
+    #[test]
+    fn damaged_settings_are_reported() {
+        let store = SqlitePageStore::open_in_memory().unwrap();
+        // Version 1, then 25:00: no time of day.
+        store
+            .connection
+            .execute(
+                "INSERT INTO meta (name, value) VALUES ('settings', x'01001900')",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.load_settings(),
+            Err(StoreError::DamagedIndex(_))
+        ));
     }
 
     #[test]
@@ -727,6 +789,7 @@ mod tests {
                     saved_pages: vec![&parent, &child],
                     removed_documents: vec![],
                     orders: vec![(Some(parent.id), &children)],
+                    settings: None,
                 })
                 .unwrap();
         }

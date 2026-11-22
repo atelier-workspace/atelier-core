@@ -1202,6 +1202,14 @@ proptest! {
         prop_assert_eq!(CalendarDate::parse(&date.to_string(), today), Some(date));
     }
 
+    /// A time's label (`9:05 PM`, as the Settings page shows it) reads
+    /// back as the same time.
+    #[test]
+    fn a_time_label_reads_back_the_same(hour in 0..24u8, minute in 0..60u8) {
+        let time = TimeOfDay::new(hour, minute).unwrap();
+        prop_assert_eq!(TimeOfDay::parse(&time.label()), Some(time));
+    }
+
     /// Reading any typed text never panics, and only ever gives valid
     /// dates; their label is never empty.
     #[test]

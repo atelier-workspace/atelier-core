@@ -21,4 +21,5 @@ pub use format::{
     PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, decode_page,
     decode_property_values, encode_page, encode_property_values,
 };
+pub(crate) use format::{decode_settings, encode_settings};
 pub use sqlite::{SCHEMA_VERSION, SqlitePageStore};

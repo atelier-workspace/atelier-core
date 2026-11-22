@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use atelier_core::{
-    BlockKind, Caret, DocumentId, EditKind, PageCaret, SqlitePageStore, StoreError, Workspace,
-    WorkspaceError,
+    BlockKind, Caret, DocumentId, EditKind, PageCaret, SqlitePageStore, StoreError, TimeOfDay,
+    Workspace, WorkspaceError, WorkspaceSettings,
 };
 
 /// Opens (or creates) the workspace saved in `path`.
@@ -69,6 +69,22 @@ fn a_user_writes_quits_and_finds_everything_back() {
     assert!(!reopened.is_loaded(japan));
     assert_eq!(reopened.open_page(japan), Some(&japan_page_before));
     assert_eq!(reopened.validate(), Ok(()));
+}
+
+#[test]
+fn settings_come_back_after_quitting() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let settings = WorkspaceSettings {
+        default_reminder_time: TimeOfDay::new(6, 45).unwrap(),
+    };
+    {
+        let mut workspace = open(&path);
+        assert_eq!(*workspace.settings(), WorkspaceSettings::default());
+        workspace.set_settings(settings);
+        workspace.save_changes().unwrap();
+    }
+    assert_eq!(*open(&path).settings(), settings);
 }
 
 #[test]

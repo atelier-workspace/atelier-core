@@ -33,7 +33,7 @@
 //! | `database` | [`Database`]: properties ([`Property`], [`PropertyType`]); the values of each page ([`PagePropertiesValues`], [`PropertyValue`]); matching a page that enters a database |
 //! | `dates` | [`CalendarDate`], [`TimeOfDay`]: dates in the text, typed with `@` |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
-//! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]) |
+//! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]); the settings ([`WorkspaceSettings`]) |
 //! | `storage` | Saving pages: [`encode_page`], [`decode_page`] (versioned format), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk) |
 //! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
@@ -87,5 +87,5 @@ pub use storage::{
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use workspace::{
     DocumentInfo, DocumentKind, EditKind, MemoryPageStore, PageCaret, PageDeletion, PageStore,
-    StoreChanges, StoreError, StoredDocument, Workspace, WorkspaceError,
+    StoreChanges, StoreError, StoredDocument, Workspace, WorkspaceError, WorkspaceSettings,
 };

@@ -28,11 +28,14 @@
 mod databases;
 mod history;
 mod invariants;
+mod settings;
 mod store;
 mod trash;
 
 pub use history::{EditKind, PageCaret};
 pub use invariants::WorkspaceError;
+pub use settings::WorkspaceSettings;
+pub(crate) use store::settings_from_bytes;
 pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocument};
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -185,6 +188,10 @@ pub struct Workspace {
     load_errors: Vec<StoreError>,
     /// Steps that can be undone and redone.
     history: UndoHistory,
+    /// The settings (see [`Workspace::settings`]).
+    settings: WorkspaceSettings,
+    /// Whether the settings changed since the last save.
+    settings_changed: bool,
 }
 
 impl Workspace {
@@ -208,7 +215,9 @@ impl Workspace {
     /// [`Workspace::open`], for a store that is already boxed.
     fn open_boxed(store: Box<dyn PageStore>) -> Result<Self, StoreError> {
         let stored_documents = store.load_index()?;
+        let settings = store.load_settings()?.unwrap_or_default();
         let mut workspace = Self::empty(store);
+        workspace.settings = settings;
         let mut children_by_parent: HashMap<DocumentId, Vec<DocumentId>> = HashMap::new();
         for document in &stored_documents {
             // A trashed document is listed nowhere: the trash finds it by
@@ -265,6 +274,8 @@ impl Workspace {
             revision: 0,
             load_errors: Vec::new(),
             history: UndoHistory::default(),
+            settings: WorkspaceSettings::default(),
+            settings_changed: false,
         }
     }
 
@@ -283,11 +294,13 @@ impl Workspace {
         !self.unsaved_documents.is_empty()
             || !self.deleted_documents.is_empty()
             || self.root_order_changed
+            || self.settings_changed
     }
 
     /// Writes every change since the last save to the store, in one
-    /// transaction: created and changed pages, deleted documents, and the
-    /// order of pages that moved. Does nothing if nothing changed.
+    /// transaction: created and changed pages, deleted documents, the
+    /// order of pages that moved, and the settings. Does nothing if nothing
+    /// changed.
     ///
     /// If it fails, nothing was saved and the changes are kept: the next
     /// call tries again.
@@ -314,14 +327,36 @@ impl Workspace {
             saved_pages,
             removed_documents: self.deleted_documents.iter().copied().collect(),
             orders,
+            settings: self.settings_changed.then_some(&self.settings),
         };
         self.store.save_changes(&changes)?;
+        self.settings_changed = false;
         self.unsaved_documents.clear();
         self.deleted_documents.clear();
         self.root_order_changed = false;
         // Pages kept in memory only because they were unsaved can go now.
         self.release_old_pages();
         Ok(())
+    }
+
+    // --- Settings -----------------------------------------------------------
+
+    /// The workspace's settings: the defaults until the user changes them.
+    pub fn settings(&self) -> &WorkspaceSettings {
+        &self.settings
+    }
+
+    /// Changes the settings. They are saved with the next
+    /// [`Workspace::save_changes`], and are not a step of undo. Setting the
+    /// same settings again changes nothing.
+    pub fn set_settings(&mut self, settings: WorkspaceSettings) {
+        if settings == self.settings {
+            return;
+        }
+        self.settings = settings;
+        self.settings_changed = true;
+        // The app's autosave watches the revision.
+        self.revision += 1;
     }
 
     /// Pages that could not be read from the store since the last call (a
