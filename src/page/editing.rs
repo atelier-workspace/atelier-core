@@ -485,13 +485,49 @@ impl Page {
     /// `None` if this page has no block for it. Only the workspace calls
     /// this, as it also deletes the sub-page.
     pub(crate) fn remove_page_block(&mut self, sub_page: DocumentId) -> Option<usize> {
-        let block_index = self
-            .blocks
-            .iter()
-            .position(|block| block.kind.linked_page() == Some(sub_page))?;
+        let block_index = self.page_block_index(sub_page)?;
         self.blocks.remove(block_index);
         self.normalize_depths();
         Some(block_index)
+    }
+
+    /// The index of the page block of `sub_page`.
+    fn page_block_index(&self, sub_page: DocumentId) -> Option<usize> {
+        self.blocks
+            .iter()
+            .position(|block| block.kind.linked_page() == Some(sub_page))
+    }
+
+    /// Takes out the page block of `sub_page`, to put it elsewhere. Only the
+    /// workspace calls this, as it also moves the sub-page.
+    pub(crate) fn take_page_block(&mut self, sub_page: DocumentId) -> Option<Block> {
+        let block_index = self.page_block_index(sub_page)?;
+        let page_block = self.blocks.remove(block_index);
+        self.normalize_depths();
+        Some(page_block)
+    }
+
+    /// Puts a page block taken from a page next to the page block of
+    /// `neighbor` (the id, and whether it goes after it), at its depth, or
+    /// at the very end at the top level without a neighbor. Only the
+    /// workspace calls this.
+    pub(crate) fn insert_page_block(
+        &mut self,
+        mut page_block: Block,
+        neighbor: Option<(DocumentId, bool)>,
+    ) {
+        let place = neighbor.and_then(|(neighbor_page, goes_after)| {
+            let neighbor_index = self.page_block_index(neighbor_page)?;
+            let index = if goes_after {
+                self.subtree_end(neighbor_index)
+            } else {
+                neighbor_index
+            };
+            Some((index, self.blocks[neighbor_index].depth))
+        });
+        let (index, depth) = place.unwrap_or((self.blocks.len(), 0));
+        page_block.depth = depth;
+        self.blocks.insert(index, page_block);
     }
 
     /// Ticks or unticks a to-do. Does nothing on other block types.

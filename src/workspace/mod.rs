@@ -28,12 +28,14 @@
 mod databases;
 mod history;
 mod invariants;
+mod moving;
 mod settings;
 mod store;
 mod trash;
 
 pub use history::{EditKind, PageCaret};
 pub use invariants::WorkspaceError;
+pub use moving::PagePlace;
 pub use settings::WorkspaceSettings;
 pub(crate) use store::settings_from_bytes;
 pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocument};

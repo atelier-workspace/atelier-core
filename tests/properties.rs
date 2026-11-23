@@ -10,9 +10,9 @@
 
 use atelier_core::{
     Block, BlockFont, BlockKind, BlockPlace, CalendarDate, Caret, DocumentId, DocumentInfo,
-    EditKind, INLINE_OBJECT_CHARACTER, Page, PageCaret, PageIcon, SqlitePageStore, TextStyle,
-    TimeOfDay, Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks, decode_page,
-    encode_blocks, encode_page, next_boundary, next_word_end, previous_boundary,
+    EditKind, INLINE_OBJECT_CHARACTER, Page, PageCaret, PageIcon, PagePlace, SqlitePageStore,
+    TextStyle, TimeOfDay, Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks,
+    decode_page, encode_blocks, encode_page, next_boundary, next_word_end, previous_boundary,
     previous_word_start,
 };
 use proptest::prelude::*;
@@ -264,6 +264,8 @@ enum WorkspaceOperation {
     /// Mention the second page in the first one's first text that can
     /// hold styles.
     Mention(Index, Index),
+    /// Drag a page before, after or inside another (the sidebar).
+    MovePage(Index, Index, u8),
     EmptyTrash,
     Undo,
     Redo,
@@ -284,6 +286,8 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
         any::<Index>().prop_map(WorkspaceOperation::Restore),
         (any::<Index>(), any::<Index>())
             .prop_map(|(page, mentioned)| WorkspaceOperation::Mention(page, mentioned)),
+        (any::<Index>(), any::<Index>(), 0..3u8)
+            .prop_map(|(page, target, side)| WorkspaceOperation::MovePage(page, target, side)),
         Just(WorkspaceOperation::EmptyTrash),
         Just(WorkspaceOperation::Undo),
         Just(WorkspaceOperation::Redo),
@@ -386,6 +390,17 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
                     page.insert_mention(Caret::new(block_index, 0), mentioned_id)
                 });
             }
+        }
+        WorkspaceOperation::MovePage(page, target, side) if !documents.is_empty() => {
+            let target_id = *target.get(&documents);
+            let place = match side {
+                0 => PagePlace::Before(target_id),
+                1 => PagePlace::After(target_id),
+                _ => PagePlace::Inside(target_id),
+            };
+            let page_id = *page.get(&documents);
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            workspace.move_page(page_id, place);
         }
         WorkspaceOperation::EmptyTrash => {
             workspace.start_undo_step(caret_in(some_page), EditKind::Other);

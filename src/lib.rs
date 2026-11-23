@@ -88,6 +88,7 @@ pub use storage::{
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use workspace::{
-    DocumentInfo, DocumentKind, EditKind, MemoryPageStore, PageCaret, PageDeletion, PageStore,
-    StoreChanges, StoreError, StoredDocument, Workspace, WorkspaceError, WorkspaceSettings,
+    DocumentInfo, DocumentKind, EditKind, MemoryPageStore, PageCaret, PageDeletion, PagePlace,
+    PageStore, StoreChanges, StoreError, StoredDocument, Workspace, WorkspaceError,
+    WorkspaceSettings,
 };
