@@ -16,7 +16,7 @@ use super::DocumentKind;
 use super::WorkspaceSettings;
 use crate::database::PagePropertiesValues;
 use crate::ids::DocumentId;
-use crate::page::Page;
+use crate::page::{Page, PageIcon};
 use crate::storage::{
     PageFormatError, decode_page, decode_property_values, decode_settings, encode_page,
     encode_property_values, encode_settings,
@@ -34,8 +34,8 @@ pub struct StoredDocument {
     pub parent: Option<DocumentId>,
     /// Its title, as typed.
     pub title: String,
-    /// Its emoji, if it has one.
-    pub icon: Option<String>,
+    /// Its icon, if it has one.
+    pub icon: Option<PageIcon>,
     /// When it was moved to the trash, `None` if it isn't there (see
     /// [`Page::trashed_at`]).
     pub trashed_at: Option<u64>,

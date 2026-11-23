@@ -48,6 +48,10 @@ pub enum InvariantError {
     InvalidDatabase(DatabaseError),
     /// The property values of the page break one of their rules.
     InvalidPropertyValues(DatabaseError),
+    /// The icon is a blank emoji, or a symbol with an invalid name.
+    InvalidIcon,
+    /// The cover's framing is out of its range.
+    InvalidCover,
 }
 
 impl fmt::Display for InvariantError {
@@ -87,6 +91,8 @@ impl fmt::Display for InvariantError {
             InvariantError::InvalidPropertyValues(error) => {
                 write!(formatter, "the property values are invalid: {error}")
             }
+            InvariantError::InvalidIcon => write!(formatter, "the page icon is invalid"),
+            InvariantError::InvalidCover => write!(formatter, "the page cover is invalid"),
         }
     }
 }
@@ -112,6 +118,12 @@ impl Page {
         };
         if first_block.kind != BlockKind::Title {
             return Err(InvariantError::FirstBlockNotTitle);
+        }
+        if self.icon.as_ref().is_some_and(|icon| !icon.is_valid()) {
+            return Err(InvariantError::InvalidIcon);
+        }
+        if self.cover.is_some_and(|cover| !cover.is_valid()) {
+            return Err(InvariantError::InvalidCover);
         }
         let mut seen_ids = HashSet::with_capacity(self.blocks.len());
         for (index, block) in self.blocks.iter().enumerate() {

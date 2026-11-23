@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use atelier_core::{
-    BlockKind, Caret, DocumentId, EditKind, PageCaret, SqlitePageStore, StoreError, TimeOfDay,
-    Workspace, WorkspaceError, WorkspaceSettings,
+    BlockKind, Caret, DocumentId, EditKind, PageCaret, PageIcon, SqlitePageStore, StoreError,
+    TimeOfDay, Workspace, WorkspaceError, WorkspaceSettings,
 };
 
 /// Opens (or creates) the workspace saved in `path`.
@@ -42,7 +42,7 @@ fn a_user_writes_quits_and_finds_everything_back() {
         let mut workspace = open(&path);
         let travel = workspace.create_page("Travel");
         workspace.edit_page(travel, |page| {
-            page.icon = Some("🌍".to_string());
+            page.icon = Some(PageIcon::emoji("🌍"));
             page.replace_text(1, 0..0, "Ideas for next year")
         });
         let japan = workspace.create_sub_page(travel, 1, "Japan").unwrap();
@@ -63,7 +63,10 @@ fn a_user_writes_quits_and_finds_everything_back() {
     assert_eq!(reopened.validate(), Ok(()));
     assert_eq!(reopened.root_documents(), [travel, inbox]);
     assert_eq!(tree(&reopened), tree_before);
-    assert_eq!(reopened.info(travel).unwrap().icon.as_deref(), Some("🌍"));
+    assert_eq!(
+        reopened.info(travel).unwrap().icon,
+        Some(PageIcon::emoji("🌍"))
+    );
     assert_eq!(reopened.info(japan).unwrap().children, [kyoto]);
     // Page contents are read only when opened.
     assert!(!reopened.is_loaded(japan));

@@ -7,11 +7,16 @@
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-/// The form of a name used to compare it: trimmed, lowercase, without
-/// accents. Accents are removed by splitting each accented letter into its
-/// base letter and its accent (Unicode decomposition), then dropping the
-/// accents: "É" becomes "E" + "´", then "e".
-fn comparable(name: &str) -> String {
+/// The form of a text used to compare it the way people read it: trimmed,
+/// lowercase, without accents. Accents are removed by splitting each
+/// accented letter into its base letter and its accent (Unicode
+/// decomposition), then dropping the accents: "É" becomes "E" + "´", then
+/// "e". The apps' searches use it too.
+///
+/// ```
+/// assert_eq!(atelier_core::comparable_text(" Été "), "ete");
+/// ```
+pub fn comparable_text(name: &str) -> String {
     name.trim()
         .nfd()
         .filter(|character| !is_combining_mark(*character))
@@ -22,7 +27,7 @@ fn comparable(name: &str) -> String {
 /// Whether two names are the same once case, surrounding spaces and accents
 /// are ignored.
 pub(crate) fn same_name(first: &str, second: &str) -> bool {
-    comparable(first) == comparable(second)
+    comparable_text(first) == comparable_text(second)
 }
 
 #[cfg(test)]

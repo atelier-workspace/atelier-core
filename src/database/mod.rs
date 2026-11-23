@@ -32,6 +32,7 @@ mod property;
 mod value;
 
 pub use invariants::DatabaseError;
+pub use names::comparable_text;
 pub use page_properties_values::{PagePropertiesValues, PageProperty};
 pub use property::{
     Currency, NumberFormat, NumberStyle, OptionColor, Property, PropertyType, SelectOption,

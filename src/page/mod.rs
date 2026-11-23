@@ -13,8 +13,10 @@
 //! - `inline_objects`: what mentions, equations and dates share;
 //! - `groups`: several selected blocks at once (delete, duplicate, move,
 //!   indent, "Turn into…");
+//! - `appearance`: the page's icon and cover;
 //! - `invariants`: the rules a page always respects, and how to check them.
 
+mod appearance;
 mod dates;
 mod editing;
 mod equations;
@@ -25,6 +27,7 @@ mod mentions;
 mod styles;
 mod tree;
 
+pub use appearance::{COVER_POSITION_MAX, PageCover, PageIcon};
 pub use groups::BlockPlace;
 pub use invariants::InvariantError;
 pub use styles::is_openable_address;
@@ -67,8 +70,8 @@ pub struct Page {
     /// The page that contains this one, or `None` for a top-level page. The
     /// parent holds a [`BlockKind::Page`] block pointing here.
     pub parent: Option<DocumentId>,
-    /// Emoji shown before the title, in the sidebar and in page blocks.
-    pub icon: Option<String>,
+    /// Icon shown before the title, in the sidebar and in page blocks.
+    pub icon: Option<PageIcon>,
     /// The blocks, in display order. Public for now to keep the prototype
     /// simple; it will become private once edits go through commands that
     /// can be undone and synced.
@@ -81,6 +84,8 @@ pub struct Page {
     /// `parent`, where it is restored to, but its parent no longer lists it.
     /// Its sub-pages are in the trash with it, without a date of their own.
     pub trashed_at: Option<u64>,
+    /// The cover image above the title, if any.
+    pub cover: Option<PageCover>,
     /// The values of the page's database properties, visible or hidden
     /// (ADR 0008). Saved apart from the blocks (`page_properties_values`
     /// table), so a database can show its rows without loading their
@@ -110,6 +115,7 @@ impl Page {
             blocks,
             database: None,
             trashed_at: None,
+            cover: None,
             properties: PagePropertiesValues::new(),
         }
     }

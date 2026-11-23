@@ -6,6 +6,7 @@
 //! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions)  -- the index, read at startup
 //! page_content           (id, content)          -- a page's blocks, read when opened
 //! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
+//! assets                 (id, content)          -- binary files, such as cover images
 //! meta                   (name, value)          -- the workspace's id and settings
 //! ```
 //!
@@ -39,7 +40,7 @@ use crate::crypto::WorkspaceKey;
 use crate::database::PagePropertiesValues;
 use crate::ids::DocumentId;
 use crate::ids::WorkspaceId;
-use crate::page::Page;
+use crate::page::{Page, PageIcon};
 use crate::storage::encode_settings;
 use crate::storage::{decode_page, decode_property_values, encode_page, encode_property_values};
 use crate::workspace::{
@@ -59,8 +60,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 2: `page_properties_values` added (databases, ADR 0008);
 /// - 3: `pages.trashed_at` added (the trash, ADR 0011);
 /// - 4: `pages.mentions` added (the mentioned pages' ids, 16 bytes each,
-///   for the backlinks, ADR 0013).
-pub const SCHEMA_VERSION: u32 = 4;
+///   for the backlinks, ADR 0013);
+/// - 5: `pages.icon` says whether it is an emoji or a symbol, and `assets`
+///   added (binary files such as cover images).
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// The tables of the current layout.
 const CREATE_TABLES: &str = "
@@ -82,6 +85,10 @@ const CREATE_TABLES: &str = "
     CREATE TABLE page_properties_values (
         id BLOB PRIMARY KEY,
         property_values BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE assets (
+        id BLOB PRIMARY KEY,
+        content BLOB NOT NULL
     ) WITHOUT ROWID;
     CREATE TABLE meta (
         name TEXT PRIMARY KEY,
@@ -291,7 +298,13 @@ impl PageStore for SqlitePageStore {
                     .map(|parent| document_id_from_bytes(&parent))
                     .transpose()?,
                 title,
-                icon,
+                icon: icon
+                    .map(|stored_text| {
+                        PageIcon::from_stored_text(&stored_text).ok_or_else(|| {
+                            StoreError::DamagedIndex(format!("unknown icon \"{stored_text}\""))
+                        })
+                    })
+                    .transpose()?,
                 // A date before 1970 would be damage: read as 1970.
                 trashed_at: trashed_at.map(|seconds| u64::try_from(seconds).unwrap_or(0)),
                 mentions: mentions
@@ -426,7 +439,7 @@ impl PageStore for SqlitePageStore {
                         kind_name(DocumentKind::of_page(page)),
                         page.parent.map(|parent| parent.0.as_bytes().to_vec()),
                         page.title(),
-                        page.icon,
+                        page.icon.as_ref().map(PageIcon::to_stored_text),
                         page.trashed_at
                             .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
                         page.mentioned_pages()
@@ -606,7 +619,7 @@ mod tests {
     fn a_saved_page_comes_back_with_its_content_and_index_entry() {
         let mut store = SqlitePageStore::open_in_memory().unwrap();
         let mut page = page_titled("Kyoto", Some(DocumentId::new()));
-        page.icon = Some("✈️".to_string());
+        page.icon = Some(PageIcon::emoji("✈️"));
         page.blocks
             .push(Block::new(BlockKind::Todo { checked: true }, "Book"));
         save(&mut store, &[&page]);
@@ -690,6 +703,30 @@ mod tests {
         let reopened = SqlitePageStore::open(&path).unwrap();
         assert_eq!(reopened.load_page(page.id), Ok(Some(page.clone())));
         assert_eq!(reopened.load_index().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_symbol_icon_comes_back_in_the_index() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let mut page = page_titled("Trip", None);
+        page.icon = Some(PageIcon::symbol("airplane"));
+        save(&mut store, &[&page]);
+        assert_eq!(store.load_index().unwrap()[0].icon, page.icon);
+    }
+
+    #[test]
+    fn a_damaged_icon_in_the_index_is_reported() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let page = page_titled("Trip", None);
+        save(&mut store, &[&page]);
+        store
+            .connection
+            .execute("UPDATE pages SET icon = 'not an icon'", [])
+            .unwrap();
+        assert!(matches!(
+            store.load_index(),
+            Err(StoreError::DamagedIndex(_))
+        ));
     }
 
     #[test]

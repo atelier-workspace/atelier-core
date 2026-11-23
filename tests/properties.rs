@@ -10,9 +10,10 @@
 
 use atelier_core::{
     Block, BlockFont, BlockKind, BlockPlace, CalendarDate, Caret, DocumentId, DocumentInfo,
-    EditKind, INLINE_OBJECT_CHARACTER, Page, PageCaret, SqlitePageStore, TextStyle, TimeOfDay,
-    Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks, decode_page, encode_blocks,
-    encode_page, next_boundary, next_word_end, previous_boundary, previous_word_start,
+    EditKind, INLINE_OBJECT_CHARACTER, Page, PageCaret, PageIcon, SqlitePageStore, TextStyle,
+    TimeOfDay, Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks, decode_page,
+    encode_blocks, encode_page, next_boundary, next_word_end, previous_boundary,
+    previous_word_start,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -714,7 +715,7 @@ proptest! {
     /// types, text, icon and parent (ADR 0007).
     #[test]
     fn any_page_saved_then_read_back_is_identical(mut page in page(), icon in proptest::option::of("[a-z👍🏽📘]{1,3}")) {
-        page.icon = icon;
+        page.icon = icon.map(PageIcon::emoji);
         page.parent = Some(DocumentId::new());
         prop_assert_eq!(decode_page(&encode_page(&page)), Ok(page));
     }

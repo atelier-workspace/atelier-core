@@ -1,7 +1,7 @@
 //! Integration tests: building and browsing a workspace through the public
 //! API, the way the desktop app does (sidebar, `/page`, breadcrumbs).
 
-use atelier_core::{BlockKind, Caret, Workspace};
+use atelier_core::{BlockKind, Caret, PageIcon, Workspace};
 
 #[test]
 fn a_user_builds_a_small_tree_of_pages() {
@@ -10,7 +10,7 @@ fn a_user_builds_a_small_tree_of_pages() {
     // A top-level page, with some text and an icon.
     let travel = workspace.create_page("Travel");
     workspace.edit_page(travel, |page| {
-        page.icon = Some("🌍".to_string());
+        page.icon = Some(PageIcon::emoji("🌍"));
         page.replace_text(1, 0..0, "Ideas for next year")
     });
 

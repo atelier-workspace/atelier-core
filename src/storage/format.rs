@@ -21,7 +21,9 @@
 //!   and a toggle gains `open`;
 //! - version 4 (the trash, ADR 0011): `trashed_at` added after `database`;
 //! - version 5 (text styles, ADR 0013): each block gains `marks` (last);
-//! - version 6 (a font per block, ADR 0013): each block gains `font` (last).
+//! - version 6 (a font per block, ADR 0013): each block gains `font` (last);
+//! - version 7 (icons and covers): `icon` is an emoji or a symbol, and
+//!   `cover` is added after `trashed_at`.
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -52,7 +54,7 @@ use crate::workspace::WorkspaceSettings;
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 6;
+pub const PAGE_FORMAT_VERSION: u16 = 7;
 
 /// The version written in front of every page's saved property values.
 pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 1;
@@ -257,7 +259,7 @@ mod tests {
         page.blocks[2].depth = 1;
         page.id = DocumentId(Uuid::from_u128(7));
         page.parent = Some(DocumentId(Uuid::from_u128(8)));
-        page.icon = Some("✈️".to_string());
+        page.icon = Some(crate::page::PageIcon::emoji("✈️"));
         page
     }
 
@@ -351,14 +353,14 @@ mod tests {
         assert_round_trip(&page);
     }
 
-    /// The bytes of `known_page()` in format version 6, in hexadecimal.
+    /// The bytes of `known_page()` in format version 7, in hexadecimal.
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "0600",                                 // format version 6
+        "0700",                                 // format version 7
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
-        "0106e29c88efb88f",                     // icon: Some, then "✈️" (6 bytes)
+        "010006e29c88efb88f",                   // icon: Some, emoji, "✈️" (6 bytes)
         "03",                                   // 3 blocks
         "1000000000000000000000000000000001",   // block 1: id
         "00054b796f746f",                       // Title (variant 0), "Kyoto"
@@ -378,6 +380,7 @@ mod tests {
         "00",                                   // font: sans
         "00",                                   // database: None
         "00",                                   // trashed_at: None
+        "00",                                   // cover: None
     );
 
     #[test]
@@ -555,10 +558,40 @@ mod tests {
         page.parent = None;
         page.icon = None;
         assert_round_trip(&page);
-        page.icon = Some(String::new());
+        page.icon = Some(crate::page::PageIcon::symbol("airplane"));
         assert_round_trip(&page);
-        page.icon = Some("👨‍👩‍👧‍👦".to_string());
+        page.icon = Some(crate::page::PageIcon::emoji("👨‍👩‍👧‍👦"));
         assert_round_trip(&page);
+    }
+
+    #[test]
+    fn a_page_with_a_symbol_and_a_cover_comes_back_identical() {
+        let mut page = known_page();
+        page.icon = Some(crate::page::PageIcon::symbol("grid-2x2"));
+        page.cover = Some(crate::page::PageCover {
+            image: crate::ids::AssetId::new(),
+            vertical_position: 35,
+        });
+        assert_round_trip(&page);
+    }
+
+    #[test]
+    fn a_saved_page_with_an_invalid_icon_or_cover_is_refused() {
+        let mut bad_icon = known_page();
+        bad_icon.icon = Some(crate::page::PageIcon::symbol("../secret"));
+        assert_eq!(
+            decode_page(&encode_page(&bad_icon)),
+            Err(PageFormatError::InvalidPage(InvariantError::InvalidIcon))
+        );
+        let mut bad_cover = known_page();
+        bad_cover.cover = Some(crate::page::PageCover {
+            image: crate::ids::AssetId::new(),
+            vertical_position: 101,
+        });
+        assert_eq!(
+            decode_page(&encode_page(&bad_cover)),
+            Err(PageFormatError::InvalidPage(InvariantError::InvalidCover))
+        );
     }
 
     #[test]
@@ -606,7 +639,7 @@ mod tests {
 
     #[test]
     fn version_zero_and_next_versions_are_refused() {
-        for version in [0u16, 7, u16::MAX] {
+        for version in [0u16, PAGE_FORMAT_VERSION + 1, u16::MAX] {
             let mut bytes = encode_page(&known_page());
             bytes[..2].copy_from_slice(&version.to_le_bytes());
             assert_eq!(

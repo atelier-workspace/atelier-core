@@ -42,7 +42,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::database::PagePropertiesValues;
 use crate::ids::DocumentId;
-use crate::page::Page;
+use crate::page::{Page, PageIcon};
 use history::UndoHistory;
 
 /// How many pages stay loaded, at most. The open page and the last pages
@@ -86,8 +86,8 @@ pub struct DocumentInfo {
     pub parent: Option<DocumentId>,
     /// Its title, as typed (may be empty: the apps show "Untitled").
     pub title: String,
-    /// Its emoji, if it has one.
-    pub icon: Option<String>,
+    /// Its icon, if it has one.
+    pub icon: Option<PageIcon>,
     /// The documents it contains: in the order of their page blocks for a
     /// page, the rows in their order for a database.
     pub children: Vec<DocumentId>,
@@ -934,11 +934,11 @@ mod tests {
         let page_id = workspace.create_page("Draft");
         workspace.edit_page(page_id, |page| {
             page.blocks[0].text = "Final".to_string();
-            page.icon = Some("📘".to_string());
+            page.icon = Some(PageIcon::emoji("📘"));
         });
         let info = workspace.info(page_id).unwrap();
         assert_eq!(info.title, "Final");
-        assert_eq!(info.icon.as_deref(), Some("📘"));
+        assert_eq!(info.icon, Some(PageIcon::emoji("📘")));
     }
 
     #[test]

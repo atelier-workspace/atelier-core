@@ -69,6 +69,25 @@ impl Default for SelectOptionId {
     }
 }
 
+/// Stable identifier of a binary file of a workspace, such as a page's
+/// cover image. Kept apart from pages, so a page stays small to load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AssetId(pub Uuid);
+
+impl AssetId {
+    /// Creates a new, unique identifier.
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for AssetId {
+    /// Same as [`AssetId::new`]: a default id is a fresh, unique one.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Stable identifier of a document: a page, a whiteboard or a database.
 ///
 /// Same format as [`BlockId`] (a UUIDv7), but a separate type so a block id
