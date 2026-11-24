@@ -75,6 +75,13 @@ impl Database {
         &self.rows
     }
 
+    /// Renames every row, for a copied database whose rows are copied too.
+    pub(crate) fn replace_rows(&mut self, new_id_of: impl Fn(DocumentId) -> DocumentId) {
+        for row in &mut self.rows {
+            *row = new_id_of(*row);
+        }
+    }
+
     /// Adds a page at the end of the rows. Only the workspace calls this, as
     /// it also creates the page.
     pub(crate) fn add_row(&mut self, page: DocumentId) {

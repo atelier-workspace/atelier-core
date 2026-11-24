@@ -266,6 +266,8 @@ enum WorkspaceOperation {
     Mention(Index, Index),
     /// Drag a page before, after or inside another (the sidebar).
     MovePage(Index, Index, u8),
+    /// Copy a page before, after or inside another (the sidebar).
+    CopyPage(Index, Index, u8),
     EmptyTrash,
     Undo,
     Redo,
@@ -288,6 +290,8 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
             .prop_map(|(page, mentioned)| WorkspaceOperation::Mention(page, mentioned)),
         (any::<Index>(), any::<Index>(), 0..3u8)
             .prop_map(|(page, target, side)| WorkspaceOperation::MovePage(page, target, side)),
+        (any::<Index>(), any::<Index>(), 0..3u8)
+            .prop_map(|(page, target, side)| WorkspaceOperation::CopyPage(page, target, side)),
         Just(WorkspaceOperation::EmptyTrash),
         Just(WorkspaceOperation::Undo),
         Just(WorkspaceOperation::Redo),
@@ -401,6 +405,17 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
             let page_id = *page.get(&documents);
             workspace.start_undo_step(caret_in(page_id), EditKind::Other);
             workspace.move_page(page_id, place);
+        }
+        WorkspaceOperation::CopyPage(page, target, side) if !documents.is_empty() => {
+            let target_id = *target.get(&documents);
+            let place = match side {
+                0 => PagePlace::Before(target_id),
+                1 => PagePlace::After(target_id),
+                _ => PagePlace::Inside(target_id),
+            };
+            let page_id = *page.get(&documents);
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            workspace.copy_page(page_id, place);
         }
         WorkspaceOperation::EmptyTrash => {
             workspace.start_undo_step(caret_in(some_page), EditKind::Other);

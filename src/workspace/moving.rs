@@ -1,14 +1,24 @@
-//! Moving a page in the tree (the sidebar's drag and drop): before or after
-//! another page, or inside it.
+//! Moving and copying a page in the tree (the sidebar's drag and drop and
+//! its shortcuts): before or after another page, or inside it.
 //!
 //! A sub-page's place among its siblings is the place of its page block in
 //! its parent, so moving a page moves that block, with its id. Like every
 //! change, a move joins the open undo step. A database row stays in its
 //! database, and nothing moves into a database: rows are made there.
+//!
+//! A copy takes the page and all its sub-pages, with new ids. Mentions of a
+//! page of the copied branch point to its copy; mentions of other pages
+//! stay. A copied cover shares its image with the original.
+
+use std::collections::HashMap;
 
 use super::{DocumentKind, Workspace};
-use crate::block::{Block, BlockKind};
-use crate::ids::DocumentId;
+use crate::block::{Block, BlockKind, TextStyle};
+use crate::ids::{BlockId, DocumentId};
+use crate::page::Page;
+
+/// Added to the title of a copied page, to tell it from the original.
+const COPY_TITLE_SUFFIX: &str = " (copy)";
 
 /// Where a page goes in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +133,20 @@ impl Workspace {
             }
         };
         self.edit_page(page_id, |page| page.parent = new_parent);
+        self.attach_at(page_id, page_block, new_parent, place);
+        self.revision += 1;
+        true
+    }
+
+    /// Lists a page at `place`, under `new_parent`: its page block there
+    /// (`page_block`, or a new one), or among the top-level pages.
+    fn attach_at(
+        &mut self,
+        page_id: DocumentId,
+        page_block: Option<Block>,
+        new_parent: Option<DocumentId>,
+        place: PagePlace,
+    ) {
         match new_parent {
             Some(parent_id) => {
                 let page_block =
@@ -151,9 +175,112 @@ impl Workspace {
                 self.root_order_changed = true;
             }
         }
-        self.revision += 1;
-        true
     }
+
+    /// Whether `page_id` can be copied to `place`: a page of the tree (not
+    /// in the trash, not a database row), to a place outside the trash and
+    /// outside a database's rows. Unlike a move, a copy can go inside the
+    /// page it comes from.
+    pub fn can_copy_page(&self, page_id: DocumentId, place: PagePlace) -> bool {
+        let target = place.target();
+        let (Some(page), Some(target_info)) = (self.info(page_id), self.info(target)) else {
+            return false;
+        };
+        let is_database = |parent: Option<DocumentId>| {
+            parent
+                .and_then(|parent_id| self.info(parent_id))
+                .is_some_and(|parent| parent.kind == DocumentKind::Database)
+        };
+        let new_parent = match place {
+            PagePlace::Inside(_) => Some(target),
+            PagePlace::Before(_) | PagePlace::After(_) => target_info.parent,
+        };
+        !self.is_in_trash(page_id)
+            && !self.is_in_trash(target)
+            && !is_database(page.parent)
+            && !is_database(new_parent)
+    }
+
+    /// Copies a page and all its sub-pages to `place`, titled "… (copy)",
+    /// and returns the copy. `None`, with nothing changed, when it isn't
+    /// allowed (see [`Workspace::can_copy_page`]) or a page of the branch
+    /// can't be read. Like every change, it joins the open undo step.
+    ///
+    /// ```
+    /// use atelier_core::{PagePlace, Workspace};
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let trip = workspace.create_page("Trip");
+    /// let copy = workspace.copy_page(trip, PagePlace::After(trip)).unwrap();
+    /// assert_eq!(workspace.root_documents(), [trip, copy]);
+    /// assert_eq!(workspace.info(copy).unwrap().title, "Trip (copy)");
+    /// ```
+    pub fn copy_page(&mut self, page_id: DocumentId, place: PagePlace) -> Option<DocumentId> {
+        if !self.can_copy_page(page_id, place) {
+            return None;
+        }
+        let new_parent = match place {
+            PagePlace::Inside(target) => Some(target),
+            PagePlace::Before(target) | PagePlace::After(target) => self.info(target)?.parent,
+        };
+        // Read everything first: a page that can't be read must fail before
+        // anything changed.
+        if new_parent.is_some_and(|parent_id| !self.load(parent_id)) {
+            return None;
+        }
+        let branch = self.branch(page_id);
+        let mut originals = Vec::with_capacity(branch.len());
+        for &document_id in &branch {
+            if !self.load(document_id) {
+                return None;
+            }
+            originals.push(self.loaded_pages.get(&document_id)?.clone());
+        }
+
+        let new_ids: HashMap<DocumentId, DocumentId> = branch
+            .iter()
+            .map(|&original_id| (original_id, DocumentId::new()))
+            .collect();
+        let copy_id = *new_ids.get(&page_id)?;
+        for original in &originals {
+            let mut copy = copied_page(original, &new_ids);
+            if original.id == page_id {
+                copy.parent = new_parent;
+                if !copy.blocks[0].text.is_empty() {
+                    copy.blocks[0].text.push_str(COPY_TITLE_SUFFIX);
+                }
+            }
+            self.remember_before_change(copy.id);
+            self.add_loaded_page(copy);
+        }
+        self.attach_at(copy_id, None, new_parent, place);
+        self.revision += 1;
+        Some(copy_id)
+    }
+}
+
+/// A copy of `original` under its new id, with new block ids, and every
+/// reference to a page of the copied branch (`new_ids`) following it.
+fn copied_page(original: &Page, new_ids: &HashMap<DocumentId, DocumentId>) -> Page {
+    let new_id_of = |document: DocumentId| new_ids.get(&document).copied().unwrap_or(document);
+    let mut copy = original.clone();
+    copy.id = new_id_of(original.id);
+    copy.parent = original.parent.map(new_id_of);
+    for block in &mut copy.blocks {
+        block.id = BlockId::new();
+        if let BlockKind::Page { page } = &mut block.kind {
+            *page = new_id_of(*page);
+        }
+        for mark in &mut block.marks {
+            if let TextStyle::Mention { page } = &mut mark.style {
+                *page = new_id_of(*page);
+            }
+        }
+    }
+    if let Some(database) = &mut copy.database {
+        database.replace_rows(new_id_of);
+    }
+    copy
 }
 
 #[cfg(test)]
@@ -283,6 +410,107 @@ mod tests {
             workspace.can_move_page(books, PagePlace::Inside(b)),
             "a whole database moves"
         );
+    }
+
+    #[test]
+    fn a_copy_takes_the_sub_pages_with_new_ids() {
+        let (mut workspace, [a, b, c, b1, b2]) = tree();
+        let copy = workspace.copy_page(b, PagePlace::After(b)).unwrap();
+        assert_eq!(workspace.root_documents(), [a, b, copy, c]);
+        assert_eq!(workspace.info(copy).unwrap().title, "b (copy)");
+        let copied_children = children(&workspace, copy);
+        assert_eq!(copied_children.len(), 2);
+        assert!(!copied_children.contains(&b1) && !copied_children.contains(&b2));
+        let first_copied_child = workspace.info(copied_children[0]).unwrap();
+        assert_eq!(first_copied_child.title, "b1", "only the top is renamed");
+        assert_eq!(first_copied_child.parent, Some(copy));
+        assert_eq!(
+            children(&workspace, b),
+            [b1, b2],
+            "the original is untouched"
+        );
+        let original_blocks: Vec<_> = workspace
+            .open_page(b)
+            .unwrap()
+            .blocks
+            .iter()
+            .map(|block| block.id)
+            .collect();
+        let copy_blocks = &workspace.open_page(copy).unwrap().blocks;
+        assert!(
+            copy_blocks
+                .iter()
+                .all(|block| !original_blocks.contains(&block.id))
+        );
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn mentions_inside_a_copied_branch_follow_the_copy() {
+        let (mut workspace, [a, b, _, b1, _]) = tree();
+        workspace.edit_page(b, |page| {
+            page.blocks.push(Block::new(BlockKind::Paragraph, ""));
+            let start = Caret::new(page.blocks.len() - 1, 0);
+            let after_first = page.insert_mention(start, b1).unwrap();
+            page.insert_mention(after_first, a);
+        });
+        let copy = workspace.copy_page(b, PagePlace::After(b)).unwrap();
+        let copied_b1 = children(&workspace, copy)[0];
+        let mentions = &workspace.info(copy).unwrap().mentions;
+        assert!(mentions.contains(&copied_b1) && mentions.contains(&a));
+        assert!(!mentions.contains(&b1));
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_database_is_copied_with_its_rows() {
+        let (mut workspace, [a, ..]) = tree();
+        let books = workspace.create_database("Books");
+        let row = workspace.add_database_row(books, "Dune").unwrap();
+        let copy = workspace.copy_page(books, PagePlace::Inside(a)).unwrap();
+        let copied_rows = workspace.database(copy).unwrap().rows().to_vec();
+        assert_eq!(copied_rows.len(), 1);
+        assert_ne!(copied_rows[0], row);
+        assert_eq!(workspace.info(copied_rows[0]).unwrap().title, "Dune");
+        assert_eq!(workspace.info(copied_rows[0]).unwrap().parent, Some(copy));
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_page_can_be_copied_inside_itself_once() {
+        let (mut workspace, [_, b, _, b1, b2]) = tree();
+        let copy = workspace.copy_page(b, PagePlace::Inside(b)).unwrap();
+        assert_eq!(children(&workspace, b), [b1, b2, copy]);
+        assert_eq!(children(&workspace, copy).len(), 2, "not itself again");
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn trash_and_database_rows_are_not_copied() {
+        let (mut workspace, [a, _, c, ..]) = tree();
+        workspace.move_to_trash(c);
+        assert_eq!(workspace.copy_page(c, PagePlace::After(a)), None);
+        assert_eq!(workspace.copy_page(a, PagePlace::Inside(c)), None);
+        let books = workspace.create_database("Books");
+        let row = workspace.add_database_row(books, "Dune").unwrap();
+        assert_eq!(workspace.copy_page(row, PagePlace::After(a)), None);
+        assert_eq!(workspace.copy_page(a, PagePlace::Inside(books)), None);
+    }
+
+    #[test]
+    fn one_undo_removes_a_copy_and_redo_brings_it_back() {
+        let (mut workspace, [a, b, c, ..]) = tree();
+        workspace.start_undo_step(caret_in(a), EditKind::Other);
+        let copy = workspace.copy_page(b, PagePlace::After(a)).unwrap();
+        let count = workspace.document_count();
+        workspace.undo(caret_in(a));
+        assert_eq!(workspace.root_documents(), [a, b, c]);
+        assert!(workspace.info(copy).is_none());
+        assert_eq!(workspace.validate(), Ok(()));
+        workspace.redo(caret_in(a));
+        assert_eq!(workspace.root_documents(), [a, copy, b, c]);
+        assert_eq!(workspace.document_count(), count);
+        assert_eq!(workspace.validate(), Ok(()));
     }
 
     #[test]
