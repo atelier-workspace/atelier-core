@@ -1,0 +1,303 @@
+//! Binary files of a workspace, such as cover images (ADR 0017).
+//!
+//! An image is kept apart from the pages, in the encrypted database
+//! (`assets` table), so a page stays small to load; the page holds its
+//! [`AssetId`]. Images are stored as the user gave them, after checking
+//! that they are one of the formats the apps can draw. They never change:
+//! undo only changes which image a page points to.
+//!
+//! An image that no page points to any more stays in the database for now;
+//! cleaning them up comes later.
+
+use std::fmt;
+use std::sync::Arc;
+
+use super::Workspace;
+use crate::ids::AssetId;
+
+/// The largest image accepted, in bytes: a cover is a photo, not a poster.
+pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// The image formats the apps draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageKind {
+    /// PNG.
+    Png,
+    /// JPEG.
+    Jpeg,
+    /// GIF.
+    Gif,
+    /// WebP.
+    Webp,
+}
+
+impl ImageKind {
+    /// The format of `bytes`, read from their first bytes; `None` when they
+    /// are none of these formats.
+    ///
+    /// ```
+    /// use atelier_core::ImageKind;
+    ///
+    /// assert_eq!(ImageKind::of(b"\x89PNG\r\n\x1a\n..."), Some(ImageKind::Png));
+    /// assert_eq!(ImageKind::of(b"plain text"), None);
+    /// ```
+    pub fn of(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some(Self::Png)
+        } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            Some(Self::Jpeg)
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            Some(Self::Gif)
+        } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+            Some(Self::Webp)
+        } else {
+            None
+        }
+    }
+}
+
+/// The width and height of an image, in pixels, read from its header
+/// without decoding it: what the apps need to frame a cover. `None` when
+/// the header can't be read.
+///
+/// ```
+/// let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+/// png.extend_from_slice(&1500u32.to_be_bytes());
+/// png.extend_from_slice(&600u32.to_be_bytes());
+/// assert_eq!(atelier_core::image_size(&png), Some((1500, 600)));
+/// ```
+pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let size = match ImageKind::of(bytes)? {
+        ImageKind::Png if bytes.get(12..16)? == b"IHDR" => (
+            big_endian(bytes.get(16..20)?),
+            big_endian(bytes.get(20..24)?),
+        ),
+        ImageKind::Png => return None,
+        ImageKind::Gif => (
+            u32::from(u16::from_le_bytes(bytes.get(6..8)?.try_into().ok()?)),
+            u32::from(u16::from_le_bytes(bytes.get(8..10)?.try_into().ok()?)),
+        ),
+        ImageKind::Jpeg => jpeg_size(bytes)?,
+        ImageKind::Webp => webp_size(bytes)?,
+    };
+    (size.0 > 0 && size.1 > 0).then_some(size)
+}
+
+/// A number written on 4 bytes, most significant first.
+fn big_endian(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0, |number, &byte| number << 8 | u32::from(byte))
+}
+
+/// A number written on several bytes, least significant first.
+fn little_endian(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .rev()
+        .fold(0, |number, &byte| number << 8 | u32::from(byte))
+}
+
+/// A JPEG's size, read from its "start of frame" segment: the segments
+/// before it are skipped by their length.
+fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut position = 2;
+    loop {
+        if *bytes.get(position)? != 0xff {
+            return None;
+        }
+        let marker = *bytes.get(position + 1)?;
+        let length = big_endian(bytes.get(position + 2..position + 4)?) as usize;
+        // Start of frame markers, except the ones that are other tables.
+        let is_frame = (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker);
+        if is_frame {
+            let height = big_endian(bytes.get(position + 5..position + 7)?);
+            let width = big_endian(bytes.get(position + 7..position + 9)?);
+            return Some((width, height));
+        }
+        position += 2 + length;
+    }
+}
+
+/// A WebP's size, from its lossy (`VP8 `), lossless (`VP8L`) or extended
+/// (`VP8X`) header.
+fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    match bytes.get(12..16)? {
+        b"VP8 " => Some((
+            little_endian(bytes.get(26..28)?) & 0x3fff,
+            little_endian(bytes.get(28..30)?) & 0x3fff,
+        )),
+        b"VP8L" => {
+            let bits = little_endian(bytes.get(21..25)?);
+            Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        b"VP8X" => Some((
+            little_endian(bytes.get(24..27)?) + 1,
+            little_endian(bytes.get(27..30)?) + 1,
+        )),
+        _ => None,
+    }
+}
+
+/// Why an image was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssetError {
+    /// The file is not a PNG, JPEG, GIF or WebP image.
+    NotAnImage,
+    /// The file is larger than [`MAX_IMAGE_BYTES`].
+    TooLarge {
+        /// Its size, in bytes.
+        size: usize,
+    },
+}
+
+impl fmt::Display for AssetError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AssetError::NotAnImage => {
+                write!(formatter, "the file is not a PNG, JPEG, GIF or WebP image")
+            }
+            AssetError::TooLarge { size } => write!(
+                formatter,
+                "the image is {} MB, more than the {} MB allowed",
+                size.div_ceil(1024 * 1024),
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AssetError {}
+
+impl Workspace {
+    /// Adds an image to the workspace and returns its id. It is saved with
+    /// the next [`Workspace::save_changes`].
+    pub fn add_image(&mut self, bytes: Vec<u8>) -> Result<AssetId, AssetError> {
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(AssetError::TooLarge { size: bytes.len() });
+        }
+        if ImageKind::of(&bytes).is_none() {
+            return Err(AssetError::NotAnImage);
+        }
+        let asset_id = AssetId::new();
+        self.loaded_assets.insert(asset_id, Arc::from(bytes));
+        self.unsaved_assets.insert(asset_id);
+        self.revision += 1;
+        Ok(asset_id)
+    }
+
+    /// The bytes of an asset, read from the store the first time. `None`
+    /// when there is no such asset or it can't be read (the error is kept
+    /// for [`Workspace::take_load_errors`]).
+    pub fn asset(&mut self, asset_id: AssetId) -> Option<Arc<[u8]>> {
+        if let Some(bytes) = self.loaded_assets.get(&asset_id) {
+            return Some(bytes.clone());
+        }
+        match self.store.load_asset(asset_id) {
+            Ok(Some(bytes)) => {
+                let bytes: Arc<[u8]> = Arc::from(bytes);
+                self.loaded_assets.insert(asset_id, bytes.clone());
+                Some(bytes)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                self.load_errors.push(error);
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::PageCover;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n rest of the image";
+
+    #[test]
+    fn the_four_formats_are_recognized() {
+        assert_eq!(ImageKind::of(PNG), Some(ImageKind::Png));
+        assert_eq!(
+            ImageKind::of(&[0xff, 0xd8, 0xff, 0xe0]),
+            Some(ImageKind::Jpeg)
+        );
+        assert_eq!(ImageKind::of(b"GIF89a..."), Some(ImageKind::Gif));
+        assert_eq!(
+            ImageKind::of(b"RIFF\0\0\0\0WEBPVP8 "),
+            Some(ImageKind::Webp)
+        );
+        assert_eq!(ImageKind::of(b"RIFF\0\0\0\0WAVE"), None, "a sound");
+        assert_eq!(ImageKind::of(b""), None);
+    }
+
+    #[test]
+    fn the_size_of_each_format_is_read_from_its_header() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&[0, 0, 5, 220, 0, 0, 2, 88]);
+        assert_eq!(image_size(&png), Some((1500, 600)));
+
+        let gif = b"GIF89a\xdc\x05\x58\x02";
+        assert_eq!(image_size(gif), Some((1500, 600)));
+
+        // An APP0 segment of 16 bytes, then the frame: height 600, width 1500.
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+        jpeg.extend_from_slice(&[0; 14]);
+        jpeg.extend_from_slice(&[0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0x58, 0x05, 0xdc]);
+        assert_eq!(image_size(&jpeg), Some((1500, 600)));
+
+        let mut extended_webp = b"RIFF\0\0\0\0WEBPVP8X".to_vec();
+        extended_webp.extend_from_slice(&[0; 8]);
+        extended_webp.extend_from_slice(&[0xdb, 0x05, 0x00, 0x57, 0x02, 0x00]);
+        assert_eq!(image_size(&extended_webp), Some((1500, 600)));
+
+        assert_eq!(image_size(PNG), None, "a header cut short");
+        assert_eq!(image_size(b"hello"), None);
+    }
+
+    #[test]
+    fn an_image_is_kept_and_saved() {
+        let mut workspace = Workspace::new();
+        let asset_id = workspace.add_image(PNG.to_vec()).unwrap();
+        assert_eq!(workspace.asset(asset_id).as_deref(), Some(PNG));
+        assert!(workspace.has_unsaved_changes());
+        workspace.save_changes().unwrap();
+        assert!(!workspace.has_unsaved_changes());
+        assert_eq!(workspace.asset(asset_id).as_deref(), Some(PNG));
+    }
+
+    #[test]
+    fn other_files_and_huge_images_are_refused() {
+        let mut workspace = Workspace::new();
+        assert_eq!(
+            workspace.add_image(b"hello".to_vec()),
+            Err(AssetError::NotAnImage)
+        );
+        let mut huge = PNG.to_vec();
+        huge.resize(MAX_IMAGE_BYTES + 1, 0);
+        assert_eq!(
+            workspace.add_image(huge),
+            Err(AssetError::TooLarge {
+                size: MAX_IMAGE_BYTES + 1
+            })
+        );
+        assert!(!workspace.has_unsaved_changes());
+    }
+
+    #[test]
+    fn a_page_points_to_its_cover_and_undo_takes_it_away() {
+        let mut workspace = Workspace::new();
+        let page = workspace.create_page("Trip");
+        let caret = crate::workspace::PageCaret {
+            page,
+            caret: crate::caret::Caret::new(0, 0),
+        };
+        let image = workspace.add_image(PNG.to_vec()).unwrap();
+        workspace.start_undo_step(caret, crate::workspace::EditKind::Other);
+        workspace.edit_page(page, |page| page.cover = Some(PageCover::centered(image)));
+        assert_eq!(workspace.page(page).unwrap().cover.unwrap().image, image);
+        workspace.undo(caret);
+        assert_eq!(workspace.page(page).unwrap().cover, None);
+        assert!(workspace.asset(image).is_some(), "the image itself stays");
+    }
+}

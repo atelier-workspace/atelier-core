@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use atelier_core::{
-    BlockKind, Caret, DocumentId, EditKind, PageCaret, PageIcon, SqlitePageStore, StoreError,
-    TimeOfDay, Workspace, WorkspaceError, WorkspaceSettings,
+    BlockKind, Caret, DocumentId, EditKind, PageCaret, PageCover, PageIcon, SqlitePageStore,
+    StoreError, TimeOfDay, Workspace, WorkspaceError, WorkspaceSettings,
 };
 
 /// Opens (or creates) the workspace saved in `path`.
@@ -88,6 +88,30 @@ fn settings_come_back_after_quitting() {
         workspace.save_changes().unwrap();
     }
     assert_eq!(*open(&path).settings(), settings);
+}
+
+#[test]
+fn a_cover_image_comes_back_after_quitting() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let image_bytes = b"\x89PNG\r\n\x1a\n pixels".to_vec();
+    let (page, image) = {
+        let mut workspace = open(&path);
+        let page = workspace.create_page("Trip");
+        let image = workspace.add_image(image_bytes.clone()).unwrap();
+        workspace.edit_page(page, |page| page.cover = Some(PageCover::centered(image)));
+        workspace.save_changes().unwrap();
+        (page, image)
+    };
+    let mut reopened = open(&path);
+    assert_eq!(
+        reopened.open_page(page).unwrap().cover.unwrap().image,
+        image
+    );
+    assert_eq!(
+        reopened.asset(image).as_deref(),
+        Some(image_bytes.as_slice())
+    );
 }
 
 #[test]

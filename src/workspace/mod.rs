@@ -25,6 +25,7 @@
 //!   [`Workspace::validate`];
 //! - `trash`: the trash ([`Workspace::move_to_trash`], ADR 0011).
 
+mod assets;
 mod databases;
 mod history;
 mod invariants;
@@ -33,6 +34,7 @@ mod settings;
 mod store;
 mod trash;
 
+pub use assets::{AssetError, ImageKind, MAX_IMAGE_BYTES, image_size};
 pub use history::{EditKind, PageCaret};
 pub use invariants::WorkspaceError;
 pub use moving::PagePlace;
@@ -41,9 +43,10 @@ pub(crate) use store::settings_from_bytes;
 pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocument};
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use crate::database::PagePropertiesValues;
-use crate::ids::DocumentId;
+use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageIcon};
 use history::UndoHistory;
 
@@ -190,6 +193,10 @@ pub struct Workspace {
     load_errors: Vec<StoreError>,
     /// Steps that can be undone and redone.
     history: UndoHistory,
+    /// Images read or added, by id (they never change, see `assets`).
+    loaded_assets: HashMap<AssetId, Arc<[u8]>>,
+    /// Images added since the last save.
+    unsaved_assets: HashSet<AssetId>,
     /// The settings (see [`Workspace::settings`]).
     settings: WorkspaceSettings,
     /// Whether the settings changed since the last save.
@@ -278,6 +285,8 @@ impl Workspace {
             history: UndoHistory::default(),
             settings: WorkspaceSettings::default(),
             settings_changed: false,
+            loaded_assets: HashMap::new(),
+            unsaved_assets: HashSet::new(),
         }
     }
 
@@ -297,6 +306,7 @@ impl Workspace {
             || !self.deleted_documents.is_empty()
             || self.root_order_changed
             || self.settings_changed
+            || !self.unsaved_assets.is_empty()
     }
 
     /// Writes every change since the last save to the store, in one
@@ -330,9 +340,18 @@ impl Workspace {
             removed_documents: self.deleted_documents.iter().copied().collect(),
             orders,
             settings: self.settings_changed.then_some(&self.settings),
+            saved_assets: self
+                .unsaved_assets
+                .iter()
+                .filter_map(|asset_id| {
+                    let bytes = self.loaded_assets.get(asset_id)?;
+                    Some((*asset_id, bytes.as_ref()))
+                })
+                .collect(),
         };
         self.store.save_changes(&changes)?;
         self.settings_changed = false;
+        self.unsaved_assets.clear();
         self.unsaved_documents.clear();
         self.deleted_documents.clear();
         self.root_order_changed = false;

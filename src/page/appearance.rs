@@ -106,6 +106,14 @@ pub struct PageCover {
 }
 
 impl PageCover {
+    /// A cover showing the middle of `image`'s height.
+    pub fn centered(image: AssetId) -> Self {
+        Self {
+            image,
+            vertical_position: COVER_POSITION_MAX / 2,
+        }
+    }
+
     /// Whether the framing is in its range.
     pub(crate) fn is_valid(self) -> bool {
         self.vertical_position <= COVER_POSITION_MAX

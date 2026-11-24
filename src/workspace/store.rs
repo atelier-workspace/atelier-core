@@ -15,7 +15,7 @@ use std::fmt;
 use super::DocumentKind;
 use super::WorkspaceSettings;
 use crate::database::PagePropertiesValues;
-use crate::ids::DocumentId;
+use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageIcon};
 use crate::storage::{
     PageFormatError, decode_page, decode_property_values, decode_settings, encode_page,
@@ -73,6 +73,9 @@ pub struct StoreChanges<'workspace> {
     pub orders: Vec<(Option<DocumentId>, &'workspace [DocumentId])>,
     /// The workspace's settings, when they changed.
     pub settings: Option<&'workspace WorkspaceSettings>,
+    /// Images added: their id and bytes. Images never change, so an id
+    /// already stored keeps its bytes.
+    pub saved_assets: Vec<(AssetId, &'workspace [u8])>,
 }
 
 /// Why the store could not read or write.
@@ -188,6 +191,10 @@ pub trait PageStore {
     /// damaged index.
     fn load_settings(&self) -> Result<Option<WorkspaceSettings>, StoreError>;
 
+    /// The bytes of an asset (an image), `Ok(None)` if the store doesn't
+    /// hold it.
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError>;
+
     /// Saves every change at once, or none of them.
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError>;
 }
@@ -220,6 +227,8 @@ pub struct MemoryPageStore {
     rows: HashMap<DocumentId, MemoryRow>,
     /// The saved settings, in their saved format, like on disk.
     settings: Option<Vec<u8>>,
+    /// The saved images.
+    assets: HashMap<AssetId, Vec<u8>>,
 }
 
 impl PageStore for MemoryPageStore {
@@ -268,7 +277,16 @@ impl PageStore for MemoryPageStore {
             .transpose()
     }
 
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.assets.get(&asset_id).cloned())
+    }
+
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
+        for (asset_id, bytes) in &changes.saved_assets {
+            self.assets
+                .entry(*asset_id)
+                .or_insert_with(|| bytes.to_vec());
+        }
         if let Some(settings) = changes.settings {
             self.settings = Some(encode_settings(settings));
         }
@@ -365,6 +383,7 @@ mod tests {
                 removed_documents: vec![],
                 orders: vec![(None, &order)],
                 settings: None,
+                saved_assets: Vec::new(),
             })
             .unwrap();
         let ids: Vec<DocumentId> = store

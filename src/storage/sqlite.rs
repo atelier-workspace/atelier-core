@@ -38,8 +38,8 @@ use uuid::Uuid;
 
 use crate::crypto::WorkspaceKey;
 use crate::database::PagePropertiesValues;
-use crate::ids::DocumentId;
 use crate::ids::WorkspaceId;
+use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageIcon};
 use crate::storage::encode_settings;
 use crate::storage::{decode_page, decode_property_values, encode_page, encode_property_values};
@@ -373,11 +373,31 @@ impl PageStore for SqlitePageStore {
         bytes.as_deref().map(settings_from_bytes).transpose()
     }
 
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT content FROM assets WHERE id = ?1",
+                params![asset_id.0.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)
+    }
+
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
         // Everything happens in one transaction: if anything fails, nothing
         // is written (the transaction is rolled back when dropped).
         let transaction = self.connection.transaction().map_err(database_error)?;
         {
+            // An image never changes: one already stored stays as it is.
+            let mut save_asset = transaction
+                .prepare_cached("INSERT OR IGNORE INTO assets (id, content) VALUES (?1, ?2)")
+                .map_err(database_error)?;
+            for (asset_id, bytes) in &changes.saved_assets {
+                save_asset
+                    .execute(params![asset_id.0.as_bytes(), bytes])
+                    .map_err(database_error)?;
+            }
             if let Some(settings) = changes.settings {
                 transaction
                     .execute(
@@ -679,6 +699,7 @@ mod tests {
                 removed_documents: vec![],
                 orders: vec![(Some(top.id), &order), (None, &roots)],
                 settings: None,
+                saved_assets: Vec::new(),
             })
             .unwrap();
         let children: Vec<DocumentId> = store
@@ -727,6 +748,20 @@ mod tests {
             store.load_index(),
             Err(StoreError::DamagedIndex(_))
         ));
+    }
+
+    #[test]
+    fn an_image_is_kept_in_the_database() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let asset_id = AssetId::new();
+        assert_eq!(store.load_asset(asset_id), Ok(None));
+        store
+            .save_changes(&StoreChanges {
+                saved_assets: vec![(asset_id, b"image".as_slice())],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(store.load_asset(asset_id), Ok(Some(b"image".to_vec())));
     }
 
     #[test]
@@ -827,6 +862,7 @@ mod tests {
                     removed_documents: vec![],
                     orders: vec![(Some(parent.id), &children)],
                     settings: None,
+                    saved_assets: Vec::new(),
                 })
                 .unwrap();
         }
