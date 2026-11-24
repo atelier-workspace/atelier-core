@@ -103,6 +103,9 @@ pub struct DocumentInfo {
     /// The pages it mentions (`@Page`), once each, in reading order: what
     /// [`Workspace::backlinks`] reads, without loading any page.
     pub mentions: Vec<DocumentId>,
+    /// The image of its cover, if it has one: which images are still used
+    /// is known without loading any page.
+    pub cover: Option<AssetId>,
 }
 
 impl DocumentInfo {
@@ -117,6 +120,7 @@ impl DocumentInfo {
             children: sub_pages_of(page),
             trashed_at: page.trashed_at,
             mentions: page.mentioned_pages(),
+            cover: page.cover.map(|cover| cover.image),
         }
     }
 }
@@ -193,7 +197,8 @@ pub struct Workspace {
     load_errors: Vec<StoreError>,
     /// Steps that can be undone and redone.
     history: UndoHistory,
-    /// Images read or added, by id (they never change, see `assets`).
+    /// Images added and not saved yet. Saved ones are read from the store
+    /// when asked for, and not kept: images are large.
     loaded_assets: HashMap<AssetId, Arc<[u8]>>,
     /// Images added since the last save.
     unsaved_assets: HashSet<AssetId>,
@@ -253,6 +258,7 @@ impl Workspace {
                 children,
                 trashed_at: document.trashed_at,
                 mentions: document.mentions,
+                cover: document.cover,
             };
             workspace.index.insert(info.id, info);
         }
@@ -351,7 +357,10 @@ impl Workspace {
         };
         self.store.save_changes(&changes)?;
         self.settings_changed = false;
-        self.unsaved_assets.clear();
+        // Saved images are read again from the store when needed.
+        for asset_id in self.unsaved_assets.drain() {
+            self.loaded_assets.remove(&asset_id);
+        }
         self.unsaved_documents.clear();
         self.deleted_documents.clear();
         self.root_order_changed = false;
@@ -698,6 +707,7 @@ impl Workspace {
             info.parent = page.parent;
             info.trashed_at = page.trashed_at;
             info.mentions = page.mentioned_pages();
+            info.cover = page.cover.map(|cover| cover.image);
         }
         self.mark_unsaved(page_id);
         Some(edit_result)

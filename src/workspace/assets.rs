@@ -6,13 +6,17 @@
 //! that they are one of the formats the apps can draw. They never change:
 //! undo only changes which image a page points to.
 //!
-//! An image that no page points to any more stays in the database for now;
-//! cleaning them up comes later.
+//! Memory: only images added and not saved yet stay in memory; saved ones
+//! are read from the store each time they are asked for (the apps keep the
+//! decoded image they draw). An image no page points to any more stays in
+//! the database while undo could bring it back, and goes with
+//! [`Workspace::remove_unused_images`], which the apps call when opening a
+//! workspace, before anything can be undone.
 
 use std::fmt;
 use std::sync::Arc;
 
-use super::Workspace;
+use super::{StoreError, Workspace};
 use crate::ids::AssetId;
 
 /// The largest image accepted, in bytes: a cover is a photo, not a poster.
@@ -186,25 +190,34 @@ impl Workspace {
         Ok(asset_id)
     }
 
-    /// The bytes of an asset, read from the store the first time. `None`
-    /// when there is no such asset or it can't be read (the error is kept
-    /// for [`Workspace::take_load_errors`]).
+    /// The bytes of an asset: in memory if it isn't saved yet, otherwise
+    /// read from the store (not kept: the caller keeps what it needs).
+    /// `None` when there is no such asset or it can't be read (the error is
+    /// kept for [`Workspace::take_load_errors`]).
     pub fn asset(&mut self, asset_id: AssetId) -> Option<Arc<[u8]>> {
         if let Some(bytes) = self.loaded_assets.get(&asset_id) {
             return Some(bytes.clone());
         }
         match self.store.load_asset(asset_id) {
-            Ok(Some(bytes)) => {
-                let bytes: Arc<[u8]> = Arc::from(bytes);
-                self.loaded_assets.insert(asset_id, bytes.clone());
-                Some(bytes)
-            }
+            Ok(Some(bytes)) => Some(Arc::from(bytes)),
             Ok(None) => None,
             Err(error) => {
                 self.load_errors.push(error);
                 None
             }
         }
+    }
+
+    /// Deletes the saved images no document uses any more (in the tree or
+    /// in the trash), and returns how many went. Does nothing while
+    /// something can be undone or isn't saved: undo could bring an image
+    /// back. The apps call it right after opening a workspace.
+    pub fn remove_unused_images(&mut self) -> Result<usize, StoreError> {
+        if self.history.can_undo() || self.history.can_redo() || self.has_unsaved_changes() {
+            return Ok(0);
+        }
+        let used: Vec<AssetId> = self.index.values().filter_map(|info| info.cover).collect();
+        self.store.remove_assets_except(&used)
     }
 }
 
@@ -282,6 +295,49 @@ mod tests {
             })
         );
         assert!(!workspace.has_unsaved_changes());
+    }
+
+    #[test]
+    fn a_saved_image_is_read_again_from_the_store_and_not_kept() {
+        let mut workspace = Workspace::new();
+        let asset_id = workspace.add_image(PNG.to_vec()).unwrap();
+        assert!(workspace.loaded_assets.contains_key(&asset_id));
+        workspace.save_changes().unwrap();
+        assert!(
+            workspace.loaded_assets.is_empty(),
+            "nothing kept after saving"
+        );
+        assert_eq!(workspace.asset(asset_id).as_deref(), Some(PNG));
+        assert!(workspace.loaded_assets.is_empty(), "nor after reading it");
+    }
+
+    #[test]
+    fn images_no_page_uses_are_removed_when_nothing_can_be_undone() {
+        let mut workspace = Workspace::new();
+        let page = workspace.create_page("Trip");
+        let caret = crate::workspace::PageCaret {
+            page,
+            caret: crate::caret::Caret::new(0, 0),
+        };
+        let used = workspace.add_image(PNG.to_vec()).unwrap();
+        let replaced = workspace.add_image(PNG.to_vec()).unwrap();
+        workspace.start_undo_step(caret, crate::workspace::EditKind::Other);
+        workspace.edit_page(page, |page| {
+            page.cover = Some(PageCover::centered(replaced))
+        });
+        workspace.start_undo_step(caret, crate::workspace::EditKind::Other);
+        workspace.edit_page(page, |page| page.cover = Some(PageCover::centered(used)));
+        workspace.save_changes().unwrap();
+        assert_eq!(
+            workspace.remove_unused_images(),
+            Ok(0),
+            "undo could bring it back"
+        );
+
+        workspace.history = Default::default();
+        assert_eq!(workspace.remove_unused_images(), Ok(1));
+        assert!(workspace.asset(used).is_some());
+        assert!(workspace.asset(replaced).is_none());
     }
 
     #[test]

@@ -41,6 +41,8 @@ pub struct StoredDocument {
     pub trashed_at: Option<u64>,
     /// The pages it mentions (see [`Page::mentioned_pages`]).
     pub mentions: Vec<DocumentId>,
+    /// The image of its cover, if it has one.
+    pub cover: Option<AssetId>,
 }
 
 impl StoredDocument {
@@ -54,6 +56,7 @@ impl StoredDocument {
             icon: page.icon.clone(),
             trashed_at: page.trashed_at,
             mentions: page.mentioned_pages(),
+            cover: page.cover.map(|cover| cover.image),
         }
     }
 }
@@ -195,6 +198,9 @@ pub trait PageStore {
     /// hold it.
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError>;
 
+    /// Deletes every asset but `kept`, and returns how many went.
+    fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError>;
+
     /// Saves every change at once, or none of them.
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError>;
 }
@@ -279,6 +285,12 @@ impl PageStore for MemoryPageStore {
 
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.assets.get(&asset_id).cloned())
+    }
+
+    fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError> {
+        let count_before = self.assets.len();
+        self.assets.retain(|asset_id, _| kept.contains(asset_id));
+        Ok(count_before - self.assets.len())
     }
 
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {

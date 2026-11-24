@@ -94,6 +94,18 @@ pub(super) struct UndoHistory {
     open_step: Option<UndoStep>,
 }
 
+impl UndoHistory {
+    /// Whether there is a step to undo.
+    pub(super) fn can_undo(&self) -> bool {
+        !self.undo_steps.is_empty()
+    }
+
+    /// Whether there is a step to redo.
+    pub(super) fn can_redo(&self) -> bool {
+        !self.redo_steps.is_empty()
+    }
+}
+
 impl Workspace {
     /// Starts the undo step of a user action, before it changes anything.
     /// `caret` is where the cursor is now: undo brings it back there.

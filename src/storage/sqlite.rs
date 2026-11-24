@@ -3,7 +3,7 @@
 //! One file per workspace, with these tables:
 //!
 //! ```sql
-//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions)  -- the index, read at startup
+//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover)  -- the index, read at startup
 //! page_content           (id, content)          -- a page's blocks, read when opened
 //! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
 //! assets                 (id, content)          -- binary files, such as cover images
@@ -62,8 +62,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 4: `pages.mentions` added (the mentioned pages' ids, 16 bytes each,
 ///   for the backlinks, ADR 0013);
 /// - 5: `pages.icon` says whether it is an emoji or a symbol, and `assets`
-///   added (binary files such as cover images).
-pub const SCHEMA_VERSION: u32 = 5;
+///   added (binary files such as cover images);
+/// - 6: `pages.cover` added (the cover's image id), so unused images can be
+///   found without loading any page.
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// The tables of the current layout.
 const CREATE_TABLES: &str = "
@@ -75,7 +77,8 @@ const CREATE_TABLES: &str = "
         title TEXT NOT NULL,
         icon TEXT,
         trashed_at INTEGER,
-        mentions BLOB NOT NULL
+        mentions BLOB NOT NULL,
+        cover BLOB
     ) WITHOUT ROWID;
     CREATE INDEX pages_by_parent ON pages (parent, position);
     CREATE TABLE page_content (
@@ -261,7 +264,7 @@ impl PageStore for SqlitePageStore {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT id, kind, parent, title, icon, trashed_at, mentions FROM pages \
+                "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover FROM pages \
                  ORDER BY parent, position",
             )
             .map_err(database_error)?;
@@ -275,12 +278,13 @@ impl PageStore for SqlitePageStore {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<i64>>(5)?,
                     row.get::<_, Vec<u8>>(6)?,
+                    row.get::<_, Option<Vec<u8>>>(7)?,
                 ))
             })
             .map_err(database_error)?;
         let mut documents = Vec::new();
         for row in rows {
-            let (id, kind, parent, title, icon, trashed_at, mentions) =
+            let (id, kind, parent, title, icon, trashed_at, mentions, cover) =
                 row.map_err(database_error)?;
             let kind = match kind.as_str() {
                 "page" => DocumentKind::Page,
@@ -311,6 +315,13 @@ impl PageStore for SqlitePageStore {
                     .chunks(16)
                     .map(document_id_from_bytes)
                     .collect::<Result<_, _>>()?,
+                cover: cover
+                    .map(|bytes| {
+                        Uuid::from_slice(&bytes).map(AssetId).map_err(|_| {
+                            StoreError::DamagedIndex("a cover id has the wrong size".to_string())
+                        })
+                    })
+                    .transpose()?,
             });
         }
         Ok(documents)
@@ -384,6 +395,34 @@ impl PageStore for SqlitePageStore {
             .map_err(database_error)
     }
 
+    fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError> {
+        let transaction = self.connection.transaction().map_err(database_error)?;
+        let stored: Vec<Vec<u8>> = {
+            let mut statement = transaction
+                .prepare("SELECT id FROM assets")
+                .map_err(database_error)?;
+            statement
+                .query_map([], |row| row.get(0))
+                .map_err(database_error)?
+                .collect::<Result<_, _>>()
+                .map_err(database_error)?
+        };
+        let mut removed = 0;
+        for id in stored {
+            let is_kept = kept
+                .iter()
+                .any(|asset_id| asset_id.0.as_bytes() == id.as_slice());
+            if !is_kept {
+                transaction
+                    .execute("DELETE FROM assets WHERE id = ?1", params![id])
+                    .map_err(database_error)?;
+                removed += 1;
+            }
+        }
+        transaction.commit().map_err(database_error)?;
+        Ok(removed)
+    }
+
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
         // Everything happens in one transaction: if anything fails, nothing
         // is written (the transaction is rolled back when dropped).
@@ -431,12 +470,13 @@ impl PageStore for SqlitePageStore {
             // until their parent's order is written below.
             let mut save_page = transaction
                 .prepare_cached(
-                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions)
-                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)
+                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT (id) DO UPDATE SET
                         kind = excluded.kind, parent = excluded.parent,
                         title = excluded.title, icon = excluded.icon,
-                        trashed_at = excluded.trashed_at, mentions = excluded.mentions",
+                        trashed_at = excluded.trashed_at, mentions = excluded.mentions,
+                        cover = excluded.cover",
                 )
                 .map_err(database_error)?;
             let mut save_content = transaction
@@ -466,6 +506,7 @@ impl PageStore for SqlitePageStore {
                             .iter()
                             .flat_map(|mentioned| *mentioned.0.as_bytes())
                             .collect::<Vec<u8>>(),
+                        page.cover.map(|cover| cover.image.0.as_bytes().to_vec()),
                     ])
                     .map_err(database_error)?;
                 save_content
@@ -762,6 +803,21 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.load_asset(asset_id), Ok(Some(b"image".to_vec())));
+    }
+
+    #[test]
+    fn unused_images_are_removed_and_used_ones_kept() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let (kept, removed) = (AssetId::new(), AssetId::new());
+        store
+            .save_changes(&StoreChanges {
+                saved_assets: vec![(kept, b"a".as_slice()), (removed, b"b".as_slice())],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(store.remove_assets_except(&[kept]), Ok(1));
+        assert!(store.load_asset(kept).unwrap().is_some());
+        assert_eq!(store.load_asset(removed), Ok(None));
     }
 
     #[test]
