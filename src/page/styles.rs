@@ -275,6 +275,51 @@ impl Page {
     pub fn has_style(&self, block_index: usize, range: &Range<usize>, style: &TextStyle) -> bool {
         marks::covers(&self.blocks[block_index].marks, range, style)
     }
+
+    /// "Clear formatting" on selected text: takes every style off `range`
+    /// of a block (bold, italic, inline code, links…). Mentions, equations
+    /// and dates stay: they are objects in the text, not styles. Returns
+    /// whether anything changed.
+    ///
+    /// # Panics
+    ///
+    /// If `range` is outside the block's text or inside a character.
+    ///
+    /// ```
+    /// use atelier_core::{Block, BlockKind, Page, TextStyle};
+    ///
+    /// let mut page = Page::from_blocks(vec![
+    ///     Block::new(BlockKind::Title, "Notes"),
+    ///     Block::new(BlockKind::Paragraph, "very important"),
+    /// ]);
+    /// page.toggle_style(1, 0..14, &TextStyle::Bold);
+    /// assert!(page.clear_styles_in(1, 5..14));
+    /// assert!(page.has_style(1, &(0..4), &TextStyle::Bold), "outside, kept");
+    /// assert!(!page.has_style(1, &(5..14), &TextStyle::Bold));
+    /// ```
+    pub fn clear_styles_in(&mut self, block_index: usize, range: Range<usize>) -> bool {
+        let block = &mut self.blocks[block_index];
+        assert!(
+            range.end <= block.text.len()
+                && block.text.is_char_boundary(range.start)
+                && block.text.is_char_boundary(range.end),
+            "styles come off whole characters of the text"
+        );
+        let styles_to_clear: Vec<TextStyle> = block
+            .marks
+            .iter()
+            .filter(|mark| {
+                !mark.style.is_inline_object()
+                    && mark.range.start < range.end
+                    && range.start < mark.range.end
+            })
+            .map(|mark| mark.style.clone())
+            .collect();
+        for style in &styles_to_clear {
+            marks::set_style(&mut block.marks, range.clone(), style, false);
+        }
+        !styles_to_clear.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -298,6 +343,35 @@ mod tests {
 
     fn mark(range: Range<usize>, style: TextStyle) -> TextMark {
         TextMark::new(range, style)
+    }
+
+    #[test]
+    fn clearing_formatting_removes_links_but_keeps_objects() {
+        let mut page = page("see docs", BlockKind::Paragraph);
+        let link = TextStyle::Link {
+            url: "https://a.org".to_string(),
+        };
+        page.toggle_style(1, 4..8, &link);
+        page.toggle_style(1, 0..8, &Italic);
+        let today = crate::dates::CalendarDate::new(2026, 11, 24).unwrap();
+        page.insert_date(Caret::new(1, 8), today).unwrap();
+        let text_length = page.blocks[1].text.len();
+        assert!(page.clear_styles_in(1, 0..text_length));
+        let left: Vec<&TextStyle> = marks_of(&page, 1).iter().map(|mark| &mark.style).collect();
+        assert_eq!(
+            left,
+            [&TextStyle::Date { date: today }],
+            "only the date stays"
+        );
+    }
+
+    #[test]
+    fn clearing_plain_text_changes_nothing() {
+        let mut page = page("plain", BlockKind::Paragraph);
+        assert!(!page.clear_styles_in(1, 0..5));
+        assert!(!page.clear_styles_in(1, 2..2), "an empty range");
+        page.toggle_style(1, 0..2, &Bold);
+        assert!(!page.clear_styles_in(1, 3..5), "the style is elsewhere");
     }
 
     #[test]
