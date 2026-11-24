@@ -10,13 +10,49 @@
 //! [`Workspace::delete_page`] deletes for good, and
 //! [`Workspace::empty_trash`] deletes every page of the trash.
 
+use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{PageDeletion, Workspace};
+use crate::caret::Caret;
 use crate::ids::DocumentId;
 use crate::page::Page;
 
 impl Workspace {
+    /// Delete or Backspace on selected blocks of a page: text blocks go, and
+    /// the sub-pages linked by page blocks go to the trash with their own
+    /// sub-pages, as in Notion. Returns the cursor at the end of the nearest
+    /// visible text block above, or `None` (nothing changed) for an unknown
+    /// page or an empty group. Like every change, it joins the open undo
+    /// step, so one undo brings everything back.
+    pub fn delete_blocks(&mut self, page_id: DocumentId, range: Range<usize>) -> Option<Caret> {
+        let page = self.open_page(page_id)?;
+        let group = page.whole_group(&range)?;
+        let sub_pages: Vec<DocumentId> = page.blocks[group.clone()]
+            .iter()
+            .filter_map(|block| block.kind.linked_page())
+            .collect();
+        // Each sub-page moved to the trash takes its page block, which was
+        // inside the group, out of the page.
+        let trashed_count = sub_pages
+            .iter()
+            .filter(|&&sub_page| self.move_to_trash(sub_page).is_some())
+            .count();
+        let remaining = group.start..group.end - trashed_count;
+        if remaining.is_empty() {
+            return self.page(page_id).map(|page| page.caret_above(group.start));
+        }
+        let caret = self.edit_page(page_id, |page| page.delete_blocks(remaining))?;
+        match caret {
+            Some(caret) => Some(caret),
+            // Only page blocks that could not be trashed were left.
+            None if trashed_count > 0 => {
+                self.page(page_id).map(|page| page.caret_above(group.start))
+            }
+            None => None,
+        }
+    }
+
     /// Moves a page, with its sub-pages, to the trash. Returns where it
     /// was, so the app can update what it shows: its parent, and the index
     /// its page block had there. Returns `None`, and changes nothing, for an
@@ -144,7 +180,6 @@ fn seconds_since_1970() -> u64 {
 mod tests {
     use super::*;
     use crate::block::BlockKind;
-    use crate::caret::Caret;
     use crate::storage::SqlitePageStore;
     use crate::workspace::{EditKind, PageCaret};
 
@@ -156,6 +191,59 @@ mod tests {
         let child = workspace.create_sub_page(parent, 1, "Child").unwrap();
         let grandchild = workspace.create_sub_page(child, 1, "Grandchild").unwrap();
         (workspace, parent, child, grandchild)
+    }
+
+    fn texts_of(workspace: &mut Workspace, page_id: DocumentId) -> Vec<String> {
+        workspace
+            .open_page(page_id)
+            .unwrap()
+            .blocks
+            .iter()
+            .map(|block| block.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn deleting_a_selected_link_to_a_sub_page_moves_the_sub_page_to_the_trash() {
+        let (mut workspace, parent, child, grandchild) = family();
+        workspace.start_undo_step(caret_in(parent), EditKind::Other);
+        let caret = workspace.delete_blocks(parent, 1..2).unwrap();
+        assert_eq!(caret, Caret::new(0, "Parent".len()), "the title is above");
+        assert_eq!(page_blocks_of(&mut workspace, parent), []);
+        assert_eq!(workspace.trash(), [child]);
+        assert!(workspace.is_in_trash(grandchild), "with its own sub-pages");
+        assert_eq!(workspace.validate(), Ok(()));
+        workspace.undo(caret_in(parent));
+        assert_eq!(
+            page_blocks_of(&mut workspace, parent),
+            [child],
+            "one undo step"
+        );
+        assert!(workspace.trash().is_empty());
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn deleting_text_and_links_together_removes_both() {
+        let (mut workspace, parent, child, _) = family();
+        workspace.edit_page(parent, |page| {
+            let caret = page.split(Caret::new(0, "Parent".len()));
+            page.replace_text(caret.block, 0..0, "before");
+        });
+        // Title, "before", the link to Child.
+        assert_eq!(texts_of(&mut workspace, parent), ["Parent", "before", ""]);
+        let caret = workspace.delete_blocks(parent, 1..3).unwrap();
+        assert_eq!(texts_of(&mut workspace, parent), ["Parent"]);
+        assert_eq!(caret, Caret::new(0, "Parent".len()));
+        assert_eq!(workspace.trash(), [child]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    fn caret_in(page: DocumentId) -> PageCaret {
+        PageCaret {
+            page,
+            caret: Caret::new(0, 0),
+        }
     }
 
     fn page_blocks_of(workspace: &mut Workspace, page_id: DocumentId) -> Vec<DocumentId> {

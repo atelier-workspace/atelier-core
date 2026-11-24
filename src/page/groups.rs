@@ -80,7 +80,7 @@ impl Page {
 
     /// Any range made into a group of whole branches, `None` if it holds no
     /// block (or only the title). Lets every operation accept any range.
-    fn whole_group(&self, range: &Range<usize>) -> Option<Range<usize>> {
+    pub(crate) fn whole_group(&self, range: &Range<usize>) -> Option<Range<usize>> {
         if range.is_empty() || self.blocks.is_empty() {
             return None;
         }
@@ -114,9 +114,9 @@ impl Page {
 
     /// Delete or Backspace on selected blocks: removes the group, and
     /// returns the cursor at the end of the nearest visible text block
-    /// above it. Page blocks in the group stay (deleting a sub-page is the
-    /// workspace's job). Returns `None`, and changes nothing, if nothing
-    /// could be deleted.
+    /// above it. Page blocks in the group stay: their sub-pages go to the
+    /// trash through `Workspace::delete_blocks`, which the apps call.
+    /// Returns `None`, and changes nothing, if nothing could be deleted.
     pub fn delete_blocks(&mut self, range: Range<usize>) -> Option<Caret> {
         let group = self.whole_group(&range)?;
         let deleted_count = self.blocks[group.clone()]
@@ -133,15 +133,18 @@ impl Page {
             !deleted
         });
         self.normalize_depths();
-        // The title has text and is always visible: there is a landing block.
-        let landing_index = (0..group.start)
+        Some(self.caret_above(group.start))
+    }
+
+    /// Where the cursor lands after blocks starting at `block_index` went:
+    /// the end of the nearest visible text block above. The title has text
+    /// and is always visible, so there always is one.
+    pub(crate) fn caret_above(&self, block_index: usize) -> Caret {
+        let landing_index = (0..block_index.min(self.blocks.len()))
             .rev()
             .find(|&index| self.blocks[index].kind.has_text() && !self.is_hidden(index))
             .unwrap_or(0);
-        Some(Caret::new(
-            landing_index,
-            self.blocks[landing_index].text.len(),
-        ))
+        Caret::new(landing_index, self.blocks[landing_index].text.len())
     }
 
     /// Pastes blocks (copied in Atelier, or read from Markdown) where Enter

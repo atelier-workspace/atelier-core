@@ -268,6 +268,9 @@ enum WorkspaceOperation {
     MovePage(Index, Index, u8),
     /// Copy a page before, after or inside another (the sidebar).
     CopyPage(Index, Index, u8),
+    /// Select blocks of a page and press Delete: links to sub-pages send
+    /// them to the trash.
+    DeleteBlocks(Index, Index, Index),
     EmptyTrash,
     Undo,
     Redo,
@@ -292,6 +295,8 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
             .prop_map(|(page, target, side)| WorkspaceOperation::MovePage(page, target, side)),
         (any::<Index>(), any::<Index>(), 0..3u8)
             .prop_map(|(page, target, side)| WorkspaceOperation::CopyPage(page, target, side)),
+        (any::<Index>(), any::<Index>(), any::<Index>())
+            .prop_map(|(page, start, end)| { WorkspaceOperation::DeleteBlocks(page, start, end) }),
         Just(WorkspaceOperation::EmptyTrash),
         Just(WorkspaceOperation::Undo),
         Just(WorkspaceOperation::Redo),
@@ -416,6 +421,13 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
             let page_id = *page.get(&documents);
             workspace.start_undo_step(caret_in(page_id), EditKind::Other);
             workspace.copy_page(page_id, place);
+        }
+        WorkspaceOperation::DeleteBlocks(page, start, end) if !documents.is_empty() => {
+            let page_id = *page.get(&documents);
+            let block_count = workspace.open_page(page_id).unwrap().blocks.len();
+            let (first, last) = (start.index(block_count), end.index(block_count));
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            workspace.delete_blocks(page_id, first.min(last)..first.max(last) + 1);
         }
         WorkspaceOperation::EmptyTrash => {
             workspace.start_undo_step(caret_in(some_page), EditKind::Other);
