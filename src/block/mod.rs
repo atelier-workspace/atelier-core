@@ -49,17 +49,22 @@ pub enum BlockFont {
     /// A serif font, for reading long text (Source Serif in the desktop
     /// app).
     Serif,
+    /// A fixed-width font, for text that lines up (Lilex in the desktop
+    /// app). Unlike a code block, the text keeps its styles, mentions and
+    /// links.
+    Mono,
 }
 
 impl BlockFont {
     /// Every font, in menu order.
-    pub const ALL: [BlockFont; 2] = [BlockFont::Sans, BlockFont::Serif];
+    pub const ALL: [BlockFont; 3] = [BlockFont::Sans, BlockFont::Serif, BlockFont::Mono];
 
     /// Name shown to the user.
     pub fn label(self) -> &'static str {
         match self {
             BlockFont::Sans => "Sans serif",
             BlockFont::Serif => "Serif",
+            BlockFont::Mono => "Mono",
         }
     }
 }

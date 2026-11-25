@@ -753,4 +753,12 @@ mod font_tests {
         let read_back = crate::storage::decode_page(&crate::storage::encode_page(&page)).unwrap();
         assert_eq!(read_back.blocks[1].font, BlockFont::Serif);
     }
+
+    #[test]
+    fn a_mono_block_is_saved_with_its_font() {
+        let mut page = serif_page();
+        assert!(page.set_font(1..2, BlockFont::Mono));
+        let read_back = crate::storage::decode_page(&crate::storage::encode_page(&page)).unwrap();
+        assert_eq!(read_back.blocks[1].font, BlockFont::Mono);
+    }
 }
