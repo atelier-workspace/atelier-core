@@ -17,7 +17,9 @@
 //! The workspace id is kept inside the (encrypted) database too, so a
 //! database put in the wrong folder is recognized. The workspace's
 //! settings are a `meta` row named `settings`, in their own versioned
-//! format: a new setting changes that format, not the tables.
+//! format: a new setting changes that format, not the tables. The
+//! workspace's name is a `meta` row named `workspace_name`, its UTF-8 text;
+//! a workspace never named has no such row.
 //!
 //! `content` is a page in the saved format of [`encode_page`], and
 //! `property_values` the values in the format of [`encode_property_values`]
@@ -384,6 +386,25 @@ impl PageStore for SqlitePageStore {
         bytes.as_deref().map(settings_from_bytes).transpose()
     }
 
+    fn load_workspace_name(&self) -> Result<Option<String>, StoreError> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'workspace_name'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        bytes
+            .map(|bytes| {
+                String::from_utf8(bytes).map_err(|_| {
+                    StoreError::DamagedIndex("the workspace's name isn't UTF-8 text".to_string())
+                })
+            })
+            .transpose()
+    }
+
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
         self.connection
             .query_row(
@@ -443,6 +464,15 @@ impl PageStore for SqlitePageStore {
                         "INSERT INTO meta (name, value) VALUES ('settings', ?1)
                          ON CONFLICT (name) DO UPDATE SET value = excluded.value",
                         params![encode_settings(settings)],
+                    )
+                    .map_err(database_error)?;
+            }
+            if let Some(workspace_name) = changes.workspace_name {
+                transaction
+                    .execute(
+                        "INSERT INTO meta (name, value) VALUES ('workspace_name', ?1)
+                         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                        params![workspace_name.as_bytes()],
                     )
                     .map_err(database_error)?;
             }
@@ -740,6 +770,7 @@ mod tests {
                 removed_documents: vec![],
                 orders: vec![(Some(top.id), &order), (None, &roots)],
                 settings: None,
+                workspace_name: None,
                 saved_assets: Vec::new(),
             })
             .unwrap();
@@ -918,6 +949,7 @@ mod tests {
                     removed_documents: vec![],
                     orders: vec![(Some(parent.id), &children)],
                     settings: None,
+                    workspace_name: None,
                     saved_assets: Vec::new(),
                 })
                 .unwrap();

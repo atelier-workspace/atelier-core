@@ -30,6 +30,7 @@ mod databases;
 mod history;
 mod invariants;
 mod moving;
+mod name;
 mod settings;
 mod store;
 mod trash;
@@ -206,6 +207,10 @@ pub struct Workspace {
     settings: WorkspaceSettings,
     /// Whether the settings changed since the last save.
     settings_changed: bool,
+    /// The workspace's name (see [`Workspace::name`]).
+    name: String,
+    /// Whether the name changed since the last save.
+    name_changed: bool,
 }
 
 impl Workspace {
@@ -230,8 +235,10 @@ impl Workspace {
     fn open_boxed(store: Box<dyn PageStore>) -> Result<Self, StoreError> {
         let stored_documents = store.load_index()?;
         let settings = store.load_settings()?.unwrap_or_default();
+        let name = store.load_workspace_name()?.unwrap_or_default();
         let mut workspace = Self::empty(store);
         workspace.settings = settings;
+        workspace.name = name;
         let mut children_by_parent: HashMap<DocumentId, Vec<DocumentId>> = HashMap::new();
         for document in &stored_documents {
             // A trashed document is listed nowhere: the trash finds it by
@@ -291,6 +298,8 @@ impl Workspace {
             history: UndoHistory::default(),
             settings: WorkspaceSettings::default(),
             settings_changed: false,
+            name: String::new(),
+            name_changed: false,
             loaded_assets: HashMap::new(),
             unsaved_assets: HashSet::new(),
         }
@@ -312,12 +321,13 @@ impl Workspace {
             || !self.deleted_documents.is_empty()
             || self.root_order_changed
             || self.settings_changed
+            || self.name_changed
             || !self.unsaved_assets.is_empty()
     }
 
     /// Writes every change since the last save to the store, in one
     /// transaction: created and changed pages, deleted documents, the
-    /// order of pages that moved, and the settings. Does nothing if nothing
+    /// order of pages that moved, the settings and the name. Does nothing if nothing
     /// changed.
     ///
     /// If it fails, nothing was saved and the changes are kept: the next
@@ -346,6 +356,7 @@ impl Workspace {
             removed_documents: self.deleted_documents.iter().copied().collect(),
             orders,
             settings: self.settings_changed.then_some(&self.settings),
+            workspace_name: self.name_changed.then_some(self.name.as_str()),
             saved_assets: self
                 .unsaved_assets
                 .iter()
@@ -357,6 +368,7 @@ impl Workspace {
         };
         self.store.save_changes(&changes)?;
         self.settings_changed = false;
+        self.name_changed = false;
         // Saved images are read again from the store when needed.
         for asset_id in self.unsaved_assets.drain() {
             self.loaded_assets.remove(&asset_id);

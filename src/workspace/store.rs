@@ -76,6 +76,8 @@ pub struct StoreChanges<'workspace> {
     pub orders: Vec<(Option<DocumentId>, &'workspace [DocumentId])>,
     /// The workspace's settings, when they changed.
     pub settings: Option<&'workspace WorkspaceSettings>,
+    /// The workspace's name, when it changed.
+    pub workspace_name: Option<&'workspace str>,
     /// Images added: their id and bytes. Images never change, so an id
     /// already stored keeps its bytes.
     pub saved_assets: Vec<(AssetId, &'workspace [u8])>,
@@ -194,6 +196,9 @@ pub trait PageStore {
     /// damaged index.
     fn load_settings(&self) -> Result<Option<WorkspaceSettings>, StoreError>;
 
+    /// The workspace's name, `Ok(None)` if it was never named.
+    fn load_workspace_name(&self) -> Result<Option<String>, StoreError>;
+
     /// The bytes of an asset (an image), `Ok(None)` if the store doesn't
     /// hold it.
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError>;
@@ -233,6 +238,8 @@ pub struct MemoryPageStore {
     rows: HashMap<DocumentId, MemoryRow>,
     /// The saved settings, in their saved format, like on disk.
     settings: Option<Vec<u8>>,
+    /// The saved name of the workspace.
+    workspace_name: Option<String>,
     /// The saved images.
     assets: HashMap<AssetId, Vec<u8>>,
 }
@@ -283,6 +290,10 @@ impl PageStore for MemoryPageStore {
             .transpose()
     }
 
+    fn load_workspace_name(&self) -> Result<Option<String>, StoreError> {
+        Ok(self.workspace_name.clone())
+    }
+
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.assets.get(&asset_id).cloned())
     }
@@ -301,6 +312,9 @@ impl PageStore for MemoryPageStore {
         }
         if let Some(settings) = changes.settings {
             self.settings = Some(encode_settings(settings));
+        }
+        if let Some(workspace_name) = changes.workspace_name {
+            self.workspace_name = Some(workspace_name.to_string());
         }
         for removed_id in &changes.removed_documents {
             self.rows.remove(removed_id);
@@ -395,6 +409,7 @@ mod tests {
                 removed_documents: vec![],
                 orders: vec![(None, &order)],
                 settings: None,
+                workspace_name: None,
                 saved_assets: Vec::new(),
             })
             .unwrap();
