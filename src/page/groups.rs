@@ -406,6 +406,10 @@ impl Page {
         let Some(group) = self.whole_group(&range) else {
             return false;
         };
+        let was_code: Vec<bool> = self.blocks[group.clone()]
+            .iter()
+            .map(|block| block.kind == BlockKind::Code)
+            .collect();
         let mut changed = false;
         for block in &mut self.blocks[group.clone()] {
             if block.kind.has_text() && block.kind != new_kind {
@@ -419,8 +423,9 @@ impl Page {
         }
         // Lines of code become one block each: from the last block up, so
         // the indexes of the blocks still to split don't move.
+        let group_start = group.start;
         for index in group.rev() {
-            self.split_lines_into_blocks(index);
+            self.split_lines_into_blocks(index, was_code[index - group_start]);
         }
         // A code block can't have children: they move up.
         self.normalize_depths();

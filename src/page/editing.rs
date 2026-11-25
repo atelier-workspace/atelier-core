@@ -37,7 +37,9 @@ impl Page {
         }
         // Only `insert_mention` puts mention characters in a text.
         let new_text = new_text.replace(crate::block::INLINE_OBJECT_CHARACTER, "");
-        let inserted_text = if block.kind.holds_line_breaks() {
+        // Typed or pasted line breaks stay in code; elsewhere a line break
+        // only comes from Shift+Enter (`insert_line_break`).
+        let inserted_text = if block.kind == BlockKind::Code {
             new_text.replace("\r\n", "\n").replace('\r', "\n")
         } else {
             new_text.replace(['\n', '\r'], " ")
@@ -266,8 +268,12 @@ impl Page {
         if !self.blocks[previous_index].kind.holds_styles() {
             removed_block.clear_styles();
         }
-        // Lines of code merged into a one-line block are joined by spaces.
-        let merged_text = if self.blocks[previous_index].kind.holds_line_breaks() {
+        // Lines of code merged into another type, or anything merged into
+        // the title (one line), are joined by spaces.
+        let target_kind = self.blocks[previous_index].kind;
+        let keeps_lines = target_kind.holds_line_breaks()
+            && (removed_block.kind != BlockKind::Code || target_kind == BlockKind::Code);
+        let merged_text = if keeps_lines {
             removed_block.text
         } else {
             removed_block.text.replace('\n', " ")
@@ -301,6 +307,31 @@ impl Page {
         Caret::new(caret.block, caret.offset + 1)
     }
 
+    /// Shift+Enter: a line break at the cursor, the text staying in the
+    /// same block (a new line of a paragraph, of a list item…). The text
+    /// typed after it keeps the styles around, as typing does. Returns the
+    /// cursor after the break, or `None` (nothing changed) in a block that
+    /// can't hold one (the title, a divider).
+    ///
+    /// ```
+    /// use atelier_core::{Caret, Page};
+    ///
+    /// let mut page = Page::new("Notes");
+    /// page.replace_text(1, 0..0, "roses violets");
+    /// let caret = page.insert_line_break(Caret::new(1, 5)).unwrap();
+    /// assert_eq!(page.blocks[1].text, "roses\n violets");
+    /// assert_eq!(caret, Caret::new(1, 6));
+    /// ```
+    pub fn insert_line_break(&mut self, caret: Caret) -> Option<Caret> {
+        let block = &mut self.blocks[caret.block];
+        if !block.kind.holds_line_breaks() || caret.offset > block.text.len() {
+            return None;
+        }
+        block.text.insert(caret.offset, '\n');
+        marks::shift_for_replacement(&mut block.marks, caret.offset..caret.offset, 1);
+        Some(Caret::new(caret.block, caret.offset + 1))
+    }
+
     /// Tab inside a code block: four spaces at the cursor. Returns `None`,
     /// and changes nothing, outside code (Tab then nests the block, see
     /// [`Page::tab`]).
@@ -311,12 +342,15 @@ impl Page {
         self.replace_text(caret.block, caret.offset..caret.offset, "    ")
     }
 
-    /// A block whose text has line breaks but whose type can't hold them
-    /// (code just turned into another type) becomes one block per line, of
-    /// the same type and depth. Returns how many blocks it now takes.
-    pub(crate) fn split_lines_into_blocks(&mut self, block_index: usize) -> usize {
+    /// Code just turned into another type (`was_code`), or a block whose
+    /// type can't hold line breaks: it becomes one block per line, of the
+    /// same type and depth, as the lines of code were meant. A paragraph's
+    /// Shift+Enter line breaks stay when it changes type. Returns how many
+    /// blocks it now takes.
+    pub(crate) fn split_lines_into_blocks(&mut self, block_index: usize, was_code: bool) -> usize {
         let block = &self.blocks[block_index];
-        if block.kind.holds_line_breaks() || !block.text.contains('\n') {
+        let splits = (was_code && block.kind != BlockKind::Code) || !block.kind.holds_line_breaks();
+        if !splits || !block.text.contains('\n') {
             return 1;
         }
         let (kind, depth) = (block.kind, block.depth);
@@ -399,6 +433,7 @@ impl Page {
         if involves_title || involves_page_block {
             return None;
         }
+        let was_code = self.blocks[block_index].kind == BlockKind::Code;
         if new_kind == BlockKind::Divider {
             let block = &mut self.blocks[block_index];
             let moved_text = std::mem::take(&mut block.text);
@@ -413,7 +448,7 @@ impl Page {
                     .with_marks(moved_marks),
             );
             // Lines of code become one paragraph each.
-            self.split_lines_into_blocks(block_index + 1);
+            self.split_lines_into_blocks(block_index + 1, was_code);
             return Some(Caret::new(block_index + 1, 0));
         }
         let block = &mut self.blocks[block_index];
@@ -422,7 +457,7 @@ impl Page {
         if !new_kind.holds_styles() {
             block.clear_styles();
         }
-        self.split_lines_into_blocks(block_index);
+        self.split_lines_into_blocks(block_index, was_code);
         // A code block can't have children: they move up.
         self.normalize_depths();
         Some(Caret::new(block_index, self.blocks[block_index].text.len()))
@@ -550,16 +585,39 @@ mod tests {
     const TEXT: BlockKind = BlockKind::Paragraph;
 
     #[test]
-    fn only_code_blocks_may_hold_line_breaks() {
+    fn only_the_title_never_holds_line_breaks() {
         let code = page_with(&[(BlockKind::Title, "T"), (CODE, "a\nb")]);
         assert_eq!(code.validate(), Ok(()));
         let text = page_with(&[(BlockKind::Title, "T"), (TEXT, "a\nb")]);
-        assert_eq!(text.validate(), Err(InvariantError::LineBreak(1)));
+        assert_eq!(text.validate(), Ok(()), "Shift+Enter");
+        let title = page_with(&[(BlockKind::Title, "a\nb")]);
+        assert_eq!(title.validate(), Err(InvariantError::LineBreak(0)));
         let carriage_return = page_with(&[(BlockKind::Title, "T"), (CODE, "a\rb")]);
         assert_eq!(
             carriage_return.validate(),
             Err(InvariantError::LineBreak(1))
         );
+    }
+
+    #[test]
+    fn shift_enter_breaks_the_line_inside_the_block() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (TEXT, "roses violets")]);
+        page.set_style(1, 0..5, &crate::block::TextStyle::Bold, true);
+        let caret = page.insert_line_break(Caret::new(1, 5)).unwrap();
+        assert_eq!(page.blocks.len(), 2, "still one paragraph");
+        assert_eq!(page.blocks[1].text, "roses\n violets");
+        assert_eq!(caret, Caret::new(1, 6));
+        assert_eq!(page.blocks[1].marks[0].range, 0..6, "bold continues");
+        assert_eq!(page.validate(), Ok(()));
+        assert_eq!(page.insert_line_break(Caret::new(0, 1)), None, "the title");
+    }
+
+    #[test]
+    fn a_paragraph_keeps_its_line_breaks_when_it_changes_type() {
+        let mut page = page_with(&[(BlockKind::Title, "T"), (TEXT, "a\nb")]);
+        page.turn_into(1, BlockKind::Quote);
+        assert_eq!(page.blocks.len(), 2);
+        assert_eq!(page.blocks[1].text, "a\nb");
     }
 
     #[test]

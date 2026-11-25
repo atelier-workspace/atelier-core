@@ -785,8 +785,8 @@ mod tests {
                 InvariantError::ExtraTitle(1),
             ),
             (
-                Page::from_blocks(vec![title(), Block::new(BlockKind::Paragraph, "a\nb")]),
-                InvariantError::LineBreak(1),
+                Page::from_blocks(vec![Block::new(BlockKind::Title, "a\nb")]),
+                InvariantError::LineBreak(0),
             ),
             (
                 Page::from_blocks(vec![title(), Block::new(BlockKind::Paragraph, "a\rb")]),

@@ -26,7 +26,7 @@ pub enum InvariantError {
     /// A second title was found at this block index.
     ExtraTitle(usize),
     /// The text of the block at this index contains a line break: a
-    /// carriage return, or a line feed outside a code block.
+    /// carriage return, or a line feed in the title.
     LineBreak(usize),
     /// The block at this index has text, but its type holds none (a divider
     /// or a page block).
@@ -200,8 +200,8 @@ mod tests {
                 InvariantError::ExtraTitle(1),
             ),
             (
-                page_with(&[(BlockKind::Title, ""), (BlockKind::Paragraph, "a\nb")]),
-                InvariantError::LineBreak(1),
+                page_with(&[(BlockKind::Title, "a\nb"), (BlockKind::Paragraph, "a")]),
+                InvariantError::LineBreak(0),
             ),
             (
                 page_with(&[(BlockKind::Title, ""), (BlockKind::Divider, "x")]),

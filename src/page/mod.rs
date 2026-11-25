@@ -50,7 +50,7 @@ use crate::ids::DocumentId;
 /// checked by [`Page::validate`], which the tests call after every edit:
 ///
 /// - `blocks` is never empty, and `blocks[0]` is the only [`BlockKind::Title`].
-/// - No block text contains a line break.
+/// - No carriage return anywhere, and no line break in the title.
 /// - Blocks that hold no text (dividers, page blocks) have no text.
 /// - Every block has its own id: no two blocks share one.
 /// - The blocks form a tree (see the `tree` module): the title is at depth

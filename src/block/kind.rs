@@ -196,10 +196,11 @@ impl BlockKind {
         self.has_text() && !matches!(self, BlockKind::Title | BlockKind::Code)
     }
 
-    /// Whether the text of this type may hold line breaks (`\n`): only code.
-    /// Every other block is one paragraph of text.
+    /// Whether the text of this type may hold line breaks (`\n`): the lines
+    /// of code, and the line breaks of Shift+Enter in every other block with
+    /// text, except the title (always one line).
     pub fn holds_line_breaks(self) -> bool {
-        self == BlockKind::Code
+        self.has_text() && self != BlockKind::Title
     }
 
     /// Whether Tab nests blocks of this type under the block above: list
@@ -287,13 +288,14 @@ mod tests {
     }
 
     #[test]
-    fn only_code_holds_line_breaks_and_it_has_no_children() {
-        let multi_line: Vec<BlockKind> = BlockKind::MENU
+    fn every_text_but_the_title_holds_line_breaks() {
+        let one_line: Vec<BlockKind> = BlockKind::MENU
             .into_iter()
-            .filter(|kind| kind.holds_line_breaks())
+            .filter(|kind| kind.has_text() && !kind.holds_line_breaks())
             .collect();
-        assert_eq!(multi_line, [BlockKind::Code]);
-        assert!(BlockKind::Code.has_text());
+        assert!(one_line.is_empty(), "{one_line:?}");
+        assert!(!BlockKind::Title.holds_line_breaks());
+        assert!(!BlockKind::Divider.holds_line_breaks());
         assert!(!BlockKind::Code.can_have_children());
     }
 
