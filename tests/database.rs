@@ -6,7 +6,7 @@
 
 use atelier_core::{
     Database, NumberFormat, OptionColor, PagePropertiesValues, PropertyId, PropertyType,
-    PropertyValue, SelectOptionId, StatusGroup,
+    PropertyValue, SelectOptionId, StatusGroup, ViewId, ViewLayout,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -432,6 +432,9 @@ enum Operation {
     SetValue(Index, Index, ValueChoice),
     ClearValue(Index, Index),
     MovePage(Index, Option<Index>),
+    AddView(Index),
+    RemoveView(Index, Index),
+    SetPropertyHidden(Index, Index, Index, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -466,6 +469,13 @@ fn operation() -> impl Strategy<Value = Operation> {
             .prop_map(|(page, property)| Operation::ClearValue(page, property)),
         3 => (any::<Index>(), proptest::option::of(any::<Index>()))
             .prop_map(|(page, database)| Operation::MovePage(page, database)),
+        1 => any::<Index>().prop_map(Operation::AddView),
+        1 => (any::<Index>(), any::<Index>())
+            .prop_map(|(database, view)| Operation::RemoveView(database, view)),
+        2 => (any::<Index>(), any::<Index>(), any::<Index>(), any::<bool>())
+            .prop_map(|(database, view, property, hidden)| {
+                Operation::SetPropertyHidden(database, view, property, hidden)
+            }),
     ]
 }
 
@@ -538,6 +548,14 @@ impl World {
             .properties()
             .iter()
             .map(|property| property.id)
+            .collect()
+    }
+
+    fn view_ids(&self, database_index: usize) -> Vec<ViewId> {
+        self.databases[database_index]
+            .views()
+            .iter()
+            .map(|view| view.id)
             .collect()
     }
 
@@ -642,6 +660,21 @@ impl World {
                 let page = page.index(PAGES);
                 let destination = destination.as_ref().map(|index| index.index(DATABASES));
                 self.move_page(page, destination);
+            }
+            Operation::AddView(database) => {
+                let database = database.index(DATABASES);
+                self.databases[database].add_view("View", ViewLayout::Table);
+            }
+            Operation::RemoveView(database, view) => {
+                let database = database.index(DATABASES);
+                let view = *view.get(&self.view_ids(database));
+                let _ = self.databases[database].remove_view(view);
+            }
+            Operation::SetPropertyHidden(database, view, property, hidden) => {
+                let database = database.index(DATABASES);
+                let view = *view.get(&self.view_ids(database));
+                let property = *property.get(&self.property_ids(database));
+                let _ = self.databases[database].set_property_hidden(view, property, *hidden);
             }
         }
     }

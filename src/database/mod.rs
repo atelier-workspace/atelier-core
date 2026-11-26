@@ -18,6 +18,8 @@
 //! - `adoption`: matching a page that enters the database;
 //! - `conversion`: turning a value into another type;
 //! - `names`: comparing names without case or accents;
+//! - `view`: [`View`], one way of showing the database (a tab), and
+//!   changing views;
 //! - `invariants`: the rules of a database, checked by
 //!   [`Database::validate`].
 
@@ -30,6 +32,7 @@ mod names;
 mod page_properties_values;
 mod property;
 mod value;
+mod view;
 
 pub use invariants::DatabaseError;
 pub use names::comparable_text;
@@ -39,12 +42,14 @@ pub use property::{
     StatusGroup, StatusOption,
 };
 pub use value::PropertyValue;
+pub use view::{FIRST_VIEW_NAME, View, ViewLayout};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{DocumentId, PropertyId};
 
-/// A database: the definition of its properties, and the order of its rows.
+/// A database: the definition of its properties, the order of its rows, and
+/// its views.
 ///
 /// It has no id of its own: it is held by a page (`Page::database`), whose
 /// id, title and icon are the database's.
@@ -58,15 +63,18 @@ pub struct Database {
     properties: Vec<Property>,
     /// The pages of the database, in their manual order (new rows go last).
     rows: Vec<DocumentId>,
+    /// The ways of showing the database, in tab order: at least one.
+    views: Vec<View>,
 }
 
 impl Database {
     /// Creates a database without rows, with a single property, the title,
-    /// named "Name" as in Notion.
+    /// named "Name" as in Notion, and a single table view showing it.
     pub fn new() -> Self {
         Self {
             properties: vec![Property::new("Name", PropertyType::Title)],
             rows: Vec::new(),
+            views: vec![View::new(FIRST_VIEW_NAME, ViewLayout::Table)],
         }
     }
 

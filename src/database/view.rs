@@ -1,0 +1,341 @@
+//! Views: the ways a database is shown, one tab each (ADR 0008).
+//!
+//! A database has one or more views. Each one has a name, a layout (a
+//! table today; a gallery and a board later) and its own settings: for now,
+//! which properties it hides. Sorts, filters and conditional colors come
+//! later, as more settings of a view.
+//!
+//! Views only change how the database is **shown**: hiding a property in a
+//! view never touches the property or the values of the pages.
+
+use serde::{Deserialize, Serialize};
+
+use super::{Database, DatabaseError, Property};
+use crate::ids::{PropertyId, ViewId};
+
+/// Name of the view every new database starts with.
+pub const FIRST_VIEW_NAME: &str = "Table";
+
+/// One view of a database: a tab above its rows.
+///
+/// The fields can be read by anyone, but only changed through the
+/// [`Database`] methods (`add_view`, `rename_view`, `set_property_hidden`…),
+/// which keep the rules of [`Database::validate`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct View {
+    /// Stable identifier: the app remembers the shown view by it.
+    pub id: ViewId,
+    /// Name shown in the view's tab.
+    pub name: String,
+    /// How the rows are laid out.
+    pub layout: ViewLayout,
+    /// The properties this view doesn't show, each listed once. Never the
+    /// title, which every view shows.
+    pub hidden_properties: Vec<PropertyId>,
+}
+
+impl View {
+    /// Creates a view with a fresh id, showing every property.
+    pub fn new(name: impl Into<String>, layout: ViewLayout) -> Self {
+        Self {
+            id: ViewId::new(),
+            name: name.into(),
+            layout,
+            hidden_properties: Vec::new(),
+        }
+    }
+
+    /// Whether this view shows the property: it does unless it hides it.
+    pub fn shows(&self, property: PropertyId) -> bool {
+        !self.hidden_properties.contains(&property)
+    }
+}
+
+/// How a view lays out the rows of a database.
+///
+/// Only the table exists today. A new layout goes **last**: the saved
+/// format stores a layout by its position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewLayout {
+    /// A header with the properties, then one line per page.
+    Table,
+}
+
+impl ViewLayout {
+    /// Name of the layout, shown in the view menu.
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewLayout::Table => "Table",
+        }
+    }
+}
+
+impl Database {
+    /// The views of the database, in tab order. There is always at least
+    /// one.
+    pub fn views(&self) -> &[View] {
+        &self.views
+    }
+
+    /// The view with this id, if it exists.
+    pub fn view(&self, view: ViewId) -> Option<&View> {
+        self.views.iter().find(|candidate| candidate.id == view)
+    }
+
+    /// The properties a view shows, in column order. The title is always
+    /// among them.
+    pub fn shown_properties<'database>(
+        &'database self,
+        view: &'database View,
+    ) -> impl Iterator<Item = &'database Property> {
+        self.properties
+            .iter()
+            .filter(|property| view.shows(property.id))
+    }
+
+    /// Adds a view after the existing ones, showing every property, and
+    /// returns its id.
+    pub fn add_view(&mut self, name: impl Into<String>, layout: ViewLayout) -> ViewId {
+        let view = View::new(name, layout);
+        let view_id = view.id;
+        self.views.push(view);
+        view_id
+    }
+
+    /// Renames a view.
+    pub fn rename_view(
+        &mut self,
+        view: ViewId,
+        new_name: impl Into<String>,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.name = new_name.into();
+        Ok(())
+    }
+
+    /// Changes how a view lays out the rows. Its other settings stay.
+    pub fn set_view_layout(
+        &mut self,
+        view: ViewId,
+        layout: ViewLayout,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.layout = layout;
+        Ok(())
+    }
+
+    /// Removes a view. Refused for the last one: a database is always shown
+    /// some way.
+    pub fn remove_view(&mut self, view: ViewId) -> Result<(), DatabaseError> {
+        let index = self.view_index(view)?;
+        if self.views.len() == 1 {
+            return Err(DatabaseError::CannotRemoveLastView);
+        }
+        self.views.remove(index);
+        Ok(())
+    }
+
+    /// Moves a view to another tab position. A position past the end moves
+    /// it to the last tab.
+    pub fn move_view(&mut self, view: ViewId, new_index: usize) -> Result<(), DatabaseError> {
+        let index = self.view_index(view)?;
+        let moved = self.views.remove(index);
+        let new_index = new_index.min(self.views.len());
+        self.views.insert(new_index, moved);
+        Ok(())
+    }
+
+    /// Hides a property in a view, or shows it again. Hiding a hidden
+    /// property, or showing a shown one, changes nothing. Refused for the
+    /// title, which every view shows.
+    pub fn set_property_hidden(
+        &mut self,
+        view: ViewId,
+        property: PropertyId,
+        hidden: bool,
+    ) -> Result<(), DatabaseError> {
+        let index = self.property_index(property)?;
+        if index == 0 {
+            return Err(DatabaseError::CannotHideTitle);
+        }
+        let view = self.view_mut(view)?;
+        if hidden {
+            if view.shows(property) {
+                view.hidden_properties.push(property);
+            }
+        } else {
+            view.hidden_properties
+                .retain(|&candidate| candidate != property);
+        }
+        Ok(())
+    }
+
+    /// Forgets a removed property in every view.
+    pub(super) fn forget_property_in_views(&mut self, property: PropertyId) {
+        for view in &mut self.views {
+            view.hidden_properties
+                .retain(|&candidate| candidate != property);
+        }
+    }
+
+    fn view_index(&self, view: ViewId) -> Result<usize, DatabaseError> {
+        self.views
+            .iter()
+            .position(|candidate| candidate.id == view)
+            .ok_or(DatabaseError::UnknownView(view))
+    }
+
+    fn view_mut(&mut self, view: ViewId) -> Result<&mut View, DatabaseError> {
+        self.views
+            .iter_mut()
+            .find(|candidate| candidate.id == view)
+            .ok_or(DatabaseError::UnknownView(view))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::{PagePropertiesValues, PropertyType};
+
+    /// A database with an "Author" property, and the id of its first view.
+    fn books() -> (Database, PropertyId, ViewId) {
+        let mut database = Database::new();
+        let author = database.add_property("Author", PropertyType::Text).unwrap();
+        let first_view = database.views()[0].id;
+        (database, author, first_view)
+    }
+
+    #[test]
+    fn a_new_database_has_one_table_view_showing_everything() {
+        let database = Database::new();
+        assert_eq!(database.views().len(), 1);
+        let view = &database.views()[0];
+        assert_eq!(view.name, FIRST_VIEW_NAME);
+        assert_eq!(view.layout, ViewLayout::Table);
+        assert!(view.hidden_properties.is_empty());
+    }
+
+    #[test]
+    fn a_hidden_property_is_not_shown_by_that_view_only() {
+        let (mut database, author, first_view) = books();
+        let second_view = database.add_view("All", ViewLayout::Table);
+        database
+            .set_property_hidden(first_view, author, true)
+            .unwrap();
+
+        let shown_in = |database: &Database, view: ViewId| -> Vec<PropertyId> {
+            let view = database.view(view).unwrap();
+            database
+                .shown_properties(view)
+                .map(|property| property.id)
+                .collect()
+        };
+        let title = database.title_property().id;
+        assert_eq!(shown_in(&database, first_view), vec![title]);
+        assert_eq!(shown_in(&database, second_view), vec![title, author]);
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn hiding_twice_lists_the_property_once_and_showing_brings_it_back() {
+        let (mut database, author, view) = books();
+        database.set_property_hidden(view, author, true).unwrap();
+        database.set_property_hidden(view, author, true).unwrap();
+        assert_eq!(database.view(view).unwrap().hidden_properties, vec![author]);
+        database.set_property_hidden(view, author, false).unwrap();
+        assert!(database.view(view).unwrap().shows(author));
+    }
+
+    #[test]
+    fn the_title_cannot_be_hidden() {
+        let (mut database, _, view) = books();
+        let title = database.title_property().id;
+        assert_eq!(
+            database.set_property_hidden(view, title, true),
+            Err(DatabaseError::CannotHideTitle)
+        );
+    }
+
+    #[test]
+    fn removing_a_property_forgets_it_in_every_view() {
+        let (mut database, author, view) = books();
+        database.set_property_hidden(view, author, true).unwrap();
+        let mut page = PagePropertiesValues::new();
+        database.remove_property(author, [&mut page]).unwrap();
+        assert!(database.view(view).unwrap().hidden_properties.is_empty());
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn the_last_view_cannot_be_removed() {
+        let (mut database, _, first_view) = books();
+        assert_eq!(
+            database.remove_view(first_view),
+            Err(DatabaseError::CannotRemoveLastView)
+        );
+        let second_view = database.add_view("Second", ViewLayout::Table);
+        database.remove_view(first_view).unwrap();
+        assert_eq!(database.views().len(), 1);
+        assert_eq!(database.views()[0].id, second_view);
+    }
+
+    #[test]
+    fn views_are_renamed_and_moved() {
+        let (mut database, _, first_view) = books();
+        let second_view = database.add_view("Second", ViewLayout::Table);
+        database.rename_view(first_view, "My view").unwrap();
+        database.move_view(first_view, 99).unwrap();
+        let names: Vec<&str> = database
+            .views()
+            .iter()
+            .map(|view| view.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Second", "My view"]);
+        database.move_view(first_view, 0).unwrap();
+        assert_eq!(database.views()[1].id, second_view);
+    }
+
+    #[test]
+    fn unknown_views_are_refused() {
+        let (mut database, author, _) = books();
+        let unknown = ViewId::new();
+        assert_eq!(
+            database.rename_view(unknown, "Lost"),
+            Err(DatabaseError::UnknownView(unknown))
+        );
+        assert_eq!(
+            database.set_property_hidden(unknown, author, true),
+            Err(DatabaseError::UnknownView(unknown))
+        );
+        assert_eq!(
+            database.remove_view(unknown),
+            Err(DatabaseError::UnknownView(unknown))
+        );
+    }
+
+    #[test]
+    fn validate_reports_broken_views() {
+        let (mut database, author, view) = books();
+        database.views[0].hidden_properties.push(PropertyId::new());
+        assert!(matches!(
+            database.validate(),
+            Err(DatabaseError::UnknownProperty(_))
+        ));
+
+        database.views[0].hidden_properties = vec![author, author];
+        assert_eq!(
+            database.validate(),
+            Err(DatabaseError::DuplicateProperty(author))
+        );
+
+        database.views[0].hidden_properties = vec![database.title_property().id];
+        assert_eq!(database.validate(), Err(DatabaseError::CannotHideTitle));
+
+        database.views[0].hidden_properties.clear();
+        let copy = database.views[0].clone();
+        database.views.push(copy);
+        assert_eq!(database.validate(), Err(DatabaseError::DuplicateView(view)));
+
+        database.views.clear();
+        assert_eq!(database.validate(), Err(DatabaseError::NoView));
+    }
+}

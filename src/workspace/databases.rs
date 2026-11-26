@@ -417,6 +417,28 @@ mod tests {
     }
 
     #[test]
+    fn undo_brings_back_a_hidden_property() {
+        let (mut workspace, books, score, _) = books();
+        let view = workspace.database(books).unwrap().views()[0].id;
+        let caret = PageCaret {
+            page: books,
+            caret: Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, EditKind::Other);
+        workspace
+            .edit_database(books, |database, _| {
+                database.set_property_hidden(view, score, true)
+            })
+            .unwrap();
+        let shows_score =
+            |workspace: &Workspace| workspace.database(books).unwrap().views()[0].shows(score);
+        assert!(!shows_score(&workspace));
+        workspace.undo(caret);
+        assert!(shows_score(&workspace));
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
     fn undo_brings_back_a_removed_property_and_its_values() {
         let (mut workspace, books, score, dune) = books();
         workspace

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use super::{Database, PropertyType};
-use crate::ids::{DocumentId, PropertyId, SelectOptionId};
+use crate::ids::{DocumentId, PropertyId, SelectOptionId, ViewId};
 
 /// Why a database operation was refused, or which rule a database breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +47,16 @@ pub enum DatabaseError {
     /// This page is not a row of a database: it has no database properties
     /// to edit.
     NotARow(DocumentId),
+    /// No view with this id.
+    UnknownView(ViewId),
+    /// Two views share this id.
+    DuplicateView(ViewId),
+    /// A database has no view: it always has at least one.
+    NoView,
+    /// The last view of a database can't be removed.
+    CannotRemoveLastView,
+    /// The title can't be hidden: every view shows it.
+    CannotHideTitle,
 }
 
 impl fmt::Display for DatabaseError {
@@ -88,6 +98,15 @@ impl fmt::Display for DatabaseError {
             DatabaseError::NotARow(id) => {
                 write!(formatter, "page {:?} is not in a database", id.0)
             }
+            DatabaseError::UnknownView(id) => write!(formatter, "no view {:?}", id.0),
+            DatabaseError::DuplicateView(id) => {
+                write!(formatter, "view {:?} appears twice", id.0)
+            }
+            DatabaseError::NoView => write!(formatter, "a database has at least one view"),
+            DatabaseError::CannotRemoveLastView => {
+                write!(formatter, "the last view can't be removed")
+            }
+            DatabaseError::CannotHideTitle => write!(formatter, "the title can't be hidden"),
         }
     }
 }
@@ -99,7 +118,9 @@ impl Database {
     ///
     /// - the first property is the title, and it is the only title;
     /// - property ids are unique, and option ids are unique in each property;
-    /// - each row is listed once.
+    /// - each row is listed once;
+    /// - there is at least one view, and view ids are unique;
+    /// - each view hides existing properties, each once, never the title.
     ///
     /// The values of each page are checked by
     /// [`PagePropertiesValues::validate`](super::PagePropertiesValues::validate).
@@ -131,6 +152,32 @@ impl Database {
         for &row in &self.rows {
             if !seen_rows.insert(row) {
                 return Err(DatabaseError::DuplicateRow(row));
+            }
+        }
+        self.validate_views()
+    }
+
+    /// The view rules of [`Database::validate`].
+    fn validate_views(&self) -> Result<(), DatabaseError> {
+        if self.views.is_empty() {
+            return Err(DatabaseError::NoView);
+        }
+        let title = self.title_property().id;
+        let mut seen_views = HashSet::new();
+        for view in &self.views {
+            if !seen_views.insert(view.id) {
+                return Err(DatabaseError::DuplicateView(view.id));
+            }
+            let mut seen_hidden = HashSet::new();
+            for &hidden in &view.hidden_properties {
+                if hidden == title {
+                    return Err(DatabaseError::CannotHideTitle);
+                }
+                self.property(hidden)
+                    .ok_or(DatabaseError::UnknownProperty(hidden))?;
+                if !seen_hidden.insert(hidden) {
+                    return Err(DatabaseError::DuplicateProperty(hidden));
+                }
             }
         }
         Ok(())

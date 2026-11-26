@@ -69,6 +69,27 @@ impl Default for SelectOptionId {
     }
 }
 
+/// Stable identifier of a view of a database (a tab above its table).
+///
+/// The app remembers which view is shown by this id, so renaming or moving
+/// a view keeps it selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ViewId(pub Uuid);
+
+impl ViewId {
+    /// Creates a new, unique identifier.
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for ViewId {
+    /// Same as [`ViewId::new`]: a default id is a fresh, unique one.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Stable identifier of a binary file of a workspace, such as a page's
 /// cover image. Kept apart from pages, so a page stays small to load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -151,6 +172,7 @@ mod tests {
     fn new_property_and_option_ids_are_unique() {
         assert_ne!(PropertyId::new(), PropertyId::new());
         assert_ne!(SelectOptionId::new(), SelectOptionId::new());
+        assert_ne!(ViewId::new(), ViewId::new());
     }
 
     #[test]

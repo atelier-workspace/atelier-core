@@ -48,8 +48,8 @@ impl Database {
         Ok(())
     }
 
-    /// Removes a property, and its value in every page of the database.
-    /// Refused for the title.
+    /// Removes a property, and its value in every page of the database. The
+    /// views that hid it forget it. Refused for the title.
     pub fn remove_property<'page>(
         &mut self,
         property: PropertyId,
@@ -60,6 +60,7 @@ impl Database {
             return Err(DatabaseError::CannotRemoveTitle);
         }
         self.properties.remove(index);
+        self.forget_property_in_views(property);
         for page in pages_in_database {
             page.remove(property);
         }
@@ -316,7 +317,7 @@ impl Database {
         }
     }
 
-    fn property_index(&self, property: PropertyId) -> Result<usize, DatabaseError> {
+    pub(super) fn property_index(&self, property: PropertyId) -> Result<usize, DatabaseError> {
         self.properties
             .iter()
             .position(|candidate| candidate.id == property)

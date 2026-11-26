@@ -27,10 +27,10 @@
 //!
 //! | Module | Content |
 //! |---|---|
-//! | `ids` | [`BlockId`], [`DocumentId`], [`WorkspaceId`], [`PropertyId`], [`SelectOptionId`] |
+//! | `ids` | [`BlockId`], [`DocumentId`], [`WorkspaceId`], [`PropertyId`], [`SelectOptionId`], [`ViewId`] |
 //! | `caret` | [`Caret`], a cursor position |
 //! | `block` | [`Block`] and [`BlockKind`] |
-//! | `database` | [`Database`]: properties ([`Property`], [`PropertyType`]); the values of each page ([`PagePropertiesValues`], [`PropertyValue`]); matching a page that enters a database |
+//! | `database` | [`Database`]: properties ([`Property`], [`PropertyType`]); the values of each page ([`PagePropertiesValues`], [`PropertyValue`]); its views ([`View`], [`ViewLayout`]); matching a page that enters a database |
 //! | `dates` | [`CalendarDate`], [`TimeOfDay`]: dates in the text, typed with `@` |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]); the settings ([`WorkspaceSettings`]) |
@@ -70,12 +70,12 @@ pub use crypto::{
     MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
 };
 pub use database::{
-    Currency, Database, DatabaseError, NumberFormat, NumberStyle, OptionColor,
+    Currency, Database, DatabaseError, FIRST_VIEW_NAME, NumberFormat, NumberStyle, OptionColor,
     PagePropertiesValues, PageProperty, Property, PropertyType, PropertyValue, SelectOption,
-    StatusGroup, StatusOption, comparable_text,
+    StatusGroup, StatusOption, View, ViewLayout, comparable_text,
 };
 pub use dates::{CalendarDate, TimeOfDay};
-pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, WorkspaceId};
+pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{
     BlockPlace, COVER_POSITION_MAX, CoverPattern, InvariantError, Page, PageCover, PageIcon,
