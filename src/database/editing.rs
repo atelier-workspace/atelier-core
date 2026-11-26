@@ -324,7 +324,10 @@ impl Database {
             .ok_or(DatabaseError::UnknownProperty(property))
     }
 
-    fn property_mut(&mut self, property: PropertyId) -> Result<&mut Property, DatabaseError> {
+    pub(super) fn property_mut(
+        &mut self,
+        property: PropertyId,
+    ) -> Result<&mut Property, DatabaseError> {
         self.properties
             .iter_mut()
             .find(|candidate| candidate.id == property)

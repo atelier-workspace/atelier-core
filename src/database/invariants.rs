@@ -57,6 +57,8 @@ pub enum DatabaseError {
     CannotRemoveLastView,
     /// The title can't be hidden: every view shows it.
     CannotHideTitle,
+    /// An icon is a blank emoji or a malformed symbol name.
+    InvalidIcon,
 }
 
 impl fmt::Display for DatabaseError {
@@ -107,6 +109,7 @@ impl fmt::Display for DatabaseError {
                 write!(formatter, "the last view can't be removed")
             }
             DatabaseError::CannotHideTitle => write!(formatter, "the title can't be hidden"),
+            DatabaseError::InvalidIcon => write!(formatter, "the icon is not valid"),
         }
     }
 }
@@ -120,7 +123,8 @@ impl Database {
     /// - property ids are unique, and option ids are unique in each property;
     /// - each row is listed once;
     /// - there is at least one view, and view ids are unique;
-    /// - each view hides existing properties, each once, never the title.
+    /// - each view hides existing properties, each once, never the title;
+    /// - every property and view icon is valid.
     ///
     /// The values of each page are checked by
     /// [`PagePropertiesValues::validate`](super::PagePropertiesValues::validate).
@@ -138,6 +142,7 @@ impl Database {
 
         let mut seen_properties = HashSet::new();
         for property in &self.properties {
+            super::view::check_icon(property.icon.as_ref())?;
             if !seen_properties.insert(property.id) {
                 return Err(DatabaseError::DuplicateProperty(property.id));
             }
@@ -168,6 +173,7 @@ impl Database {
             if !seen_views.insert(view.id) {
                 return Err(DatabaseError::DuplicateView(view.id));
             }
+            super::view::check_icon(view.icon.as_ref())?;
             let mut seen_hidden = HashSet::new();
             for &hidden in &view.hidden_properties {
                 if hidden == title {

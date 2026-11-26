@@ -189,6 +189,7 @@ pub(crate) fn property_snapshot(property: &Property, value: &PropertyValue) -> P
         id: property.id,
         name: property.name.clone(),
         kind,
+        icon: property.icon.clone(),
     }
 }
 

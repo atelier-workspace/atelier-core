@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Database, DatabaseError, Property};
 use crate::ids::{PropertyId, ViewId};
+use crate::page::PageIcon;
 
 /// Name of the view every new database starts with.
 pub const FIRST_VIEW_NAME: &str = "Table";
@@ -32,6 +33,9 @@ pub struct View {
     /// The properties this view doesn't show, each listed once. Never the
     /// title, which every view shows.
     pub hidden_properties: Vec<PropertyId>,
+    /// The icon chosen for the view, shown in its tab. `None` shows its
+    /// layout's icon.
+    pub icon: Option<PageIcon>,
 }
 
 impl View {
@@ -42,6 +46,7 @@ impl View {
             name: name.into(),
             layout,
             hidden_properties: Vec::new(),
+            icon: None,
         }
     }
 
@@ -168,6 +173,32 @@ impl Database {
         Ok(())
     }
 
+    /// Gives a view an icon, or `None` to show its layout's icon again.
+    /// Refused for a blank emoji or a malformed symbol name.
+    pub fn set_view_icon(
+        &mut self,
+        view: ViewId,
+        icon: Option<PageIcon>,
+    ) -> Result<(), DatabaseError> {
+        check_icon(icon.as_ref())?;
+        self.view_mut(view)?.icon = icon;
+        Ok(())
+    }
+
+    /// Gives a property an icon, or `None` to show its type's icon again.
+    /// Only the database changes: the pages' snapshots take the icon the
+    /// next time their value is set. Refused for a blank emoji or a
+    /// malformed symbol name.
+    pub fn set_property_icon(
+        &mut self,
+        property: PropertyId,
+        icon: Option<PageIcon>,
+    ) -> Result<(), DatabaseError> {
+        check_icon(icon.as_ref())?;
+        self.property_mut(property)?.icon = icon;
+        Ok(())
+    }
+
     /// Forgets a removed property in every view.
     pub(super) fn forget_property_in_views(&mut self, property: PropertyId) {
         for view in &mut self.views {
@@ -176,7 +207,7 @@ impl Database {
         }
     }
 
-    fn view_index(&self, view: ViewId) -> Result<usize, DatabaseError> {
+    pub(super) fn view_index(&self, view: ViewId) -> Result<usize, DatabaseError> {
         self.views
             .iter()
             .position(|candidate| candidate.id == view)
@@ -189,6 +220,14 @@ impl Database {
             .find(|candidate| candidate.id == view)
             .ok_or(DatabaseError::UnknownView(view))
     }
+}
+
+/// Refuses an icon that breaks its rules (see [`PageIcon`]).
+pub(super) fn check_icon(icon: Option<&PageIcon>) -> Result<(), DatabaseError> {
+    if icon.is_some_and(|icon| !icon.is_valid()) {
+        return Err(DatabaseError::InvalidIcon);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -309,6 +348,63 @@ mod tests {
         assert_eq!(
             database.remove_view(unknown),
             Err(DatabaseError::UnknownView(unknown))
+        );
+    }
+
+    #[test]
+    fn properties_and_views_get_and_lose_an_icon() {
+        let (mut database, author, view) = books();
+        database
+            .set_property_icon(author, Some(PageIcon::emoji("✍️")))
+            .unwrap();
+        database
+            .set_view_icon(view, Some(PageIcon::symbol("book")))
+            .unwrap();
+        assert_eq!(
+            database.property(author).unwrap().icon,
+            Some(PageIcon::emoji("✍️"))
+        );
+        assert_eq!(
+            database.view(view).unwrap().icon,
+            Some(PageIcon::symbol("book"))
+        );
+        database.set_view_icon(view, None).unwrap();
+        assert_eq!(database.view(view).unwrap().icon, None);
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn invalid_icons_are_refused() {
+        let (mut database, author, view) = books();
+        assert_eq!(
+            database.set_property_icon(author, Some(PageIcon::emoji("  "))),
+            Err(DatabaseError::InvalidIcon)
+        );
+        assert_eq!(
+            database.set_view_icon(view, Some(PageIcon::symbol("Not A Name"))),
+            Err(DatabaseError::InvalidIcon)
+        );
+        database.views[0].icon = Some(PageIcon::emoji(""));
+        assert_eq!(database.validate(), Err(DatabaseError::InvalidIcon));
+    }
+
+    #[test]
+    fn a_value_snapshot_keeps_the_property_icon() {
+        let (mut database, author, _) = books();
+        database
+            .set_property_icon(author, Some(PageIcon::emoji("✍️")))
+            .unwrap();
+        let mut page = PagePropertiesValues::new();
+        database
+            .set_value(
+                &mut page,
+                author,
+                crate::database::PropertyValue::Text("Herbert".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            page.entry(author).unwrap().property.icon,
+            Some(PageIcon::emoji("✍️"))
         );
     }
 

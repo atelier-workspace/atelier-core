@@ -25,7 +25,12 @@
 //! - version 7 (icons and covers): `icon` is an emoji or a symbol, and
 //!   `cover` is added after `trashed_at`;
 //! - version 8 (cover patterns): `cover` is an image or a pattern;
-//! - version 9 (database views, ADR 0008): a database gains `views` (last).
+//! - version 9 (database views, ADR 0008): a database gains `views` (last);
+//! - version 10 (property and view icons): a property and a view each gain
+//!   `icon` (last).
+//!
+//! The property values went to version 2 at the same time: their property
+//! snapshots gain the same `icon`.
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -56,10 +61,10 @@ use crate::workspace::WorkspaceSettings;
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 9;
+pub const PAGE_FORMAT_VERSION: u16 = 10;
 
 /// The version written in front of every page's saved property values.
-pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 1;
+pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 2;
 
 /// The version written in front of the saved settings of a workspace.
 /// Raised whenever `WorkspaceSettings` changes shape (a new setting).
@@ -189,7 +194,8 @@ pub fn decode_property_values(bytes: &[u8]) -> Result<PagePropertiesValues, Page
     let (version_bytes, values_bytes) = bytes.split_at(VERSION_LENGTH);
     let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
     let values: PagePropertiesValues = match version {
-        1 => decode_all(values_bytes)?,
+        PROPERTY_VALUES_FORMAT_VERSION => decode_all(values_bytes)?,
+        1..PROPERTY_VALUES_FORMAT_VERSION => return Err(PageFormatError::OlderPrototype(version)),
         unknown => return Err(PageFormatError::UnknownVersion(unknown)),
     };
     values.validate().map_err(|error| {
@@ -298,6 +304,12 @@ mod tests {
                 .unwrap();
             let view = database.add_view("Short", crate::ViewLayout::Table);
             database.set_property_hidden(view, score, true).unwrap();
+            database
+                .set_property_icon(score, Some(crate::PageIcon::emoji("⭐")))
+                .unwrap();
+            database
+                .set_view_icon(view, Some(crate::PageIcon::symbol("book")))
+                .unwrap();
         }
         assert_round_trip(&page);
     }
@@ -339,6 +351,16 @@ mod tests {
     }
 
     #[test]
+    fn property_values_from_older_prototypes_are_refused() {
+        let mut bytes = encode_property_values(&PagePropertiesValues::new());
+        bytes[..2].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            decode_property_values(&bytes),
+            Err(PageFormatError::OlderPrototype(1))
+        );
+    }
+
+    #[test]
     fn a_page_in_the_trash_comes_back_identical() {
         let mut page = known_page();
         page.trashed_at = Some(1_795_000_000);
@@ -357,11 +379,11 @@ mod tests {
         assert_round_trip(&page);
     }
 
-    /// The bytes of `known_page()` in format version 9, in hexadecimal.
+    /// The bytes of `known_page()` in format version 10, in hexadecimal.
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "0900",                                 // format version 9
+        "0a00",                                 // format version 10
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
         "010006e29c88efb88f",                   // icon: Some, emoji, "✈️" (6 bytes)

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{DatabaseError, PropertyValue};
 use crate::ids::{PropertyId, SelectOptionId};
+use crate::page::PageIcon;
 
 /// One property of a database: a name, a type and the type's settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -16,6 +17,9 @@ pub struct Property {
     pub name: String,
     /// What the property holds, with its settings.
     pub kind: PropertyType,
+    /// The icon chosen for the property, shown before its name. `None`
+    /// shows its type's icon.
+    pub icon: Option<PageIcon>,
 }
 
 impl Property {
@@ -25,6 +29,7 @@ impl Property {
             id: PropertyId::new(),
             name: name.into(),
             kind,
+            icon: None,
         }
     }
 
