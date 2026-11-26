@@ -18,6 +18,7 @@
 //! - `adoption`: matching a page that enters the database;
 //! - `conversion`: turning a value into another type;
 //! - `names`: comparing names without case or accents;
+//! - `rows`: the manual order of the rows;
 //! - `view`: [`View`], one way of showing the database (a tab), and
 //!   changing views;
 //! - `invariants`: the rules of a database, checked by
@@ -31,6 +32,7 @@ mod invariants;
 mod names;
 mod page_properties_values;
 mod property;
+mod rows;
 mod value;
 mod view;
 

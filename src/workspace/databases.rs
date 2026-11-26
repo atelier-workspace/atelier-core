@@ -417,6 +417,26 @@ mod tests {
     }
 
     #[test]
+    fn moved_rows_change_the_sub_pages_order_and_undo_puts_them_back() {
+        let mut workspace = Workspace::new();
+        let books = workspace.create_database("Books");
+        let dune = workspace.add_database_row(books, "Dune").unwrap();
+        let emma = workspace.add_database_row(books, "Emma").unwrap();
+        let caret = PageCaret {
+            page: books,
+            caret: Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, EditKind::Other);
+        workspace
+            .edit_database(books, |database, _| database.move_rows(&[emma], 0))
+            .unwrap();
+        assert_eq!(workspace.info(books).unwrap().children, [emma, dune]);
+        workspace.undo(caret);
+        assert_eq!(workspace.info(books).unwrap().children, [dune, emma]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
     fn undo_brings_back_a_hidden_property() {
         let (mut workspace, books, score, _) = books();
         let view = workspace.database(books).unwrap().views()[0].id;
