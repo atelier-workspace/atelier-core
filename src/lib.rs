@@ -78,7 +78,8 @@ pub use dates::{CalendarDate, TimeOfDay};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, WorkspaceId};
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{
-    BlockPlace, COVER_POSITION_MAX, InvariantError, Page, PageCover, PageIcon, is_openable_address,
+    BlockPlace, COVER_POSITION_MAX, CoverPattern, InvariantError, Page, PageCover, PageIcon,
+    is_openable_address,
 };
 pub use storage::{
     DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,

@@ -23,7 +23,8 @@
 //! - version 5 (text styles, ADR 0013): each block gains `marks` (last);
 //! - version 6 (a font per block, ADR 0013): each block gains `font` (last);
 //! - version 7 (icons and covers): `icon` is an emoji or a symbol, and
-//!   `cover` is added after `trashed_at`.
+//!   `cover` is added after `trashed_at`;
+//! - version 8 (cover patterns): `cover` is an image or a pattern.
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -54,7 +55,7 @@ use crate::workspace::WorkspaceSettings;
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 7;
+pub const PAGE_FORMAT_VERSION: u16 = 8;
 
 /// The version written in front of every page's saved property values.
 pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 1;
@@ -353,11 +354,11 @@ mod tests {
         assert_round_trip(&page);
     }
 
-    /// The bytes of `known_page()` in format version 7, in hexadecimal.
+    /// The bytes of `known_page()` in format version 8, in hexadecimal.
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "0700",                                 // format version 7
+        "0800",                                 // format version 8
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
         "010006e29c88efb88f",                   // icon: Some, emoji, "✈️" (6 bytes)
@@ -568,11 +569,20 @@ mod tests {
     fn a_page_with_a_symbol_and_a_cover_comes_back_identical() {
         let mut page = known_page();
         page.icon = Some(crate::page::PageIcon::symbol("grid-2x2"));
-        page.cover = Some(crate::page::PageCover {
+        page.cover = Some(crate::page::PageCover::Image {
             image: crate::ids::AssetId::new(),
             vertical_position: 35,
         });
         assert_round_trip(&page);
+    }
+
+    #[test]
+    fn a_page_with_a_pattern_cover_comes_back_identical() {
+        for pattern in crate::page::CoverPattern::ALL {
+            let mut page = known_page();
+            page.cover = Some(crate::page::PageCover::Pattern(pattern));
+            assert_round_trip(&page);
+        }
     }
 
     #[test]
@@ -584,7 +594,7 @@ mod tests {
             Err(PageFormatError::InvalidPage(InvariantError::InvalidIcon))
         );
         let mut bad_cover = known_page();
-        bad_cover.cover = Some(crate::page::PageCover {
+        bad_cover.cover = Some(crate::page::PageCover::Image {
             image: crate::ids::AssetId::new(),
             vertical_position: 101,
         });

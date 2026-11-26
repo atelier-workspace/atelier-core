@@ -351,9 +351,27 @@ mod tests {
         let image = workspace.add_image(PNG.to_vec()).unwrap();
         workspace.start_undo_step(caret, crate::workspace::EditKind::Other);
         workspace.edit_page(page, |page| page.cover = Some(PageCover::centered(image)));
-        assert_eq!(workspace.page(page).unwrap().cover.unwrap().image, image);
+        assert_eq!(
+            workspace.page(page).unwrap().cover.unwrap().image(),
+            Some(image)
+        );
         workspace.undo(caret);
         assert_eq!(workspace.page(page).unwrap().cover, None);
         assert!(workspace.asset(image).is_some(), "the image itself stays");
+    }
+
+    #[test]
+    fn an_image_replaced_by_a_pattern_is_no_longer_used() {
+        let mut workspace = Workspace::new();
+        let page = workspace.create_page("Notes");
+        let image = workspace.add_image(PNG.to_vec()).unwrap();
+        workspace.edit_page(page, |page| page.cover = Some(PageCover::centered(image)));
+        workspace.edit_page(page, |page| {
+            page.cover = Some(PageCover::Pattern(crate::page::CoverPattern::GraphPaper))
+        });
+        workspace.save_changes().unwrap();
+        workspace.history = Default::default();
+        assert_eq!(workspace.remove_unused_images(), Ok(1));
+        assert!(workspace.asset(image).is_none());
     }
 }

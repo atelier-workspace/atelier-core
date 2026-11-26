@@ -7,7 +7,7 @@ use std::fmt;
 
 use super::{DocumentKind, Workspace, sub_pages_of};
 use crate::ids::DocumentId;
-use crate::page::InvariantError;
+use crate::page::{InvariantError, PageCover};
 
 /// A broken workspace invariant, reported by [`Workspace::validate`].
 ///
@@ -170,7 +170,7 @@ impl Workspace {
                 && page.icon == info.icon
                 && page.trashed_at == info.trashed_at
                 && page.mentioned_pages() == info.mentions
-                && page.cover.map(|cover| cover.image) == info.cover
+                && page.cover.and_then(PageCover::image) == info.cover
                 && sub_pages_of(page) == info.children;
             if !agrees_with_index {
                 return Err(WorkspaceError::PageOutOfSync(*page_id));

@@ -2,8 +2,10 @@
 //!
 //! An icon is an emoji, or a symbol of the set shipped with the apps, saved
 //! by its stable name (`airplane`): each app draws that name its own way.
-//! A cover is an image of the workspace, kept apart from the page's blocks
-//! (see `AssetId`), with the height it is framed at.
+//! A cover is either an image of the workspace, kept apart from the page's
+//! blocks (see `AssetId`) with the height it is framed at, or a pattern
+//! (dot grid, graph paper) saved by its name and drawn by each app, so it
+//! stays sharp at any size.
 
 use serde::{Deserialize, Serialize};
 
@@ -95,28 +97,86 @@ impl PageIcon {
     }
 }
 
-/// The cover image of a page.
+/// A pattern drawn as a page's cover, instead of an image. Each app draws
+/// it with the theme's colors, at the screen's resolution. New variants go
+/// last: saved pages store a variant by its position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CoverPattern {
+    /// Small dots at regular intervals, like a bullet journal.
+    DotGrid,
+    /// Thin lines forming squares, like graph paper.
+    GraphPaper,
+}
+
+impl CoverPattern {
+    /// Every pattern, in the order the apps offer them.
+    pub const ALL: [CoverPattern; 2] = [CoverPattern::DotGrid, CoverPattern::GraphPaper];
+}
+
+/// The cover of a page: an image or a pattern. New variants go last: saved
+/// pages store a variant by its position.
+///
+/// ```
+/// use atelier_core::{AssetId, CoverPattern, PageCover};
+///
+/// let image = AssetId::new();
+/// assert_eq!(PageCover::centered(image).image(), Some(image));
+/// assert_eq!(PageCover::Pattern(CoverPattern::DotGrid).image(), None);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PageCover {
-    /// The image, among the workspace's assets.
-    pub image: AssetId,
-    /// Which part of the image's height the cover's frame shows: 0 is the
-    /// top, [`COVER_POSITION_MAX`] the bottom.
-    pub vertical_position: u8,
+pub enum PageCover {
+    /// An image of the workspace.
+    Image {
+        /// The image, among the workspace's assets.
+        image: AssetId,
+        /// Which part of the image's height the cover's frame shows: 0 is
+        /// the top, [`COVER_POSITION_MAX`] the bottom.
+        vertical_position: u8,
+    },
+    /// A pattern, drawn by the app.
+    Pattern(CoverPattern),
 }
 
 impl PageCover {
     /// A cover showing the middle of `image`'s height.
     pub fn centered(image: AssetId) -> Self {
-        Self {
+        Self::Image {
             image,
             vertical_position: COVER_POSITION_MAX / 2,
         }
     }
 
-    /// Whether the framing is in its range.
+    /// The cover's image, `None` for a pattern: which images a page still
+    /// uses.
+    pub fn image(self) -> Option<AssetId> {
+        match self {
+            Self::Image { image, .. } => Some(image),
+            Self::Pattern(_) => None,
+        }
+    }
+
+    /// The image's framing, `None` for a pattern (it has nothing to move).
+    pub fn vertical_position(self) -> Option<u8> {
+        match self {
+            Self::Image {
+                vertical_position, ..
+            } => Some(vertical_position),
+            Self::Pattern(_) => None,
+        }
+    }
+
+    /// The pattern, `None` for an image.
+    pub fn pattern(self) -> Option<CoverPattern> {
+        match self {
+            Self::Pattern(pattern) => Some(pattern),
+            Self::Image { .. } => None,
+        }
+    }
+
+    /// Whether an image's framing is in its range.
     pub(crate) fn is_valid(self) -> bool {
-        self.vertical_position <= COVER_POSITION_MAX
+        self.vertical_position()
+            .is_none_or(|vertical_position| vertical_position <= COVER_POSITION_MAX)
     }
 }
 
@@ -147,12 +207,23 @@ mod tests {
 
     #[test]
     fn a_cover_is_framed_between_the_top_and_the_bottom_of_its_image() {
-        let cover = |vertical_position| PageCover {
+        let cover = |vertical_position| PageCover::Image {
             image: AssetId::new(),
             vertical_position,
         };
         assert!(cover(0).is_valid());
         assert!(cover(COVER_POSITION_MAX).is_valid());
         assert!(!cover(COVER_POSITION_MAX + 1).is_valid());
+    }
+
+    #[test]
+    fn a_pattern_cover_uses_no_image_and_is_always_valid() {
+        for pattern in CoverPattern::ALL {
+            let cover = PageCover::Pattern(pattern);
+            assert!(cover.is_valid());
+            assert_eq!(cover.image(), None);
+            assert_eq!(cover.vertical_position(), None);
+            assert_eq!(cover.pattern(), Some(pattern));
+        }
     }
 }

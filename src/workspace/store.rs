@@ -16,7 +16,7 @@ use super::DocumentKind;
 use super::WorkspaceSettings;
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
-use crate::page::{Page, PageIcon};
+use crate::page::{Page, PageCover, PageIcon};
 use crate::storage::{
     PageFormatError, decode_page, decode_property_values, decode_settings, encode_page,
     encode_property_values, encode_settings,
@@ -56,7 +56,7 @@ impl StoredDocument {
             icon: page.icon.clone(),
             trashed_at: page.trashed_at,
             mentions: page.mentioned_pages(),
-            cover: page.cover.map(|cover| cover.image),
+            cover: page.cover.and_then(PageCover::image),
         }
     }
 }

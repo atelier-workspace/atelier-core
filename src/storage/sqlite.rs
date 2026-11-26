@@ -42,7 +42,7 @@ use crate::crypto::WorkspaceKey;
 use crate::database::PagePropertiesValues;
 use crate::ids::WorkspaceId;
 use crate::ids::{AssetId, DocumentId};
-use crate::page::{Page, PageIcon};
+use crate::page::{Page, PageCover, PageIcon};
 use crate::storage::encode_settings;
 use crate::storage::{decode_page, decode_property_values, encode_page, encode_property_values};
 use crate::workspace::{
@@ -536,7 +536,9 @@ impl PageStore for SqlitePageStore {
                             .iter()
                             .flat_map(|mentioned| *mentioned.0.as_bytes())
                             .collect::<Vec<u8>>(),
-                        page.cover.map(|cover| cover.image.0.as_bytes().to_vec()),
+                        page.cover
+                            .and_then(PageCover::image)
+                            .map(|image| image.0.as_bytes().to_vec()),
                     ])
                     .map_err(database_error)?;
                 save_content

@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use atelier_core::{
-    BlockKind, Caret, DocumentId, EditKind, PageCaret, PageCover, PageIcon, SqlitePageStore,
-    StoreError, TimeOfDay, Workspace, WorkspaceError, WorkspaceSettings,
+    BlockKind, Caret, CoverPattern, DocumentId, EditKind, PageCaret, PageCover, PageIcon,
+    SqlitePageStore, StoreError, TimeOfDay, Workspace, WorkspaceError, WorkspaceSettings,
 };
 
 /// Opens (or creates) the workspace saved in `path`.
@@ -91,6 +91,25 @@ fn settings_come_back_after_quitting() {
 }
 
 #[test]
+fn a_pattern_cover_comes_back_after_quitting() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let page = {
+        let mut workspace = open(&path);
+        let page = workspace.create_page("Notes");
+        workspace.edit_page(page, |page| {
+            page.cover = Some(PageCover::Pattern(CoverPattern::DotGrid))
+        });
+        workspace.save_changes().unwrap();
+        page
+    };
+    assert_eq!(
+        open(&path).open_page(page).unwrap().cover,
+        Some(PageCover::Pattern(CoverPattern::DotGrid))
+    );
+}
+
+#[test]
 fn a_cover_image_comes_back_after_quitting() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("workspace.db");
@@ -105,8 +124,8 @@ fn a_cover_image_comes_back_after_quitting() {
     };
     let mut reopened = open(&path);
     assert_eq!(
-        reopened.open_page(page).unwrap().cover.unwrap().image,
-        image
+        reopened.open_page(page).unwrap().cover.unwrap().image(),
+        Some(image)
     );
     assert_eq!(
         reopened.asset(image).as_deref(),

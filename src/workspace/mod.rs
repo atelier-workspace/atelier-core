@@ -48,7 +48,7 @@ use std::sync::Arc;
 
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
-use crate::page::{Page, PageIcon};
+use crate::page::{Page, PageCover, PageIcon};
 use history::UndoHistory;
 
 /// How many pages stay loaded, at most. The open page and the last pages
@@ -121,7 +121,7 @@ impl DocumentInfo {
             children: sub_pages_of(page),
             trashed_at: page.trashed_at,
             mentions: page.mentioned_pages(),
-            cover: page.cover.map(|cover| cover.image),
+            cover: page.cover.and_then(PageCover::image),
         }
     }
 }
@@ -719,7 +719,7 @@ impl Workspace {
             info.parent = page.parent;
             info.trashed_at = page.trashed_at;
             info.mentions = page.mentioned_pages();
-            info.cover = page.cover.map(|cover| cover.image);
+            info.cover = page.cover.and_then(PageCover::image);
         }
         self.mark_unsaved(page_id);
         Some(edit_result)

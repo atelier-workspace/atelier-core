@@ -27,7 +27,7 @@ mod mentions;
 mod styles;
 mod tree;
 
-pub use appearance::{COVER_POSITION_MAX, PageCover, PageIcon};
+pub use appearance::{COVER_POSITION_MAX, CoverPattern, PageCover, PageIcon};
 pub use groups::BlockPlace;
 pub use invariants::InvariantError;
 pub use styles::is_openable_address;
