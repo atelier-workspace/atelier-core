@@ -2,15 +2,15 @@
 //!
 //! A database has one or more views. Each one has a name, a layout (a
 //! table today; a gallery and a board later) and its own settings: which
-//! properties it hides, its column widths and its sorts (see `sort`).
-//! Filters and conditional colors come later, as more settings of a view.
+//! properties it hides, its column widths, its sorts (see `sort`) and its
+//! filters (see `filter`). Conditional colors come later.
 //!
 //! Views only change how the database is **shown**: hiding a property in a
 //! view never touches the property or the values of the pages.
 
 use serde::{Deserialize, Serialize};
 
-use super::{Database, DatabaseError, Property, Sort};
+use super::{Database, DatabaseError, Filter, Property, Sort};
 use crate::ids::{PropertyId, ViewId};
 use crate::page::PageIcon;
 
@@ -60,6 +60,9 @@ pub struct View {
     /// only orders rows the first one finds equal, and so on. Each property
     /// is listed once. Empty: the manual order.
     pub sorts: Vec<Sort>,
+    /// Which rows the view shows: only those passing every filter. A
+    /// property can be filtered more than once. Empty: every row.
+    pub filters: Vec<Filter>,
 }
 
 impl View {
@@ -73,6 +76,7 @@ impl View {
             icon: None,
             column_widths: Vec::new(),
             sorts: Vec::new(),
+            filters: Vec::new(),
         }
     }
 
@@ -269,6 +273,7 @@ impl Database {
             view.column_widths
                 .retain(|column| column.property != property);
             view.sorts.retain(|sort| sort.property != property);
+            view.filters.retain(|filter| filter.property != property);
         }
     }
 

@@ -499,6 +499,35 @@ mod tests {
     }
 
     #[test]
+    fn a_filtered_view_hides_rows_and_undo_shows_them_again() {
+        let mut workspace = Workspace::new();
+        let books = workspace.create_database("Books");
+        let [dune, emma] =
+            ["Dune", "Emma"].map(|title| workspace.add_database_row(books, title).unwrap());
+        let database = workspace.database(books).unwrap();
+        let (view, title) = (database.views()[0].id, database.title_property().id);
+        let caret = PageCaret {
+            page: books,
+            caret: Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, EditKind::Other);
+        workspace
+            .edit_database(books, |database, _| {
+                database.add_filter(
+                    view,
+                    crate::Filter {
+                        property: title,
+                        condition: crate::FilterCondition::TextIs("emma".into()),
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!(workspace.rows_in_view(books, view), Ok(vec![emma]));
+        workspace.undo(caret);
+        assert_eq!(workspace.rows_in_view(books, view), Ok(vec![dune, emma]));
+    }
+
+    #[test]
     fn undo_brings_back_a_hidden_property() {
         let (mut workspace, books, score, _) = books();
         let view = workspace.database(books).unwrap().views()[0].id;

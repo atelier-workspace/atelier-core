@@ -94,7 +94,8 @@ impl Database {
 
     /// The rows a view shows, in the order it shows them. `rows` are the
     /// rows in their manual order (the order of [`Database::rows`]); the
-    /// result has the same pages, ordered by the view's sorts.
+    /// result keeps those passing the view's filters (see `filter`), ordered
+    /// by its sorts.
     ///
     /// ```
     /// use atelier_core::{Database, DocumentId, PagePropertiesValues, RowContent, SortDirection};
@@ -118,6 +119,7 @@ impl Database {
         // Each row with the keys of its cells, one per sort.
         let mut keyed_rows: Vec<(DocumentId, Vec<Option<SortKey>>)> = rows
             .iter()
+            .filter(|row| self.passes_filters(view, row))
             .map(|row| {
                 let keys = view
                     .sorts

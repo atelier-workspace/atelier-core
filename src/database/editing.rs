@@ -98,6 +98,7 @@ impl Database {
                 None => page.remove(property),
             }
         }
+        self.tidy_filters_of(property);
         Ok(())
     }
 
@@ -257,6 +258,7 @@ impl Database {
                 _ => ValueChange::Keep,
             });
         }
+        self.tidy_filters_of(property);
         Ok(())
     }
 

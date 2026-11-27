@@ -20,6 +20,7 @@
 //! - `names`: comparing names without case or accents;
 //! - `rows`: the manual order of the rows;
 //! - `sort`: [`Sort`], ordering a view's rows by its properties;
+//! - `filter`: [`Filter`], choosing which rows a view shows;
 //! - `view`: [`View`], one way of showing the database (a tab), and
 //!   changing views;
 //! - `invariants`: the rules of a database, checked by
@@ -28,6 +29,7 @@
 mod adoption;
 mod conversion;
 mod editing;
+mod filter;
 mod input;
 mod invariants;
 mod names;
@@ -38,6 +40,7 @@ mod sort;
 mod value;
 mod view;
 
+pub use filter::{Filter, FilterCondition};
 pub use invariants::DatabaseError;
 pub use names::comparable_text;
 pub use page_properties_values::{PagePropertiesValues, PageProperty};

@@ -62,6 +62,11 @@ pub enum DatabaseError {
     /// A column's width isn't a number between the minimum and the
     /// maximum, or the property has two widths in the same view.
     InvalidColumnWidth(PropertyId),
+    /// No filter at this position in the view's filters.
+    UnknownFilter(usize),
+    /// A filter's condition doesn't fit the property's type, names an
+    /// option the property doesn't have, or a number that isn't finite.
+    FilterNotAccepted(PropertyId),
 }
 
 impl fmt::Display for DatabaseError {
@@ -116,6 +121,12 @@ impl fmt::Display for DatabaseError {
             DatabaseError::InvalidColumnWidth(id) => {
                 write!(formatter, "column {:?} has a wrong width", id.0)
             }
+            DatabaseError::UnknownFilter(position) => {
+                write!(formatter, "no filter at position {position}")
+            }
+            DatabaseError::FilterNotAccepted(id) => {
+                write!(formatter, "the filter doesn't fit property {:?}", id.0)
+            }
         }
     }
 }
@@ -133,6 +144,8 @@ impl Database {
     /// - each view's column widths are for existing properties, each once,
     ///   between the minimum and the maximum;
     /// - each view sorts by existing properties, each once;
+    /// - each view's filters are on existing properties, with conditions
+    ///   that fit their types;
     /// - every property and view icon is valid.
     ///
     /// The values of each page are checked by
@@ -210,6 +223,9 @@ impl Database {
                 if !seen_sorts.insert(sort.property) {
                     return Err(DatabaseError::DuplicateProperty(sort.property));
                 }
+            }
+            for filter in &view.filters {
+                self.check_filter(filter)?;
             }
         }
         Ok(())
