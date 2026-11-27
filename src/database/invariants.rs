@@ -132,6 +132,7 @@ impl Database {
     /// - each view hides existing properties, each once, never the title;
     /// - each view's column widths are for existing properties, each once,
     ///   between the minimum and the maximum;
+    /// - each view sorts by existing properties, each once;
     /// - every property and view icon is valid.
     ///
     /// The values of each page are checked by
@@ -200,6 +201,14 @@ impl Database {
                 let in_range = (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&column.width);
                 if !in_range || !seen_widths.insert(column.property) {
                     return Err(DatabaseError::InvalidColumnWidth(column.property));
+                }
+            }
+            let mut seen_sorts = HashSet::new();
+            for sort in &view.sorts {
+                self.property(sort.property)
+                    .ok_or(DatabaseError::UnknownProperty(sort.property))?;
+                if !seen_sorts.insert(sort.property) {
+                    return Err(DatabaseError::DuplicateProperty(sort.property));
                 }
             }
         }

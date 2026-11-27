@@ -14,9 +14,9 @@
 use super::Workspace;
 use crate::database::{
     Database, DatabaseError, OptionColor, PagePropertiesValues, PropertyType, PropertyValue,
-    StatusGroup,
+    RowContent, StatusGroup,
 };
-use crate::ids::{DocumentId, PropertyId, SelectOptionId};
+use crate::ids::{DocumentId, PropertyId, SelectOptionId, ViewId};
 use crate::page::Page;
 
 impl Workspace {
@@ -228,6 +228,34 @@ impl Workspace {
         Ok(result)
     }
 
+    /// The rows a view of a database shows, in the order it shows them (see
+    /// [`Database::rows_in_view`]). Rows whose values are not in memory
+    /// have empty cells. Refused if `database_id` is not a loaded database
+    /// (call [`Workspace::open_database`] first) or the view doesn't exist.
+    pub fn rows_in_view(
+        &self,
+        database_id: DocumentId,
+        view: ViewId,
+    ) -> Result<Vec<DocumentId>, DatabaseError> {
+        let database = self
+            .database(database_id)
+            .ok_or(DatabaseError::NotADatabase(database_id))?;
+        let view = database
+            .view(view)
+            .ok_or(DatabaseError::UnknownView(view))?;
+        let no_values = PagePropertiesValues::new();
+        let rows: Vec<RowContent> = database
+            .rows()
+            .iter()
+            .map(|&row_id| RowContent {
+                page: row_id,
+                title: self.info(row_id).map_or("", |info| info.title.as_str()),
+                values: self.property_values(row_id).unwrap_or(&no_values),
+            })
+            .collect();
+        Ok(database.rows_in_view(view, &rows))
+    }
+
     /// Sets the value of a row's cell. Refused if the page is not a row of a
     /// database, if the property doesn't exist or doesn't store values
     /// (title, times), or if the value doesn't fit its type.
@@ -434,6 +462,40 @@ mod tests {
         workspace.undo(caret);
         assert_eq!(workspace.info(books).unwrap().children, [dune, emma]);
         assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_sorted_view_orders_the_rows_and_undo_brings_the_manual_order_back() {
+        let mut workspace = Workspace::new();
+        let books = workspace.create_database("Books");
+        let [sapiens, dune, emma] = ["Sapiens", "Dune", "Emma"]
+            .map(|title| workspace.add_database_row(books, title).unwrap());
+        let database = workspace.database(books).unwrap();
+        let (view, title) = (database.views()[0].id, database.title_property().id);
+        let caret = PageCaret {
+            page: books,
+            caret: Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, EditKind::Other);
+        workspace
+            .edit_database(books, |database, _| {
+                database.set_sort(view, title, crate::SortDirection::Ascending)
+            })
+            .unwrap();
+        assert_eq!(
+            workspace.rows_in_view(books, view),
+            Ok(vec![dune, emma, sapiens])
+        );
+        workspace.undo(caret);
+        assert_eq!(
+            workspace.rows_in_view(books, view),
+            Ok(vec![sapiens, dune, emma])
+        );
+        let unknown = ViewId::new();
+        assert_eq!(
+            workspace.rows_in_view(books, unknown),
+            Err(DatabaseError::UnknownView(unknown))
+        );
     }
 
     #[test]

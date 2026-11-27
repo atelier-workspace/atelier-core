@@ -1,16 +1,16 @@
 //! Views: the ways a database is shown, one tab each (ADR 0008).
 //!
 //! A database has one or more views. Each one has a name, a layout (a
-//! table today; a gallery and a board later) and its own settings: for now,
-//! which properties it hides. Sorts, filters and conditional colors come
-//! later, as more settings of a view.
+//! table today; a gallery and a board later) and its own settings: which
+//! properties it hides, its column widths and its sorts (see `sort`).
+//! Filters and conditional colors come later, as more settings of a view.
 //!
 //! Views only change how the database is **shown**: hiding a property in a
 //! view never touches the property or the values of the pages.
 
 use serde::{Deserialize, Serialize};
 
-use super::{Database, DatabaseError, Property};
+use super::{Database, DatabaseError, Property, Sort};
 use crate::ids::{PropertyId, ViewId};
 use crate::page::PageIcon;
 
@@ -56,6 +56,10 @@ pub struct View {
     /// The widths chosen for some columns, each property listed once. The
     /// others keep the app's default width for their type.
     pub column_widths: Vec<ColumnWidth>,
+    /// How the view orders the rows, most important first: the second sort
+    /// only orders rows the first one finds equal, and so on. Each property
+    /// is listed once. Empty: the manual order.
+    pub sorts: Vec<Sort>,
 }
 
 impl View {
@@ -68,6 +72,7 @@ impl View {
             hidden_properties: Vec::new(),
             icon: None,
             column_widths: Vec::new(),
+            sorts: Vec::new(),
         }
     }
 
@@ -263,6 +268,7 @@ impl Database {
                 .retain(|&candidate| candidate != property);
             view.column_widths
                 .retain(|column| column.property != property);
+            view.sorts.retain(|sort| sort.property != property);
         }
     }
 
@@ -273,7 +279,7 @@ impl Database {
             .ok_or(DatabaseError::UnknownView(view))
     }
 
-    fn view_mut(&mut self, view: ViewId) -> Result<&mut View, DatabaseError> {
+    pub(super) fn view_mut(&mut self, view: ViewId) -> Result<&mut View, DatabaseError> {
         self.views
             .iter_mut()
             .find(|candidate| candidate.id == view)

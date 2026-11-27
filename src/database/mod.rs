@@ -19,6 +19,7 @@
 //! - `conversion`: turning a value into another type;
 //! - `names`: comparing names without case or accents;
 //! - `rows`: the manual order of the rows;
+//! - `sort`: [`Sort`], ordering a view's rows by its properties;
 //! - `view`: [`View`], one way of showing the database (a tab), and
 //!   changing views;
 //! - `invariants`: the rules of a database, checked by
@@ -33,6 +34,7 @@ mod names;
 mod page_properties_values;
 mod property;
 mod rows;
+mod sort;
 mod value;
 mod view;
 
@@ -43,6 +45,7 @@ pub use property::{
     Currency, NumberFormat, NumberStyle, OptionColor, Property, PropertyType, SelectOption,
     StatusGroup, StatusOption,
 };
+pub use sort::{RowContent, Sort, SortDirection};
 pub use value::PropertyValue;
 pub use view::{
     ColumnWidth, FIRST_VIEW_NAME, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, View, ViewLayout,

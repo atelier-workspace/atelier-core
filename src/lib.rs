@@ -72,8 +72,8 @@ pub use crypto::{
 pub use database::{
     ColumnWidth, Currency, Database, DatabaseError, FIRST_VIEW_NAME, MAX_COLUMN_WIDTH,
     MIN_COLUMN_WIDTH, NumberFormat, NumberStyle, OptionColor, PagePropertiesValues, PageProperty,
-    Property, PropertyType, PropertyValue, SelectOption, StatusGroup, StatusOption, View,
-    ViewLayout, comparable_text,
+    Property, PropertyType, PropertyValue, RowContent, SelectOption, Sort, SortDirection,
+    StatusGroup, StatusOption, View, ViewLayout, comparable_text,
 };
 pub use dates::{CalendarDate, TimeOfDay};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
