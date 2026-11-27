@@ -70,9 +70,10 @@ pub use crypto::{
     MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
 };
 pub use database::{
-    Currency, Database, DatabaseError, FIRST_VIEW_NAME, NumberFormat, NumberStyle, OptionColor,
-    PagePropertiesValues, PageProperty, Property, PropertyType, PropertyValue, SelectOption,
-    StatusGroup, StatusOption, View, ViewLayout, comparable_text,
+    ColumnWidth, Currency, Database, DatabaseError, FIRST_VIEW_NAME, MAX_COLUMN_WIDTH,
+    MIN_COLUMN_WIDTH, NumberFormat, NumberStyle, OptionColor, PagePropertiesValues, PageProperty,
+    Property, PropertyType, PropertyValue, SelectOption, StatusGroup, StatusOption, View,
+    ViewLayout, comparable_text,
 };
 pub use dates::{CalendarDate, TimeOfDay};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};

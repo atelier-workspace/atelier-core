@@ -17,6 +17,23 @@ use crate::page::PageIcon;
 /// Name of the view every new database starts with.
 pub const FIRST_VIEW_NAME: &str = "Table";
 
+/// The narrowest a table column can be, in pixels: room for an icon and a
+/// few letters.
+pub const MIN_COLUMN_WIDTH: f32 = 80.;
+
+/// The widest a table column can be, in pixels.
+pub const MAX_COLUMN_WIDTH: f32 = 800.;
+
+/// The width a view gives one property's column, chosen by resizing it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnWidth {
+    /// The property of the column.
+    pub property: PropertyId,
+    /// Its width in pixels, between [`MIN_COLUMN_WIDTH`] and
+    /// [`MAX_COLUMN_WIDTH`].
+    pub width: f32,
+}
+
 /// One view of a database: a tab above its rows.
 ///
 /// The fields can be read by anyone, but only changed through the
@@ -36,6 +53,9 @@ pub struct View {
     /// The icon chosen for the view, shown in its tab. `None` shows its
     /// layout's icon.
     pub icon: Option<PageIcon>,
+    /// The widths chosen for some columns, each property listed once. The
+    /// others keep the app's default width for their type.
+    pub column_widths: Vec<ColumnWidth>,
 }
 
 impl View {
@@ -47,7 +67,17 @@ impl View {
             layout,
             hidden_properties: Vec::new(),
             icon: None,
+            column_widths: Vec::new(),
         }
+    }
+
+    /// The width chosen for a property's column, `None` if it has its
+    /// default width.
+    pub fn column_width(&self, property: PropertyId) -> Option<f32> {
+        self.column_widths
+            .iter()
+            .find(|column| column.property == property)
+            .map(|column| column.width)
     }
 
     /// Whether this view shows the property: it does unless it hides it.
@@ -199,11 +229,40 @@ impl Database {
         Ok(())
     }
 
+    /// Gives a property's column a width in a view. The width is kept
+    /// between [`MIN_COLUMN_WIDTH`] and [`MAX_COLUMN_WIDTH`]: a narrower or
+    /// wider one is brought back to the nearest bound. Refused for a width
+    /// that isn't a number.
+    pub fn set_column_width(
+        &mut self,
+        view: ViewId,
+        property: PropertyId,
+        width: f32,
+    ) -> Result<(), DatabaseError> {
+        if width.is_nan() {
+            return Err(DatabaseError::InvalidColumnWidth(property));
+        }
+        self.property_index(property)?;
+        let width = width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+        let view = self.view_mut(view)?;
+        match view
+            .column_widths
+            .iter_mut()
+            .find(|column| column.property == property)
+        {
+            Some(column) => column.width = width,
+            None => view.column_widths.push(ColumnWidth { property, width }),
+        }
+        Ok(())
+    }
+
     /// Forgets a removed property in every view.
     pub(super) fn forget_property_in_views(&mut self, property: PropertyId) {
         for view in &mut self.views {
             view.hidden_properties
                 .retain(|&candidate| candidate != property);
+            view.column_widths
+                .retain(|column| column.property != property);
         }
     }
 
@@ -409,6 +468,49 @@ mod tests {
     }
 
     #[test]
+    fn a_column_width_is_kept_between_the_minimum_and_the_maximum() {
+        let (mut database, author, view) = books();
+        database.set_column_width(view, author, 250.).unwrap();
+        assert_eq!(
+            database.view(view).unwrap().column_width(author),
+            Some(250.)
+        );
+        database.set_column_width(view, author, 10.).unwrap();
+        assert_eq!(
+            database.view(view).unwrap().column_width(author),
+            Some(MIN_COLUMN_WIDTH)
+        );
+        database
+            .set_column_width(view, author, f32::INFINITY)
+            .unwrap();
+        assert_eq!(
+            database.view(view).unwrap().column_width(author),
+            Some(MAX_COLUMN_WIDTH)
+        );
+        assert_eq!(database.view(view).unwrap().column_widths.len(), 1);
+        assert_eq!(
+            database.set_column_width(view, author, f32::NAN),
+            Err(DatabaseError::InvalidColumnWidth(author))
+        );
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn column_widths_belong_to_one_view_and_go_with_their_property() {
+        let (mut database, author, first_view) = books();
+        let second_view = database.add_view("Second", ViewLayout::Table);
+        database.set_column_width(first_view, author, 300.).unwrap();
+        assert_eq!(
+            database.view(second_view).unwrap().column_width(author),
+            None
+        );
+        database
+            .remove_property(author, [&mut PagePropertiesValues::new()])
+            .unwrap();
+        assert!(database.view(first_view).unwrap().column_widths.is_empty());
+    }
+
+    #[test]
     fn validate_reports_broken_views() {
         let (mut database, author, view) = books();
         database.views[0].hidden_properties.push(PropertyId::new());
@@ -427,6 +529,16 @@ mod tests {
         assert_eq!(database.validate(), Err(DatabaseError::CannotHideTitle));
 
         database.views[0].hidden_properties.clear();
+        database.views[0].column_widths = vec![ColumnWidth {
+            property: author,
+            width: 5.,
+        }];
+        assert_eq!(
+            database.validate(),
+            Err(DatabaseError::InvalidColumnWidth(author))
+        );
+
+        database.views[0].column_widths.clear();
         let copy = database.views[0].clone();
         database.views.push(copy);
         assert_eq!(database.validate(), Err(DatabaseError::DuplicateView(view)));

@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use super::{Database, PropertyType};
+use super::{Database, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, PropertyType};
 use crate::ids::{DocumentId, PropertyId, SelectOptionId, ViewId};
 
 /// Why a database operation was refused, or which rule a database breaks.
@@ -59,6 +59,9 @@ pub enum DatabaseError {
     CannotHideTitle,
     /// An icon is a blank emoji or a malformed symbol name.
     InvalidIcon,
+    /// A column's width isn't a number between the minimum and the
+    /// maximum, or the property has two widths in the same view.
+    InvalidColumnWidth(PropertyId),
 }
 
 impl fmt::Display for DatabaseError {
@@ -110,6 +113,9 @@ impl fmt::Display for DatabaseError {
             }
             DatabaseError::CannotHideTitle => write!(formatter, "the title can't be hidden"),
             DatabaseError::InvalidIcon => write!(formatter, "the icon is not valid"),
+            DatabaseError::InvalidColumnWidth(id) => {
+                write!(formatter, "column {:?} has a wrong width", id.0)
+            }
         }
     }
 }
@@ -124,6 +130,8 @@ impl Database {
     /// - each row is listed once;
     /// - there is at least one view, and view ids are unique;
     /// - each view hides existing properties, each once, never the title;
+    /// - each view's column widths are for existing properties, each once,
+    ///   between the minimum and the maximum;
     /// - every property and view icon is valid.
     ///
     /// The values of each page are checked by
@@ -183,6 +191,15 @@ impl Database {
                     .ok_or(DatabaseError::UnknownProperty(hidden))?;
                 if !seen_hidden.insert(hidden) {
                     return Err(DatabaseError::DuplicateProperty(hidden));
+                }
+            }
+            let mut seen_widths = HashSet::new();
+            for column in &view.column_widths {
+                self.property(column.property)
+                    .ok_or(DatabaseError::UnknownProperty(column.property))?;
+                let in_range = (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&column.width);
+                if !in_range || !seen_widths.insert(column.property) {
+                    return Err(DatabaseError::InvalidColumnWidth(column.property));
                 }
             }
         }

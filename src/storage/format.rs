@@ -27,10 +27,9 @@
 //! - version 8 (cover patterns): `cover` is an image or a pattern;
 //! - version 9 (database views, ADR 0008): a database gains `views` (last);
 //! - version 10 (property and view icons): a property and a view each gain
-//!   `icon` (last).
-//!
-//! The property values went to version 2 at the same time: their property
-//! snapshots gain the same `icon`.
+//!   `icon` (last). The property values went to version 2 at the same
+//!   time: their property snapshots gain the same `icon`;
+//! - version 11 (column widths): a view gains `column_widths` (last).
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -61,7 +60,7 @@ use crate::workspace::WorkspaceSettings;
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 10;
+pub const PAGE_FORMAT_VERSION: u16 = 11;
 
 /// The version written in front of every page's saved property values.
 pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 2;
@@ -310,6 +309,7 @@ mod tests {
             database
                 .set_view_icon(view, Some(crate::PageIcon::symbol("book")))
                 .unwrap();
+            database.set_column_width(view, score, 240.).unwrap();
         }
         assert_round_trip(&page);
     }
@@ -379,11 +379,11 @@ mod tests {
         assert_round_trip(&page);
     }
 
-    /// The bytes of `known_page()` in format version 10, in hexadecimal.
+    /// The bytes of `known_page()` in format version 11, in hexadecimal.
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "0a00",                                 // format version 10
+        "0b00",                                 // format version 11
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
         "010006e29c88efb88f",                   // icon: Some, emoji, "✈️" (6 bytes)

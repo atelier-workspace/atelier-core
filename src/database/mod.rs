@@ -44,7 +44,9 @@ pub use property::{
     StatusGroup, StatusOption,
 };
 pub use value::PropertyValue;
-pub use view::{FIRST_VIEW_NAME, View, ViewLayout};
+pub use view::{
+    ColumnWidth, FIRST_VIEW_NAME, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, View, ViewLayout,
+};
 
 use serde::{Deserialize, Serialize};
 
