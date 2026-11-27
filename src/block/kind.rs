@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::DocumentId;
+use crate::ids::{AssetId, DocumentId};
 
 /// The type of a block.
 ///
@@ -75,6 +75,13 @@ pub enum BlockKind {
         /// The sub-database shown.
         database: DocumentId,
     },
+    /// An image, as wide as the text at most, never cropped. Holds no
+    /// text. The image is kept in the workspace (`Workspace::add_image`).
+    /// Added last: saved pages keep the other types' numbers.
+    Image {
+        /// The image shown.
+        image: AssetId,
+    },
 }
 
 impl BlockKind {
@@ -120,6 +127,7 @@ impl BlockKind {
             BlockKind::Page { .. } => "Page",
             BlockKind::Code => "Code",
             BlockKind::Database { .. } => "Database",
+            BlockKind::Image { .. } => "Image",
         }
     }
 
@@ -143,6 +151,7 @@ impl BlockKind {
             BlockKind::Page { .. } => "page subpage document",
             BlockKind::Code => "code snippet program monospace",
             BlockKind::Database { .. } => "database table inline",
+            BlockKind::Image { .. } => "image picture photo",
         }
     }
 
@@ -166,7 +175,8 @@ impl BlockKind {
             BlockKind::Title
             | BlockKind::Paragraph
             | BlockKind::Page { .. }
-            | BlockKind::Database { .. } => None,
+            | BlockKind::Database { .. }
+            | BlockKind::Image { .. } => None,
         }
     }
 
@@ -197,7 +207,10 @@ impl BlockKind {
     pub fn has_text(self) -> bool {
         !matches!(
             self,
-            BlockKind::Divider | BlockKind::Page { .. } | BlockKind::Database { .. }
+            BlockKind::Divider
+                | BlockKind::Page { .. }
+                | BlockKind::Database { .. }
+                | BlockKind::Image { .. }
         )
     }
 

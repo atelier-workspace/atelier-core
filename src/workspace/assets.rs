@@ -208,15 +208,20 @@ impl Workspace {
         }
     }
 
-    /// Deletes the saved images no document uses any more (in the tree or
-    /// in the trash), and returns how many went. Does nothing while
+    /// Deletes the saved images no document uses any more (as its cover or
+    /// in an image block, in the tree or in the trash), and returns how many
+    /// went. Does nothing while
     /// something can be undone or isn't saved: undo could bring an image
     /// back. The apps call it right after opening a workspace.
     pub fn remove_unused_images(&mut self) -> Result<usize, StoreError> {
         if self.history.can_undo() || self.history.can_redo() || self.has_unsaved_changes() {
             return Ok(0);
         }
-        let used: Vec<AssetId> = self.index.values().filter_map(|info| info.cover).collect();
+        let used: Vec<AssetId> = self
+            .index
+            .values()
+            .flat_map(|info| info.cover.into_iter().chain(info.images.iter().copied()))
+            .collect();
         self.store.remove_assets_except(&used)
     }
 }
@@ -358,6 +363,28 @@ mod tests {
         workspace.undo(caret);
         assert_eq!(workspace.page(page).unwrap().cover, None);
         assert!(workspace.asset(image).is_some(), "the image itself stays");
+    }
+
+    #[test]
+    fn an_image_shown_in_a_block_is_kept_until_its_block_goes() {
+        let mut workspace = Workspace::new();
+        let page = workspace.create_page("Trip");
+        let photo = workspace.add_image(PNG.to_vec()).unwrap();
+        workspace.edit_page(page, |page| page.place_image_block(0, photo));
+        workspace.save_changes().unwrap();
+        workspace.history = Default::default();
+        assert_eq!(workspace.remove_unused_images(), Ok(0));
+        assert!(workspace.asset(photo).is_some());
+        assert_eq!(workspace.info(page).unwrap().images, [photo]);
+
+        workspace.edit_page(page, |page| {
+            page.blocks
+                .retain(|block| !matches!(block.kind, crate::block::BlockKind::Image { .. }))
+        });
+        workspace.save_changes().unwrap();
+        workspace.history = Default::default();
+        assert_eq!(workspace.remove_unused_images(), Ok(1));
+        assert!(workspace.asset(photo).is_none());
     }
 
     #[test]

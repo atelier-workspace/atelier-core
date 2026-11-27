@@ -173,7 +173,10 @@ impl Page {
             return Some(Caret::new(block_index - 1, 0));
         }
         match kind {
-            BlockKind::Title | BlockKind::Page { .. } | BlockKind::Database { .. } => None,
+            BlockKind::Title
+            | BlockKind::Page { .. }
+            | BlockKind::Database { .. }
+            | BlockKind::Image { .. } => None,
             // Lines of code can't go into a paragraph: only an empty code
             // block turns back into text.
             BlockKind::Code if !self.blocks[block_index].text.is_empty() => None,
@@ -501,6 +504,13 @@ impl Page {
         page_block_kind: BlockKind,
     ) -> usize {
         debug_assert!(page_block_kind.linked_page().is_some());
+        self.place_block(block_index, page_block_kind)
+    }
+
+    /// Puts a new block of a type without text at `block_index` (an empty
+    /// paragraph there is replaced, any other block is kept and the new one
+    /// goes right below it), and returns where it landed.
+    pub(crate) fn place_block(&mut self, block_index: usize, page_block_kind: BlockKind) -> usize {
         let target = &self.blocks[block_index];
         if target.kind == BlockKind::Paragraph
             && target.text.is_empty()

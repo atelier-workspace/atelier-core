@@ -43,6 +43,8 @@ pub struct StoredDocument {
     pub mentions: Vec<DocumentId>,
     /// The image of its cover, if it has one.
     pub cover: Option<AssetId>,
+    /// The images its blocks show (see [`Page::images`]).
+    pub images: Vec<AssetId>,
 }
 
 impl StoredDocument {
@@ -57,6 +59,7 @@ impl StoredDocument {
             trashed_at: page.trashed_at,
             mentions: page.mentioned_pages(),
             cover: page.cover.and_then(PageCover::image),
+            images: page.images(),
         }
     }
 }

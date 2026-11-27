@@ -107,6 +107,7 @@ pub fn blocks_to_markdown_with_titles(
             BlockKind::Paragraph
             | BlockKind::Page { .. }
             | BlockKind::Database { .. }
+            | BlockKind::Image { .. }
             | BlockKind::Code => String::new(),
         };
         if block.kind != BlockKind::Numbered {

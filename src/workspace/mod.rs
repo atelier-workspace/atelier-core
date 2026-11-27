@@ -109,6 +109,9 @@ pub struct DocumentInfo {
     /// The image of its cover, if it has one: which images are still used
     /// is known without loading any page.
     pub cover: Option<AssetId>,
+    /// The images its blocks show (see [`Page::images`]), for the same
+    /// reason.
+    pub images: Vec<AssetId>,
 }
 
 impl DocumentInfo {
@@ -124,6 +127,7 @@ impl DocumentInfo {
             trashed_at: page.trashed_at,
             mentions: page.mentioned_pages(),
             cover: page.cover.and_then(PageCover::image),
+            images: page.images(),
         }
     }
 }
@@ -268,6 +272,7 @@ impl Workspace {
                 trashed_at: document.trashed_at,
                 mentions: document.mentions,
                 cover: document.cover,
+                images: document.images,
             };
             workspace.index.insert(info.id, info);
         }
@@ -722,6 +727,7 @@ impl Workspace {
             info.trashed_at = page.trashed_at;
             info.mentions = page.mentioned_pages();
             info.cover = page.cover.and_then(PageCover::image);
+            info.images = page.images();
         }
         self.mark_unsaved(page_id);
         Some(edit_result)

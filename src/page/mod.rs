@@ -21,6 +21,7 @@ mod dates;
 mod editing;
 mod equations;
 mod groups;
+mod images;
 mod inline_objects;
 mod invariants;
 mod mentions;

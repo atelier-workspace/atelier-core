@@ -544,6 +544,9 @@ mod tests {
             BlockKind::Page { page: sub_page },
             BlockKind::Code,
             BlockKind::Database { database: sub_page },
+            BlockKind::Image {
+                image: crate::ids::AssetId(uuid::Uuid::from_u128(17)),
+            },
         ];
         kinds
             .into_iter()
@@ -565,6 +568,7 @@ mod tests {
                     BlockKind::Page { .. } => 13,
                     BlockKind::Code => 14,
                     BlockKind::Database { .. } => 15,
+                    BlockKind::Image { .. } => 16,
                 };
                 (kind, saved_number)
             })
