@@ -82,6 +82,16 @@ pub enum BlockKind {
         /// The image shown.
         image: AssetId,
     },
+    /// A file attached to the page, kept encrypted in the workspace
+    /// (`Workspace::add_file`). Its text is the file's name, shown and
+    /// never edited ([`BlockKind::holds_file_name`]). Added last: saved
+    /// pages keep the other types' numbers.
+    File {
+        /// The file's content.
+        file: AssetId,
+        /// Its size in bytes, shown without reading the file.
+        size: u64,
+    },
 }
 
 impl BlockKind {
@@ -128,6 +138,7 @@ impl BlockKind {
             BlockKind::Code => "Code",
             BlockKind::Database { .. } => "Database",
             BlockKind::Image { .. } => "Image",
+            BlockKind::File { .. } => "File",
         }
     }
 
@@ -152,6 +163,7 @@ impl BlockKind {
             BlockKind::Code => "code snippet program monospace",
             BlockKind::Database { .. } => "database table inline",
             BlockKind::Image { .. } => "image picture photo",
+            BlockKind::File { .. } => "file attachment document pdf",
         }
     }
 
@@ -176,7 +188,8 @@ impl BlockKind {
             | BlockKind::Paragraph
             | BlockKind::Page { .. }
             | BlockKind::Database { .. }
-            | BlockKind::Image { .. } => None,
+            | BlockKind::Image { .. }
+            | BlockKind::File { .. } => None,
         }
     }
 
@@ -211,7 +224,15 @@ impl BlockKind {
                 | BlockKind::Page { .. }
                 | BlockKind::Database { .. }
                 | BlockKind::Image { .. }
+                | BlockKind::File { .. }
         )
+    }
+
+    /// Whether blocks of this type keep a file's name as their text: a file
+    /// block. The name is shown, never edited (the block has no text for
+    /// the cursor, see [`BlockKind::has_text`]).
+    pub fn holds_file_name(self) -> bool {
+        matches!(self, BlockKind::File { .. })
     }
 
     /// Whether blocks of this type can have children (nested blocks): every

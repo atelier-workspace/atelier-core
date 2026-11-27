@@ -1,6 +1,7 @@
-//! Images inside a page (`BlockKind::Image`): placing one, and listing the
-//! images a page shows, so that the workspace never deletes an image a page
-//! still uses (see `Workspace::remove_unused_images`).
+//! Images and files inside a page (`BlockKind::Image`, `BlockKind::File`):
+//! placing them, and listing the assets a page's blocks use, so that the
+//! workspace never deletes one a page still uses (see
+//! `Workspace::remove_unused_images`).
 
 use super::Page;
 use crate::block::BlockKind;
@@ -19,6 +20,44 @@ impl Page {
             }
         }
         images
+    }
+
+    /// The assets its blocks use, each once, in page order: the images of
+    /// image blocks and the files of file blocks. The cover is apart.
+    pub fn block_assets(&self) -> Vec<AssetId> {
+        let mut assets = Vec::new();
+        for block in &self.blocks {
+            let asset = match block.kind {
+                BlockKind::Image { image } => image,
+                BlockKind::File { file, .. } => file,
+                _ => continue,
+            };
+            if !assets.contains(&asset) {
+                assets.push(asset);
+            }
+        }
+        assets
+    }
+
+    /// Puts a file block at `block_index`, placed like an image (see
+    /// [`Page::place_image_block`]), and returns where it landed. `name` is
+    /// the file's name, shown in the block (line breaks become spaces);
+    /// `size` its size in bytes. The file must already be in the workspace
+    /// ([`Workspace::add_file`](crate::Workspace::add_file)).
+    ///
+    /// # Panics
+    ///
+    /// If `block_index` is past the last block.
+    pub fn place_file_block(
+        &mut self,
+        block_index: usize,
+        file: AssetId,
+        size: u64,
+        name: &str,
+    ) -> usize {
+        let index = self.place_block(block_index, BlockKind::File { file, size });
+        self.blocks[index].text = name.replace(['\n', '\r'], " ");
+        index
     }
 
     /// Puts an image block showing `image` at `block_index`, and returns
@@ -58,6 +97,20 @@ mod tests {
         assert_eq!(page.place_image_block(2, second), 3);
         assert_eq!(page.blocks[2].text, "Day one");
         assert_eq!(page.images(), [first, second]);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_file_block_shows_its_name_and_is_listed_with_the_images() {
+        let mut page = Page::new("Trip");
+        page.blocks.truncate(1);
+        page.blocks.push(Block::new(BlockKind::Paragraph, ""));
+        let [photo, ticket] = [image(), image()];
+        page.place_image_block(1, photo);
+        let index = page.place_file_block(1, ticket, 2048, "Train\nticket.pdf");
+        assert_eq!(page.blocks[index].text, "Train ticket.pdf");
+        assert_eq!(page.block_assets(), [photo, ticket]);
+        assert_eq!(page.images(), [photo]);
         assert_eq!(page.validate(), Ok(()));
     }
 

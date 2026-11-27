@@ -137,7 +137,7 @@ impl Page {
             if misplaced_line_break || block.text.contains('\r') {
                 return Err(InvariantError::LineBreak(index));
             }
-            if !block.kind.has_text() && !block.text.is_empty() {
+            if !block.kind.has_text() && !block.kind.holds_file_name() && !block.text.is_empty() {
                 return Err(InvariantError::UnexpectedText(index));
             }
             let styles_allowed = block.kind.holds_styles() || block.marks.is_empty();

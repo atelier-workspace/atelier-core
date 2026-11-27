@@ -22,6 +22,10 @@ use crate::ids::AssetId;
 /// The largest image accepted, in bytes: a cover is a photo, not a poster.
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
+/// The largest file accepted in a file block, in bytes: the workspace
+/// keeps a copy, so it grows by that much.
+pub const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
+
 /// The image formats the apps draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageKind {
@@ -143,15 +147,18 @@ fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// Why an image was refused.
+/// Why an image or a file was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetError {
     /// The file is not a PNG, JPEG, GIF or WebP image.
     NotAnImage,
-    /// The file is larger than [`MAX_IMAGE_BYTES`].
+    /// The file is larger than allowed ([`MAX_IMAGE_BYTES`] for an image,
+    /// [`MAX_FILE_BYTES`] for a file).
     TooLarge {
         /// Its size, in bytes.
         size: usize,
+        /// The largest size allowed, in bytes.
+        limit: usize,
     },
 }
 
@@ -161,11 +168,11 @@ impl fmt::Display for AssetError {
             AssetError::NotAnImage => {
                 write!(formatter, "the file is not a PNG, JPEG, GIF or WebP image")
             }
-            AssetError::TooLarge { size } => write!(
+            AssetError::TooLarge { size, limit } => write!(
                 formatter,
-                "the image is {} MB, more than the {} MB allowed",
+                "the file is {} MB, more than the {} MB allowed",
                 size.div_ceil(1024 * 1024),
-                MAX_IMAGE_BYTES / (1024 * 1024)
+                limit / (1024 * 1024)
             ),
         }
     }
@@ -178,16 +185,38 @@ impl Workspace {
     /// the next [`Workspace::save_changes`].
     pub fn add_image(&mut self, bytes: Vec<u8>) -> Result<AssetId, AssetError> {
         if bytes.len() > MAX_IMAGE_BYTES {
-            return Err(AssetError::TooLarge { size: bytes.len() });
+            return Err(AssetError::TooLarge {
+                size: bytes.len(),
+                limit: MAX_IMAGE_BYTES,
+            });
         }
         if ImageKind::of(&bytes).is_none() {
             return Err(AssetError::NotAnImage);
         }
+        Ok(self.keep_new_asset(bytes))
+    }
+
+    /// Adds a file of any kind to the workspace (for a file block) and
+    /// returns its id. It is saved with the next
+    /// [`Workspace::save_changes`]. Refused past [`MAX_FILE_BYTES`].
+    pub fn add_file(&mut self, bytes: Vec<u8>) -> Result<AssetId, AssetError> {
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(AssetError::TooLarge {
+                size: bytes.len(),
+                limit: MAX_FILE_BYTES,
+            });
+        }
+        Ok(self.keep_new_asset(bytes))
+    }
+
+    /// Keeps the bytes of a new asset in memory until they are saved, and
+    /// returns its id.
+    fn keep_new_asset(&mut self, bytes: Vec<u8>) -> AssetId {
         let asset_id = AssetId::new();
         self.loaded_assets.insert(asset_id, Arc::from(bytes));
         self.unsaved_assets.insert(asset_id);
         self.revision += 1;
-        Ok(asset_id)
+        asset_id
     }
 
     /// The bytes of an asset: in memory if it isn't saved yet, otherwise
@@ -208,9 +237,9 @@ impl Workspace {
         }
     }
 
-    /// Deletes the saved images no document uses any more (as its cover or
-    /// in an image block, in the tree or in the trash), and returns how many
-    /// went. Does nothing while
+    /// Deletes the saved images and files no document uses any more (as its
+    /// cover, or in an image or file block, in the tree or in the trash),
+    /// and returns how many went. Does nothing while
     /// something can be undone or isn't saved: undo could bring an image
     /// back. The apps call it right after opening a workspace.
     pub fn remove_unused_images(&mut self) -> Result<usize, StoreError> {
@@ -220,7 +249,11 @@ impl Workspace {
         let used: Vec<AssetId> = self
             .index
             .values()
-            .flat_map(|info| info.cover.into_iter().chain(info.images.iter().copied()))
+            .flat_map(|info| {
+                info.cover
+                    .into_iter()
+                    .chain(info.block_assets.iter().copied())
+            })
             .collect();
         self.store.remove_assets_except(&used)
     }
@@ -296,7 +329,8 @@ mod tests {
         assert_eq!(
             workspace.add_image(huge),
             Err(AssetError::TooLarge {
-                size: MAX_IMAGE_BYTES + 1
+                size: MAX_IMAGE_BYTES + 1,
+                limit: MAX_IMAGE_BYTES,
             })
         );
         assert!(!workspace.has_unsaved_changes());
@@ -375,7 +409,7 @@ mod tests {
         workspace.history = Default::default();
         assert_eq!(workspace.remove_unused_images(), Ok(0));
         assert!(workspace.asset(photo).is_some());
-        assert_eq!(workspace.info(page).unwrap().images, [photo]);
+        assert_eq!(workspace.info(page).unwrap().block_assets, [photo]);
 
         workspace.edit_page(page, |page| {
             page.blocks
@@ -385,6 +419,30 @@ mod tests {
         workspace.history = Default::default();
         assert_eq!(workspace.remove_unused_images(), Ok(1));
         assert!(workspace.asset(photo).is_none());
+    }
+
+    #[test]
+    fn any_file_is_accepted_up_to_its_limit_and_kept_while_a_block_shows_it() {
+        let mut workspace = Workspace::new();
+        let page = workspace.create_page("Trip");
+        let ticket = workspace.add_file(b"%PDF-1.7 a ticket".to_vec()).unwrap();
+        assert_eq!(
+            workspace.add_file(vec![0; MAX_FILE_BYTES + 1]),
+            Err(AssetError::TooLarge {
+                size: MAX_FILE_BYTES + 1,
+                limit: MAX_FILE_BYTES,
+            })
+        );
+        workspace.edit_page(page, |page| {
+            page.place_file_block(0, ticket, 17, "Ticket.pdf")
+        });
+        workspace.save_changes().unwrap();
+        workspace.history = Default::default();
+        assert_eq!(workspace.remove_unused_images(), Ok(0));
+        assert_eq!(
+            workspace.asset(ticket).as_deref(),
+            Some(&b"%PDF-1.7 a ticket"[..])
+        );
     }
 
     #[test]

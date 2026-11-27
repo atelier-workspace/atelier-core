@@ -35,7 +35,7 @@ mod settings;
 mod store;
 mod trash;
 
-pub use assets::{AssetError, ImageKind, MAX_IMAGE_BYTES, image_size};
+pub use assets::{AssetError, ImageKind, MAX_FILE_BYTES, MAX_IMAGE_BYTES, image_size};
 pub use databases::DatabaseDisplay;
 pub use history::{EditKind, PageCaret};
 pub use invariants::WorkspaceError;
@@ -109,9 +109,9 @@ pub struct DocumentInfo {
     /// The image of its cover, if it has one: which images are still used
     /// is known without loading any page.
     pub cover: Option<AssetId>,
-    /// The images its blocks show (see [`Page::images`]), for the same
-    /// reason.
-    pub images: Vec<AssetId>,
+    /// The assets its blocks use (see [`Page::block_assets`]: images and
+    /// files), for the same reason.
+    pub block_assets: Vec<AssetId>,
 }
 
 impl DocumentInfo {
@@ -127,7 +127,7 @@ impl DocumentInfo {
             trashed_at: page.trashed_at,
             mentions: page.mentioned_pages(),
             cover: page.cover.and_then(PageCover::image),
-            images: page.images(),
+            block_assets: page.block_assets(),
         }
     }
 }
@@ -272,7 +272,7 @@ impl Workspace {
                 trashed_at: document.trashed_at,
                 mentions: document.mentions,
                 cover: document.cover,
-                images: document.images,
+                block_assets: document.block_assets,
             };
             workspace.index.insert(info.id, info);
         }
@@ -727,7 +727,7 @@ impl Workspace {
             info.trashed_at = page.trashed_at;
             info.mentions = page.mentioned_pages();
             info.cover = page.cover.and_then(PageCover::image);
-            info.images = page.images();
+            info.block_assets = page.block_assets();
         }
         self.mark_unsaved(page_id);
         Some(edit_result)

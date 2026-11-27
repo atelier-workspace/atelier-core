@@ -3,7 +3,7 @@
 //! One file per workspace, with these tables:
 //!
 //! ```sql
-//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, images)  -- the index, read at startup
+//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets)  -- the index, read at startup
 //! page_content           (id, content)          -- a page's blocks, read when opened
 //! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
 //! assets                 (id, content)          -- binary files, such as cover images
@@ -68,8 +68,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 6: `pages.cover` added (the cover's image id), so unused images can be
 ///   found without loading any page;
 /// - 7: `pages.images` added (the ids of the images its blocks show, 16
-///   bytes each), for the same reason.
-pub const SCHEMA_VERSION: u32 = 7;
+///   bytes each), for the same reason;
+/// - 8: it becomes `pages.block_assets`: the images and the files of its
+///   blocks.
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// The tables of the current layout.
 const CREATE_TABLES: &str = "
@@ -83,7 +85,7 @@ const CREATE_TABLES: &str = "
         trashed_at INTEGER,
         mentions BLOB NOT NULL,
         cover BLOB,
-        images BLOB NOT NULL
+        block_assets BLOB NOT NULL
     ) WITHOUT ROWID;
     CREATE INDEX pages_by_parent ON pages (parent, position);
     CREATE TABLE page_content (
@@ -269,7 +271,7 @@ impl PageStore for SqlitePageStore {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, images FROM pages \
+                "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets FROM pages \
                  ORDER BY parent, position",
             )
             .map_err(database_error)?;
@@ -290,7 +292,7 @@ impl PageStore for SqlitePageStore {
             .map_err(database_error)?;
         let mut documents = Vec::new();
         for row in rows {
-            let (id, kind, parent, title, icon, trashed_at, mentions, cover, images) =
+            let (id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets) =
                 row.map_err(database_error)?;
             let kind = match kind.as_str() {
                 "page" => DocumentKind::Page,
@@ -328,11 +330,11 @@ impl PageStore for SqlitePageStore {
                         })
                     })
                     .transpose()?,
-                images: images
+                block_assets: block_assets
                     .chunks(16)
                     .map(|bytes| {
                         Uuid::from_slice(bytes).map(AssetId).map_err(|_| {
-                            StoreError::DamagedIndex("an image id has the wrong size".to_string())
+                            StoreError::DamagedIndex("an asset id has the wrong size".to_string())
                         })
                     })
                     .collect::<Result<_, _>>()?,
@@ -512,13 +514,13 @@ impl PageStore for SqlitePageStore {
             // until their parent's order is written below.
             let mut save_page = transaction
                 .prepare_cached(
-                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, images)
+                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets)
                      VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9)
                      ON CONFLICT (id) DO UPDATE SET
                         kind = excluded.kind, parent = excluded.parent,
                         title = excluded.title, icon = excluded.icon,
                         trashed_at = excluded.trashed_at, mentions = excluded.mentions,
-                        cover = excluded.cover, images = excluded.images",
+                        cover = excluded.cover, block_assets = excluded.block_assets",
                 )
                 .map_err(database_error)?;
             let mut save_content = transaction
@@ -551,9 +553,9 @@ impl PageStore for SqlitePageStore {
                         page.cover
                             .and_then(PageCover::image)
                             .map(|image| image.0.as_bytes().to_vec()),
-                        page.images()
+                        page.block_assets()
                             .iter()
-                            .flat_map(|image| *image.0.as_bytes())
+                            .flat_map(|asset| *asset.0.as_bytes())
                             .collect::<Vec<u8>>(),
                     ])
                     .map_err(database_error)?;
@@ -747,7 +749,7 @@ mod tests {
         }
         save(&mut store, &[&page]);
         let index = store.load_index().unwrap();
-        assert_eq!(index[0].images, photos);
+        assert_eq!(index[0].block_assets, photos);
         assert_eq!(index, vec![StoredDocument::of_page(&page)]);
     }
 

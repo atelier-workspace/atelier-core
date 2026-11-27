@@ -176,7 +176,8 @@ impl Page {
             BlockKind::Title
             | BlockKind::Page { .. }
             | BlockKind::Database { .. }
-            | BlockKind::Image { .. } => None,
+            | BlockKind::Image { .. }
+            | BlockKind::File { .. } => None,
             // Lines of code can't go into a paragraph: only an empty code
             // block turns back into text.
             BlockKind::Code if !self.blocks[block_index].text.is_empty() => None,
