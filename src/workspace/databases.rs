@@ -14,7 +14,7 @@
 use super::Workspace;
 use crate::database::{
     Database, DatabaseError, OptionColor, PagePropertiesValues, PropertyType, PropertyValue,
-    RowContent, StatusGroup,
+    RowContent, StatusGroup, View,
 };
 use crate::ids::{DocumentId, PropertyId, SelectOptionId, ViewId};
 use crate::page::Page;
@@ -243,6 +243,21 @@ impl Workspace {
         let view = database
             .view(view)
             .ok_or(DatabaseError::UnknownView(view))?;
+        self.rows_shown_by(database_id, view)
+    }
+
+    /// The rows `view` would show in a database, in order, whether or not
+    /// it is one of its views: the apps preview a setting being typed (a
+    /// filter's text) without saving it at every key. Refused if
+    /// `database_id` is not a loaded database.
+    pub fn rows_shown_by(
+        &self,
+        database_id: DocumentId,
+        view: &View,
+    ) -> Result<Vec<DocumentId>, DatabaseError> {
+        let database = self
+            .database(database_id)
+            .ok_or(DatabaseError::NotADatabase(database_id))?;
         let no_values = PagePropertiesValues::new();
         let rows: Vec<RowContent> = database
             .rows()
@@ -523,6 +538,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(workspace.rows_in_view(books, view), Ok(vec![emma]));
+        let mut draft = workspace.database(books).unwrap().views()[0].clone();
+        draft.filters.clear();
+        assert_eq!(workspace.rows_shown_by(books, &draft), Ok(vec![dune, emma]));
         workspace.undo(caret);
         assert_eq!(workspace.rows_in_view(books, view), Ok(vec![dune, emma]));
     }
