@@ -92,6 +92,11 @@ pub enum BlockKind {
         /// Its size in bytes, shown without reading the file.
         size: u64,
     },
+    /// An equation on its own lines: its text is LaTeX, drawn as a formula
+    /// in display style (`/equation`). Like code, its text is a source: it
+    /// holds line breaks and no styles ([`BlockKind::holds_source`]). Added
+    /// last: saved pages keep the other types' numbers.
+    Equation,
 }
 
 impl BlockKind {
@@ -99,7 +104,7 @@ impl BlockKind {
     /// order. `Title` is excluded: a page has exactly one title. `Page` is
     /// excluded too: a page block needs a page, which only the
     /// [`Workspace`](crate::Workspace) can create.
-    pub const MENU: [BlockKind; 13] = [
+    pub const MENU: [BlockKind; 14] = [
         BlockKind::Paragraph,
         BlockKind::Heading1,
         BlockKind::Heading2,
@@ -112,6 +117,7 @@ impl BlockKind {
         BlockKind::Quote,
         BlockKind::Callout,
         BlockKind::Code,
+        BlockKind::Equation,
         BlockKind::Divider,
     ];
 
@@ -139,6 +145,7 @@ impl BlockKind {
             BlockKind::Database { .. } => "Database",
             BlockKind::Image { .. } => "Image",
             BlockKind::File { .. } => "File",
+            BlockKind::Equation => "Equation",
         }
     }
 
@@ -164,6 +171,7 @@ impl BlockKind {
             BlockKind::Database { .. } => "database table inline",
             BlockKind::Image { .. } => "image picture photo",
             BlockKind::File { .. } => "file attachment document pdf",
+            BlockKind::Equation => "math latex formula tex",
         }
     }
 
@@ -189,7 +197,8 @@ impl BlockKind {
             | BlockKind::Page { .. }
             | BlockKind::Database { .. }
             | BlockKind::Image { .. }
-            | BlockKind::File { .. } => None,
+            | BlockKind::File { .. }
+            | BlockKind::Equation => None,
         }
     }
 
@@ -239,13 +248,21 @@ impl BlockKind {
     /// block holding text, except the title (it is the page itself) and
     /// code. Dividers and page blocks can't.
     pub fn can_have_children(self) -> bool {
-        self.has_text() && !matches!(self, BlockKind::Title | BlockKind::Code)
+        self.has_text() && !matches!(self, BlockKind::Title) && !self.holds_source()
+    }
+
+    /// Whether the text of this type is a source, typed as is: code and
+    /// equations. It holds line breaks typed with Enter (Enter on an empty
+    /// last line leaves the block), keeps pasted line breaks, takes four
+    /// spaces for Tab, and has no styles nor children.
+    pub fn holds_source(self) -> bool {
+        matches!(self, BlockKind::Code | BlockKind::Equation)
     }
 
     /// Whether the text of this type may have styles (bold, italic…):
     /// every type with text, but the title and code.
     pub fn holds_styles(self) -> bool {
-        self.has_text() && !matches!(self, BlockKind::Title | BlockKind::Code)
+        self.has_text() && !matches!(self, BlockKind::Title) && !self.holds_source()
     }
 
     /// Whether the text of this type may hold line breaks (`\n`): the lines
@@ -368,5 +385,17 @@ mod tests {
                 BlockKind::Toggle { open: true },
             ]
         );
+    }
+
+    #[test]
+    fn an_equation_holds_a_source_like_code() {
+        let equation = BlockKind::Equation;
+        assert!(BlockKind::MENU.contains(&equation));
+        assert!(equation.has_text());
+        assert!(equation.holds_source());
+        assert!(equation.holds_line_breaks());
+        assert!(!equation.holds_styles());
+        assert!(!equation.can_have_children());
+        assert!(!BlockKind::Paragraph.holds_source());
     }
 }

@@ -77,6 +77,18 @@ pub fn blocks_to_markdown_with_titles(
         next_numbers.truncate(depth + 1);
         next_numbers.resize(depth + 1, 1);
         let indentation = "  ".repeat(depth);
+        if block.kind == BlockKind::Equation {
+            next_numbers[depth] = 1;
+            lines.push(format!("{indentation}$$"));
+            lines.extend(
+                block
+                    .text
+                    .split('\n')
+                    .map(|line| format!("{indentation}{line}")),
+            );
+            lines.push(format!("{indentation}$$"));
+            continue;
+        }
         if block.kind == BlockKind::Code {
             next_numbers[depth] = 1;
             lines.push(format!("{indentation}```"));
@@ -109,6 +121,7 @@ pub fn blocks_to_markdown_with_titles(
             | BlockKind::Database { .. }
             | BlockKind::Image { .. }
             | BlockKind::File { .. }
+            | BlockKind::Equation
             | BlockKind::Code => String::new(),
         };
         if block.kind != BlockKind::Numbered {
@@ -169,6 +182,17 @@ pub fn blocks_from_markdown(markdown: &str) -> Vec<Block> {
                 .map(|code_line| without_indentation(code_line, indentation))
                 .collect();
             blocks.push(Block::new(BlockKind::Code, code_lines.join("\n")).at_depth(depth));
+            continue;
+        }
+        // An equation on its own lines, up to the closing `$$` (a lone `$$`
+        // without one stays text).
+        if content == "$$" && lines.clone().any(|later| later.trim() == "$$") {
+            let latex_lines: Vec<&str> = lines
+                .by_ref()
+                .take_while(|latex_line| latex_line.trim() != "$$")
+                .map(|latex_line| without_indentation(latex_line, indentation))
+                .collect();
+            blocks.push(Block::new(BlockKind::Equation, latex_lines.join("\n")).at_depth(depth));
             continue;
         }
         let (kind, marked_text) = kind_and_text(content);
@@ -997,5 +1021,22 @@ mod tests {
         let blocks = blocks_from_markdown("- a\r\n- b\r\n");
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[1].text, "b");
+    }
+
+    #[test]
+    fn an_equation_block_goes_between_double_dollars_and_comes_back() {
+        let blocks = [
+            Block::new(BlockKind::Paragraph, "Euler:"),
+            Block::new(BlockKind::Equation, "e^{i\\pi} + 1 = 0\n\\text{again}"),
+        ];
+        let markdown = blocks_to_markdown(&blocks);
+        assert_eq!(markdown, "Euler:\n$$\ne^{i\\pi} + 1 = 0\n\\text{again}\n$$");
+        assert_eq!(
+            kinds_texts_depths(&blocks_from_markdown(&markdown)),
+            [
+                (BlockKind::Paragraph, "Euler:", 0),
+                (BlockKind::Equation, "e^{i\\pi} + 1 = 0\n\\text{again}", 0),
+            ]
+        );
     }
 }

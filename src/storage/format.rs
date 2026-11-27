@@ -551,6 +551,7 @@ mod tests {
                 file: crate::ids::AssetId(uuid::Uuid::from_u128(18)),
                 size: 1,
             },
+            BlockKind::Equation,
         ];
         kinds
             .into_iter()
@@ -574,6 +575,7 @@ mod tests {
                     BlockKind::Database { .. } => 15,
                     BlockKind::Image { .. } => 16,
                     BlockKind::File { .. } => 17,
+                    BlockKind::Equation => 18,
                 };
                 (kind, saved_number)
             })

@@ -408,7 +408,7 @@ impl Page {
         };
         let was_code: Vec<bool> = self.blocks[group.clone()]
             .iter()
-            .map(|block| block.kind == BlockKind::Code)
+            .map(|block| block.kind.holds_source())
             .collect();
         let mut changed = false;
         for block in &mut self.blocks[group.clone()] {

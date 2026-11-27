@@ -39,7 +39,7 @@ impl Page {
         let new_text = new_text.replace(crate::block::INLINE_OBJECT_CHARACTER, "");
         // Typed or pasted line breaks stay in code; elsewhere a line break
         // only comes from Shift+Enter (`insert_line_break`).
-        let inserted_text = if block.kind == BlockKind::Code {
+        let inserted_text = if block.kind.holds_source() {
             new_text.replace("\r\n", "\n").replace('\r', "\n")
         } else {
             new_text.replace(['\n', '\r'], " ")
@@ -90,7 +90,7 @@ impl Page {
         }
         let kind = self.blocks[caret.block].kind;
 
-        if kind == BlockKind::Code {
+        if kind.holds_source() {
             return self.enter_in_code(caret);
         }
 
@@ -180,7 +180,9 @@ impl Page {
             | BlockKind::File { .. } => None,
             // Lines of code can't go into a paragraph: only an empty code
             // block turns back into text.
-            BlockKind::Code if !self.blocks[block_index].text.is_empty() => None,
+            BlockKind::Code | BlockKind::Equation if !self.blocks[block_index].text.is_empty() => {
+                None
+            }
             BlockKind::Paragraph if self.outdent(block_index) => Some(Caret::new(block_index, 0)),
             BlockKind::Paragraph | BlockKind::Divider => self.merge_into_previous(block_index),
             _ => {
@@ -276,7 +278,7 @@ impl Page {
         // the title (one line), are joined by spaces.
         let target_kind = self.blocks[previous_index].kind;
         let keeps_lines = target_kind.holds_line_breaks()
-            && (removed_block.kind != BlockKind::Code || target_kind == BlockKind::Code);
+            && (!removed_block.kind.holds_source() || target_kind.holds_source());
         let merged_text = if keeps_lines {
             removed_block.text
         } else {
@@ -340,7 +342,7 @@ impl Page {
     /// and changes nothing, outside code (Tab then nests the block, see
     /// [`Page::tab`]).
     pub fn tab_in_code(&mut self, caret: Caret) -> Option<Caret> {
-        if self.blocks[caret.block].kind != BlockKind::Code {
+        if !self.blocks[caret.block].kind.holds_source() {
             return None;
         }
         self.replace_text(caret.block, caret.offset..caret.offset, "    ")
@@ -353,7 +355,7 @@ impl Page {
     /// blocks it now takes.
     pub(crate) fn split_lines_into_blocks(&mut self, block_index: usize, was_code: bool) -> usize {
         let block = &self.blocks[block_index];
-        let splits = (was_code && block.kind != BlockKind::Code) || !block.kind.holds_line_breaks();
+        let splits = (was_code && !block.kind.holds_source()) || !block.kind.holds_line_breaks();
         if !splits || !block.text.contains('\n') {
             return 1;
         }
@@ -437,7 +439,7 @@ impl Page {
         if involves_title || involves_page_block {
             return None;
         }
-        let was_code = self.blocks[block_index].kind == BlockKind::Code;
+        let was_code = self.blocks[block_index].kind.holds_source();
         if new_kind == BlockKind::Divider {
             let block = &mut self.blocks[block_index];
             let moved_text = std::mem::take(&mut block.text);
@@ -1229,5 +1231,39 @@ mod tests {
         let mut page = page_with(&[(BlockKind::Title, ""), (BlockKind::Divider, "")]);
         assert_eq!(page.replace_text(1, 0..0, "x"), None);
         assert_eq!(page.blocks[1].text, "");
+    }
+
+    #[test]
+    fn enter_in_an_equation_adds_a_line_and_an_empty_last_line_leaves_it() {
+        let mut page = Page::new("Maths");
+        page.blocks.truncate(1);
+        page.blocks
+            .push(crate::block::Block::new(BlockKind::Equation, r"a &= b \\"));
+        let end = page.blocks[1].text.len();
+        let caret = page.split(Caret::new(1, end));
+        assert_eq!(caret, Caret::new(1, end + 1));
+        assert_eq!(page.blocks.len(), 2, "still one equation");
+        // Enter on the empty last line: a paragraph below, the line gone.
+        let caret = page.split(caret);
+        assert_eq!(page.blocks[1].text, r"a &= b \\");
+        assert_eq!(page.blocks[2].kind, BlockKind::Paragraph);
+        assert_eq!(caret, Caret::new(2, 0));
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_paragraph_turns_into_an_equation_and_keeps_its_text_without_styles() {
+        let mut page = Page::new("Maths");
+        page.blocks.truncate(1);
+        page.blocks.push(
+            crate::block::Block::new(BlockKind::Paragraph, "x^2").with_marks(vec![
+                crate::block::TextMark::new(0..1, crate::block::TextStyle::Bold),
+            ]),
+        );
+        page.turn_into(1, BlockKind::Equation).unwrap();
+        assert_eq!(page.blocks[1].kind, BlockKind::Equation);
+        assert_eq!(page.blocks[1].text, "x^2");
+        assert!(page.blocks[1].marks.is_empty());
+        assert_eq!(page.validate(), Ok(()));
     }
 }
