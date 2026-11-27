@@ -12,6 +12,7 @@
 //!
 //! - `property`: [`Property`], [`PropertyType`] and their settings;
 //! - `value`: [`PropertyValue`], one value;
+//! - `date_value`: dates and periods in cells, typed and shown;
 //! - `page_properties_values`: [`PagePropertiesValues`], every property value of one page, with snapshots;
 //! - `editing`: changing properties and options, setting values;
 //! - `input`: the text typed in a cell, read back as a value;
@@ -28,6 +29,7 @@
 
 mod adoption;
 mod conversion;
+mod date_value;
 mod editing;
 mod filter;
 mod input;

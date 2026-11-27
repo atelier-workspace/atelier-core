@@ -44,6 +44,22 @@ pub(crate) fn convert(
                 .map(PropertyValue::Number),
             _ => None,
         },
+        // A text is read as a date from today (the day of the change), like
+        // a typed cell.
+        PropertyType::Date => match value {
+            PropertyValue::Date { start, end } => Some(PropertyValue::Date {
+                start: *start,
+                end: *end,
+            }),
+            PropertyValue::Text(text) => {
+                let (start, end) = super::date_value::parse_typed_period(
+                    text,
+                    crate::dates::CalendarDate::today(),
+                )?;
+                Some(PropertyValue::Date { start, end })
+            }
+            _ => None,
+        },
         PropertyType::Checkbox => match value {
             PropertyValue::Checkbox(ticked) => Some(PropertyValue::Checkbox(*ticked)),
             _ => None,
@@ -98,6 +114,7 @@ fn displayed_text(value: &PropertyValue, source_kind: &PropertyType) -> String {
         },
         PropertyValue::Checkbox(true) => "Yes".to_string(),
         PropertyValue::Checkbox(false) => "No".to_string(),
+        PropertyValue::Date { start, end } => super::date_value::date_editing_text(*start, *end),
         PropertyValue::Select(_) | PropertyValue::MultiSelect(_) | PropertyValue::Status(_) => {
             chosen_options(value, source_kind)
                 .into_iter()
@@ -249,6 +266,36 @@ mod tests {
         assert_eq!(
             convert(&PropertyValue::Text("NaN".into()), &note, &mut number),
             None
+        );
+    }
+
+    #[test]
+    fn dates_and_texts_convert_into_each_other() {
+        let note = Property::new("Note", PropertyType::Text);
+        let holidays = PropertyValue::Date {
+            start: crate::CalendarDate::new(2026, 12, 24).unwrap(),
+            end: crate::CalendarDate::new(2026, 12, 28),
+        };
+        assert_eq!(
+            convert(
+                &PropertyValue::Text("2026-12-24 to 2026-12-28".into()),
+                &note,
+                &mut PropertyType::Date
+            ),
+            Some(holidays.clone())
+        );
+        assert_eq!(
+            convert(
+                &PropertyValue::Text("not a date".into()),
+                &note,
+                &mut PropertyType::Date
+            ),
+            None
+        );
+        let due = Property::new("Due", PropertyType::Date);
+        assert_eq!(
+            convert(&holidays, &due, &mut PropertyType::Text),
+            Some(PropertyValue::Text("2026-12-24 → 2026-12-28".into()))
         );
     }
 

@@ -339,6 +339,32 @@ mod tests {
     }
 
     #[test]
+    fn date_values_come_back_identical() {
+        // `PropertyType::Date` and `PropertyValue::Date` were added last:
+        // the format versions didn't change.
+        let due = crate::Property::new("Due", crate::PropertyType::Date);
+        let mut values = PagePropertiesValues::new();
+        values.set(
+            &due,
+            crate::PropertyValue::Date {
+                start: crate::CalendarDate::new(2026, 12, 24).unwrap(),
+                end: crate::CalendarDate::new(2026, 12, 28)
+                    .map(|end| end.with_time(crate::TimeOfDay::new(18, 0))),
+            },
+        );
+        let bytes = encode_property_values(&values);
+        assert_eq!(decode_property_values(&bytes), Ok(values));
+
+        let mut page = Page::new_database("Tasks");
+        if let Some(database) = &mut page.database {
+            database
+                .add_property("Due", crate::PropertyType::Date)
+                .unwrap();
+        }
+        assert_round_trip(&page);
+    }
+
+    #[test]
     fn damaged_property_values_are_refused() {
         let score = crate::Property::new("Score", crate::PropertyType::Text);
         let mut values = PagePropertiesValues::new();

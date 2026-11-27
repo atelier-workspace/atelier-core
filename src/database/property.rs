@@ -89,6 +89,9 @@ pub enum PropertyType {
     CreatedTime,
     /// When the page was last changed. Read-only: computed, never stored.
     LastEditedTime,
+    /// A day or a period, with times or not. Added last: the saved
+    /// databases keep the other types' numbers.
+    Date,
 }
 
 impl PropertyType {
@@ -119,6 +122,7 @@ impl PropertyType {
             PropertyType::Phone => "Phone",
             PropertyType::CreatedTime => "Created time",
             PropertyType::LastEditedTime => "Last edited time",
+            PropertyType::Date => "Date",
         }
     }
 
@@ -142,6 +146,12 @@ impl PropertyType {
             | (PropertyType::Email, PropertyValue::Email(_))
             | (PropertyType::Phone, PropertyValue::Phone(_)) => true,
             (PropertyType::Number { .. }, PropertyValue::Number(number)) => number.is_finite(),
+            (PropertyType::Date, PropertyValue::Date { start, end }) => {
+                start.is_valid()
+                    && end.is_none_or(|end| {
+                        end.is_valid() && super::date_value::period_is_ordered(*start, end)
+                    })
+            }
             (PropertyType::Select { options }, PropertyValue::Select(chosen)) => {
                 options.iter().any(|option| option.id == *chosen)
             }

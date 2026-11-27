@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::dates::CalendarDate;
 use crate::ids::SelectOptionId;
 
 /// The value of one property, in one page of a database.
@@ -38,6 +39,15 @@ pub enum PropertyValue {
     Email(String),
     /// A phone number, as typed.
     Phone(String),
+    /// A day, or a period from `start` to `end` (never before `start`),
+    /// each with a time of day or not. Added last: the saved values keep
+    /// the other variants' numbers.
+    Date {
+        /// The day, or the first day of the period.
+        start: CalendarDate,
+        /// The last day of a period; `None` for a single day.
+        end: Option<CalendarDate>,
+    },
 }
 
 impl PropertyValue {
@@ -56,7 +66,8 @@ impl PropertyValue {
             PropertyValue::Number(_)
             | PropertyValue::Select(_)
             | PropertyValue::Status(_)
-            | PropertyValue::Checkbox(_) => false,
+            | PropertyValue::Checkbox(_)
+            | PropertyValue::Date { .. } => false,
         }
     }
 }
