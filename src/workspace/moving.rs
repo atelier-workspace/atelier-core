@@ -268,7 +268,7 @@ fn copied_page(original: &Page, new_ids: &HashMap<DocumentId, DocumentId>) -> Pa
     copy.parent = original.parent.map(new_id_of);
     for block in &mut copy.blocks {
         block.id = BlockId::new();
-        if let BlockKind::Page { page } = &mut block.kind {
+        if let BlockKind::Page { page } | BlockKind::Database { database: page } = &mut block.kind {
             *page = new_id_of(*page);
         }
         for mark in &mut block.marks {

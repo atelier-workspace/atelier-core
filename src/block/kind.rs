@@ -65,6 +65,16 @@ pub enum BlockKind {
     /// whose text holds line breaks: Enter adds a line, Enter on an empty
     /// last line leaves the block. It has no children.
     Code,
+    /// A sub-database shown in the page itself: its views, its rows and
+    /// "New page", where a [`BlockKind::Page`] block would only show its
+    /// title. Otherwise it behaves as a page block: it holds no text, and
+    /// it is the sub-database's link ([`BlockKind::linked_page`]), so the
+    /// trash, moves and copies treat it the same way. Added last: saved
+    /// pages keep the other types' numbers.
+    Database {
+        /// The sub-database shown.
+        database: DocumentId,
+    },
 }
 
 impl BlockKind {
@@ -109,6 +119,7 @@ impl BlockKind {
             BlockKind::Divider => "Divider",
             BlockKind::Page { .. } => "Page",
             BlockKind::Code => "Code",
+            BlockKind::Database { .. } => "Database",
         }
     }
 
@@ -131,6 +142,7 @@ impl BlockKind {
             BlockKind::Divider => "hr line separator",
             BlockKind::Page { .. } => "page subpage document",
             BlockKind::Code => "code snippet program monospace",
+            BlockKind::Database { .. } => "database table inline",
         }
     }
 
@@ -151,7 +163,10 @@ impl BlockKind {
             BlockKind::Toggle { .. } => Some(">"),
             BlockKind::Callout => Some("|"),
             BlockKind::Code => Some("```"),
-            BlockKind::Title | BlockKind::Paragraph | BlockKind::Page { .. } => None,
+            BlockKind::Title
+            | BlockKind::Paragraph
+            | BlockKind::Page { .. }
+            | BlockKind::Database { .. } => None,
         }
     }
 
@@ -177,10 +192,13 @@ impl BlockKind {
         }
     }
 
-    /// Whether blocks of this type hold editable text. Dividers and page
-    /// blocks don't; the cursor never stops on them.
+    /// Whether blocks of this type hold editable text. Dividers, page
+    /// blocks and databases don't; the cursor never stops on them.
     pub fn has_text(self) -> bool {
-        !matches!(self, BlockKind::Divider | BlockKind::Page { .. })
+        !matches!(
+            self,
+            BlockKind::Divider | BlockKind::Page { .. } | BlockKind::Database { .. }
+        )
     }
 
     /// Whether blocks of this type can have children (nested blocks): every
@@ -218,10 +236,12 @@ impl BlockKind {
         self == BlockKind::Toggle { open: false }
     }
 
-    /// The sub-page a page block opens, `None` for every other type.
+    /// The sub-page a page block opens, or the sub-database a database
+    /// block shows; `None` for every other type. Such a block is the link
+    /// of its sub-page in the page.
     pub fn linked_page(self) -> Option<DocumentId> {
         match self {
-            BlockKind::Page { page } => Some(page),
+            BlockKind::Page { page } | BlockKind::Database { database: page } => Some(page),
             _ => None,
         }
     }

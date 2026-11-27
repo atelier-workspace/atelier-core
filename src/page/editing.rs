@@ -173,7 +173,7 @@ impl Page {
             return Some(Caret::new(block_index - 1, 0));
         }
         match kind {
-            BlockKind::Title | BlockKind::Page { .. } => None,
+            BlockKind::Title | BlockKind::Page { .. } | BlockKind::Database { .. } => None,
             // Lines of code can't go into a paragraph: only an empty code
             // block turns back into text.
             BlockKind::Code if !self.blocks[block_index].text.is_empty() => None,
@@ -488,12 +488,19 @@ impl Page {
         Some(Caret::new(new_index, 0))
     }
 
-    /// Puts a page block for `sub_page` at `block_index`, and returns the
-    /// index where it landed. Like `/page` in Notion, an empty paragraph there
-    /// is replaced; any other block is kept and the page block goes right
-    /// below it. Only the workspace calls this, as it also creates the page.
-    pub(crate) fn place_page_block(&mut self, block_index: usize, sub_page: DocumentId) -> usize {
-        let page_block_kind = BlockKind::Page { page: sub_page };
+    /// Puts the block of a new sub-page at `block_index`, and returns the
+    /// index where it landed. `page_block_kind` is the block linking it: a
+    /// [`BlockKind::Page`], or a [`BlockKind::Database`] showing a
+    /// sub-database in the page. Like `/page` in Notion, an empty paragraph
+    /// there is replaced; any other block is kept and the new block goes
+    /// right below it. Only the workspace calls this, as it also creates the
+    /// page.
+    pub(crate) fn place_page_block(
+        &mut self,
+        block_index: usize,
+        page_block_kind: BlockKind,
+    ) -> usize {
+        debug_assert!(page_block_kind.linked_page().is_some());
         let target = &self.blocks[block_index];
         if target.kind == BlockKind::Paragraph
             && target.text.is_empty()
@@ -1055,9 +1062,25 @@ mod tests {
             (BlockKind::Paragraph, "text"),
         ]);
         let first_sub_page = DocumentId::new();
-        assert_eq!(page.place_page_block(1, first_sub_page), 1);
+        assert_eq!(
+            page.place_page_block(
+                1,
+                BlockKind::Page {
+                    page: first_sub_page
+                }
+            ),
+            1
+        );
         assert_eq!(page.blocks[1].kind.linked_page(), Some(first_sub_page));
-        assert_eq!(page.place_page_block(2, DocumentId::new()), 3);
+        assert_eq!(
+            page.place_page_block(
+                2,
+                BlockKind::Page {
+                    page: DocumentId::new()
+                }
+            ),
+            3
+        );
         assert_eq!(page.blocks[2].text, "text");
         assert_eq!(page.blocks.len(), 4);
     }

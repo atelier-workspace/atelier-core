@@ -104,7 +104,10 @@ pub fn blocks_to_markdown_with_titles(
             BlockKind::Todo { checked: true } => "- [x] ".to_string(),
             BlockKind::Quote | BlockKind::Callout => "> ".to_string(),
             BlockKind::Divider => "---".to_string(),
-            BlockKind::Paragraph | BlockKind::Page { .. } | BlockKind::Code => String::new(),
+            BlockKind::Paragraph
+            | BlockKind::Page { .. }
+            | BlockKind::Database { .. }
+            | BlockKind::Code => String::new(),
         };
         if block.kind != BlockKind::Numbered {
             next_numbers[depth] = 1;

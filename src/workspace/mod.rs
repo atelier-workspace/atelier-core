@@ -36,6 +36,7 @@ mod store;
 mod trash;
 
 pub use assets::{AssetError, ImageKind, MAX_IMAGE_BYTES, image_size};
+pub use databases::DatabaseDisplay;
 pub use history::{EditKind, PageCaret};
 pub use invariants::WorkspaceError;
 pub use moving::PagePlace;
@@ -46,6 +47,7 @@ pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocu
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use crate::block::BlockKind;
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageCover, PageIcon};
@@ -543,7 +545,7 @@ impl Workspace {
         sub_page.parent = Some(parent_id);
         let sub_page_id = sub_page.id;
         self.edit_page(parent_id, |parent| {
-            parent.place_page_block(block_index, sub_page_id)
+            parent.place_page_block(block_index, BlockKind::Page { page: sub_page_id })
         })?;
         self.remember_before_change(sub_page_id);
         self.add_loaded_page(sub_page);

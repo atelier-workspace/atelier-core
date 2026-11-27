@@ -91,7 +91,7 @@ pub use storage::{
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use workspace::{
-    AssetError, DocumentInfo, DocumentKind, EditKind, ImageKind, MAX_IMAGE_BYTES, MemoryPageStore,
-    PageCaret, PageDeletion, PagePlace, PageStore, StoreChanges, StoreError, StoredDocument,
-    Workspace, WorkspaceError, WorkspaceSettings, image_size,
+    AssetError, DatabaseDisplay, DocumentInfo, DocumentKind, EditKind, ImageKind, MAX_IMAGE_BYTES,
+    MemoryPageStore, PageCaret, PageDeletion, PagePlace, PageStore, StoreChanges, StoreError,
+    StoredDocument, Workspace, WorkspaceError, WorkspaceSettings, image_size,
 };

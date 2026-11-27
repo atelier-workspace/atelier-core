@@ -543,6 +543,7 @@ mod tests {
             BlockKind::Divider,
             BlockKind::Page { page: sub_page },
             BlockKind::Code,
+            BlockKind::Database { database: sub_page },
         ];
         kinds
             .into_iter()
@@ -563,6 +564,7 @@ mod tests {
                     BlockKind::Divider => 12,
                     BlockKind::Page { .. } => 13,
                     BlockKind::Code => 14,
+                    BlockKind::Database { .. } => 15,
                 };
                 (kind, saved_number)
             })
