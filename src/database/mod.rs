@@ -13,6 +13,7 @@
 //! - `property`: [`Property`], [`PropertyType`] and their settings;
 //! - `value`: [`PropertyValue`], one value;
 //! - `date_value`: dates and periods in cells, typed and shown;
+//! - `date_filter`: [`DateTarget`], the day a date filter compares with;
 //! - `page_properties_values`: [`PagePropertiesValues`], every property value of one page, with snapshots;
 //! - `editing`: changing properties and options, setting values;
 //! - `input`: the text typed in a cell, read back as a value;
@@ -29,6 +30,7 @@
 
 mod adoption;
 mod conversion;
+mod date_filter;
 mod date_value;
 mod editing;
 mod filter;
@@ -42,6 +44,7 @@ mod sort;
 mod value;
 mod view;
 
+pub use date_filter::DateTarget;
 pub use filter::{Filter, FilterCondition};
 pub use invariants::DatabaseError;
 pub use names::comparable_text;

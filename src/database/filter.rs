@@ -10,7 +10,10 @@
 //! | number =, >, < | number |
 //! | is any of, is none of (options) | select, status, multi-select |
 //! | is checked, is not checked | checkbox |
+//! | date is, before, after, on or before, on or after | date |
 //!
+//! Date conditions compare days, and their day can stay relative ("before
+//! today"): see `date_filter`. Filters are looked at from a given `today`.
 //! Text compares without case or accents ([`comparable_text`]), as the
 //! sorts do. A condition not filled in yet (blank text, no number, no
 //! option chosen) lets every row through: a filter just added hides
@@ -24,9 +27,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::date_filter::{DateComparison, DateTarget, date_matches};
 use super::{
     Database, DatabaseError, PropertyType, PropertyValue, RowContent, View, comparable_text,
 };
+use crate::dates::CalendarDate;
 use crate::ids::{PropertyId, SelectOptionId, ViewId};
 
 /// One filter of a view: a property and the condition its cells must meet.
@@ -70,6 +75,21 @@ pub enum FilterCondition {
     IsNoneOf(Vec<SelectOptionId>),
     /// The box is ticked (`true`) or not (`false`).
     IsChecked(bool),
+    /// The date is on this day, or the period includes it (`None`: every
+    /// row).
+    DateIs(Option<DateTarget>),
+    /// The date, or the whole period, is before this day (`None`: every
+    /// row).
+    DateBefore(Option<DateTarget>),
+    /// The date, or the whole period, is after this day (`None`: every
+    /// row).
+    DateAfter(Option<DateTarget>),
+    /// The date, or the period's start, is on or before this day (`None`:
+    /// every row).
+    DateOnOrBefore(Option<DateTarget>),
+    /// The date, or the period's end, is on or after this day (`None`:
+    /// every row).
+    DateOnOrAfter(Option<DateTarget>),
 }
 
 impl FilterCondition {
@@ -109,13 +129,24 @@ impl FilterCondition {
                 has_options && options.iter().all(|option| known_options.contains(option))
             }
             FilterCondition::IsChecked(_) => matches!(kind, PropertyType::Checkbox),
+            FilterCondition::DateIs(target)
+            | FilterCondition::DateBefore(target)
+            | FilterCondition::DateAfter(target)
+            | FilterCondition::DateOnOrBefore(target)
+            | FilterCondition::DateOnOrAfter(target) => {
+                let day_is_valid = match target {
+                    Some(DateTarget::Day(day)) => day.is_valid(),
+                    _ => true,
+                };
+                *kind == PropertyType::Date && day_is_valid
+            }
         }
     }
 
-    /// Whether a cell meets the condition. `value` is the value the
-    /// database shows (`None`: an empty cell); a title is passed as a text
-    /// value.
-    pub fn matches(&self, value: Option<&PropertyValue>) -> bool {
+    /// Whether a cell meets the condition, seen from `today` (for relative
+    /// days). `value` is the value the database shows (`None`: an empty
+    /// cell); a title is passed as a text value.
+    pub fn matches(&self, value: Option<&PropertyValue>, today: CalendarDate) -> bool {
         let is_empty = value.is_none_or(PropertyValue::is_empty);
         match self {
             FilterCondition::IsEmpty => is_empty,
@@ -150,6 +181,21 @@ impl FilterCondition {
             FilterCondition::IsChecked(wanted) => {
                 let is_ticked = matches!(value, Some(PropertyValue::Checkbox(true)));
                 is_ticked == *wanted
+            }
+            FilterCondition::DateIs(target) => {
+                date_matches(DateComparison::Is, *target, value, today)
+            }
+            FilterCondition::DateBefore(target) => {
+                date_matches(DateComparison::Before, *target, value, today)
+            }
+            FilterCondition::DateAfter(target) => {
+                date_matches(DateComparison::After, *target, value, today)
+            }
+            FilterCondition::DateOnOrBefore(target) => {
+                date_matches(DateComparison::OnOrBefore, *target, value, today)
+            }
+            FilterCondition::DateOnOrAfter(target) => {
+                date_matches(DateComparison::OnOrAfter, *target, value, today)
             }
         }
     }
@@ -246,28 +292,38 @@ impl Database {
         Ok(())
     }
 
-    /// Whether a row passes every filter of a view.
-    pub(super) fn passes_filters(&self, view: &View, row: &RowContent) -> bool {
+    /// Whether a row passes every filter of a view, seen from `today`.
+    pub(super) fn passes_filters(
+        &self,
+        view: &View,
+        row: &RowContent,
+        today: CalendarDate,
+    ) -> bool {
         view.filters.iter().all(|filter| {
             let Some(property) = self.property(filter.property) else {
                 return true;
             };
             if property.kind == PropertyType::Title {
                 let title = PropertyValue::Text(row.title.to_string());
-                return filter.condition.matches(Some(&title));
+                return filter.condition.matches(Some(&title), today);
             }
             let value = self.visible_value(row.values, property.id);
-            filter.condition.matches(value)
+            filter.condition.matches(value, today)
         })
     }
 
     /// The values a row added to a view should get so that its filters
     /// don't hide it right away, where one value is enough: the text of a
     /// "text is", the number of a "number =", the first option of an "is
-    /// any of", a ticked or unticked box. The title is left to the user.
+    /// any of", a ticked or unticked box, the day of a "date is" (seen from
+    /// `today`). The title is left to the user.
     ///
     /// Each property gets at most one value, from its first such filter.
-    pub fn values_for_new_row(&self, view: &View) -> Vec<(PropertyId, PropertyValue)> {
+    pub fn values_for_new_row(
+        &self,
+        view: &View,
+        today: CalendarDate,
+    ) -> Vec<(PropertyId, PropertyValue)> {
         let mut values: Vec<(PropertyId, PropertyValue)> = Vec::new();
         for filter in &view.filters {
             let Some(property) = self.property(filter.property) else {
@@ -301,6 +357,10 @@ impl Database {
                     })
                 }
                 (FilterCondition::IsChecked(ticked), _) => Some(PropertyValue::Checkbox(*ticked)),
+                (FilterCondition::DateIs(Some(target)), _) => Some(PropertyValue::Date {
+                    start: target.resolve(today),
+                    end: None,
+                }),
                 _ => None,
             };
             if let Some(value) = value.filter(|value| property.kind.accepts(value)) {
@@ -373,7 +433,11 @@ mod tests {
             })
             .collect();
         database
-            .rows_in_view(&database.views()[0], &contents)
+            .rows_in_view(
+                &database.views()[0],
+                &contents,
+                CalendarDate::new(2026, 11, 27).unwrap(),
+            )
             .into_iter()
             .map(|page| {
                 let row = rows.iter().find(|row| row.page == page).unwrap();
@@ -755,11 +819,79 @@ mod tests {
             database.add_filter(view, new_filter).unwrap();
         }
         assert_eq!(
-            database.values_for_new_row(database.view(view).unwrap()),
+            database.values_for_new_row(
+                database.view(view).unwrap(),
+                CalendarDate::new(2026, 11, 27).unwrap()
+            ),
             vec![
                 (owned, PropertyValue::Checkbox(true)),
                 (status, PropertyValue::Status(done)),
             ]
+        );
+    }
+
+    #[test]
+    fn a_date_filter_before_today_shows_what_is_overdue() {
+        // Seen from Friday Nov 27, 2026 (see `shown_titles`).
+        let day = |month, day| CalendarDate::new(2026, month, day).unwrap();
+        let date = |start, end| Some(PropertyValue::Date { start, end });
+        let (mut database, rows, cell, view) = database_with(
+            PropertyType::Date,
+            vec![
+                ("last week", date(day(11, 20), None)),
+                ("this week", date(day(11, 23), Some(day(11, 29)))),
+                ("today", date(day(11, 27), None)),
+                ("no date", None),
+            ],
+        );
+        database
+            .add_filter(
+                view,
+                filter(cell, FilterCondition::DateBefore(Some(DateTarget::Today))),
+            )
+            .unwrap();
+        assert_eq!(shown_titles(&database, &rows), ["last week"]);
+        database
+            .set_filter(
+                view,
+                0,
+                filter(cell, FilterCondition::DateIs(Some(DateTarget::Today))),
+            )
+            .unwrap();
+        assert_eq!(shown_titles(&database, &rows), ["this week", "today"]);
+        database
+            .set_filter(view, 0, filter(cell, FilterCondition::DateOnOrAfter(None)))
+            .unwrap();
+        assert_eq!(
+            shown_titles(&database, &rows),
+            ["last week", "this week", "today", "no date"]
+        );
+    }
+
+    #[test]
+    fn date_filters_fit_date_properties_only_and_fill_new_rows() {
+        let (mut database, _, cell, view) = database_with(PropertyType::Text, vec![]);
+        assert_eq!(
+            database.add_filter(view, filter(cell, FilterCondition::DateIs(None))),
+            Err(DatabaseError::FilterNotAccepted(cell))
+        );
+        let due = database.add_property("Due", PropertyType::Date).unwrap();
+        database
+            .add_filter(
+                view,
+                filter(due, FilterCondition::DateIs(Some(DateTarget::Tomorrow))),
+            )
+            .unwrap();
+        let today = CalendarDate::new(2026, 11, 27).unwrap();
+        assert_eq!(
+            database.values_for_new_row(database.view(view).unwrap(), today),
+            vec![(
+                due,
+                PropertyValue::Date {
+                    start: CalendarDate::new(2026, 11, 28).unwrap(),
+                    end: None,
+                }
+            )]
         );
     }
 

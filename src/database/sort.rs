@@ -24,6 +24,7 @@ use super::{
     Database, DatabaseError, PagePropertiesValues, PropertyType, PropertyValue, View,
     comparable_text,
 };
+use crate::dates::CalendarDate;
 use crate::ids::{DocumentId, PropertyId, ViewId};
 
 /// Which way a sort orders the rows.
@@ -94,11 +95,13 @@ impl Database {
 
     /// The rows a view shows, in the order it shows them. `rows` are the
     /// rows in their manual order (the order of [`Database::rows`]); the
-    /// result keeps those passing the view's filters (see `filter`), ordered
-    /// by its sorts.
+    /// result keeps those passing the view's filters (see `filter`), seen
+    /// from `today` for relative days, ordered by its sorts.
     ///
     /// ```
-    /// use atelier_core::{Database, DocumentId, PagePropertiesValues, RowContent, SortDirection};
+    /// use atelier_core::{
+    ///     CalendarDate, Database, DocumentId, PagePropertiesValues, RowContent, SortDirection,
+    /// };
     ///
     /// let mut database = Database::new();
     /// let view = database.views()[0].id;
@@ -112,14 +115,20 @@ impl Database {
     ///     RowContent { page: dune, title: "Dune", values: &no_values },
     /// ];
     /// let view = database.view(view).unwrap();
-    /// assert_eq!(database.rows_in_view(view, &rows), [dune, emma]);
+    /// let today = CalendarDate::new(2026, 11, 27).unwrap();
+    /// assert_eq!(database.rows_in_view(view, &rows, today), [dune, emma]);
     /// # Ok::<(), atelier_core::DatabaseError>(())
     /// ```
-    pub fn rows_in_view(&self, view: &View, rows: &[RowContent]) -> Vec<DocumentId> {
+    pub fn rows_in_view(
+        &self,
+        view: &View,
+        rows: &[RowContent],
+        today: CalendarDate,
+    ) -> Vec<DocumentId> {
         // Each row with the keys of its cells, one per sort.
         let mut keyed_rows: Vec<(DocumentId, Vec<Option<SortKey>>)> = rows
             .iter()
-            .filter(|row| self.passes_filters(view, row))
+            .filter(|row| self.passes_filters(view, row, today))
             .map(|row| {
                 let keys = view
                     .sorts
@@ -172,6 +181,15 @@ enum SortKey {
     OptionPositions(Vec<usize>),
     /// A checkbox: unticked (`false`) sorts before ticked.
     Checkbox(bool),
+    /// A date: by its start, then its end (a single day before a period
+    /// starting that day). The same day, a date without a time sorts
+    /// before one with a time.
+    Date {
+        /// The day, or the period's first day.
+        start: CalendarDate,
+        /// The period's last day; `None` for a single day.
+        end: Option<CalendarDate>,
+    },
 }
 
 /// The key of a text cell or of a title, `None` when it is blank.
@@ -207,6 +225,10 @@ fn sort_key(kind: &PropertyType, value: &PropertyValue) -> Option<SortKey> {
         (PropertyType::Checkbox, PropertyValue::Checkbox(ticked)) => {
             Some(SortKey::Checkbox(*ticked))
         }
+        (PropertyType::Date, PropertyValue::Date { start, end }) => Some(SortKey::Date {
+            start: *start,
+            end: *end,
+        }),
         (PropertyType::Select { options }, PropertyValue::Select(option_id)) => {
             let position = options.iter().position(|option| option.id == *option_id)?;
             Some(SortKey::OptionPlace { group: 0, position })
@@ -258,6 +280,16 @@ fn compare_keys(first: &SortKey, second: &SortKey) -> Ordering {
         ) => (first_group, first_position).cmp(&(second_group, second_position)),
         (SortKey::OptionPositions(first), SortKey::OptionPositions(second)) => first.cmp(second),
         (SortKey::Checkbox(first), SortKey::Checkbox(second)) => first.cmp(second),
+        (
+            SortKey::Date {
+                start: first_start,
+                end: first_end,
+            },
+            SortKey::Date {
+                start: second_start,
+                end: second_end,
+            },
+        ) => (first_start, first_end).cmp(&(second_start, second_end)),
         // Keys of one property are always of one kind.
         _ => Ordering::Equal,
     }
@@ -326,7 +358,11 @@ mod tests {
             })
             .collect();
         database
-            .rows_in_view(&database.views()[0], &contents)
+            .rows_in_view(
+                &database.views()[0],
+                &contents,
+                CalendarDate::new(2026, 11, 27).unwrap(),
+            )
             .into_iter()
             .map(|page| {
                 let row = rows.iter().find(|row| row.page == page).unwrap();
@@ -710,6 +746,32 @@ mod tests {
         assert_eq!(
             sort_key(&PropertyType::CreatedTime, &PropertyValue::Number(1.)),
             None
+        );
+    }
+
+    #[test]
+    fn dates_sort_by_start_then_end_and_untimed_days_first() {
+        let day = |month, day| CalendarDate::new(2026, month, day).unwrap();
+        let date = |start, end| Some(PropertyValue::Date { start, end });
+        let (mut database, rows, cell, view) = database_with(
+            PropertyType::Date,
+            vec![
+                ("holidays", date(day(12, 24), Some(day(12, 28)))),
+                (
+                    "evening",
+                    date(day(12, 24).with_time(crate::TimeOfDay::new(18, 0)), None),
+                ),
+                ("none", None),
+                ("christmas eve", date(day(12, 24), None)),
+                ("november", date(day(11, 30), None)),
+            ],
+        );
+        database
+            .set_sort(view, cell, SortDirection::Ascending)
+            .unwrap();
+        assert_eq!(
+            titles_in_view(&database, &rows),
+            ["november", "christmas eve", "holidays", "evening", "none"]
         );
     }
 

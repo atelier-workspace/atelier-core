@@ -70,8 +70,8 @@ pub use crypto::{
     MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
 };
 pub use database::{
-    ColumnWidth, Currency, Database, DatabaseError, FIRST_VIEW_NAME, Filter, FilterCondition,
-    MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, NumberFormat, NumberStyle, OptionColor,
+    ColumnWidth, Currency, Database, DatabaseError, DateTarget, FIRST_VIEW_NAME, Filter,
+    FilterCondition, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, NumberFormat, NumberStyle, OptionColor,
     PagePropertiesValues, PageProperty, Property, PropertyType, PropertyValue, RowContent,
     SelectOption, Sort, SortDirection, StatusGroup, StatusOption, View, ViewLayout,
     comparable_text,

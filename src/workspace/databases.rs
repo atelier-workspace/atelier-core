@@ -16,6 +16,7 @@ use crate::database::{
     Database, DatabaseError, OptionColor, PagePropertiesValues, PropertyType, PropertyValue,
     RowContent, StatusGroup, View,
 };
+use crate::dates::CalendarDate;
 use crate::ids::{DocumentId, PropertyId, SelectOptionId, ViewId};
 use crate::page::Page;
 
@@ -230,12 +231,14 @@ impl Workspace {
 
     /// The rows a view of a database shows, in the order it shows them (see
     /// [`Database::rows_in_view`]). Rows whose values are not in memory
-    /// have empty cells. Refused if `database_id` is not a loaded database
-    /// (call [`Workspace::open_database`] first) or the view doesn't exist.
+    /// have empty cells. Relative days in filters ("before today") are seen
+    /// from `today`. Refused if `database_id` is not a loaded database (call
+    /// [`Workspace::open_database`] first) or the view doesn't exist.
     pub fn rows_in_view(
         &self,
         database_id: DocumentId,
         view: ViewId,
+        today: CalendarDate,
     ) -> Result<Vec<DocumentId>, DatabaseError> {
         let database = self
             .database(database_id)
@@ -243,7 +246,7 @@ impl Workspace {
         let view = database
             .view(view)
             .ok_or(DatabaseError::UnknownView(view))?;
-        self.rows_shown_by(database_id, view)
+        self.rows_shown_by(database_id, view, today)
     }
 
     /// The rows `view` would show in a database, in order, whether or not
@@ -254,6 +257,7 @@ impl Workspace {
         &self,
         database_id: DocumentId,
         view: &View,
+        today: CalendarDate,
     ) -> Result<Vec<DocumentId>, DatabaseError> {
         let database = self
             .database(database_id)
@@ -268,7 +272,7 @@ impl Workspace {
                 values: self.property_values(row_id).unwrap_or(&no_values),
             })
             .collect();
-        Ok(database.rows_in_view(view, &rows))
+        Ok(database.rows_in_view(view, &rows, today))
     }
 
     /// Sets the value of a row's cell. Refused if the page is not a row of a
@@ -498,17 +502,17 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            workspace.rows_in_view(books, view),
+            workspace.rows_in_view(books, view, CalendarDate::today()),
             Ok(vec![dune, emma, sapiens])
         );
         workspace.undo(caret);
         assert_eq!(
-            workspace.rows_in_view(books, view),
+            workspace.rows_in_view(books, view, CalendarDate::today()),
             Ok(vec![sapiens, dune, emma])
         );
         let unknown = ViewId::new();
         assert_eq!(
-            workspace.rows_in_view(books, unknown),
+            workspace.rows_in_view(books, unknown, CalendarDate::today()),
             Err(DatabaseError::UnknownView(unknown))
         );
     }
@@ -537,12 +541,21 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(workspace.rows_in_view(books, view), Ok(vec![emma]));
+        assert_eq!(
+            workspace.rows_in_view(books, view, CalendarDate::today()),
+            Ok(vec![emma])
+        );
         let mut draft = workspace.database(books).unwrap().views()[0].clone();
         draft.filters.clear();
-        assert_eq!(workspace.rows_shown_by(books, &draft), Ok(vec![dune, emma]));
+        assert_eq!(
+            workspace.rows_shown_by(books, &draft, CalendarDate::today()),
+            Ok(vec![dune, emma])
+        );
         workspace.undo(caret);
-        assert_eq!(workspace.rows_in_view(books, view), Ok(vec![dune, emma]));
+        assert_eq!(
+            workspace.rows_in_view(books, view, CalendarDate::today()),
+            Ok(vec![dune, emma])
+        );
     }
 
     #[test]
