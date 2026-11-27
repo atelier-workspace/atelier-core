@@ -97,12 +97,21 @@ impl View {
 
 /// How a view lays out the rows of a database.
 ///
-/// Only the table exists today. A new layout goes **last**: the saved
-/// format stores a layout by its position.
+/// A new layout goes **last**: the saved format stores a layout by its
+/// position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewLayout {
     /// A header with the properties, then one line per page.
     Table,
+    /// A grid of cards: each page's title, then its shown properties.
+    Gallery,
+    /// Cards in columns, one per option of a select or status property
+    /// (see `board`).
+    Board {
+        /// The property whose options make the columns; `None` until one
+        /// is chosen (the database has no select or status property).
+        group_by: Option<PropertyId>,
+    },
 }
 
 impl ViewLayout {
@@ -110,6 +119,8 @@ impl ViewLayout {
     pub fn label(self) -> &'static str {
         match self {
             ViewLayout::Table => "Table",
+            ViewLayout::Gallery => "Gallery",
+            ViewLayout::Board { .. } => "Board",
         }
     }
 }
@@ -138,8 +149,19 @@ impl Database {
     }
 
     /// Adds a view after the existing ones, showing every property, and
-    /// returns its id.
+    /// returns its id. A board grouping by nothing, or by a property that
+    /// can't group one, groups by the default property
+    /// ([`Database::default_group_by`]).
     pub fn add_view(&mut self, name: impl Into<String>, layout: ViewLayout) -> ViewId {
+        let layout = match layout {
+            ViewLayout::Board {
+                group_by: Some(property),
+            } if self.check_group_by(property).is_ok() => layout,
+            ViewLayout::Board { .. } => ViewLayout::Board {
+                group_by: self.default_group_by(),
+            },
+            other => other,
+        };
         let view = View::new(name, layout);
         let view_id = view.id;
         self.views.push(view);
@@ -156,12 +178,27 @@ impl Database {
         Ok(())
     }
 
-    /// Changes how a view lays out the rows. Its other settings stay.
+    /// Changes how a view lays out the rows. Its other settings stay. A
+    /// board that groups by nothing groups by the database's first status
+    /// or select property ([`Database::default_group_by`]). Refused for a
+    /// board grouping by a property that can't group one.
     pub fn set_view_layout(
         &mut self,
         view: ViewId,
         layout: ViewLayout,
     ) -> Result<(), DatabaseError> {
+        let layout = match layout {
+            ViewLayout::Board { group_by: None } => ViewLayout::Board {
+                group_by: self.default_group_by(),
+            },
+            ViewLayout::Board {
+                group_by: Some(property),
+            } => {
+                self.check_group_by(property)?;
+                layout
+            }
+            other => other,
+        };
         self.view_mut(view)?.layout = layout;
         Ok(())
     }
@@ -274,6 +311,11 @@ impl Database {
                 .retain(|column| column.property != property);
             view.sorts.retain(|sort| sort.property != property);
             view.filters.retain(|filter| filter.property != property);
+            if let ViewLayout::Board { group_by } = &mut view.layout
+                && *group_by == Some(property)
+            {
+                *group_by = None;
+            }
         }
     }
 

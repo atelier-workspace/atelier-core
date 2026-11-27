@@ -14,8 +14,8 @@
 use super::Workspace;
 use crate::block::BlockKind;
 use crate::database::{
-    Database, DatabaseError, OptionColor, PagePropertiesValues, PropertyType, PropertyValue,
-    RowContent, StatusGroup, View,
+    BoardColumn, Database, DatabaseError, OptionColor, PagePropertiesValues, PropertyType,
+    PropertyValue, RowContent, StatusGroup, View, ViewLayout,
 };
 use crate::dates::CalendarDate;
 use crate::ids::{DocumentId, PropertyId, SelectOptionId, ViewId};
@@ -293,6 +293,110 @@ impl Workspace {
         Ok(database.rows_in_view(view, &rows, today))
     }
 
+    /// The columns of a board view of a database (see
+    /// [`Database::board_columns`]), for `view` whether or not it is saved.
+    /// `None` when the database isn't loaded, the view isn't a board, or it
+    /// groups by nothing.
+    pub fn board_columns(
+        &self,
+        database_id: DocumentId,
+        view: &View,
+        today: CalendarDate,
+    ) -> Option<Vec<BoardColumn>> {
+        let database = self.database(database_id)?;
+        let no_values = PagePropertiesValues::new();
+        let rows: Vec<RowContent> = database
+            .rows()
+            .iter()
+            .map(|&row_id| RowContent {
+                page: row_id,
+                title: self.info(row_id).map_or("", |info| info.title.as_str()),
+                values: self.property_values(row_id).unwrap_or(&no_values),
+            })
+            .collect();
+        database.board_columns(view, &rows, today)
+    }
+
+    /// Moves a board's card to the column of `option` (`None`: the column
+    /// of the rows without a value), by setting or clearing its value. When
+    /// the board isn't sorted, the card also takes its place in the manual
+    /// order: right before the card `before`, or after the column's last
+    /// card when `before` is `None`.
+    ///
+    /// Refused if the view isn't a board grouping by a property, or the
+    /// page isn't a row of the database.
+    pub fn move_card(
+        &mut self,
+        database_id: DocumentId,
+        view_id: ViewId,
+        row: DocumentId,
+        option: Option<SelectOptionId>,
+        before: Option<DocumentId>,
+    ) -> Result<(), DatabaseError> {
+        let database = self
+            .database(database_id)
+            .ok_or(DatabaseError::NotADatabase(database_id))?;
+        if !database.rows().contains(&row) {
+            return Err(DatabaseError::NotARow(row));
+        }
+        let view = database
+            .view(view_id)
+            .ok_or(DatabaseError::UnknownView(view_id))?;
+        let ViewLayout::Board {
+            group_by: Some(group_by),
+        } = view.layout
+        else {
+            return Err(DatabaseError::NotABoard(view_id));
+        };
+        let is_sorted = !view.sorts.is_empty();
+        let kind = database
+            .property(group_by)
+            .ok_or(DatabaseError::UnknownProperty(group_by))?
+            .kind
+            .clone();
+        match option {
+            Some(option) => {
+                let value = match kind {
+                    PropertyType::Status { .. } => PropertyValue::Status(option),
+                    _ => PropertyValue::Select(option),
+                };
+                self.set_property_value(row, group_by, value)?;
+            }
+            None => self.clear_property_value(row, group_by)?,
+        }
+        if is_sorted {
+            return Ok(());
+        }
+        let database = self
+            .database(database_id)
+            .ok_or(DatabaseError::NotADatabase(database_id))?;
+        let index_of = |page: DocumentId| database.rows().iter().position(|&each| each == page);
+        let gap = match before.filter(|&before| before != row) {
+            Some(before) => index_of(before),
+            None => {
+                let view = database
+                    .view(view_id)
+                    .ok_or(DatabaseError::UnknownView(view_id))?
+                    .clone();
+                self.board_columns(database_id, &view, CalendarDate::today())
+                    .and_then(|columns| {
+                        columns
+                            .into_iter()
+                            .find(|column| column.option == option)?
+                            .rows
+                            .into_iter()
+                            .rfind(|&page| page != row)
+                    })
+                    .and_then(index_of)
+                    .map(|last| last + 1)
+            }
+        };
+        if let Some(gap) = gap {
+            self.edit_database(database_id, |database, _| database.move_rows(&[row], gap))?;
+        }
+        Ok(())
+    }
+
     /// Sets the value of a row's cell. Refused if the page is not a row of a
     /// database, if the property doesn't exist or doesn't store values
     /// (title, times), or if the value doesn't fit its type.
@@ -453,6 +557,114 @@ mod tests {
         workspace.open_database(books_copy);
         assert_eq!(workspace.database(books_copy).unwrap().rows().len(), 1);
         assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    /// A "Tasks" database with a status, a board grouping by it, and rows
+    /// Write (no status), Read (done) and Ship (done), in that order.
+    fn tasks_board() -> (
+        Workspace,
+        DocumentId,
+        ViewId,
+        [DocumentId; 3],
+        Vec<SelectOptionId>,
+    ) {
+        let mut workspace = Workspace::new();
+        let tasks = workspace.create_database("Tasks");
+        let status = workspace
+            .add_property(tasks, "Status", PropertyType::status_with_default_options())
+            .unwrap();
+        let options = workspace
+            .database(tasks)
+            .unwrap()
+            .property(status)
+            .unwrap()
+            .kind
+            .option_ids();
+        let rows = ["Write", "Read", "Ship"]
+            .map(|title| workspace.add_database_row(tasks, title).unwrap());
+        for &row in &rows[1..] {
+            workspace
+                .set_property_value(row, status, PropertyValue::Status(options[2]))
+                .unwrap();
+        }
+        let board = workspace
+            .edit_database(tasks, |database, _| {
+                Ok(database.add_view("Board", ViewLayout::Board { group_by: None }))
+            })
+            .unwrap();
+        (workspace, tasks, board, rows, options)
+    }
+
+    fn column_rows(
+        workspace: &Workspace,
+        tasks: DocumentId,
+        board: ViewId,
+    ) -> Vec<Vec<DocumentId>> {
+        let view = workspace
+            .database(tasks)
+            .unwrap()
+            .view(board)
+            .unwrap()
+            .clone();
+        workspace
+            .board_columns(tasks, &view, CalendarDate::today())
+            .unwrap()
+            .into_iter()
+            .map(|column| column.rows)
+            .collect()
+    }
+
+    #[test]
+    fn a_new_board_groups_by_the_first_status() {
+        let (workspace, tasks, board, [write, read, ship], _) = tasks_board();
+        let _ = workspace.database(tasks).unwrap().view(board).unwrap();
+        assert_eq!(
+            column_rows(&workspace, tasks, board),
+            vec![vec![write], vec![], vec![], vec![read, ship]]
+        );
+    }
+
+    #[test]
+    fn a_card_moves_to_another_column_and_place_and_undo_brings_it_back() {
+        let (mut workspace, tasks, board, [write, read, ship], options) = tasks_board();
+        let caret = PageCaret {
+            page: tasks,
+            caret: Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, EditKind::Other);
+        workspace
+            .move_card(tasks, board, write, Some(options[2]), Some(ship))
+            .unwrap();
+        assert_eq!(
+            column_rows(&workspace, tasks, board),
+            vec![vec![], vec![], vec![], vec![read, write, ship]]
+        );
+        workspace.undo(caret);
+        assert_eq!(
+            column_rows(&workspace, tasks, board),
+            vec![vec![write], vec![], vec![], vec![read, ship]]
+        );
+        // Without a card to go before: the end of the column.
+        workspace
+            .move_card(tasks, board, write, Some(options[2]), None)
+            .unwrap();
+        assert_eq!(
+            column_rows(&workspace, tasks, board)[3],
+            [read, ship, write]
+        );
+        workspace.move_card(tasks, board, ship, None, None).unwrap();
+        assert_eq!(column_rows(&workspace, tasks, board)[0], [ship]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_card_cannot_move_on_a_table() {
+        let (mut workspace, tasks, _, [write, ..], options) = tasks_board();
+        let table = workspace.database(tasks).unwrap().views()[0].id;
+        assert_eq!(
+            workspace.move_card(tasks, table, write, Some(options[0]), None),
+            Err(DatabaseError::NotABoard(table))
+        );
     }
 
     #[test]

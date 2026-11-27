@@ -67,6 +67,10 @@ pub enum DatabaseError {
     /// A filter's condition doesn't fit the property's type, names an
     /// option the property doesn't have, or a number that isn't finite.
     FilterNotAccepted(PropertyId),
+    /// The view isn't a board: it has no columns to group by.
+    NotABoard(ViewId),
+    /// A board can't group by this property (only select and status can).
+    CannotGroupBy(PropertyId),
 }
 
 impl fmt::Display for DatabaseError {
@@ -127,6 +131,10 @@ impl fmt::Display for DatabaseError {
             DatabaseError::FilterNotAccepted(id) => {
                 write!(formatter, "the filter doesn't fit property {:?}", id.0)
             }
+            DatabaseError::NotABoard(id) => write!(formatter, "view {:?} is not a board", id.0),
+            DatabaseError::CannotGroupBy(id) => {
+                write!(formatter, "a board can't group by property {:?}", id.0)
+            }
         }
     }
 }
@@ -146,6 +154,7 @@ impl Database {
     /// - each view sorts by existing properties, each once;
     /// - each view's filters are on existing properties, with conditions
     ///   that fit their types;
+    /// - a board groups by a select or status property, or by none;
     /// - every property and view icon is valid.
     ///
     /// The values of each page are checked by
@@ -226,6 +235,12 @@ impl Database {
             }
             for filter in &view.filters {
                 self.check_filter(filter)?;
+            }
+            if let super::ViewLayout::Board {
+                group_by: Some(property),
+            } = view.layout
+            {
+                self.check_group_by(property)?;
             }
         }
         Ok(())

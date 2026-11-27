@@ -99,6 +99,7 @@ impl Database {
             }
         }
         self.tidy_filters_of(property);
+        self.tidy_boards_of(property);
         Ok(())
     }
 

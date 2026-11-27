@@ -25,10 +25,12 @@
 //! - `filter`: [`Filter`], choosing which rows a view shows;
 //! - `view`: [`View`], one way of showing the database (a tab), and
 //!   changing views;
+//! - `board`: [`BoardColumn`], a board's rows in columns;
 //! - `invariants`: the rules of a database, checked by
 //!   [`Database::validate`].
 
 mod adoption;
+mod board;
 mod conversion;
 mod date_filter;
 mod date_value;
@@ -44,6 +46,7 @@ mod sort;
 mod value;
 mod view;
 
+pub use board::{BoardColumn, can_group_by};
 pub use date_filter::DateTarget;
 pub use filter::{Filter, FilterCondition};
 pub use invariants::DatabaseError;
