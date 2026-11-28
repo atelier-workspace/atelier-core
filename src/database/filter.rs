@@ -300,14 +300,14 @@ impl Database {
         today: CalendarDate,
     ) -> bool {
         view.filters.iter().all(|filter| {
-            let Some(property) = self.property(filter.property) else {
+            let Some(property) = self.source.property(filter.property) else {
                 return true;
             };
             if property.kind == PropertyType::Title {
                 let title = PropertyValue::Text(row.title.to_string());
                 return filter.condition.matches(Some(&title), today);
             }
-            let value = self.visible_value(row.values, property.id);
+            let value = self.source.visible_value(row.values, property.id);
             filter.condition.matches(value, today)
         })
     }
@@ -326,7 +326,7 @@ impl Database {
     ) -> Vec<(PropertyId, PropertyValue)> {
         let mut values: Vec<(PropertyId, PropertyValue)> = Vec::new();
         for filter in &view.filters {
-            let Some(property) = self.property(filter.property) else {
+            let Some(property) = self.source.property(filter.property) else {
                 continue;
             };
             if !property.kind.stores_value()
@@ -368,6 +368,7 @@ impl Database {
     /// fit the property's type.
     pub(super) fn check_filter(&self, filter: &Filter) -> Result<(), DatabaseError> {
         let property = self
+            .source
             .property(filter.property)
             .ok_or(DatabaseError::UnknownProperty(filter.property))?;
         if !filter.condition.fits(&property.kind) {
@@ -380,7 +381,11 @@ impl Database {
     /// changed: removed options leave the option lists, and filters whose
     /// condition no longer fits the type are removed.
     pub(super) fn tidy_filters_of(&mut self, property: PropertyId) {
-        let Some(kind) = self.property(property).map(|found| found.kind.clone()) else {
+        let Some(kind) = self
+            .source
+            .property(property)
+            .map(|found| found.kind.clone())
+        else {
             return;
         };
         let known_options = kind.option_ids();
@@ -448,14 +453,17 @@ mod tests {
         cells: Vec<(&str, Option<PropertyValue>)>,
     ) -> (Database, Vec<TestRow>, PropertyId, ViewId) {
         let mut database = Database::new();
-        let property = database.add_property("Cell", kind).unwrap();
+        let property = database.source_mut().add_property("Cell", kind).unwrap();
         let view = database.views()[0].id;
         let rows = cells
             .into_iter()
             .map(|(title, value)| {
                 let mut values = PagePropertiesValues::new();
                 if let Some(value) = value {
-                    database.set_value(&mut values, property, value).unwrap();
+                    database
+                        .source()
+                        .set_value(&mut values, property, value)
+                        .unwrap();
                 }
                 TestRow {
                     page: DocumentId::new(),
@@ -527,7 +535,7 @@ mod tests {
             PropertyType::Text,
             vec![("Dune", None), ("Children of Dune", None), ("Emma", None)],
         );
-        let title = database.title_property().id;
+        let title = database.source().title_property().id;
         database
             .add_filter(
                 view,
@@ -621,6 +629,7 @@ mod tests {
         );
         let [novel, essay] = ["Novel", "Essay"].map(|name| {
             database
+                .source_mut()
                 .add_select_option(cell, name, OptionColor::Default)
                 .unwrap()
         });
@@ -629,6 +638,7 @@ mod tests {
             .zip([vec![novel], vec![essay], vec![novel, essay]])
         {
             database
+                .source()
                 .set_value(&mut row.values, cell, PropertyValue::MultiSelect(chosen))
                 .unwrap();
         }
@@ -672,7 +682,7 @@ mod tests {
                 ("Emma", None),
             ],
         );
-        let title = database.title_property().id;
+        let title = database.source().title_property().id;
         database
             .add_filter(view, filter(cell, FilterCondition::IsNotEmpty))
             .unwrap();
@@ -703,6 +713,7 @@ mod tests {
         assert!(database.view(view).unwrap().filters.is_empty());
 
         let created = database
+            .source_mut()
             .add_property("Created", PropertyType::CreatedTime)
             .unwrap();
         assert_eq!(
@@ -721,6 +732,7 @@ mod tests {
         );
         let [red, blue] = ["Red", "Blue"].map(|name| {
             database
+                .source_mut()
                 .add_select_option(cell, name, OptionColor::Default)
                 .unwrap()
         });
@@ -794,19 +806,29 @@ mod tests {
         let mut database = Database::new();
         let view = database.views()[0].id;
         let owned = database
+            .source_mut()
             .add_property("Owned", PropertyType::Checkbox)
             .unwrap();
         let status = database
+            .source_mut()
             .add_property("Status", PropertyType::status_with_default_options())
             .unwrap();
-        let note = database.add_property("Note", PropertyType::Text).unwrap();
-        let done = database.property(status).unwrap().kind.option_ids()[2];
+        let note = database
+            .source_mut()
+            .add_property("Note", PropertyType::Text)
+            .unwrap();
+        let done = database
+            .source()
+            .property(status)
+            .unwrap()
+            .kind
+            .option_ids()[2];
         for new_filter in [
             filter(owned, FilterCondition::IsChecked(true)),
             filter(status, FilterCondition::IsAnyOf(vec![done])),
             filter(note, FilterCondition::TextContains("later".into())),
             filter(
-                database.title_property().id,
+                database.source().title_property().id,
                 FilterCondition::TextIs("x".into()),
             ),
         ] {
@@ -869,7 +891,10 @@ mod tests {
             database.add_filter(view, filter(cell, FilterCondition::DateIs(None))),
             Err(DatabaseError::FilterNotAccepted(cell))
         );
-        let due = database.add_property("Due", PropertyType::Date).unwrap();
+        let due = database
+            .source_mut()
+            .add_property("Due", PropertyType::Date)
+            .unwrap();
         database
             .add_filter(
                 view,

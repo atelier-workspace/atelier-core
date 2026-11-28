@@ -72,7 +72,7 @@ impl Database {
         property: PropertyId,
         direction: SortDirection,
     ) -> Result<(), DatabaseError> {
-        self.property_index(property)?;
+        self.source.property_index(property)?;
         let view = self.view_mut(view)?;
         match view.sorts.iter_mut().find(|sort| sort.property == property) {
             Some(sort) => sort.direction = direction,
@@ -94,7 +94,7 @@ impl Database {
     }
 
     /// The rows a view shows, in the order it shows them. `rows` are the
-    /// rows in their manual order (the order of [`Database::rows`]); the
+    /// rows in their manual order (the order of [`DataSource::rows`](super::DataSource::rows)); the
     /// result keeps those passing the view's filters (see `filter`), seen
     /// from `today` for relative days, ordered by its sorts.
     ///
@@ -105,7 +105,7 @@ impl Database {
     ///
     /// let mut database = Database::new();
     /// let view = database.views()[0].id;
-    /// let title = database.title_property().id;
+    /// let title = database.source().title_property().id;
     /// database.set_sort(view, title, SortDirection::Ascending)?;
     ///
     /// let no_values = PagePropertiesValues::new();
@@ -149,11 +149,11 @@ impl Database {
     /// The sort key of one cell of a row, `None` if the cell is empty (or
     /// the property doesn't exist).
     fn cell_sort_key(&self, row: &RowContent, property: PropertyId) -> Option<SortKey> {
-        let property = self.property(property)?;
+        let property = self.source.property(property)?;
         if property.kind == PropertyType::Title {
             return text_key(row.title);
         }
-        let value = self.visible_value(row.values, property.id)?;
+        let value = self.source.visible_value(row.values, property.id)?;
         sort_key(&property.kind, value)
     }
 }
@@ -379,7 +379,7 @@ mod tests {
         cells: Vec<(&str, Option<PropertyValue>)>,
     ) -> (Database, Vec<TestRow>, PropertyId, ViewId) {
         let mut database = Database::new();
-        let property = database.add_property("Cell", kind).unwrap();
+        let property = database.source_mut().add_property("Cell", kind).unwrap();
         let view = database.views()[0].id;
         let rows = cells
             .into_iter()
@@ -387,6 +387,7 @@ mod tests {
                 let mut row = TestRow::new(title);
                 if let Some(value) = value {
                     database
+                        .source()
                         .set_value(&mut row.values, property, value)
                         .unwrap();
                 }
@@ -405,7 +406,7 @@ mod tests {
     #[test]
     fn a_new_sort_goes_last_and_an_existing_one_changes_direction() {
         let (mut database, _, cell, view) = database_with(PropertyType::Text, vec![]);
-        let title = database.title_property().id;
+        let title = database.source().title_property().id;
         database
             .set_sort(view, cell, SortDirection::Ascending)
             .unwrap();
@@ -502,7 +503,7 @@ mod tests {
             PropertyType::Text,
             vec![("emma", None), ("", None), ("Émile", None), ("Dune", None)],
         );
-        let title = database.title_property().id;
+        let title = database.source().title_property().id;
         database
             .set_sort(view, title, SortDirection::Ascending)
             .unwrap();
@@ -557,15 +558,19 @@ mod tests {
             vec![("high", None), ("low", None), ("none", None)],
         );
         let low = database
+            .source_mut()
             .add_select_option(cell, "Low", OptionColor::Green)
             .unwrap();
         let high = database
+            .source_mut()
             .add_select_option(cell, "High", OptionColor::Red)
             .unwrap();
         database
+            .source()
             .set_value(&mut rows[0].values, cell, PropertyValue::Select(high))
             .unwrap();
         database
+            .source()
             .set_value(&mut rows[1].values, cell, PropertyValue::Select(low))
             .unwrap();
         database
@@ -583,10 +588,11 @@ mod tests {
         );
         // Added last to the menu, but in the To-do group.
         let blocked = database
+            .source_mut()
             .add_status_option(cell, "Blocked", OptionColor::Red, StatusGroup::ToDo)
             .unwrap();
         let option_named = |database: &Database, name: &str| -> SelectOptionId {
-            match &database.property(cell).unwrap().kind {
+            match &database.source().property(cell).unwrap().kind {
                 PropertyType::Status { options } => {
                     options
                         .iter()
@@ -602,6 +608,7 @@ mod tests {
         let in_progress = option_named(&database, "In progress");
         for (row, option) in rows.iter_mut().zip([done, blocked, in_progress]) {
             database
+                .source()
                 .set_value(&mut row.values, cell, PropertyValue::Status(option))
                 .unwrap();
         }
@@ -640,7 +647,7 @@ mod tests {
                 ("Persuasion", Some(text("austen"))),
             ],
         );
-        let title = database.title_property().id;
+        let title = database.source().title_property().id;
         database
             .set_sort(view, cell, SortDirection::Ascending)
             .unwrap();
@@ -695,6 +702,7 @@ mod tests {
     fn sort_keys_of_options_are_their_place_in_the_menu() {
         let mut database = Database::new();
         let tags = database
+            .source_mut()
             .add_property(
                 "Tags",
                 PropertyType::MultiSelect {
@@ -704,10 +712,11 @@ mod tests {
             .unwrap();
         let [novel, classic, short] = ["Novel", "Classic", "Short"].map(|name| {
             database
+                .source_mut()
                 .add_select_option(tags, name, OptionColor::Default)
                 .unwrap()
         });
-        let kind = database.property(tags).unwrap().kind.clone();
+        let kind = database.source().property(tags).unwrap().kind.clone();
         assert_eq!(
             sort_key(&kind, &PropertyValue::MultiSelect(vec![short, novel])),
             Some(SortKey::OptionPositions(vec![2, 0]))

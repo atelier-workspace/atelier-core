@@ -132,8 +132,8 @@ impl Workspace {
                     self.edit_page(page_id, |page| std::mem::take(&mut page.properties))?;
                 self.edit_page(parent_id, |parent| match &mut parent.database {
                     Some(database) => {
-                        database.adopt(&mut values);
-                        database.add_row(page_id);
+                        database.source_mut().adopt(&mut values);
+                        database.source_mut().add_row(page_id);
                     }
                     None => parent.append_page_block(page_id),
                 })?;

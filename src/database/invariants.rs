@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use super::{Database, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, PropertyType};
+use super::{DataSource, Database, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, PropertyType};
 use crate::ids::{DocumentId, PropertyId, SelectOptionId, ViewId};
 
 /// Why a database operation was refused, or which rule a database breaks.
@@ -160,6 +160,71 @@ impl Database {
     /// The values of each page are checked by
     /// [`PagePropertiesValues::validate`](super::PagePropertiesValues::validate).
     pub fn validate(&self) -> Result<(), DatabaseError> {
+        self.source.validate()?;
+        self.validate_views()
+    }
+
+    /// The view rules of [`Database::validate`].
+    fn validate_views(&self) -> Result<(), DatabaseError> {
+        if self.views.is_empty() {
+            return Err(DatabaseError::NoView);
+        }
+        let title = self.source.title_property().id;
+        let mut seen_views = HashSet::new();
+        for view in &self.views {
+            if !seen_views.insert(view.id) {
+                return Err(DatabaseError::DuplicateView(view.id));
+            }
+            super::view::check_icon(view.icon.as_ref())?;
+            let mut seen_hidden = HashSet::new();
+            for &hidden in &view.hidden_properties {
+                if hidden == title {
+                    return Err(DatabaseError::CannotHideTitle);
+                }
+                self.source
+                    .property(hidden)
+                    .ok_or(DatabaseError::UnknownProperty(hidden))?;
+                if !seen_hidden.insert(hidden) {
+                    return Err(DatabaseError::DuplicateProperty(hidden));
+                }
+            }
+            let mut seen_widths = HashSet::new();
+            for column in &view.column_widths {
+                self.source
+                    .property(column.property)
+                    .ok_or(DatabaseError::UnknownProperty(column.property))?;
+                let in_range = (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&column.width);
+                if !in_range || !seen_widths.insert(column.property) {
+                    return Err(DatabaseError::InvalidColumnWidth(column.property));
+                }
+            }
+            let mut seen_sorts = HashSet::new();
+            for sort in &view.sorts {
+                self.source
+                    .property(sort.property)
+                    .ok_or(DatabaseError::UnknownProperty(sort.property))?;
+                if !seen_sorts.insert(sort.property) {
+                    return Err(DatabaseError::DuplicateProperty(sort.property));
+                }
+            }
+            for filter in &view.filters {
+                self.check_filter(filter)?;
+            }
+            if let super::ViewLayout::Board {
+                group_by: Some(property),
+            } = view.layout
+            {
+                self.check_group_by(property)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DataSource {
+    /// The data source rules of [`Database::validate`]: a single title,
+    /// first; unique property, option and row ids; valid property icons.
+    pub(super) fn validate(&self) -> Result<(), DatabaseError> {
         match self.properties.first() {
             Some(first) if first.kind == PropertyType::Title => {}
             _ => return Err(DatabaseError::TitleMustBeFirst),
@@ -188,59 +253,6 @@ impl Database {
         for &row in &self.rows {
             if !seen_rows.insert(row) {
                 return Err(DatabaseError::DuplicateRow(row));
-            }
-        }
-        self.validate_views()
-    }
-
-    /// The view rules of [`Database::validate`].
-    fn validate_views(&self) -> Result<(), DatabaseError> {
-        if self.views.is_empty() {
-            return Err(DatabaseError::NoView);
-        }
-        let title = self.title_property().id;
-        let mut seen_views = HashSet::new();
-        for view in &self.views {
-            if !seen_views.insert(view.id) {
-                return Err(DatabaseError::DuplicateView(view.id));
-            }
-            super::view::check_icon(view.icon.as_ref())?;
-            let mut seen_hidden = HashSet::new();
-            for &hidden in &view.hidden_properties {
-                if hidden == title {
-                    return Err(DatabaseError::CannotHideTitle);
-                }
-                self.property(hidden)
-                    .ok_or(DatabaseError::UnknownProperty(hidden))?;
-                if !seen_hidden.insert(hidden) {
-                    return Err(DatabaseError::DuplicateProperty(hidden));
-                }
-            }
-            let mut seen_widths = HashSet::new();
-            for column in &view.column_widths {
-                self.property(column.property)
-                    .ok_or(DatabaseError::UnknownProperty(column.property))?;
-                let in_range = (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&column.width);
-                if !in_range || !seen_widths.insert(column.property) {
-                    return Err(DatabaseError::InvalidColumnWidth(column.property));
-                }
-            }
-            let mut seen_sorts = HashSet::new();
-            for sort in &view.sorts {
-                self.property(sort.property)
-                    .ok_or(DatabaseError::UnknownProperty(sort.property))?;
-                if !seen_sorts.insert(sort.property) {
-                    return Err(DatabaseError::DuplicateProperty(sort.property));
-                }
-            }
-            for filter in &view.filters {
-                self.check_filter(filter)?;
-            }
-            if let super::ViewLayout::Board {
-                group_by: Some(property),
-            } = view.layout
-            {
-                self.check_group_by(property)?;
             }
         }
         Ok(())

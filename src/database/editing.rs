@@ -1,5 +1,5 @@
-//! Changing a database: its properties, their options, and the values of
-//! its pages.
+//! Changing a database's data source: its properties, their options, and
+//! the values of its pages; and the few changes that also tidy the views.
 //!
 //! Every operation checks its request first and changes nothing when it is
 //! refused. Changes to a property apply to the pages **in** the database,
@@ -8,14 +8,16 @@
 
 use super::conversion::convert;
 use super::page_properties_values::{ValueChange, property_snapshot};
+use super::view::check_icon;
 use super::{
-    Database, DatabaseError, OptionColor, PagePropertiesValues, Property, PropertyType,
+    DataSource, Database, DatabaseError, OptionColor, PagePropertiesValues, Property, PropertyType,
     PropertyValue,
 };
 use super::{SelectOption, StatusGroup, StatusOption};
 use crate::ids::{PropertyId, SelectOptionId};
+use crate::page::PageIcon;
 
-impl Database {
+impl DataSource {
     // --- Properties ---------------------------------------------------------
 
     /// Adds a property after the existing ones, and returns its id. The pages
@@ -48,9 +50,10 @@ impl Database {
         Ok(())
     }
 
-    /// Removes a property, and its value in every page of the database. The
-    /// views that hid it forget it. Refused for the title.
-    pub fn remove_property<'page>(
+    /// Removes a property, and its value in every page of the database.
+    /// Refused for the title. The views are tidied by
+    /// [`Database::remove_property`], the only caller.
+    pub(super) fn remove_property<'page>(
         &mut self,
         property: PropertyId,
         pages_in_database: impl IntoIterator<Item = &'page mut PagePropertiesValues>,
@@ -60,7 +63,6 @@ impl Database {
             return Err(DatabaseError::CannotRemoveTitle);
         }
         self.properties.remove(index);
-        self.forget_property_in_views(property);
         for page in pages_in_database {
             page.remove(property);
         }
@@ -71,8 +73,9 @@ impl Database {
     /// the database: what can be converted is kept (options are matched by
     /// name, or created), the rest is emptied. Pages that left the database
     /// keep their values, converted if they come back. Refused for the title
-    /// and to make a second title.
-    pub fn change_property_type<'page>(
+    /// and to make a second title. The views are tidied by
+    /// [`Database::change_property_type`], the only caller.
+    pub(super) fn change_property_type<'page>(
         &mut self,
         property: PropertyId,
         new_kind: PropertyType,
@@ -98,8 +101,6 @@ impl Database {
                 None => page.remove(property),
             }
         }
-        self.tidy_filters_of(property);
-        self.tidy_boards_of(property);
         Ok(())
     }
 
@@ -147,10 +148,24 @@ impl Database {
         Ok(())
     }
 
+    /// Gives a property an icon, or `None` to show its type's icon again.
+    /// Only the database changes: the pages' snapshots take the icon the
+    /// next time their value is set. Refused for a blank emoji or a
+    /// malformed symbol name.
+    pub fn set_property_icon(
+        &mut self,
+        property: PropertyId,
+        icon: Option<PageIcon>,
+    ) -> Result<(), DatabaseError> {
+        check_icon(icon.as_ref())?;
+        self.property_mut(property)?.icon = icon;
+        Ok(())
+    }
+
     // --- Options ------------------------------------------------------------
 
     /// Adds an option to a select or multi-select property, and returns its
-    /// id. Status properties use [`Database::add_status_option`].
+    /// id. Status properties use [`DataSource::add_status_option`].
     pub fn add_select_option(
         &mut self,
         property: PropertyId,
@@ -217,8 +232,9 @@ impl Database {
 
     /// Removes an option, and takes it out of the pages of the database: a
     /// select or status cell that showed it becomes empty, a multi-select
-    /// loses it.
-    pub fn remove_option<'page>(
+    /// loses it. The views are tidied by [`Database::remove_option`], the
+    /// only caller.
+    pub(super) fn remove_option<'page>(
         &mut self,
         property: PropertyId,
         option: SelectOptionId,
@@ -259,7 +275,6 @@ impl Database {
                 _ => ValueChange::Keep,
             });
         }
-        self.tidy_filters_of(property);
         Ok(())
     }
 
@@ -358,6 +373,56 @@ impl Database {
     }
 }
 
+/// The changes to the data that also concern the views: the data source
+/// changes, then the views forget or tidy what no longer fits.
+impl Database {
+    /// Removes a property, and its value in every page of the database. The
+    /// views forget it (hidden, width, sort, filter, board grouping).
+    /// Refused for the title.
+    pub fn remove_property<'page>(
+        &mut self,
+        property: PropertyId,
+        pages_in_database: impl IntoIterator<Item = &'page mut PagePropertiesValues>,
+    ) -> Result<(), DatabaseError> {
+        self.source.remove_property(property, pages_in_database)?;
+        self.forget_property_in_views(property);
+        Ok(())
+    }
+
+    /// Changes a property's type, and converts its values in the pages of
+    /// the database (see [`DataSource`]'s rules: what can be converted is
+    /// kept, the rest is emptied). The views drop the filters that no longer
+    /// fit, and a board stops grouping by it if it can't. Refused for the
+    /// title and to make a second title.
+    pub fn change_property_type<'page>(
+        &mut self,
+        property: PropertyId,
+        new_kind: PropertyType,
+        pages_in_database: impl IntoIterator<Item = &'page mut PagePropertiesValues>,
+    ) -> Result<(), DatabaseError> {
+        self.source
+            .change_property_type(property, new_kind, pages_in_database)?;
+        self.tidy_filters_of(property);
+        self.tidy_boards_of(property);
+        Ok(())
+    }
+
+    /// Removes an option, and takes it out of the pages of the database: a
+    /// select or status cell that showed it becomes empty, a multi-select
+    /// loses it. The views' filters forget it.
+    pub fn remove_option<'page>(
+        &mut self,
+        property: PropertyId,
+        option: SelectOptionId,
+        pages_in_database: impl IntoIterator<Item = &'page mut PagePropertiesValues>,
+    ) -> Result<(), DatabaseError> {
+        self.source
+            .remove_option(property, option, pages_in_database)?;
+        self.tidy_filters_of(property);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,9 +441,11 @@ mod tests {
     fn books() -> Books {
         let mut database = Database::new();
         let status = database
+            .source_mut()
             .add_property("Status", PropertyType::status_with_default_options())
             .unwrap();
         let score = database
+            .source_mut()
             .add_property(
                 "Score",
                 PropertyType::Number {
@@ -387,6 +454,7 @@ mod tests {
             )
             .unwrap();
         let tags = database
+            .source_mut()
             .add_property(
                 "Tags",
                 PropertyType::MultiSelect {
@@ -408,6 +476,7 @@ mod tests {
         let books = books();
         let names: Vec<&str> = books
             .database
+            .source()
             .properties()
             .iter()
             .map(|property| property.name.as_str())
@@ -420,7 +489,9 @@ mod tests {
     fn a_second_title_is_refused() {
         let mut database = Database::new();
         assert_eq!(
-            database.add_property("Other title", PropertyType::Title),
+            database
+                .source_mut()
+                .add_property("Other title", PropertyType::Title),
             Err(DatabaseError::OnlyOneTitle)
         );
     }
@@ -430,10 +501,12 @@ mod tests {
         let mut books = books();
         books
             .database
+            .source()
             .set_value(&mut books.dune, books.score, PropertyValue::Number(9.0))
             .unwrap();
         books
             .database
+            .source_mut()
             .rename_property(books.score, "Rating", [&mut books.dune])
             .unwrap();
         let entry = books.dune.entry(books.score).unwrap();
@@ -450,6 +523,7 @@ mod tests {
         let mut books = books();
         books
             .database
+            .source()
             .set_value(&mut books.dune, books.score, PropertyValue::Number(9.0))
             .unwrap();
         let no_page_in_the_database: [&mut PagePropertiesValues; 0] = [];
@@ -463,6 +537,7 @@ mod tests {
             .unwrap();
         books
             .database
+            .source_mut()
             .rename_property(books.score, "Added", [&mut books.dune])
             .unwrap();
         assert_eq!(books.dune.validate(), Ok(()));
@@ -481,6 +556,7 @@ mod tests {
         for page in [&mut books.dune, &mut left_the_database] {
             books
                 .database
+                .source()
                 .set_value(page, books.score, PropertyValue::Number(9.0))
                 .unwrap();
         }
@@ -488,7 +564,7 @@ mod tests {
             .database
             .remove_property(books.score, [&mut books.dune])
             .unwrap();
-        assert_eq!(books.database.property(books.score), None);
+        assert_eq!(books.database.source().property(books.score), None);
         assert_eq!(books.dune.entry(books.score), None);
         assert!(left_the_database.entry(books.score).is_some());
         assert_eq!(books.database.validate(), Ok(()));
@@ -497,17 +573,17 @@ mod tests {
     #[test]
     fn the_title_cannot_be_removed_or_moved() {
         let mut books = books();
-        let title = books.database.title_property().id;
+        let title = books.database.source().title_property().id;
         assert_eq!(
             books.database.remove_property(title, []),
             Err(DatabaseError::CannotRemoveTitle)
         );
         assert_eq!(
-            books.database.move_property(title, 2),
+            books.database.source_mut().move_property(title, 2),
             Err(DatabaseError::TitleMustBeFirst)
         );
         assert_eq!(
-            books.database.move_property(books.tags, 0),
+            books.database.source_mut().move_property(books.tags, 0),
             Err(DatabaseError::TitleMustBeFirst)
         );
     }
@@ -515,10 +591,19 @@ mod tests {
     #[test]
     fn moving_a_property_changes_the_column_order() {
         let mut books = books();
-        books.database.move_property(books.tags, 1).unwrap();
-        books.database.move_property(books.status, 99).unwrap();
+        books
+            .database
+            .source_mut()
+            .move_property(books.tags, 1)
+            .unwrap();
+        books
+            .database
+            .source_mut()
+            .move_property(books.status, 99)
+            .unwrap();
         let ids: Vec<PropertyId> = books
             .database
+            .source()
             .properties()
             .iter()
             .map(|property| property.id)
@@ -530,18 +615,20 @@ mod tests {
     fn values_must_fit_the_property() {
         let mut books = books();
         assert_eq!(
-            books.database.set_value(
+            books.database.source().set_value(
                 &mut books.dune,
                 books.score,
                 PropertyValue::Text("nine".into())
             ),
             Err(DatabaseError::ValueNotAccepted(books.score))
         );
-        let title = books.database.title_property().id;
+        let title = books.database.source().title_property().id;
         assert_eq!(
-            books
-                .database
-                .set_value(&mut books.dune, title, PropertyValue::Text("Dune".into())),
+            books.database.source().set_value(
+                &mut books.dune,
+                title,
+                PropertyValue::Text("Dune".into())
+            ),
             Err(DatabaseError::ReadOnlyProperty(title))
         );
         assert!(books.dune.entries().is_empty());
@@ -552,6 +639,7 @@ mod tests {
         let mut books = books();
         let reading = books
             .database
+            .source_mut()
             .add_status_option(
                 books.status,
                 "Reading",
@@ -561,6 +649,7 @@ mod tests {
             .unwrap();
         books
             .database
+            .source()
             .set_value(
                 &mut books.dune,
                 books.status,
@@ -568,7 +657,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            books.database.set_value(
+            books.database.source().set_value(
                 &mut books.dune,
                 books.status,
                 PropertyValue::Status(SelectOptionId::new())
@@ -583,14 +672,17 @@ mod tests {
         let mut books = books();
         let fiction = books
             .database
+            .source_mut()
             .add_select_option(books.tags, "Fiction", OptionColor::Purple)
             .unwrap();
         let classic = books
             .database
+            .source_mut()
             .add_select_option(books.tags, "Classic", OptionColor::Brown)
             .unwrap();
         books
             .database
+            .source()
             .set_value(
                 &mut books.dune,
                 books.tags,
@@ -612,12 +704,14 @@ mod tests {
         let mut books = books();
         let not_started = books
             .database
+            .source()
             .property(books.status)
             .unwrap()
             .kind
             .option_ids()[0];
         books
             .database
+            .source()
             .set_value(
                 &mut books.dune,
                 books.status,
@@ -636,10 +730,12 @@ mod tests {
         let mut books = books();
         let fiction = books
             .database
+            .source_mut()
             .add_select_option(books.tags, "Fiction", OptionColor::Purple)
             .unwrap();
         books
             .database
+            .source()
             .set_value(
                 &mut books.dune,
                 books.tags,
@@ -648,10 +744,12 @@ mod tests {
             .unwrap();
         books
             .database
+            .source_mut()
             .rename_option(books.tags, fiction, "Novel", [&mut books.dune])
             .unwrap();
         books
             .database
+            .source_mut()
             .recolor_option(books.tags, fiction, OptionColor::Pink, [&mut books.dune])
             .unwrap();
         let PropertyType::MultiSelect { options } =
@@ -669,6 +767,7 @@ mod tests {
         assert_eq!(
             books
                 .database
+                .source_mut()
                 .add_select_option(books.score, "High", OptionColor::Red),
             Err(DatabaseError::NotAnOptionProperty(books.score))
         );
@@ -679,27 +778,36 @@ mod tests {
         let mut books = books();
         books
             .database
+            .source()
             .set_value(&mut books.dune, books.score, PropertyValue::Number(9.5))
             .unwrap();
         let score_index = books
             .database
+            .source()
             .properties()
             .iter()
             .position(|property| property.id == books.score)
             .unwrap();
         let copy = books
             .database
+            .source_mut()
             .duplicate_property(books.score, [&mut books.dune])
             .unwrap();
-        assert_eq!(books.database.properties()[score_index + 1].id, copy);
-        assert_eq!(books.database.property(copy).unwrap().name, "Score");
         assert_eq!(
-            books.database.visible_value(&books.dune, copy),
+            books.database.source().properties()[score_index + 1].id,
+            copy
+        );
+        assert_eq!(
+            books.database.source().property(copy).unwrap().name,
+            "Score"
+        );
+        assert_eq!(
+            books.database.source().visible_value(&books.dune, copy),
             Some(&PropertyValue::Number(9.5))
         );
-        let title = books.database.title_property().id;
+        let title = books.database.source().title_property().id;
         assert_eq!(
-            books.database.duplicate_property(title, []),
+            books.database.source_mut().duplicate_property(title, []),
             Err(DatabaseError::OnlyOneTitle)
         );
         assert_eq!(books.database.validate(), Ok(()));
@@ -711,6 +819,7 @@ mod tests {
         let mut books = books();
         books
             .database
+            .source()
             .set_value(&mut books.dune, books.score, PropertyValue::Number(9.5))
             .unwrap();
         books
@@ -718,7 +827,10 @@ mod tests {
             .change_property_type(books.score, PropertyType::Text, [&mut books.dune])
             .unwrap();
         assert_eq!(
-            books.database.visible_value(&books.dune, books.score),
+            books
+                .database
+                .source()
+                .visible_value(&books.dune, books.score),
             Some(&PropertyValue::Text("9.5".into()))
         );
         books
@@ -730,7 +842,7 @@ mod tests {
             None,
             "text can't be a checkbox"
         );
-        let title = books.database.title_property().id;
+        let title = books.database.source().title_property().id;
         assert_eq!(
             books
                 .database
@@ -744,12 +856,20 @@ mod tests {
         let mut books = books();
         books
             .database
+            .source()
             .set_value(&mut books.dune, books.score, PropertyValue::Number(7.5))
             .unwrap();
         books
             .database
+            .source()
             .clear_value(&mut books.dune, books.score)
             .unwrap();
-        assert_eq!(books.database.visible_value(&books.dune, books.score), None);
+        assert_eq!(
+            books
+                .database
+                .source()
+                .visible_value(&books.dune, books.score),
+            None
+        );
     }
 }

@@ -143,7 +143,8 @@ impl Database {
         &'database self,
         view: &'database View,
     ) -> impl Iterator<Item = &'database Property> {
-        self.properties
+        self.source
+            .properties
             .iter()
             .filter(|property| view.shows(property.id))
     }
@@ -233,7 +234,7 @@ impl Database {
         property: PropertyId,
         hidden: bool,
     ) -> Result<(), DatabaseError> {
-        let index = self.property_index(property)?;
+        let index = self.source.property_index(property)?;
         if index == 0 {
             return Err(DatabaseError::CannotHideTitle);
         }
@@ -261,20 +262,6 @@ impl Database {
         Ok(())
     }
 
-    /// Gives a property an icon, or `None` to show its type's icon again.
-    /// Only the database changes: the pages' snapshots take the icon the
-    /// next time their value is set. Refused for a blank emoji or a
-    /// malformed symbol name.
-    pub fn set_property_icon(
-        &mut self,
-        property: PropertyId,
-        icon: Option<PageIcon>,
-    ) -> Result<(), DatabaseError> {
-        check_icon(icon.as_ref())?;
-        self.property_mut(property)?.icon = icon;
-        Ok(())
-    }
-
     /// Gives a property's column a width in a view. The width is kept
     /// between [`MIN_COLUMN_WIDTH`] and [`MAX_COLUMN_WIDTH`]: a narrower or
     /// wider one is brought back to the nearest bound. Refused for a width
@@ -288,7 +275,7 @@ impl Database {
         if width.is_nan() {
             return Err(DatabaseError::InvalidColumnWidth(property));
         }
-        self.property_index(property)?;
+        self.source.property_index(property)?;
         let width = width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
         let view = self.view_mut(view)?;
         match view
@@ -350,7 +337,10 @@ mod tests {
     /// A database with an "Author" property, and the id of its first view.
     fn books() -> (Database, PropertyId, ViewId) {
         let mut database = Database::new();
-        let author = database.add_property("Author", PropertyType::Text).unwrap();
+        let author = database
+            .source_mut()
+            .add_property("Author", PropertyType::Text)
+            .unwrap();
         let first_view = database.views()[0].id;
         (database, author, first_view)
     }
@@ -380,7 +370,7 @@ mod tests {
                 .map(|property| property.id)
                 .collect()
         };
-        let title = database.title_property().id;
+        let title = database.source().title_property().id;
         assert_eq!(shown_in(&database, first_view), vec![title]);
         assert_eq!(shown_in(&database, second_view), vec![title, author]);
         assert_eq!(database.validate(), Ok(()));
@@ -399,7 +389,7 @@ mod tests {
     #[test]
     fn the_title_cannot_be_hidden() {
         let (mut database, _, view) = books();
-        let title = database.title_property().id;
+        let title = database.source().title_property().id;
         assert_eq!(
             database.set_property_hidden(view, title, true),
             Err(DatabaseError::CannotHideTitle)
@@ -467,13 +457,14 @@ mod tests {
     fn properties_and_views_get_and_lose_an_icon() {
         let (mut database, author, view) = books();
         database
+            .source_mut()
             .set_property_icon(author, Some(PageIcon::emoji("✍️")))
             .unwrap();
         database
             .set_view_icon(view, Some(PageIcon::symbol("book")))
             .unwrap();
         assert_eq!(
-            database.property(author).unwrap().icon,
+            database.source().property(author).unwrap().icon,
             Some(PageIcon::emoji("✍️"))
         );
         assert_eq!(
@@ -489,7 +480,9 @@ mod tests {
     fn invalid_icons_are_refused() {
         let (mut database, author, view) = books();
         assert_eq!(
-            database.set_property_icon(author, Some(PageIcon::emoji("  "))),
+            database
+                .source_mut()
+                .set_property_icon(author, Some(PageIcon::emoji("  "))),
             Err(DatabaseError::InvalidIcon)
         );
         assert_eq!(
@@ -504,10 +497,12 @@ mod tests {
     fn a_value_snapshot_keeps_the_property_icon() {
         let (mut database, author, _) = books();
         database
+            .source_mut()
             .set_property_icon(author, Some(PageIcon::emoji("✍️")))
             .unwrap();
         let mut page = PagePropertiesValues::new();
         database
+            .source()
             .set_value(
                 &mut page,
                 author,
@@ -578,7 +573,7 @@ mod tests {
             Err(DatabaseError::DuplicateProperty(author))
         );
 
-        database.views[0].hidden_properties = vec![database.title_property().id];
+        database.views[0].hidden_properties = vec![database.source().title_property().id];
         assert_eq!(database.validate(), Err(DatabaseError::CannotHideTitle));
 
         database.views[0].hidden_properties.clear();

@@ -17,7 +17,7 @@ fn shown_option_names(
     page: &PagePropertiesValues,
     property: PropertyId,
 ) -> Vec<String> {
-    let Some(value) = database.visible_value(page, property) else {
+    let Some(value) = database.source().visible_value(page, property) else {
         return Vec::new();
     };
     let chosen: Vec<SelectOptionId> = match value {
@@ -26,7 +26,7 @@ fn shown_option_names(
         _ => Vec::new(),
     };
     let names_by_id: Vec<(SelectOptionId, String)> =
-        match &database.property(property).unwrap().kind {
+        match &database.source().property(property).unwrap().kind {
             PropertyType::Select { options } | PropertyType::MultiSelect { options } => options
                 .iter()
                 .map(|option| (option.id, option.name.clone()))
@@ -52,6 +52,7 @@ fn shown_option_names(
 fn project_with_state(state_name: &str, options: &[(&str, OptionColor)]) -> (Database, PropertyId) {
     let mut project = Database::new();
     let state = project
+        .source_mut()
         .add_property(
             state_name,
             PropertyType::MultiSelect {
@@ -60,14 +61,17 @@ fn project_with_state(state_name: &str, options: &[(&str, OptionColor)]) -> (Dat
         )
         .unwrap();
     for (name, color) in options {
-        project.add_select_option(state, *name, *color).unwrap();
+        project
+            .source_mut()
+            .add_select_option(state, *name, *color)
+            .unwrap();
     }
     (project, state)
 }
 
 fn option_named(database: &Database, property: PropertyId, name: &str) -> SelectOptionId {
     let (PropertyType::Select { options } | PropertyType::MultiSelect { options }) =
-        &database.property(property).unwrap().kind
+        &database.source().property(property).unwrap().kind
     else {
         panic!("not a select property");
     };
@@ -84,8 +88,8 @@ fn option_named(database: &Database, property: PropertyId, name: &str) -> Select
 fn a_page_created_in_a_database_has_empty_cells() {
     let (mut project, state) = project_with_state("État", &[("En cours", OptionColor::Blue)]);
     let mut page = PagePropertiesValues::new();
-    project.adopt(&mut page);
-    assert_eq!(project.visible_value(&page, state), None);
+    project.source_mut().adopt(&mut page);
+    assert_eq!(project.source().visible_value(&page, state), None);
     assert!(page.entries().is_empty());
 }
 
@@ -95,6 +99,7 @@ fn a_page_that_leaves_keeps_its_values_hidden_and_finds_them_back() {
     let in_progress = option_named(&project, state, "En cours");
     let mut page = PagePropertiesValues::new();
     project
+        .source()
         .set_value(
             &mut page,
             state,
@@ -104,13 +109,13 @@ fn a_page_that_leaves_keeps_its_values_hidden_and_finds_them_back() {
 
     // The page leaves: no database shows the value any more…
     let elsewhere = Database::new();
-    assert_eq!(elsewhere.visible_value(&page, state), None);
-    assert!(!elsewhere.is_visible(&page.entries()[0]));
+    assert_eq!(elsewhere.source().visible_value(&page, state), None);
+    assert!(!elsewhere.source().is_visible(&page.entries()[0]));
     // …but the page still holds it.
     assert_eq!(page.entries().len(), 1);
 
     // Back in its database: everything shows again.
-    project.adopt(&mut page);
+    project.source_mut().adopt(&mut page);
     assert_eq!(shown_option_names(&project, &page, state), ["En cours"]);
 }
 
@@ -127,6 +132,7 @@ fn a_page_moving_to_another_database_is_matched_by_name() {
     let finished = option_named(&project_one, state_one, "Fini");
     let mut page = PagePropertiesValues::new();
     project_one
+        .source()
         .set_value(
             &mut page,
             state_one,
@@ -138,14 +144,15 @@ fn a_page_moving_to_another_database_is_matched_by_name() {
     // option "en cours" (lowercase, another color).
     let (mut project_two, state_two) =
         project_with_state("etat", &[("en cours", OptionColor::Red)]);
-    project_two.adopt(&mut page);
+    project_two.source_mut().adopt(&mut page);
 
     // "en cours" is reused as it is; "Fini" is created with its color.
     assert_eq!(
         shown_option_names(&project_two, &page, state_two),
         ["en cours", "Fini"]
     );
-    let PropertyType::MultiSelect { options } = &project_two.property(state_two).unwrap().kind
+    let PropertyType::MultiSelect { options } =
+        &project_two.source().property(state_two).unwrap().kind
     else {
         unreachable!()
     };
@@ -172,6 +179,7 @@ fn the_property_of_the_same_type_is_preferred_over_the_first_one() {
     let finished = option_named(&project_one, state_one, "Fini");
     let mut page = PagePropertiesValues::new();
     project_one
+        .source()
         .set_value(
             &mut page,
             state_one,
@@ -182,9 +190,11 @@ fn the_property_of_the_same_type_is_preferred_over_the_first_one() {
     // "Projet 2" has two "État": a text first, a multi-select second.
     let mut project_two = Database::new();
     let state_as_text = project_two
+        .source_mut()
         .add_property("État", PropertyType::Text)
         .unwrap();
     let state_as_tags = project_two
+        .source_mut()
         .add_property(
             "État",
             PropertyType::MultiSelect {
@@ -192,19 +202,23 @@ fn the_property_of_the_same_type_is_preferred_over_the_first_one() {
             },
         )
         .unwrap();
-    project_two.adopt(&mut page);
+    project_two.source_mut().adopt(&mut page);
 
     assert_eq!(
         shown_option_names(&project_two, &page, state_as_tags),
         ["Fini"]
     );
-    assert_eq!(project_two.visible_value(&page, state_as_text), None);
+    assert_eq!(
+        project_two.source().visible_value(&page, state_as_text),
+        None
+    );
 }
 
 #[test]
 fn a_different_type_with_the_same_name_is_converted() {
     let mut first = Database::new();
     let price = first
+        .source_mut()
         .add_property(
             "Price",
             PropertyType::Number {
@@ -214,14 +228,18 @@ fn a_different_type_with_the_same_name_is_converted() {
         .unwrap();
     let mut page = PagePropertiesValues::new();
     first
+        .source()
         .set_value(&mut page, price, PropertyValue::Number(12.5))
         .unwrap();
 
     let mut second = Database::new();
-    let price_as_text = second.add_property("price", PropertyType::Text).unwrap();
-    second.adopt(&mut page);
+    let price_as_text = second
+        .source_mut()
+        .add_property("price", PropertyType::Text)
+        .unwrap();
+    second.source_mut().adopt(&mut page);
     assert_eq!(
-        second.visible_value(&page, price_as_text),
+        second.source().visible_value(&page, price_as_text),
         Some(&PropertyValue::Text("12.5".into()))
     );
 }
@@ -233,6 +251,7 @@ fn values_are_matched_even_when_their_database_is_gone() {
         let (project_one, state_one) = project_with_state("État", &[("Fini", OptionColor::Green)]);
         let finished = option_named(&project_one, state_one, "Fini");
         project_one
+            .source()
             .set_value(
                 &mut page,
                 state_one,
@@ -242,7 +261,7 @@ fn values_are_matched_even_when_their_database_is_gone() {
         // "Projet 1" is dropped here, like a deleted database.
     }
     let (mut project_two, state_two) = project_with_state("Etat", &[]);
-    project_two.adopt(&mut page);
+    project_two.source_mut().adopt(&mut page);
     assert_eq!(shown_option_names(&project_two, &page, state_two), ["Fini"]);
 }
 
@@ -250,6 +269,7 @@ fn values_are_matched_even_when_their_database_is_gone() {
 fn a_type_changed_while_the_page_was_away_is_converted_on_return() {
     let mut project = Database::new();
     let score = project
+        .source_mut()
         .add_property(
             "Score",
             PropertyType::Number {
@@ -259,6 +279,7 @@ fn a_type_changed_while_the_page_was_away_is_converted_on_return() {
         .unwrap();
     let mut page = PagePropertiesValues::new();
     project
+        .source()
         .set_value(&mut page, score, PropertyValue::Number(12.0))
         .unwrap();
 
@@ -267,14 +288,14 @@ fn a_type_changed_while_the_page_was_away_is_converted_on_return() {
         .change_property_type(score, PropertyType::Text, [])
         .unwrap();
     assert_eq!(
-        project.visible_value(&page, score),
+        project.source().visible_value(&page, score),
         None,
         "hidden: wrong type"
     );
 
-    project.adopt(&mut page);
+    project.source_mut().adopt(&mut page);
     assert_eq!(
-        project.visible_value(&page, score),
+        project.source().visible_value(&page, score),
         Some(&PropertyValue::Text("12".into()))
     );
 }
@@ -284,6 +305,7 @@ fn the_most_recent_value_wins_after_a_round_trip() {
     // A page goes A → B → A, and its state is edited while in B.
     let mut project_a = Database::new();
     let state_a = project_a
+        .source_mut()
         .add_property(
             "État",
             PropertyType::Select {
@@ -292,15 +314,18 @@ fn the_most_recent_value_wins_after_a_round_trip() {
         )
         .unwrap();
     let in_progress_a = project_a
+        .source_mut()
         .add_select_option(state_a, "En cours", OptionColor::Blue)
         .unwrap();
     let mut page = PagePropertiesValues::new();
     project_a
+        .source()
         .set_value(&mut page, state_a, PropertyValue::Select(in_progress_a))
         .unwrap();
 
     let mut project_b = Database::new();
     let state_b = project_b
+        .source_mut()
         .add_property(
             "État",
             PropertyType::Select {
@@ -308,20 +333,23 @@ fn the_most_recent_value_wins_after_a_round_trip() {
             },
         )
         .unwrap();
-    project_b.adopt(&mut page);
+    project_b.source_mut().adopt(&mut page);
     let finished_b = project_b
+        .source_mut()
         .add_select_option(state_b, "Fini", OptionColor::Green)
         .unwrap();
     project_b
+        .source()
         .set_value(&mut page, state_b, PropertyValue::Select(finished_b))
         .unwrap();
 
-    project_a.adopt(&mut page);
-    let shown = project_a.visible_value(&page, state_a);
+    project_a.source_mut().adopt(&mut page);
+    let shown = project_a.source().visible_value(&page, state_a);
     let PropertyValue::Select(shown_option) = shown.unwrap() else {
         panic!("not a select value");
     };
-    let PropertyType::Select { options } = &project_a.property(state_a).unwrap().kind else {
+    let PropertyType::Select { options } = &project_a.source().property(state_a).unwrap().kind
+    else {
         unreachable!()
     };
     let shown_name = &options
@@ -336,9 +364,11 @@ fn the_most_recent_value_wins_after_a_round_trip() {
 fn status_options_keep_their_group_when_created() {
     let mut project_one = Database::new();
     let status_one = project_one
+        .source_mut()
         .add_property("Status", PropertyType::status_with_default_options())
         .unwrap();
     let blocked = project_one
+        .source_mut()
         .add_status_option(
             status_one,
             "Blocked",
@@ -348,15 +378,18 @@ fn status_options_keep_their_group_when_created() {
         .unwrap();
     let mut page = PagePropertiesValues::new();
     project_one
+        .source()
         .set_value(&mut page, status_one, PropertyValue::Status(blocked))
         .unwrap();
 
     let mut project_two = Database::new();
     let status_two = project_two
+        .source_mut()
         .add_property("Status", PropertyType::status_with_default_options())
         .unwrap();
-    project_two.adopt(&mut page);
-    let PropertyType::Status { options } = &project_two.property(status_two).unwrap().kind else {
+    project_two.source_mut().adopt(&mut page);
+    let PropertyType::Status { options } = &project_two.source().property(status_two).unwrap().kind
+    else {
         unreachable!()
     };
     let created = options.last().unwrap();
@@ -370,25 +403,35 @@ fn status_options_keep_their_group_when_created() {
 #[test]
 fn a_value_already_copied_is_not_copied_again_on_return() {
     let mut first = Database::new();
-    let website = first.add_property("État", PropertyType::Url).unwrap();
+    let website = first
+        .source_mut()
+        .add_property("État", PropertyType::Url)
+        .unwrap();
     let mut page = PagePropertiesValues::new();
     first
+        .source()
         .set_value(&mut page, website, PropertyValue::Url("a.b".into()))
         .unwrap();
 
     let mut second = Database::new();
-    let first_state = second.add_property("État", PropertyType::Text).unwrap();
-    let second_state = second.add_property("État", PropertyType::Text).unwrap();
-    second.adopt(&mut page);
+    let first_state = second
+        .source_mut()
+        .add_property("État", PropertyType::Text)
+        .unwrap();
+    let second_state = second
+        .source_mut()
+        .add_property("État", PropertyType::Text)
+        .unwrap();
+    second.source_mut().adopt(&mut page);
     assert_eq!(
-        second.visible_value(&page, first_state),
+        second.source().visible_value(&page, first_state),
         Some(&PropertyValue::Text("a.b".into()))
     );
-    assert_eq!(second.visible_value(&page, second_state), None);
+    assert_eq!(second.source().visible_value(&page, second_state), None);
 
     // Leave and come back: still shown once.
-    second.adopt(&mut page);
-    assert_eq!(second.visible_value(&page, second_state), None);
+    second.source_mut().adopt(&mut page);
+    assert_eq!(second.source().visible_value(&page, second_state), None);
 }
 
 #[test]
@@ -397,6 +440,7 @@ fn adopting_twice_changes_nothing_more() {
     let finished = option_named(&project_one, state_one, "Fini");
     let mut page = PagePropertiesValues::new();
     project_one
+        .source()
         .set_value(
             &mut page,
             state_one,
@@ -404,9 +448,9 @@ fn adopting_twice_changes_nothing_more() {
         )
         .unwrap();
     let (mut project_two, _) = project_with_state("État", &[]);
-    project_two.adopt(&mut page);
+    project_two.source_mut().adopt(&mut page);
     let (database_after_first, page_after_first) = (project_two.clone(), page.clone());
-    project_two.adopt(&mut page);
+    project_two.source_mut().adopt(&mut page);
     assert_eq!(project_two, database_after_first);
     assert_eq!(page, page_after_first);
 }
@@ -545,6 +589,7 @@ impl World {
 
     fn property_ids(&self, database_index: usize) -> Vec<PropertyId> {
         self.databases[database_index]
+            .source()
             .properties()
             .iter()
             .map(|property| property.id)
@@ -564,7 +609,9 @@ impl World {
     fn move_page(&mut self, page: usize, destination: Option<usize>) {
         self.page_location[page] = destination;
         if let Some(destination) = destination {
-            self.databases[destination].adopt(&mut self.pages[page]);
+            self.databases[destination]
+                .source_mut()
+                .adopt(&mut self.pages[page]);
         }
     }
 
@@ -572,8 +619,9 @@ impl World {
         match operation {
             Operation::AddProperty(database, kind, name) => {
                 let database = database.index(DATABASES);
-                let _ =
-                    self.databases[database].add_property(*name.get(&NAMES), property_type(*kind));
+                let _ = self.databases[database]
+                    .source_mut()
+                    .add_property(*name.get(&NAMES), property_type(*kind));
             }
             Operation::RemoveProperty(database, property) => {
                 let database = database.index(DATABASES);
@@ -585,7 +633,9 @@ impl World {
                 let database = database.index(DATABASES);
                 let property = *property.get(&self.property_ids(database));
                 let (database, pages) = self.database_and_its_pages(database);
-                let _ = database.rename_property(property, *name.get(&NAMES), pages);
+                let _ = database
+                    .source_mut()
+                    .rename_property(property, *name.get(&NAMES), pages);
             }
             Operation::ChangeType(database, property, kind) => {
                 let database = database.index(DATABASES);
@@ -598,11 +648,13 @@ impl World {
                 let property = *property.get(&self.property_ids(database));
                 let database = &mut self.databases[database];
                 let name = *name.get(&["En cours", "en cours", "Fini"]);
-                let _ = match database.property(property).unwrap().kind {
+                let _ = match database.source().property(property).unwrap().kind {
                     PropertyType::Status { .. } => database
+                        .source_mut()
                         .add_status_option(property, name, OptionColor::Red, StatusGroup::Complete)
                         .map(|_| ()),
                     _ => database
+                        .source_mut()
                         .add_select_option(property, name, OptionColor::Blue)
                         .map(|_| ()),
                 };
@@ -611,6 +663,7 @@ impl World {
                 let database = database.index(DATABASES);
                 let property = *property.get(&self.property_ids(database));
                 let options = self.databases[database]
+                    .source()
                     .property(property)
                     .unwrap()
                     .kind
@@ -629,7 +682,7 @@ impl World {
                 };
                 let property = *property.get(&self.property_ids(database));
                 let database = &self.databases[database];
-                let kind = &database.property(property).unwrap().kind;
+                let kind = &database.source().property(property).unwrap().kind;
                 let first_option = kind.option_ids().first().copied();
                 let value = match (choice, kind) {
                     (ValueChoice::Text, PropertyType::Url) => PropertyValue::Url("a.b".into()),
@@ -646,7 +699,9 @@ impl World {
                         PropertyValue::Select(first_option.unwrap_or_default())
                     }
                 };
-                let _ = database.set_value(&mut self.pages[page], property, value);
+                let _ = database
+                    .source()
+                    .set_value(&mut self.pages[page], property, value);
             }
             Operation::ClearValue(page, property) => {
                 let page = page.index(PAGES);
@@ -654,7 +709,9 @@ impl World {
                     return;
                 };
                 let property = *property.get(&self.property_ids(database));
-                let _ = self.databases[database].clear_value(&mut self.pages[page], property);
+                let _ = self.databases[database]
+                    .source()
+                    .clear_value(&mut self.pages[page], property);
             }
             Operation::MovePage(page, destination) => {
                 let page = page.index(PAGES);
@@ -727,14 +784,14 @@ proptest! {
         let shown_before: Vec<Option<PropertyValue>> = world
             .property_ids(database)
             .into_iter()
-            .map(|property| world.databases[database].visible_value(&world.pages[page], property).cloned())
+            .map(|property| world.databases[database].source().visible_value(&world.pages[page], property).cloned())
             .collect();
         world.move_page(page, None);
         world.move_page(page, Some(database));
         let shown_after: Vec<Option<PropertyValue>> = world
             .property_ids(database)
             .into_iter()
-            .map(|property| world.databases[database].visible_value(&world.pages[page], property).cloned())
+            .map(|property| world.databases[database].source().visible_value(&world.pages[page], property).cloned())
             .collect();
         prop_assert_eq!(shown_after, shown_before);
     }

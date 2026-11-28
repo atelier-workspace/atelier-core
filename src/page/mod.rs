@@ -186,7 +186,9 @@ mod tests {
         assert_eq!(page.title(), "Reading list");
         assert_eq!(page.blocks.len(), 1);
         assert_eq!(
-            page.database.as_ref().map(|database| database.rows().len()),
+            page.database
+                .as_ref()
+                .map(|database| database.source().rows().len()),
             Some(0)
         );
         assert_eq!(page.validate(), Ok(()));

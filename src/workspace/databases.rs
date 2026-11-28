@@ -102,7 +102,7 @@ impl Workspace {
         if self.databases_with_all_values.get(&database_id) == Some(&self.revision) {
             return self.database(database_id);
         }
-        let rows = self.database(database_id)?.rows().to_vec();
+        let rows = self.database(database_id)?.source().rows().to_vec();
         let missing_rows: Vec<DocumentId> = rows
             .into_iter()
             .filter(|row_id| {
@@ -151,7 +151,7 @@ impl Workspace {
         self.keeping_all_values(database_id, |workspace| {
             workspace.edit_page(database_id, |database_page| {
                 if let Some(database) = &mut database_page.database {
-                    database.add_row(row_id);
+                    database.source_mut().add_row(row_id);
                 }
             });
             workspace.remember_before_change(row_id);
@@ -174,7 +174,7 @@ impl Workspace {
         }
         self.edit_page(database_id, |database_page| {
             match &mut database_page.database {
-                Some(database) => database.add_property(name, kind),
+                Some(database) => database.source_mut().add_property(name, kind),
                 None => Err(DatabaseError::NotADatabase(database_id)),
             }
         })
@@ -194,6 +194,7 @@ impl Workspace {
         let is_status = matches!(
             self.open_database(database_id)
                 .ok_or(DatabaseError::NotADatabase(database_id))?
+                .source()
                 .property(property)
                 .ok_or(DatabaseError::UnknownProperty(property))?
                 .kind,
@@ -201,10 +202,15 @@ impl Workspace {
         );
         self.edit_page(database_id, |database_page| {
             match &mut database_page.database {
-                Some(database) if is_status => {
-                    database.add_status_option(property, name, color, StatusGroup::ToDo)
-                }
-                Some(database) => database.add_select_option(property, name, color),
+                Some(database) if is_status => database.source_mut().add_status_option(
+                    property,
+                    name,
+                    color,
+                    StatusGroup::ToDo,
+                ),
+                Some(database) => database
+                    .source_mut()
+                    .add_select_option(property, name, color),
                 None => Err(DatabaseError::NotADatabase(database_id)),
             }
         })
@@ -228,10 +234,10 @@ impl Workspace {
     /// let author = workspace.add_property(books, "Author", PropertyType::Text)?;
     ///
     /// workspace.edit_database(books, |database, rows| {
-    ///     database.rename_property(author, "Writer", rows.iter_mut())
+    ///     database.source_mut().rename_property(author, "Writer", rows.iter_mut())
     /// })?;
     ///
-    /// assert_eq!(workspace.database(books).unwrap().property(author).unwrap().name, "Writer");
+    /// assert_eq!(workspace.database(books).unwrap().source().property(author).unwrap().name, "Writer");
     /// # Ok::<(), atelier_core::DatabaseError>(())
     /// ```
     pub fn edit_database<R>(
@@ -243,7 +249,7 @@ impl Workspace {
             .open_database(database_id)
             .ok_or(DatabaseError::NotADatabase(database_id))?
             .clone();
-        let rows = database.rows().to_vec();
+        let rows = database.source().rows().to_vec();
         let mut row_values: Vec<PagePropertiesValues> = rows
             .iter()
             .map(|&row_id| self.property_values(row_id).cloned().unwrap_or_default())
@@ -324,6 +330,7 @@ impl Workspace {
         no_values: &'workspace PagePropertiesValues,
     ) -> Vec<RowContent<'workspace>> {
         database
+            .source()
             .rows()
             .iter()
             .map(|&row_id| RowContent {
@@ -353,7 +360,7 @@ impl Workspace {
         let database = self
             .database(database_id)
             .ok_or(DatabaseError::NotADatabase(database_id))?;
-        if !database.rows().contains(&row) {
+        if !database.source().rows().contains(&row) {
             return Err(DatabaseError::NotARow(row));
         }
         let view = database
@@ -367,6 +374,7 @@ impl Workspace {
         };
         let is_sorted = !view.sorts.is_empty();
         let kind = database
+            .source()
             .property(group_by)
             .ok_or(DatabaseError::UnknownProperty(group_by))?
             .kind
@@ -386,7 +394,13 @@ impl Workspace {
         let database = self
             .database(database_id)
             .ok_or(DatabaseError::NotADatabase(database_id))?;
-        let index_of = |page: DocumentId| database.rows().iter().position(|&each| each == page);
+        let index_of = |page: DocumentId| {
+            database
+                .source()
+                .rows()
+                .iter()
+                .position(|&each| each == page)
+        };
         let gap = match before.filter(|&before| before != row) {
             Some(before) => index_of(before),
             None => {
@@ -408,7 +422,9 @@ impl Workspace {
             }
         };
         if let Some(gap) = gap {
-            self.edit_database(database_id, |database, _| database.move_rows(&[row], gap))?;
+            self.edit_database(database_id, |database, _| {
+                database.source_mut().move_rows(&[row], gap)
+            })?;
         }
         Ok(())
     }
@@ -424,6 +440,7 @@ impl Workspace {
     ) -> Result<(), DatabaseError> {
         let definition = self
             .database_of_row(row_id)?
+            .source()
             .property(property)
             .ok_or(DatabaseError::UnknownProperty(property))?
             .clone();
@@ -443,6 +460,7 @@ impl Workspace {
         property: PropertyId,
     ) -> Result<(), DatabaseError> {
         self.database_of_row(row_id)?
+            .source()
             .property(property)
             .ok_or(DatabaseError::UnknownProperty(property))?;
         let database_id = self.database_id_of_row(row_id)?;
@@ -523,7 +541,15 @@ mod tests {
         assert_eq!(info.kind, DocumentKind::Database);
         assert_eq!(info.title, "Books");
         assert_eq!(workspace.root_documents(), [books]);
-        assert_eq!(workspace.database(books).unwrap().properties().len(), 1);
+        assert_eq!(
+            workspace
+                .database(books)
+                .unwrap()
+                .source()
+                .properties()
+                .len(),
+            1
+        );
         assert_eq!(workspace.validate(), Ok(()));
     }
 
@@ -601,7 +627,15 @@ mod tests {
             }
         );
         workspace.open_database(books_copy);
-        assert_eq!(workspace.database(books_copy).unwrap().rows().len(), 1);
+        assert_eq!(
+            workspace
+                .database(books_copy)
+                .unwrap()
+                .source()
+                .rows()
+                .len(),
+            1
+        );
         assert_eq!(workspace.validate(), Ok(()));
     }
 
@@ -622,6 +656,7 @@ mod tests {
         let options = workspace
             .database(tasks)
             .unwrap()
+            .source()
             .property(status)
             .unwrap()
             .kind
@@ -737,6 +772,7 @@ mod tests {
         let database = workspace.database(books).unwrap();
         assert!(
             database
+                .source()
                 .property(genres)
                 .unwrap()
                 .kind
@@ -745,6 +781,7 @@ mod tests {
         );
         assert!(
             database
+                .source()
                 .property(status)
                 .unwrap()
                 .kind
@@ -794,7 +831,12 @@ mod tests {
     #[test]
     fn a_failed_database_edit_changes_nothing() {
         let (mut workspace, books, _, _) = books();
-        let title = workspace.database(books).unwrap().title_property().id;
+        let title = workspace
+            .database(books)
+            .unwrap()
+            .source()
+            .title_property()
+            .id;
         let revision = workspace.revision();
         assert_eq!(
             workspace.edit_database(books, |database, rows| {
@@ -817,7 +859,9 @@ mod tests {
         };
         workspace.start_undo_step(caret, EditKind::Other);
         workspace
-            .edit_database(books, |database, _| database.move_rows(&[emma], 0))
+            .edit_database(books, |database, _| {
+                database.source_mut().move_rows(&[emma], 0)
+            })
             .unwrap();
         assert_eq!(workspace.info(books).unwrap().children, [emma, dune]);
         workspace.undo(caret);
@@ -832,7 +876,10 @@ mod tests {
         let [sapiens, dune, emma] = ["Sapiens", "Dune", "Emma"]
             .map(|title| workspace.add_database_row(books, title).unwrap());
         let database = workspace.database(books).unwrap();
-        let (view, title) = (database.views()[0].id, database.title_property().id);
+        let (view, title) = (
+            database.views()[0].id,
+            database.source().title_property().id,
+        );
         let caret = PageCaret {
             page: books,
             caret: Caret::new(0, 0),
@@ -866,7 +913,10 @@ mod tests {
         let [dune, emma] =
             ["Dune", "Emma"].map(|title| workspace.add_database_row(books, title).unwrap());
         let database = workspace.database(books).unwrap();
-        let (view, title) = (database.views()[0].id, database.title_property().id);
+        let (view, title) = (
+            database.views()[0].id,
+            database.source().title_property().id,
+        );
         let caret = PageCaret {
             page: books,
             caret: Caret::new(0, 0),
@@ -938,9 +988,23 @@ mod tests {
                 database.remove_property(score, rows.iter_mut())
             })
             .unwrap();
-        assert!(workspace.database(books).unwrap().property(score).is_none());
+        assert!(
+            workspace
+                .database(books)
+                .unwrap()
+                .source()
+                .property(score)
+                .is_none()
+        );
         workspace.undo(caret);
-        assert!(workspace.database(books).unwrap().property(score).is_some());
+        assert!(
+            workspace
+                .database(books)
+                .unwrap()
+                .source()
+                .property(score)
+                .is_some()
+        );
         assert_eq!(
             workspace
                 .property_values(dune)
@@ -955,7 +1019,10 @@ mod tests {
     fn rows_are_sub_pages_of_the_database_in_order() {
         let (mut workspace, books, _, dune) = books();
         let emma = workspace.add_database_row(books, "Emma").unwrap();
-        assert_eq!(workspace.database(books).unwrap().rows(), [dune, emma]);
+        assert_eq!(
+            workspace.database(books).unwrap().source().rows(),
+            [dune, emma]
+        );
         assert_eq!(workspace.info(books).unwrap().children, [dune, emma]);
         assert_eq!(workspace.info(emma).unwrap().parent, Some(books));
         assert_eq!(workspace.ancestors(emma), [books]);
@@ -1009,7 +1076,14 @@ mod tests {
         let deletion = workspace.delete_page(dune).unwrap();
         assert_eq!(deletion.parent, Some(books));
         assert_eq!(deletion.page_block_index, None);
-        assert!(workspace.database(books).unwrap().rows().is_empty());
+        assert!(
+            workspace
+                .database(books)
+                .unwrap()
+                .source()
+                .rows()
+                .is_empty()
+        );
         assert_eq!(workspace.info(dune), None);
         assert_eq!(workspace.validate(), Ok(()));
     }
@@ -1036,7 +1110,7 @@ mod tests {
         workspace.start_undo_step(caret, EditKind::Other);
         workspace.delete_page(dune);
         workspace.undo(caret);
-        assert_eq!(workspace.database(books).unwrap().rows(), [dune]);
+        assert_eq!(workspace.database(books).unwrap().source().rows(), [dune]);
         assert_eq!(
             workspace
                 .property_values(dune)

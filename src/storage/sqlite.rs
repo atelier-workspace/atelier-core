@@ -1294,11 +1294,13 @@ mod tests {
         let mut database_page = Page::new_database("Books");
         let mut row = page_titled("Dune", Some(database_page.id));
         let database = database_page.database.as_mut().unwrap();
-        database.add_row(row.id);
+        database.source_mut().add_row(row.id);
         let score = database
+            .source_mut()
             .add_property("Score", crate::PropertyType::Text)
             .unwrap();
         database
+            .source()
             .set_value(
                 &mut row.properties,
                 score,

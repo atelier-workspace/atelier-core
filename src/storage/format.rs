@@ -297,15 +297,43 @@ mod tests {
 
     #[test]
     fn a_database_page_comes_back_identical() {
+        assert_round_trip(&reading_list_page());
+    }
+
+    #[test]
+    fn a_database_is_saved_as_its_properties_rows_and_views_in_a_row() {
+        // The saved shape of a database: its properties, the order of its
+        // rows, then its views, one after the other. Keeping this shape keeps
+        // saved workspaces readable when the code groups these fields
+        // differently (ADR 0023, step 1).
+        let page = reading_list_page();
+        let database = page.database.as_ref().unwrap();
+        let fields_in_a_row = (
+            database.source().properties(),
+            database.source().rows(),
+            database.views(),
+        );
+        assert_eq!(
+            postcard::to_allocvec(database).unwrap(),
+            postcard::to_allocvec(&fields_in_a_row).unwrap()
+        );
+    }
+
+    /// A database page using every saved part of a database: a row, a
+    /// second property with an icon, and a second view with a hidden
+    /// property, an icon, a column width, a sort and a filter.
+    fn reading_list_page() -> Page {
         let mut page = Page::new_database("Reading list");
         if let Some(database) = &mut page.database {
-            database.add_row(DocumentId::new());
+            database.source_mut().add_row(DocumentId::new());
             let score = database
+                .source_mut()
                 .add_property("Score", crate::PropertyType::Text)
                 .unwrap();
             let view = database.add_view("Short", crate::ViewLayout::Table);
             database.set_property_hidden(view, score, true).unwrap();
             database
+                .source_mut()
                 .set_property_icon(score, Some(crate::PageIcon::emoji("⭐")))
                 .unwrap();
             database
@@ -325,7 +353,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_round_trip(&page);
+        page
     }
 
     #[test]
@@ -358,6 +386,7 @@ mod tests {
         let mut page = Page::new_database("Tasks");
         if let Some(database) = &mut page.database {
             database
+                .source_mut()
                 .add_property("Due", crate::PropertyType::Date)
                 .unwrap();
         }

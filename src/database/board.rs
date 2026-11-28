@@ -56,7 +56,8 @@ impl Database {
     /// status property, or else its first select property.
     pub fn default_group_by(&self) -> Option<PropertyId> {
         let first_of = |wanted: fn(&PropertyType) -> bool| {
-            self.properties()
+            self.source
+                .properties()
                 .iter()
                 .find(|property| wanted(&property.kind))
                 .map(|property| property.id)
@@ -88,6 +89,7 @@ impl Database {
     /// Refuses a property that doesn't exist or can't group a board.
     pub(super) fn check_group_by(&self, property: PropertyId) -> Result<(), DatabaseError> {
         let definition = self
+            .source
             .property(property)
             .ok_or(DatabaseError::UnknownProperty(property))?;
         if !can_group_by(&definition.kind) {
@@ -125,7 +127,7 @@ impl Database {
         else {
             return None;
         };
-        let property = self.property(group_by)?;
+        let property = self.source.property(group_by)?;
         let mut columns: Vec<BoardColumn> = std::iter::once(None)
             .chain(
                 options_in_column_order(&property.kind)
@@ -142,7 +144,7 @@ impl Database {
         for page in self.rows_in_view(view, rows, today) {
             let option = values_by_page
                 .get(&page)
-                .and_then(|row| self.visible_value(row.values, group_by))
+                .and_then(|row| self.source.visible_value(row.values, group_by))
                 .and_then(|value| match value {
                     PropertyValue::Select(option) | PropertyValue::Status(option) => Some(*option),
                     _ => None,
@@ -182,6 +184,7 @@ mod tests {
     ) {
         let mut database = Database::new();
         let status = database
+            .source_mut()
             .add_property("Status", PropertyType::status_with_default_options())
             .unwrap();
         let view = database.add_view(
@@ -190,13 +193,19 @@ mod tests {
                 group_by: Some(status),
             },
         );
-        let options = database.property(status).unwrap().kind.option_ids();
+        let options = database
+            .source()
+            .property(status)
+            .unwrap()
+            .kind
+            .option_ids();
         let rows = statuses
             .iter()
             .map(|&(title, chosen)| {
                 let mut values = PagePropertiesValues::new();
                 if let Some(index) = chosen {
                     database
+                        .source()
                         .set_value(&mut values, status, PropertyValue::Status(options[index]))
                         .unwrap();
                 }
@@ -259,6 +268,7 @@ mod tests {
         let (mut database, status, view, rows) = board_with(&[]);
         // Added last to the menu, but in the To-do group.
         database
+            .source_mut()
             .add_status_option(status, "Blocked", OptionColor::Red, StatusGroup::ToDo)
             .unwrap();
         let columns = column_titles(&database, view, &rows).unwrap();
@@ -270,7 +280,12 @@ mod tests {
             .into_iter()
             .map(|column| column.option)
             .collect();
-        let ids = database.property(status).unwrap().kind.option_ids();
+        let ids = database
+            .source()
+            .property(status)
+            .unwrap()
+            .kind
+            .option_ids();
         assert_eq!(
             options,
             [None, Some(ids[0]), Some(ids[3]), Some(ids[1]), Some(ids[2])]
@@ -291,6 +306,7 @@ mod tests {
         let mut database = Database::new();
         assert_eq!(database.default_group_by(), None);
         let kind = database
+            .source_mut()
             .add_property(
                 "Kind",
                 PropertyType::Select {
@@ -300,6 +316,7 @@ mod tests {
             .unwrap();
         assert_eq!(database.default_group_by(), Some(kind));
         let status = database
+            .source_mut()
             .add_property("Status", PropertyType::status_with_default_options())
             .unwrap();
         assert_eq!(database.default_group_by(), Some(status));
@@ -308,7 +325,10 @@ mod tests {
     #[test]
     fn only_boards_group_and_only_by_select_or_status() {
         let (mut database, status, view, _) = board_with(&[]);
-        let note = database.add_property("Note", PropertyType::Text).unwrap();
+        let note = database
+            .source_mut()
+            .add_property("Note", PropertyType::Text)
+            .unwrap();
         assert_eq!(
             database.set_board_group_by(view, Some(note)),
             Err(DatabaseError::CannotGroupBy(note))
@@ -341,6 +361,7 @@ mod tests {
         assert_eq!(database.validate(), Ok(()));
 
         let kind = database
+            .source_mut()
             .add_property(
                 "Kind",
                 PropertyType::Select {

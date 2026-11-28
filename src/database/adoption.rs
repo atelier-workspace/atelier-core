@@ -19,10 +19,10 @@ use std::mem::discriminant;
 use super::conversion::convert;
 use super::names::same_name;
 use super::page_properties_values::property_snapshot;
-use super::{Database, PagePropertiesValues, PageProperty, Property, PropertyType};
+use super::{DataSource, PagePropertiesValues, PageProperty, Property, PropertyType};
 use crate::ids::PropertyId;
 
-impl Database {
+impl DataSource {
     /// Matches the values of a page that enters this database to its
     /// properties: afterwards, the database shows every value it could
     /// recognize. Missing options are created in the database. Nothing is

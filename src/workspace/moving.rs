@@ -278,7 +278,7 @@ fn copied_page(original: &Page, new_ids: &HashMap<DocumentId, DocumentId>) -> Pa
         }
     }
     if let Some(database) = &mut copy.database {
-        database.replace_rows(new_id_of);
+        database.source_mut().replace_rows(new_id_of);
     }
     copy
 }
@@ -468,7 +468,7 @@ mod tests {
         let books = workspace.create_database("Books");
         let row = workspace.add_database_row(books, "Dune").unwrap();
         let copy = workspace.copy_page(books, PagePlace::Inside(a)).unwrap();
-        let copied_rows = workspace.database(copy).unwrap().rows().to_vec();
+        let copied_rows = workspace.database(copy).unwrap().source().rows().to_vec();
         assert_eq!(copied_rows.len(), 1);
         assert_ne!(copied_rows[0], row);
         assert_eq!(workspace.info(copied_rows[0]).unwrap().title, "Dune");

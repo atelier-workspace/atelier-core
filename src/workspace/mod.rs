@@ -140,7 +140,7 @@ impl DocumentInfo {
 /// of a database.
 fn sub_pages_of(page: &Page) -> Vec<DocumentId> {
     if let Some(database) = &page.database {
-        return database.rows().to_vec();
+        return database.source().rows().to_vec();
     }
     page.blocks
         .iter()
@@ -631,7 +631,7 @@ impl Workspace {
             Some(parent_id) => self
                 .edit_page(parent_id, |parent_page| match &mut parent_page.database {
                     Some(database) => {
-                        database.remove_row(page_id);
+                        database.source_mut().remove_row(page_id);
                         None
                     }
                     None => parent_page.remove_page_block(page_id),

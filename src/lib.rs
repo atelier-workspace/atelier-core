@@ -30,7 +30,7 @@
 //! | `ids` | [`BlockId`], [`DocumentId`], [`WorkspaceId`], [`PropertyId`], [`SelectOptionId`], [`ViewId`] |
 //! | `caret` | [`Caret`], a cursor position |
 //! | `block` | [`Block`] and [`BlockKind`] |
-//! | `database` | [`Database`]: properties ([`Property`], [`PropertyType`]); the values of each page ([`PagePropertiesValues`], [`PropertyValue`]); its views ([`View`], [`ViewLayout`]); matching a page that enters a database |
+//! | `database` | [`Database`]: its data ([`DataSource`]: properties, [`Property`], [`PropertyType`]); the values of each page ([`PagePropertiesValues`], [`PropertyValue`]); its views ([`View`], [`ViewLayout`]); matching a page that enters a database |
 //! | `dates` | [`CalendarDate`], [`TimeOfDay`]: dates in the text, typed with `@` |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]); the settings ([`WorkspaceSettings`]) |
@@ -70,11 +70,11 @@ pub use crypto::{
     MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
 };
 pub use database::{
-    BoardColumn, ColumnWidth, Currency, Database, DatabaseError, DateTarget, FIRST_VIEW_NAME,
-    Filter, FilterCondition, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, NumberFormat, NumberStyle,
-    OptionColor, PagePropertiesValues, PageProperty, Property, PropertyType, PropertyValue,
-    RowContent, SelectOption, Sort, SortDirection, StatusGroup, StatusOption, View, ViewLayout,
-    can_group_by, comparable_text,
+    BoardColumn, ColumnWidth, Currency, DataSource, Database, DatabaseError, DateTarget,
+    FIRST_VIEW_NAME, Filter, FilterCondition, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, NumberFormat,
+    NumberStyle, OptionColor, PagePropertiesValues, PageProperty, Property, PropertyType,
+    PropertyValue, RowContent, SelectOption, Sort, SortDirection, StatusGroup, StatusOption, View,
+    ViewLayout, can_group_by, comparable_text,
 };
 pub use dates::{CalendarDate, TimeOfDay};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
