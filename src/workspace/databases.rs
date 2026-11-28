@@ -90,9 +90,17 @@ impl Workspace {
     ///
     /// Rows whose values can't be read are shown with empty cells; the
     /// error is kept for [`Workspace::take_load_errors`].
+    ///
+    /// The apps call it at every frame for the databases they show: when
+    /// nothing changed since the last call, it returns at once instead of
+    /// checking every row again. Rows only lose their values in memory by
+    /// leaving the workspace, which is a change.
     pub fn open_database(&mut self, database_id: DocumentId) -> Option<&Database> {
         if !self.load(database_id) {
             return None;
+        }
+        if self.databases_with_all_values.get(&database_id) == Some(&self.revision) {
+            return self.database(database_id);
         }
         let rows = self.database(database_id)?.rows().to_vec();
         let missing_rows: Vec<DocumentId> = rows
@@ -112,6 +120,8 @@ impl Workspace {
                 self.unloaded_property_values.entry(row_id).or_default();
             }
         }
+        self.databases_with_all_values
+            .insert(database_id, self.revision);
         self.database(database_id)
     }
 
@@ -137,13 +147,16 @@ impl Workspace {
         let mut row = Page::new(title);
         row.parent = Some(database_id);
         let row_id = row.id;
-        self.edit_page(database_id, |database_page| {
-            if let Some(database) = &mut database_page.database {
-                database.add_row(row_id);
-            }
+        // The new row is loaded: the database keeps all its values.
+        self.keeping_all_values(database_id, |workspace| {
+            workspace.edit_page(database_id, |database_page| {
+                if let Some(database) = &mut database_page.database {
+                    database.add_row(row_id);
+                }
+            });
+            workspace.remember_before_change(row_id);
+            workspace.add_loaded_page(row);
         });
-        self.remember_before_change(row_id);
-        self.add_loaded_page(row);
         Ok(row_id)
     }
 
@@ -415,8 +428,11 @@ impl Workspace {
             .ok_or(DatabaseError::UnknownProperty(property))?
             .clone();
         definition.check_value(&value)?;
-        self.edit_page(row_id, |row| row.properties.set(&definition, value))
-            .ok_or(DatabaseError::NotARow(row_id))
+        let database_id = self.database_id_of_row(row_id)?;
+        self.keeping_all_values(database_id, |workspace| {
+            workspace.edit_page(row_id, |row| row.properties.set(&definition, value))
+        })
+        .ok_or(DatabaseError::NotARow(row_id))
     }
 
     /// Empties a row's cell. Refused if the page is not a row of a database,
@@ -429,16 +445,43 @@ impl Workspace {
         self.database_of_row(row_id)?
             .property(property)
             .ok_or(DatabaseError::UnknownProperty(property))?;
-        self.edit_page(row_id, |row| row.properties.remove(property))
+        let database_id = self.database_id_of_row(row_id)?;
+        self.keeping_all_values(database_id, |workspace| {
+            workspace.edit_page(row_id, |row| row.properties.remove(property))
+        })
+        .ok_or(DatabaseError::NotARow(row_id))
+    }
+
+    /// Runs `change`, which keeps the values of every row of `database_id`
+    /// in memory (it adds a loaded row, or changes a cell): if the database
+    /// had all its values before, it still has them after, so the next
+    /// [`Workspace::open_database`] needn't check every row. Filling many
+    /// rows in a row then stays linear.
+    fn keeping_all_values<R>(
+        &mut self,
+        database_id: DocumentId,
+        change: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let had_all_values =
+            self.databases_with_all_values.get(&database_id) == Some(&self.revision);
+        let result = change(self);
+        if had_all_values {
+            self.databases_with_all_values
+                .insert(database_id, self.revision);
+        }
+        result
+    }
+
+    /// The id of the database a page is a row of (its parent).
+    fn database_id_of_row(&self, row_id: DocumentId) -> Result<DocumentId, DatabaseError> {
+        self.info(row_id)
+            .and_then(|info| info.parent)
             .ok_or(DatabaseError::NotARow(row_id))
     }
 
     /// The database a page is a row of, loaded if needed.
     fn database_of_row(&mut self, row_id: DocumentId) -> Result<&Database, DatabaseError> {
-        let parent_id = self
-            .info(row_id)
-            .and_then(|info| info.parent)
-            .ok_or(DatabaseError::NotARow(row_id))?;
+        let parent_id = self.database_id_of_row(row_id)?;
         if !self.load(parent_id) {
             return Err(DatabaseError::NotARow(row_id));
         }
@@ -1063,6 +1106,41 @@ mod tests {
         }
         workspace.open_database(books);
         assert!(!workspace.is_loaded(dune));
+        assert_eq!(
+            workspace
+                .property_values(dune)
+                .and_then(|values| values.entry(score))
+                .map(|entry| &entry.value),
+            Some(&PropertyValue::Number(4.0))
+        );
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_row_deleted_then_brought_back_keeps_its_values_after_the_database_reopens() {
+        let mut workspace = Workspace::open(MemoryPageStore::default()).unwrap();
+        let books = workspace.create_database("Books");
+        let score = workspace
+            .add_property(books, "Score", score_kind())
+            .unwrap();
+        let dune = workspace.add_database_row(books, "Dune").unwrap();
+        workspace
+            .set_property_value(dune, score, PropertyValue::Number(4.0))
+            .unwrap();
+        workspace.save_changes().unwrap();
+        workspace.open_database(books);
+        // Opening again without a change skips the check of every row.
+        workspace.open_database(books);
+
+        let caret = PageCaret {
+            page: books,
+            caret: Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, EditKind::Other);
+        workspace.delete_page(dune);
+        workspace.open_database(books);
+        workspace.undo(caret);
+        workspace.open_database(books);
         assert_eq!(
             workspace
                 .property_values(dune)

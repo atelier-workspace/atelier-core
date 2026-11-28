@@ -187,6 +187,10 @@ pub struct Workspace {
     /// their database was opened. A page is never both here and in
     /// `loaded_pages`: a loaded page holds its own values.
     unloaded_property_values: HashMap<DocumentId, PagePropertiesValues>,
+    /// The databases whose rows all had their values in memory, with the
+    /// revision when that was checked: until the next change, opening them
+    /// again has nothing to check (see [`Workspace::open_database`]).
+    databases_with_all_values: HashMap<DocumentId, u64>,
     /// Loaded pages, most recently used first: the last ones are released
     /// first when the cache is full.
     recently_used: VecDeque<DocumentId>,
@@ -299,6 +303,7 @@ impl Workspace {
             root_documents: Vec::new(),
             loaded_pages: HashMap::new(),
             unloaded_property_values: HashMap::new(),
+            databases_with_all_values: HashMap::new(),
             recently_used: VecDeque::new(),
             pages_in_view: HashSet::new(),
             store,
