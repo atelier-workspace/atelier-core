@@ -35,6 +35,7 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use uuid::Uuid;
@@ -48,7 +49,7 @@ use crate::storage::encode_settings;
 use crate::storage::{decode_page, decode_property_values, encode_page, encode_property_values};
 use crate::workspace::{
     AssetReader, DocumentKind, PageStore, ReadStoredAssets, StoreChanges, StoreError,
-    StoredDocument, WorkspaceSettings, settings_from_bytes,
+    StoredDocument, TidyUp, WorkspaceSettings, settings_from_bytes,
 };
 
 /// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
@@ -180,6 +181,30 @@ impl ReadStoredAssets for SqliteAssetReader {
     }
 }
 
+/// The `auto_vacuum` mode of a file that gives the space of deleted rows
+/// back to the disk when asked.
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+/// The ids of the stored assets that are not in `kept`.
+fn unused_asset_ids(connection: &Connection, kept: &[AssetId]) -> Result<Vec<Vec<u8>>, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT id FROM assets")
+        .map_err(database_error)?;
+    let stored: Vec<Vec<u8>> = statement
+        .query_map([], |row| row.get(0))
+        .map_err(database_error)?
+        .collect::<Result<_, _>>()
+        .map_err(database_error)?;
+    Ok(stored
+        .into_iter()
+        .filter(|id| {
+            !kept
+                .iter()
+                .any(|asset_id| asset_id.0.as_bytes() == id.as_slice())
+        })
+        .collect())
+}
+
 /// The bytes of an asset, read with `connection`.
 fn select_asset(connection: &Connection, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
     connection
@@ -235,6 +260,14 @@ impl SqlitePageStore {
                 Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
                 _ => database_error(error),
             })?;
+        // A new file gives the space of deleted rows back to the disk when
+        // asked (`tidy_up`), instead of keeping it forever. Only takes effect
+        // before the file's first write (reading it above writes nothing), so
+        // before the write-ahead log below (ADR 0022); an older file is
+        // switched by `tidy_up`.
+        connection
+            .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            .map_err(database_error)?;
         // Write-ahead log: a crash never damages the file, and saving doesn't
         // wait for the disk twice. NORMAL is safe with it: at worst the last
         // save before a power cut is lost, never the file.
@@ -251,6 +284,34 @@ impl SqlitePageStore {
             connection: Mutex::new(None),
         }));
         Ok(store)
+    }
+
+    /// The file's `auto_vacuum` mode ([`AUTO_VACUUM_INCREMENTAL`] for those
+    /// that give space back).
+    fn auto_vacuum_mode(&self) -> Result<i64, StoreError> {
+        self.connection
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .map_err(database_error)
+    }
+
+    /// Gives the free pages of the file back to the disk, until `deadline`;
+    /// `true` if all went. Each step frees one page (4 KB), and the pages
+    /// freed before stopping stay freed.
+    fn give_free_space_back(&self, deadline: Instant) -> Result<bool, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("PRAGMA incremental_vacuum")
+            .map_err(database_error)?;
+        let mut steps = statement.query([]).map_err(database_error)?;
+        let mut step_count: u32 = 0;
+        while steps.next().map_err(database_error)?.is_some() {
+            step_count += 1;
+            // Checking the time costs more than a step: once every 256.
+            if step_count.is_multiple_of(256) && Instant::now() >= deadline {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// A database that lives in memory only, for tests.
@@ -495,31 +556,57 @@ impl PageStore for SqlitePageStore {
     }
 
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError> {
+        let unused = unused_asset_ids(&self.connection, kept)?;
         let transaction = self.connection.transaction().map_err(database_error)?;
-        let stored: Vec<Vec<u8>> = {
-            let mut statement = transaction
-                .prepare("SELECT id FROM assets")
+        for id in &unused {
+            transaction
+                .execute("DELETE FROM assets WHERE id = ?1", params![id])
                 .map_err(database_error)?;
-            statement
-                .query_map([], |row| row.get(0))
-                .map_err(database_error)?
-                .collect::<Result<_, _>>()
-                .map_err(database_error)?
-        };
-        let mut removed = 0;
-        for id in stored {
-            let is_kept = kept
-                .iter()
-                .any(|asset_id| asset_id.0.as_bytes() == id.as_slice());
-            if !is_kept {
-                transaction
-                    .execute("DELETE FROM assets WHERE id = ?1", params![id])
-                    .map_err(database_error)?;
-                removed += 1;
-            }
         }
         transaction.commit().map_err(database_error)?;
-        Ok(removed)
+        Ok(unused.len())
+    }
+
+    fn tidy_up(&mut self, kept: &[AssetId], deadline: Instant) -> Result<TidyUp, StoreError> {
+        if self.auto_vacuum_mode()? != AUTO_VACUUM_INCREMENTAL {
+            // A file made before the incremental mode: switched once. VACUUM
+            // rewrites the whole file (about 5 ms per MB) and can't stop
+            // halfway, so it ignores the deadline; the app is hidden by then.
+            self.connection
+                .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .map_err(database_error)?;
+            self.connection
+                .execute_batch("VACUUM")
+                .map_err(database_error)?;
+        }
+        // One deletion at a time (about 30 ms for a photo: its pages are
+        // read to be freed), each saved at once, so stopping at the deadline
+        // keeps what was done.
+        let mut removed_assets = 0;
+        for id in unused_asset_ids(&self.connection, kept)? {
+            if Instant::now() >= deadline {
+                return Ok(TidyUp {
+                    removed_assets,
+                    finished: false,
+                });
+            }
+            self.connection
+                .execute("DELETE FROM assets WHERE id = ?1", params![id])
+                .map_err(database_error)?;
+            removed_assets += 1;
+        }
+        let finished = self.give_free_space_back(deadline)?;
+        // The file only shrinks once the write-ahead log is copied into it.
+        // Closing the last connection does that, but the image reader's
+        // read-only connection may close last, and it can't: so it is done
+        // here, and the log is emptied.
+        self.connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(database_error)?;
+        Ok(TidyUp {
+            removed_assets,
+            finished,
+        })
     }
 
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
@@ -976,6 +1063,39 @@ mod tests {
     fn a_database_in_memory_has_no_reader_for_other_threads() {
         let store = SqlitePageStore::open_in_memory().unwrap();
         assert!(store.asset_reader().is_none());
+    }
+
+    #[test]
+    fn a_new_database_file_can_give_space_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let plain = SqlitePageStore::open(&folder.path().join("plain.db")).unwrap();
+        assert_eq!(plain.auto_vacuum_mode(), Ok(AUTO_VACUUM_INCREMENTAL));
+        let key = WorkspaceKey::generate().unwrap();
+        let encrypted =
+            SqlitePageStore::open_encrypted(&folder.path().join("encrypted.db"), &key).unwrap();
+        assert_eq!(encrypted.auto_vacuum_mode(), Ok(AUTO_VACUUM_INCREMENTAL));
+    }
+
+    #[test]
+    fn an_older_file_is_switched_when_tidied_up() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        // A file made before the incremental mode: written once already.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE before (id INTEGER);")
+            .unwrap();
+        let mut store = SqlitePageStore::open(&path).unwrap();
+        assert_eq!(store.auto_vacuum_mode(), Ok(0));
+        let far_away = Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(
+            store.tidy_up(&[], far_away),
+            Ok(TidyUp {
+                removed_assets: 0,
+                finished: true
+            })
+        );
+        assert_eq!(store.auto_vacuum_mode(), Ok(AUTO_VACUUM_INCREMENTAL));
     }
 
     #[test]

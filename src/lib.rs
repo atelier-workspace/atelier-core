@@ -93,6 +93,6 @@ pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_st
 pub use workspace::{
     AssetError, AssetReader, DatabaseDisplay, DocumentInfo, DocumentKind, EditKind, ImageKind,
     MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion, PagePlace,
-    PageStore, PendingAsset, StoreChanges, StoreError, StoredDocument, Workspace, WorkspaceError,
-    WorkspaceSettings, image_size,
+    PageStore, PendingAsset, StoreChanges, StoreError, StoredDocument, TidyUp, Workspace,
+    WorkspaceError, WorkspaceSettings, image_size,
 };

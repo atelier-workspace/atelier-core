@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use super::DocumentKind;
 use super::WorkspaceSettings;
@@ -217,8 +218,30 @@ pub trait PageStore {
     /// Deletes every asset but `kept`, and returns how many went.
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError>;
 
+    /// Tidies the store up when the workspace closes: deletes every asset
+    /// but `kept`, then gives the space they took back to the disk, until
+    /// `deadline`. What is left waits for the next closing. A store that
+    /// keeps no file only deletes the assets.
+    fn tidy_up(&mut self, kept: &[AssetId], deadline: Instant) -> Result<TidyUp, StoreError> {
+        let _ = deadline;
+        Ok(TidyUp {
+            removed_assets: self.remove_assets_except(kept)?,
+            finished: true,
+        })
+    }
+
     /// Saves every change at once, or none of them.
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError>;
+}
+
+/// What tidying a store up did (see [`PageStore::tidy_up`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TidyUp {
+    /// How many unused images and files were deleted.
+    pub removed_assets: usize,
+    /// Whether everything was done before the deadline; if not, the rest
+    /// waits for the next closing.
+    pub finished: bool,
 }
 
 /// Settings read back from `bytes`, a damaged index if they can't be.

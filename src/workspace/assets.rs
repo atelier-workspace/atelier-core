@@ -11,15 +11,18 @@
 //! decoded image they draw). Reading a photo from the encrypted database
 //! takes about 20 ms, more than a frame of the interface, so the apps read
 //! them on another thread: [`Workspace::pending_asset`] gives a
-//! [`PendingAsset`] to read there, through an [`AssetReader`] (ADR 0021). An image no page points to any more stays in
-//! the database while undo could bring it back, and goes with
-//! [`Workspace::remove_unused_images`], which the apps call when opening a
-//! workspace, before anything can be undone.
+//! [`PendingAsset`] to read there, through an [`AssetReader`] (ADR 0021).
+//!
+//! An image no page points to any more stays in the database while undo
+//! could bring it back. It goes when the workspace closes
+//! ([`Workspace::close`], ADR 0022): the undo history goes with it, so
+//! nothing can bring the image back, and opening a workspace stays instant.
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use super::{StoreError, Workspace};
+use super::{StoreError, TidyUp, Workspace};
 use crate::ids::AssetId;
 
 /// Reads the saved assets of a workspace from any thread, so a large photo
@@ -336,21 +339,45 @@ impl Workspace {
     /// cover, or in an image or file block, in the tree or in the trash),
     /// and returns how many went. Does nothing while
     /// something can be undone or isn't saved: undo could bring an image
-    /// back. The apps call it right after opening a workspace.
+    /// back. The apps don't call it: [`Workspace::close`] does this work
+    /// when the app quits.
     pub fn remove_unused_images(&mut self) -> Result<usize, StoreError> {
         if self.history.can_undo() || self.history.can_redo() || self.has_unsaved_changes() {
             return Ok(0);
         }
-        let used: Vec<AssetId> = self
-            .index
+        let used = self.used_assets();
+        self.store.remove_assets_except(&used)
+    }
+
+    /// Closes the workspace when the app quits: saves what isn't saved yet,
+    /// then, for at most `time_limit`, deletes the images and files no
+    /// document uses any more and gives their space back to the disk (the
+    /// rest waits for the next closing). Opening a workspace then has
+    /// nothing to tidy up, so it stays instant.
+    ///
+    /// It takes the workspace itself: the undo history goes with it, so
+    /// nothing can bring a deleted image back.
+    ///
+    /// Fails if saving fails (nothing is deleted then) or if the store
+    /// can't be tidied up (what was done stays done).
+    pub fn close(mut self, time_limit: Duration) -> Result<TidyUp, StoreError> {
+        let deadline = Instant::now() + time_limit;
+        self.save_changes()?;
+        let used = self.used_assets();
+        self.store.tidy_up(&used, deadline)
+    }
+
+    /// The assets some document uses: its cover, its image and file
+    /// blocks, in the tree or in the trash.
+    fn used_assets(&self) -> Vec<AssetId> {
+        self.index
             .values()
             .flat_map(|info| {
                 info.cover
                     .into_iter()
                     .chain(info.block_assets.iter().copied())
             })
-            .collect();
-        self.store.remove_assets_except(&used)
+            .collect()
     }
 }
 
@@ -556,6 +583,60 @@ mod tests {
             workspace.asset(ticket).as_deref(),
             Some(&b"%PDF-1.7 a ticket"[..])
         );
+    }
+
+    #[test]
+    fn a_deleted_file_block_frees_its_file() {
+        let mut workspace = Workspace::new();
+        let page = workspace.create_page("Trip");
+        let archive = workspace.add_file(b"PK archive".to_vec()).unwrap();
+        let ticket = workspace.add_file(b"%PDF ticket".to_vec()).unwrap();
+        workspace.edit_page(page, |page| {
+            page.place_file_block(0, archive, 10, "Photos.zip");
+            page.place_file_block(1, ticket, 11, "Ticket.pdf");
+        });
+        workspace.save_changes().unwrap();
+        workspace.edit_page(page, |page| {
+            page.blocks.retain(|block| {
+                !matches!(block.kind, crate::block::BlockKind::File { file, .. } if file == archive)
+            })
+        });
+        workspace.save_changes().unwrap();
+        workspace.history = Default::default();
+        assert_eq!(workspace.remove_unused_images(), Ok(1));
+        assert!(workspace.asset(archive).is_none());
+        assert!(workspace.asset(ticket).is_some(), "still shown in a block");
+    }
+
+    #[test]
+    fn files_of_trashed_pages_stay_until_the_trash_is_emptied() {
+        let mut workspace = Workspace::new();
+        let trip = workspace.create_page("Trip");
+        let day_one = workspace.create_sub_page(trip, 1, "Day one").unwrap();
+        let cover = workspace.add_image(PNG.to_vec()).unwrap();
+        let photo = workspace.add_image(PNG.to_vec()).unwrap();
+        let archive = workspace.add_file(b"PK archive".to_vec()).unwrap();
+        workspace.edit_page(trip, |page| page.cover = Some(PageCover::centered(cover)));
+        workspace.edit_page(day_one, |page| {
+            page.place_image_block(0, photo);
+            page.place_file_block(1, archive, 10, "Photos.zip");
+        });
+        workspace.move_to_trash(trip).unwrap();
+        workspace.save_changes().unwrap();
+        workspace.history = Default::default();
+        assert_eq!(
+            workspace.remove_unused_images(),
+            Ok(0),
+            "the trash can still bring them back"
+        );
+
+        workspace.empty_trash();
+        workspace.save_changes().unwrap();
+        workspace.history = Default::default();
+        assert_eq!(workspace.remove_unused_images(), Ok(3));
+        for asset in [cover, photo, archive] {
+            assert!(workspace.asset(asset).is_none());
+        }
     }
 
     #[test]

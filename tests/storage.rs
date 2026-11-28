@@ -2,10 +2,12 @@
 //! again, through the public API only, the way the app does (ADR 0007).
 
 use std::path::Path;
+use std::time::Duration;
 
 use atelier_core::{
     BlockKind, Caret, CoverPattern, DocumentId, EditKind, PageCaret, PageCover, PageIcon,
-    SqlitePageStore, StoreError, TimeOfDay, Workspace, WorkspaceError, WorkspaceSettings,
+    SqlitePageStore, StoreError, TidyUp, TimeOfDay, Workspace, WorkspaceError, WorkspaceKey,
+    WorkspaceSettings,
 };
 
 /// Opens (or creates) the workspace saved in `path`.
@@ -353,4 +355,114 @@ fn hundreds_of_nested_pages_come_back_intact() {
     assert_eq!(reopened.document_count(), 501);
     assert_eq!(tree(&reopened), tree_before);
     assert_eq!(reopened.validate(), Ok(()));
+}
+
+/// A file of `size` bytes that doesn't compress, like a photo or a zip.
+fn incompressible_file(size: usize) -> Vec<u8> {
+    (0..size as u32)
+        .map(|index| (index.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect()
+}
+
+#[test]
+fn a_deleted_file_leaves_the_database_and_the_disk_when_the_app_closes() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let key = WorkspaceKey::generate().unwrap();
+    let open_encrypted =
+        || Workspace::open(SqlitePageStore::open_encrypted(&path, &key).unwrap()).unwrap();
+    let file_size = || std::fs::metadata(&path).unwrap().len();
+
+    let mut workspace = open_encrypted();
+    let page = workspace.create_page("Trip");
+    let archive = workspace.add_file(incompressible_file(3_000_000)).unwrap();
+    let photo = workspace
+        .add_image(b"\x89PNG\r\n\x1a\n pixels".to_vec())
+        .unwrap();
+    workspace.edit_page(page, |page| {
+        page.place_file_block(0, archive, 3_000_000, "Photos.zip");
+        page.place_image_block(1, photo);
+    });
+    workspace.save_changes().unwrap();
+    workspace.start_undo_step(caret_in(page), EditKind::Other);
+    workspace.edit_page(page, |page| {
+        page.blocks
+            .retain(|block| !matches!(block.kind, BlockKind::File { .. }))
+    });
+    // Closed with something to undo: the undo history goes with the
+    // workspace, so the file can go.
+    assert_eq!(
+        workspace.close(Duration::from_secs(5)),
+        Ok(TidyUp {
+            removed_assets: 1,
+            finished: true
+        })
+    );
+    assert!(file_size() < 1_000_000, "its space went back to the disk");
+
+    let mut reopened = open_encrypted();
+    assert!(reopened.asset(archive).is_none());
+    assert!(reopened.asset(photo).is_some(), "still in a block");
+}
+
+#[test]
+fn what_closing_has_no_time_for_waits_for_the_next_closing() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let open = || Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
+    let mut workspace = open();
+    let unused = workspace.add_file(b"PK archive".to_vec()).unwrap();
+    assert_eq!(
+        workspace.close(Duration::ZERO),
+        Ok(TidyUp {
+            removed_assets: 0,
+            finished: false
+        }),
+        "saved, but no time to delete"
+    );
+    let mut reopened = open();
+    assert!(reopened.asset(unused).is_some());
+    assert_eq!(
+        reopened.close(Duration::from_secs(5)),
+        Ok(TidyUp {
+            removed_assets: 1,
+            finished: true
+        })
+    );
+}
+
+#[test]
+fn the_space_goes_back_even_after_images_were_read_on_another_thread() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let key = WorkspaceKey::generate().unwrap();
+    let open_encrypted =
+        || Workspace::open(SqlitePageStore::open_encrypted(&path, &key).unwrap()).unwrap();
+    let mut workspace = open_encrypted();
+    let page = workspace.create_page("Trip");
+    let photo = workspace
+        .add_image(b"\x89PNG\r\n\x1a\n pixels".to_vec())
+        .unwrap();
+    let archive = workspace.add_file(incompressible_file(3_000_000)).unwrap();
+    workspace.edit_page(page, |page| page.place_image_block(0, photo));
+    workspace.save_changes().unwrap();
+    // The app shows the photo: its reader opens a second connection.
+    let pending = workspace.pending_asset(photo);
+    let read = std::thread::spawn(move || pending.read()).join().unwrap();
+    assert!(read.unwrap().is_some());
+    assert_eq!(
+        workspace.close(Duration::from_secs(5)),
+        Ok(TidyUp {
+            removed_assets: 1,
+            finished: true
+        })
+    );
+    let wal = folder.path().join("workspace.db-wal");
+    let size_on_disk = std::fs::metadata(&path).unwrap().len()
+        + std::fs::metadata(&wal).map_or(0, |metadata| metadata.len());
+    assert!(
+        size_on_disk < 1_000_000,
+        "{size_on_disk} bytes left on disk"
+    );
+    assert!(open_encrypted().asset(archive).is_none());
 }
