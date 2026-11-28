@@ -172,6 +172,23 @@ impl PropertyType {
         }
     }
 
+    /// The value that picks `option` in a property of this type: a select
+    /// or status value, or a multi-select value holding only that option.
+    /// `None` for the types without options.
+    ///
+    /// Choosing a board column, giving a new row the option of a filter:
+    /// everywhere an option becomes a cell value, it goes through here.
+    /// The option is not checked to exist ([`PropertyType::accepts`] does
+    /// that).
+    pub fn option_value(&self, option: SelectOptionId) -> Option<PropertyValue> {
+        match self {
+            PropertyType::Select { .. } => Some(PropertyValue::Select(option)),
+            PropertyType::MultiSelect { .. } => Some(PropertyValue::MultiSelect(vec![option])),
+            PropertyType::Status { .. } => Some(PropertyValue::Status(option)),
+            _ => None,
+        }
+    }
+
     /// The ids of the options of a select, multi-select or status property,
     /// in menu order. Empty for other types.
     pub fn option_ids(&self) -> Vec<SelectOptionId> {
@@ -493,5 +510,27 @@ mod tests {
         assert!(!PropertyType::CreatedTime.stores_value());
         assert!(!PropertyType::LastEditedTime.stores_value());
         assert!(PropertyType::Checkbox.stores_value());
+    }
+
+    #[test]
+    fn an_option_becomes_the_value_of_its_property_type() {
+        let option = SelectOptionId::new();
+        let select = PropertyType::Select { options: vec![] };
+        let multi_select = PropertyType::MultiSelect { options: vec![] };
+        let status = PropertyType::Status { options: vec![] };
+        assert_eq!(
+            select.option_value(option),
+            Some(PropertyValue::Select(option))
+        );
+        assert_eq!(
+            multi_select.option_value(option),
+            Some(PropertyValue::MultiSelect(vec![option]))
+        );
+        assert_eq!(
+            status.option_value(option),
+            Some(PropertyValue::Status(option))
+        );
+        assert_eq!(PropertyType::Text.option_value(option), None);
+        assert_eq!(PropertyType::Checkbox.option_value(option), None);
     }
 }

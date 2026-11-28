@@ -347,15 +347,9 @@ impl Database {
                 (FilterCondition::NumberEquals(Some(number)), _) => {
                     Some(PropertyValue::Number(*number))
                 }
-                (FilterCondition::IsAnyOf(options), kind) => {
-                    options.first().map(|&option| match kind {
-                        PropertyType::Status { .. } => PropertyValue::Status(option),
-                        PropertyType::MultiSelect { .. } => {
-                            PropertyValue::MultiSelect(vec![option])
-                        }
-                        _ => PropertyValue::Select(option),
-                    })
-                }
+                (FilterCondition::IsAnyOf(options), kind) => options
+                    .first()
+                    .and_then(|&option| kind.option_value(option)),
                 (FilterCondition::IsChecked(ticked), _) => Some(PropertyValue::Checkbox(*ticked)),
                 (FilterCondition::DateIs(Some(target)), _) => Some(PropertyValue::Date {
                     start: target.resolve(today),

@@ -281,15 +281,7 @@ impl Workspace {
             .database(database_id)
             .ok_or(DatabaseError::NotADatabase(database_id))?;
         let no_values = PagePropertiesValues::new();
-        let rows: Vec<RowContent> = database
-            .rows()
-            .iter()
-            .map(|&row_id| RowContent {
-                page: row_id,
-                title: self.info(row_id).map_or("", |info| info.title.as_str()),
-                values: self.property_values(row_id).unwrap_or(&no_values),
-            })
-            .collect();
+        let rows = self.row_contents(database, &no_values);
         Ok(database.rows_in_view(view, &rows, today))
     }
 
@@ -305,16 +297,28 @@ impl Workspace {
     ) -> Option<Vec<BoardColumn>> {
         let database = self.database(database_id)?;
         let no_values = PagePropertiesValues::new();
-        let rows: Vec<RowContent> = database
+        let rows = self.row_contents(database, &no_values);
+        database.board_columns(view, &rows, today)
+    }
+
+    /// What views need to know of each row of `database`, in the
+    /// database's order: its title and its values. A row whose values are
+    /// not in memory gets `no_values` (empty cells), which the caller
+    /// owns so the result can borrow it.
+    fn row_contents<'workspace>(
+        &'workspace self,
+        database: &Database,
+        no_values: &'workspace PagePropertiesValues,
+    ) -> Vec<RowContent<'workspace>> {
+        database
             .rows()
             .iter()
             .map(|&row_id| RowContent {
                 page: row_id,
                 title: self.info(row_id).map_or("", |info| info.title.as_str()),
-                values: self.property_values(row_id).unwrap_or(&no_values),
+                values: self.property_values(row_id).unwrap_or(no_values),
             })
-            .collect();
-        database.board_columns(view, &rows, today)
+            .collect()
     }
 
     /// Moves a board's card to the column of `option` (`None`: the column
@@ -356,10 +360,9 @@ impl Workspace {
             .clone();
         match option {
             Some(option) => {
-                let value = match kind {
-                    PropertyType::Status { .. } => PropertyValue::Status(option),
-                    _ => PropertyValue::Select(option),
-                };
+                let value = kind
+                    .option_value(option)
+                    .ok_or(DatabaseError::NotAnOptionProperty(group_by))?;
                 self.set_property_value(row, group_by, value)?;
             }
             None => self.clear_property_value(row, group_by)?,
