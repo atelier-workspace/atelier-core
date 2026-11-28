@@ -53,11 +53,12 @@ use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageCover, PageIcon};
 use history::UndoHistory;
 
-/// How many pages stay loaded, at most. The open page and the last pages
-/// visited stay in memory, so back and forward don't wait for storage; older
-/// ones are released (they are already in the store). Pages with unsaved
-/// changes are never released, so the cache can grow past this until the
-/// next save.
+/// How many pages stay loaded, at most, besides the pages in view (see
+/// [`Workspace::set_pages_in_view`]). The last pages visited stay in
+/// memory, so back and forward don't wait for storage; older ones are
+/// released (they are already in the store). Pages with unsaved changes
+/// are never released, so the cache can grow past this until the next
+/// save.
 const LOADED_PAGES_CAPACITY: usize = 16;
 
 /// What kind of document an index entry describes. Whiteboards will be
@@ -189,6 +190,9 @@ pub struct Workspace {
     /// Loaded pages, most recently used first: the last ones are released
     /// first when the cache is full.
     recently_used: VecDeque<DocumentId>,
+    /// The pages the app shows right now: never released, and not counted
+    /// in [`LOADED_PAGES_CAPACITY`].
+    pages_in_view: HashSet<DocumentId>,
     /// Where documents are saved, and read back from.
     store: Box<dyn PageStore>,
     /// Documents created or changed since the last save.
@@ -296,6 +300,7 @@ impl Workspace {
             loaded_pages: HashMap::new(),
             unloaded_property_values: HashMap::new(),
             recently_used: VecDeque::new(),
+            pages_in_view: HashSet::new(),
             store,
             unsaved_documents: HashSet::new(),
             deleted_documents: HashSet::new(),
@@ -675,6 +680,33 @@ impl Workspace {
         self.loaded_pages.get(&page_id)
     }
 
+    /// Tells which pages the app shows right now: the open page and the
+    /// databases it shows inside it. They stay loaded whatever the number
+    /// of other pages used since, so a page showing many databases never
+    /// pushes itself out of memory. Replaces the pages given last time;
+    /// pages that are no longer in view can be released again.
+    ///
+    /// ```
+    /// use atelier_core::Workspace;
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let notes = workspace.create_page("Notes");
+    /// workspace.set_pages_in_view([notes]);
+    /// for number in 0..40 {
+    ///     workspace.create_page(format!("Page {number}"));
+    /// }
+    /// workspace.save_changes()?;
+    /// assert!(workspace.is_loaded(notes));
+    /// # Ok::<(), atelier_core::StoreError>(())
+    /// ```
+    pub fn set_pages_in_view(&mut self, pages: impl IntoIterator<Item = DocumentId>) {
+        let pages_in_view: HashSet<DocumentId> = pages.into_iter().collect();
+        if pages_in_view != self.pages_in_view {
+            self.pages_in_view = pages_in_view;
+            self.release_old_pages();
+        }
+    }
+
     /// A page that is already loaded, `None` otherwise. Unlike
     /// [`open_page`](Self::open_page), it never touches the store, so it can
     /// be called on every frame.
@@ -781,14 +813,19 @@ impl Workspace {
     /// skipping pages with unsaved changes (they would be lost) and the page
     /// used last (first in the list).
     fn release_old_pages(&mut self) {
-        while self.recently_used.len() > LOADED_PAGES_CAPACITY {
-            let oldest_saved = self
-                .recently_used
-                .iter()
-                .rposition(|used_id| !self.unsaved_documents.contains(used_id));
+        let mut releasable_count = self
+            .recently_used
+            .iter()
+            .filter(|used_id| !self.pages_in_view.contains(used_id))
+            .count();
+        while releasable_count > LOADED_PAGES_CAPACITY {
+            let oldest_saved = self.recently_used.iter().rposition(|used_id| {
+                !self.unsaved_documents.contains(used_id) && !self.pages_in_view.contains(used_id)
+            });
             let Some(position) = oldest_saved.filter(|&position| position > 0) else {
                 break;
             };
+            releasable_count -= 1;
             if let Some(released_id) = self.recently_used.remove(position)
                 && let Some(released_page) = self.loaded_pages.remove(&released_id)
                 && self.is_database_row(&released_page)
@@ -833,6 +870,7 @@ impl Default for Workspace {
 mod tests {
     use super::*;
     use crate::block::{Block, BlockKind};
+    use crate::workspace::DatabaseDisplay;
 
     /// Puts a mention of `mentioned` at the start of `page_id`'s first
     /// paragraph.
@@ -1043,6 +1081,37 @@ mod tests {
         let bottom = workspace.create_sub_page(middle, 1, "Bottom").unwrap();
         assert_eq!(workspace.ancestors(bottom), [top, middle]);
         assert_eq!(workspace.ancestors(top), []);
+    }
+
+    #[test]
+    fn pages_in_view_stay_loaded_past_the_capacity() {
+        let mut workspace = Workspace::new();
+        let notes = workspace.create_page("Notes");
+        let tables: Vec<DocumentId> = (0..LOADED_PAGES_CAPACITY + 4)
+            .map(|number| {
+                workspace
+                    .create_sub_database(
+                        notes,
+                        1,
+                        format!("Table {number}"),
+                        DatabaseDisplay::Inline,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        workspace.save_changes().unwrap();
+        workspace.set_pages_in_view(std::iter::once(notes).chain(tables.iter().copied()));
+        for &table in &tables {
+            workspace.open_database(table);
+        }
+        assert!(workspace.is_loaded(notes), "the open page stays");
+        assert!(tables.iter().all(|&table| workspace.is_loaded(table)));
+
+        // Out of view, they are ordinary pages again.
+        workspace.set_pages_in_view([notes]);
+        assert_eq!(workspace.loaded_pages.len(), LOADED_PAGES_CAPACITY + 1);
+        assert!(workspace.is_loaded(notes));
+        assert_eq!(workspace.validate(), Ok(()));
     }
 
     #[test]
