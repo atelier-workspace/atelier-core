@@ -34,8 +34,9 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::crypto::WorkspaceKey;
@@ -46,8 +47,8 @@ use crate::page::{Page, PageCover, PageIcon};
 use crate::storage::encode_settings;
 use crate::storage::{decode_page, decode_property_values, encode_page, encode_property_values};
 use crate::workspace::{
-    DocumentKind, PageStore, StoreChanges, StoreError, StoredDocument, WorkspaceSettings,
-    settings_from_bytes,
+    AssetReader, DocumentKind, PageStore, ReadStoredAssets, StoreChanges, StoreError,
+    StoredDocument, WorkspaceSettings, settings_from_bytes,
 };
 
 /// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
@@ -130,6 +131,65 @@ pub struct SqlitePageStore {
     /// the store: released when the store is dropped, or by the OS if the
     /// app crashes (see `storage::folder`).
     _folder_lock: Option<File>,
+    /// Reads the assets from other threads, through its own connection;
+    /// `None` for a database in memory, which no other connection sees.
+    asset_reader: Option<AssetReader>,
+}
+
+/// Reads assets through its own read-only connection to the database
+/// file, opened at the first read. The write-ahead log lets it read while
+/// the workspace writes; it sees what was saved before each read.
+struct SqliteAssetReader {
+    path: PathBuf,
+    key: Option<WorkspaceKey>,
+    connection: Mutex<Option<Connection>>,
+}
+
+impl SqliteAssetReader {
+    /// Opens the read-only connection, with the workspace's key.
+    fn open(&self) -> Result<Connection, StoreError> {
+        let connection = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(database_error)?;
+        if let Some(key) = &self.key {
+            connection
+                .pragma_update(None, "key", key.sqlcipher_raw_key().as_str())
+                .map_err(database_error)?;
+        }
+        Ok(connection)
+    }
+}
+
+impl ReadStoredAssets for SqliteAssetReader {
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        // Reads come in turn: one connection is enough for a few images
+        // decoded at once, and opening one costs more than waiting.
+        let mut connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let connection = match &mut *connection {
+            Some(connection) => connection,
+            closed => closed.insert(self.open()?),
+        };
+        select_asset(connection, asset_id)
+    }
+}
+
+/// The bytes of an asset, read with `connection`.
+fn select_asset(connection: &Connection, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+    connection
+        .query_row(
+            "SELECT content FROM assets WHERE id = ?1",
+            params![asset_id.0.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)
 }
 
 impl SqlitePageStore {
@@ -184,7 +244,13 @@ impl SqlitePageStore {
         connection
             .pragma_update(None, "synchronous", "NORMAL")
             .map_err(database_error)?;
-        Self::with_connection(connection)
+        let mut store = Self::with_connection(connection)?;
+        store.asset_reader = Some(AssetReader::new(SqliteAssetReader {
+            path: path.to_path_buf(),
+            key: key.cloned(),
+            connection: Mutex::new(None),
+        }));
+        Ok(store)
     }
 
     /// A database that lives in memory only, for tests.
@@ -229,6 +295,7 @@ impl SqlitePageStore {
         Ok(Self {
             connection,
             _folder_lock: None,
+            asset_reader: None,
         })
     }
 
@@ -420,14 +487,11 @@ impl PageStore for SqlitePageStore {
     }
 
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
-        self.connection
-            .query_row(
-                "SELECT content FROM assets WHERE id = ?1",
-                params![asset_id.0.as_bytes()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database_error)
+        select_asset(&self.connection, asset_id)
+    }
+
+    fn asset_reader(&self) -> Option<AssetReader> {
+        self.asset_reader.clone()
     }
 
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError> {
@@ -868,6 +932,50 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.load_asset(asset_id), Ok(Some(b"image".to_vec())));
+    }
+
+    #[test]
+    fn images_are_read_on_another_thread_while_the_workspace_saves() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+        let (first, second) = (AssetId::new(), AssetId::new());
+        store
+            .save_changes(&StoreChanges {
+                saved_assets: vec![(first, b"first image".as_slice())],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        let reader = store.asset_reader().expect("a database file has a reader");
+        let read_on_another_thread = |asset_id| {
+            let reader = reader.clone();
+            std::thread::spawn(move || reader.load_asset(asset_id))
+                .join()
+                .unwrap()
+        };
+        assert_eq!(
+            read_on_another_thread(first),
+            Ok(Some(b"first image".to_vec()))
+        );
+        // Saved after the reader opened its connection: still seen.
+        store
+            .save_changes(&StoreChanges {
+                saved_assets: vec![(second, b"second image".as_slice())],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(
+            read_on_another_thread(second),
+            Ok(Some(b"second image".to_vec()))
+        );
+        assert_eq!(read_on_another_thread(AssetId::new()), Ok(None));
+    }
+
+    #[test]
+    fn a_database_in_memory_has_no_reader_for_other_threads() {
+        let store = SqlitePageStore::open_in_memory().unwrap();
+        assert!(store.asset_reader().is_none());
     }
 
     #[test]

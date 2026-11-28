@@ -11,9 +11,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::DocumentKind;
 use super::WorkspaceSettings;
+use super::assets::{AssetReader, ReadStoredAssets};
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageCover, PageIcon};
@@ -206,6 +208,12 @@ pub trait PageStore {
     /// hold it.
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError>;
 
+    /// A reader of the saved assets for other threads, `None` when the
+    /// store can't offer one (the workspace then reads them itself).
+    fn asset_reader(&self) -> Option<AssetReader> {
+        None
+    }
+
     /// Deletes every asset but `kept`, and returns how many went.
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError>;
 
@@ -243,8 +251,26 @@ pub struct MemoryPageStore {
     settings: Option<Vec<u8>>,
     /// The saved name of the workspace.
     workspace_name: Option<String>,
-    /// The saved images.
-    assets: HashMap<AssetId, Vec<u8>>,
+    /// The saved images, shared with the store's [`AssetReader`].
+    assets: MemoryAssets,
+}
+
+/// The saved assets of a [`MemoryPageStore`], readable from other threads.
+#[derive(Debug, Default, Clone)]
+struct MemoryAssets(Arc<Mutex<HashMap<AssetId, Vec<u8>>>>);
+
+impl MemoryAssets {
+    /// The assets, for this thread alone until the guard goes. A thread that
+    /// panicked while holding them left them whole: each change is one call.
+    fn lock(&self) -> MutexGuard<'_, HashMap<AssetId, Vec<u8>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl ReadStoredAssets for MemoryAssets {
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.lock().get(&asset_id).cloned())
+    }
 }
 
 impl PageStore for MemoryPageStore {
@@ -298,20 +324,26 @@ impl PageStore for MemoryPageStore {
     }
 
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(self.assets.get(&asset_id).cloned())
+        self.assets.load_asset(asset_id)
+    }
+
+    fn asset_reader(&self) -> Option<AssetReader> {
+        Some(AssetReader::new(self.assets.clone()))
     }
 
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError> {
-        let count_before = self.assets.len();
-        self.assets.retain(|asset_id, _| kept.contains(asset_id));
-        Ok(count_before - self.assets.len())
+        let mut assets = self.assets.lock();
+        let count_before = assets.len();
+        assets.retain(|asset_id, _| kept.contains(asset_id));
+        Ok(count_before - assets.len())
     }
 
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
-        for (asset_id, bytes) in &changes.saved_assets {
-            self.assets
-                .entry(*asset_id)
-                .or_insert_with(|| bytes.to_vec());
+        {
+            let mut assets = self.assets.lock();
+            for (asset_id, bytes) in &changes.saved_assets {
+                assets.entry(*asset_id).or_insert_with(|| bytes.to_vec());
+            }
         }
         if let Some(settings) = changes.settings {
             self.settings = Some(encode_settings(settings));

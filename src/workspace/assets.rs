@@ -8,7 +8,10 @@
 //!
 //! Memory: only images added and not saved yet stay in memory; saved ones
 //! are read from the store each time they are asked for (the apps keep the
-//! decoded image they draw). An image no page points to any more stays in
+//! decoded image they draw). Reading a photo from the encrypted database
+//! takes about 20 ms, more than a frame of the interface, so the apps read
+//! them on another thread: [`Workspace::pending_asset`] gives a
+//! [`PendingAsset`] to read there, through an [`AssetReader`] (ADR 0021). An image no page points to any more stays in
 //! the database while undo could bring it back, and goes with
 //! [`Workspace::remove_unused_images`], which the apps call when opening a
 //! workspace, before anything can be undone.
@@ -18,6 +21,79 @@ use std::sync::Arc;
 
 use super::{StoreError, Workspace};
 use crate::ids::AssetId;
+
+/// Reads the saved assets of a workspace from any thread, so a large photo
+/// is read without making the interface wait. Clones share the same
+/// connection to the database, and read in turn.
+#[derive(Clone)]
+pub struct AssetReader {
+    stored_assets: Arc<dyn ReadStoredAssets>,
+}
+
+/// What a store gives to read its assets from another thread.
+pub(crate) trait ReadStoredAssets: Send + Sync {
+    /// The bytes of a saved asset, `Ok(None)` if the store doesn't hold it.
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError>;
+}
+
+impl AssetReader {
+    /// A reader that reads through `stored_assets`.
+    pub(crate) fn new(stored_assets: impl ReadStoredAssets + 'static) -> Self {
+        Self {
+            stored_assets: Arc::new(stored_assets),
+        }
+    }
+
+    /// The bytes of a saved asset, `Ok(None)` if the store doesn't hold it.
+    /// Takes as long as reading the database: call it off the interface's
+    /// thread.
+    pub fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.stored_assets.load_asset(asset_id)
+    }
+}
+
+impl fmt::Debug for AssetReader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("AssetReader")
+    }
+}
+
+/// An asset to read later, on any thread: what
+/// [`Workspace::pending_asset`] gives.
+#[derive(Debug)]
+pub struct PendingAsset {
+    asset_id: AssetId,
+    source: PendingSource,
+}
+
+/// Where a [`PendingAsset`] comes from.
+#[derive(Debug)]
+enum PendingSource {
+    /// Not saved yet (or already read): its bytes are at hand.
+    InMemory(Arc<[u8]>),
+    /// Saved: read from the store.
+    Stored(AssetReader),
+    /// No such asset, or it couldn't be read.
+    Missing,
+}
+
+impl PendingAsset {
+    /// The asset's id.
+    pub fn asset_id(&self) -> AssetId {
+        self.asset_id
+    }
+
+    /// The asset's bytes, `Ok(None)` if there is no such asset. Takes as
+    /// long as reading the database for a saved asset: call it off the
+    /// interface's thread.
+    pub fn read(self) -> Result<Option<Arc<[u8]>>, StoreError> {
+        match self.source {
+            PendingSource::InMemory(bytes) => Ok(Some(bytes)),
+            PendingSource::Stored(reader) => Ok(reader.load_asset(self.asset_id)?.map(Arc::from)),
+            PendingSource::Missing => Ok(None),
+        }
+    }
+}
 
 /// The largest image accepted, in bytes: a cover is a photo, not a poster.
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -237,6 +313,25 @@ impl Workspace {
         }
     }
 
+    /// An asset to read later, on another thread: reading a saved photo
+    /// takes about 20 ms, too long for the interface's thread. Instant: it
+    /// reads nothing yet, unless the store can't be read from another thread
+    /// (a database in memory), then it reads the asset now, as
+    /// [`Workspace::asset`] does.
+    pub fn pending_asset(&mut self, asset_id: AssetId) -> PendingAsset {
+        let source = if let Some(bytes) = self.loaded_assets.get(&asset_id) {
+            PendingSource::InMemory(bytes.clone())
+        } else if let Some(reader) = self.store.asset_reader() {
+            PendingSource::Stored(reader)
+        } else {
+            match self.asset(asset_id) {
+                Some(bytes) => PendingSource::InMemory(bytes),
+                None => PendingSource::Missing,
+            }
+        };
+        PendingAsset { asset_id, source }
+    }
+
     /// Deletes the saved images and files no document uses any more (as its
     /// cover, or in an image or file block, in the tree or in the trash),
     /// and returns how many went. Does nothing while
@@ -304,6 +399,24 @@ mod tests {
 
         assert_eq!(image_size(PNG), None, "a header cut short");
         assert_eq!(image_size(b"hello"), None);
+    }
+
+    #[test]
+    fn an_asset_is_read_on_another_thread_saved_or_not() {
+        let mut workspace = Workspace::new();
+        let unsaved = workspace.add_image(PNG.to_vec()).unwrap();
+        let pending = workspace.pending_asset(unsaved);
+        let read = std::thread::spawn(move || pending.read()).join().unwrap();
+        assert_eq!(read.unwrap().as_deref(), Some(PNG));
+
+        workspace.save_changes().unwrap();
+        assert!(workspace.loaded_assets.is_empty());
+        let pending = workspace.pending_asset(unsaved);
+        let read = std::thread::spawn(move || pending.read()).join().unwrap();
+        assert_eq!(read.unwrap().as_deref(), Some(PNG), "read from the store");
+
+        let unknown = workspace.pending_asset(AssetId::new());
+        assert_eq!(unknown.read().unwrap(), None);
     }
 
     #[test]

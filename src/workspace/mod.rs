@@ -35,7 +35,10 @@ mod settings;
 mod store;
 mod trash;
 
-pub use assets::{AssetError, ImageKind, MAX_FILE_BYTES, MAX_IMAGE_BYTES, image_size};
+pub(crate) use assets::ReadStoredAssets;
+pub use assets::{
+    AssetError, AssetReader, ImageKind, MAX_FILE_BYTES, MAX_IMAGE_BYTES, PendingAsset, image_size,
+};
 pub use databases::DatabaseDisplay;
 pub use history::{EditKind, PageCaret};
 pub use invariants::WorkspaceError;
