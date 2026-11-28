@@ -1,8 +1,8 @@
 //! What the keyboard does to a page.
 //!
 //! Each operation takes the cursor position, changes the blocks, and returns
-//! where the cursor goes next. The behaviors follow Notion, our reference for
-//! block editing (see `product/resources.fr.md` in the docs repository).
+//! where the cursor goes next. The reference for these behaviors is in the
+//! docs repository (`product/resources.fr.md`).
 
 use std::ops::Range;
 
@@ -53,7 +53,7 @@ impl Page {
     /// cursor (usually the start of the new block).
     ///
     /// The text after the cursor moves to a new block below. Its type follows
-    /// Notion's rules:
+    /// these rules:
     ///
     /// - a list item, to-do or toggle continues the list (a to-do starts
     ///   unticked);
@@ -83,8 +83,7 @@ impl Page {
     /// assert_eq!(caret, Caret::new(2, 0)); // start of the new block
     /// ```
     pub fn split(&mut self, caret: Caret) -> Caret {
-        // A database page holds only its title: Enter there does nothing,
-        // as in Notion.
+        // A database page holds only its title: Enter there does nothing.
         if self.is_database() {
             return caret;
         }
@@ -111,8 +110,7 @@ impl Page {
         }
 
         // At the start of a block, Enter pushes the whole block down (with
-        // its type and its children) under a new empty paragraph, as in
-        // Notion. The title can't move: it gets a paragraph below instead.
+        // its type and its children) under a new empty paragraph. The title can't move: it gets a paragraph below instead.
         // An empty block falls through: Enter there adds a block below.
         let at_start_of_text = caret.offset == 0 && !self.blocks[caret.block].text.is_empty();
         if at_start_of_text && kind != BlockKind::Title {
@@ -133,7 +131,7 @@ impl Page {
         let marks_after_caret = marks::split_off(&mut self.blocks[caret.block].marks, caret.offset);
         let new_kind = match kind {
             BlockKind::Todo { .. } => BlockKind::Todo { checked: false },
-            // Inside an open toggle, Enter writes its content, as in Notion.
+            // Inside an open toggle, Enter writes its content.
             BlockKind::Toggle { open: true } => BlockKind::Paragraph,
             BlockKind::Toggle { open: false } => BlockKind::Toggle { open: true },
             list_kind if list_kind.continues_on_enter() => list_kind,
@@ -158,7 +156,7 @@ impl Page {
     ///    the block moves up and keeps its type. It undoes Enter at the
     ///    start of a block;
     /// 2. a typed block (list item, heading, quote…) turns back into a
-    ///    plain paragraph, keeping its text, as in Notion;
+    ///    plain paragraph, keeping its text;
     /// 3. a nested paragraph moves one level up;
     /// 4. a top-level paragraph merges into the visible block above it, and
     ///    its children follow it there.
@@ -497,8 +495,8 @@ impl Page {
     /// Puts the block of a new sub-page at `block_index`, and returns the
     /// index where it landed. `page_block_kind` is the block linking it: a
     /// [`BlockKind::Page`], or a [`BlockKind::Database`] showing a
-    /// sub-database in the page. Like `/page` in Notion, an empty paragraph
-    /// there is replaced; any other block is kept and the new block goes
+    /// sub-database in the page. Like the `/page` command, it replaces an
+    /// empty paragraph there; any other block is kept and the new block goes
     /// right below it. Only the workspace calls this, as it also creates the
     /// page.
     pub(crate) fn place_page_block(

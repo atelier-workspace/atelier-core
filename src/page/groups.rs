@@ -285,7 +285,7 @@ impl Page {
     }
 
     /// Cmd+Shift+Up: moves a group above its previous sibling, jumping over
-    /// that sibling's whole branch, as in Notion. A group that is the first
+    /// that sibling's whole branch. A group that is the first
     /// child of its parent leaves it and goes right above it, at its level.
     /// The nesting is decided by the group's first block.
     ///

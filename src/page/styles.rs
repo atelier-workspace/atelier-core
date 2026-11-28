@@ -144,8 +144,8 @@ impl Page {
     /// each insertion: when the text before the cursor ends with a closing
     /// marker that pairs with an opening one in the same block
     /// (`**bold**`, `*italic*`, `_italic_`, `~~struck~~`, `` `code` ``),
-    /// both markers go and the text between them takes the style, as in
-    /// Notion. As in Markdown, the styled text can't start or end with a
+    /// both markers go and the text between them takes the style. As in
+    /// Markdown, the styled text can't start or end with a
     /// space (code can), and `_` doesn't open inside a word. Returns the
     /// cursor after the styled text, or `None` (nothing changes).
     pub fn apply_inline_shortcut(&mut self, caret: Caret) -> Option<Caret> {

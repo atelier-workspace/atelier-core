@@ -110,7 +110,7 @@ impl Page {
     }
 
     /// How many bulleted items a block sits under, which picks its bullet's
-    /// look (•, ◦, ▪…). As in Notion, only bullets count: a bullet inside a
+    /// look (•, ◦, ▪…). Only bullets count: a bullet inside a
     /// toggle or under a paragraph keeps the first look, and only a bullet
     /// inside a bullet changes.
     pub fn bullet_level(&self, block_index: usize) -> usize {
@@ -137,7 +137,7 @@ impl Page {
     }
 
     /// Where a new block goes "right after" a block (Enter, the `/` menu, a
-    /// new sub-page), and at which depth, as in Notion: the first child of
+    /// new sub-page), and at which depth: the first child of
     /// a block whose children are shown (an open toggle always takes it
     /// inside); after the whole branch of a closed toggle; otherwise the
     /// next sibling.
@@ -292,7 +292,7 @@ impl Page {
     }
 
     /// Shift+Tab: moves a block, with its children, one level up. Its
-    /// siblings below become its children, as in Notion. Returns `false`,
+    /// siblings below become its children. Returns `false`,
     /// and changes nothing, for a top-level block, or for a block that
     /// can't take those siblings as children.
     pub fn outdent(&mut self, block_index: usize) -> bool {

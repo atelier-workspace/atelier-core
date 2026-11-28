@@ -7,7 +7,7 @@
 //! and keeps the current versions in a redo step, so the action can be
 //! redone.
 //!
-//! Typing and deleting are grouped, as in Notion and macOS text fields:
+//! Typing and deleting are grouped, as in macOS text fields:
 //! typing a word is one step, and so is holding Backspace. See
 //! [`EditKind`].
 //!

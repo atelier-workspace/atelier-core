@@ -142,7 +142,7 @@ impl Page {
     /// Number displayed in front of a numbered list item: 1 plus the number
     /// of numbered siblings directly above it (their children are skipped).
     /// Any other sibling in between restarts the count, and each level of a
-    /// nested list counts on its own, like in Notion.
+    /// nested list counts on its own.
     pub fn list_number(&self, block_index: usize) -> usize {
         let depth = self.blocks[block_index].depth;
         let mut numbered_siblings_above = 0;

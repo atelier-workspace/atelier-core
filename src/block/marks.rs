@@ -77,7 +77,7 @@ pub enum TextStyle {
 impl TextStyle {
     /// Whether text typed right after a piece of text with this style takes
     /// it too, as in every text editor. Inline code and links don't: typing
-    /// after them gets back to plain text, as in Notion.
+    /// after them gets back to plain text.
     pub fn continues_when_typing(&self) -> bool {
         !matches!(
             self,

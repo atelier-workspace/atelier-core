@@ -17,7 +17,7 @@
 //! Text compares without case or accents ([`comparable_text`]), as the
 //! sorts do. A condition not filled in yet (blank text, no number, no
 //! option chosen) lets every row through: a filter just added hides
-//! nothing until the user says what to look for, as in Notion.
+//! nothing until the user says what to look for.
 //!
 //! A property can be filtered more than once ("Price > 10" and "Price <
 //! 50"), so filters are found by their position in the view's list.

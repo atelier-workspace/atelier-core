@@ -3,8 +3,7 @@
 //! An equation is an inline object (see `inline_objects`): one
 //! [`INLINE_OBJECT_CHARACTER`] with a `TextStyle::Equation` mark holding
 //! its LaTeX source. The cursor steps over it at once; the app draws it,
-//! and opens a field to change its source. Typing `$$x^2$$` makes one, as
-//! in Notion.
+//! and opens a field to change its source. Typing `$$x^2$$` makes one.
 
 use std::ops::Range;
 

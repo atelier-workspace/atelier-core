@@ -882,7 +882,7 @@ proptest! {
     /// characters before and after a split. (Not always in the same order
     /// in the list: Enter in a closed toggle puts the rest of its text in a
     /// new toggle *after* the hidden children, which stay with the first
-    /// part, as in Notion. Found by this property, on a closed toggle "#"
+    /// part. Found by this property, on a closed toggle "#"
     /// hiding "é".)
     #[test]
     fn split_preserves_all_text(mut page in page(), block in any::<Index>(), offset in any::<Index>()) {
@@ -982,7 +982,7 @@ proptest! {
 
     /// Tab then Shift+Tab on the same block gives back the same tree when
     /// the block is the last of its siblings (otherwise Shift+Tab adopts the
-    /// siblings below, as in Notion).
+    /// siblings below).
     #[test]
     fn indent_then_outdent_of_a_last_sibling_is_a_round_trip(page in page(), block in any::<Index>()) {
         let mut page = page;

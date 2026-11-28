@@ -87,7 +87,7 @@ pub struct Database {
 
 impl Database {
     /// Creates a database without rows, with a single property, the title,
-    /// named "Name" as in Notion, and a single table view showing it.
+    /// named "Name", and a single table view showing it.
     pub fn new() -> Self {
         Self {
             properties: vec![Property::new("Name", PropertyType::Title)],

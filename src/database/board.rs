@@ -5,7 +5,7 @@
 //! (its filters and sorts, see `filter` and `sort`); the board only puts
 //! them in columns. The first column holds the rows without a value ("No
 //! Status"), then comes one column per option in menu order (a status's
-//! options by group: To-do, In progress, Complete), as in Notion.
+//! options by group: To-do, In progress, Complete).
 //!
 //! The property a board groups by is part of its layout
 //! ([`ViewLayout::Board`]). Only select and status properties can group a

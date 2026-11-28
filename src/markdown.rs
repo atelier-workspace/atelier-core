@@ -137,8 +137,8 @@ pub fn blocks_to_markdown_with_titles(
     lines.join("\n")
 }
 
-/// Reads Markdown (or any text) as blocks, one block per non-empty line, as
-/// Notion does when text is pasted. Indentation nests the lines, and the
+/// Reads Markdown (or any text) as blocks, one block per non-empty line,
+/// the way pasted text becomes blocks. Indentation nests the lines, and the
 /// depths are then brought within what the tree allows (a line can't be
 /// the child of a divider, for example).
 ///

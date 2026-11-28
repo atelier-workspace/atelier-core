@@ -72,7 +72,7 @@ pub enum PropertyType {
         options: Vec<SelectOption>,
     },
     /// One option out of a list grouped into To-do, In progress and
-    /// Complete, as in Notion.
+    /// Complete.
     Status {
         /// The available options, in menu order.
         options: Vec<StatusOption>,
@@ -95,7 +95,7 @@ pub enum PropertyType {
 }
 
 impl PropertyType {
-    /// A status property with Notion's default options: "Not started"
+    /// A status property with the default options: "Not started"
     /// (To-do), "In progress" and "Done" (Complete).
     pub fn status_with_default_options() -> Self {
         PropertyType::Status {
@@ -245,7 +245,7 @@ impl StatusOption {
     }
 }
 
-/// The three groups of a status property, as in Notion. A board view groups
+/// The three groups of a status property. A board view groups
 /// pages by them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatusGroup {
@@ -257,7 +257,7 @@ pub enum StatusGroup {
     Complete,
 }
 
-/// Colors of option tags, Notion's palette. The apps decide the exact
+/// Colors of option tags. The apps decide the exact
 /// shades (light and dark themes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OptionColor {
@@ -302,7 +302,7 @@ pub enum NumberStyle {
     Plain,
     /// `1,234.5`
     Thousands,
-    /// `0.25` is shown as `25%`, as in Notion.
+    /// `0.25` is shown as `25%`.
     Percent,
     /// `€1,234.50`
     Currency(Currency),

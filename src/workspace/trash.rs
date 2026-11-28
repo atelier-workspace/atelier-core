@@ -21,7 +21,7 @@ use crate::page::Page;
 impl Workspace {
     /// Delete or Backspace on selected blocks of a page: text blocks go, and
     /// the sub-pages linked by page blocks go to the trash with their own
-    /// sub-pages, as in Notion. Returns the cursor at the end of the nearest
+    /// sub-pages. Returns the cursor at the end of the nearest
     /// visible text block above, or `None` (nothing changed) for an unknown
     /// page or an empty group. Like every change, it joins the open undo
     /// step, so one undo brings everything back.

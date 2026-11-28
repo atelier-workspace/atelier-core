@@ -531,8 +531,8 @@ impl Workspace {
 
     /// Creates an empty sub-page of `parent_id` and returns its id.
     ///
-    /// Its page block goes at `block_index` in the parent, as `/page` does in
-    /// Notion: an empty paragraph there is replaced; any other block is kept
+    /// Its page block goes at `block_index` in the parent, as with the `/page`
+    /// command: an empty paragraph there is replaced; any other block is kept
     /// and the page block goes right below it.
     ///
     /// Returns `None`, and changes nothing, if the parent doesn't exist.

@@ -55,7 +55,7 @@ impl PropertyValue {
     ///
     /// Empty text and an empty multi-select are empty. A number, an option
     /// and a checkbox always show something: an unticked box is a real
-    /// answer ("no"), not a missing one, as in Notion.
+    /// answer ("no"), not a missing one.
     pub fn is_empty(&self) -> bool {
         match self {
             PropertyValue::Text(text)

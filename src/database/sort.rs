@@ -4,7 +4,7 @@
 //! by one property, ascending or descending. Rows a sort finds equal are
 //! ordered by the next sort, and rows every sort finds equal keep their
 //! manual order (the drag handle's). Empty cells always go last, whatever
-//! the direction, as in Notion.
+//! the direction.
 //!
 //! Sorting reads each cell once: it turns it into a [`SortKey`], a value
 //! that is quick to compare (a text made comparable, an option's place in

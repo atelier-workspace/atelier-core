@@ -40,8 +40,7 @@ pub enum BlockKind {
         /// Whether the checkbox is ticked.
         checked: bool,
     },
-    /// Toggle list item: a line that folds its children (`> ` shortcut, as
-    /// in Notion). Its children are hidden while it is closed.
+    /// Toggle list item: a line that folds its children (`> ` shortcut). Its children are hidden while it is closed.
     Toggle {
         /// Whether its children are shown. Saved with the page.
         open: bool,
@@ -150,7 +149,7 @@ impl BlockKind {
     }
 
     /// Extra search words for the `/` menu, on top of [`label`](Self::label),
-    /// so that `/todo` or `/h1` work as in Notion.
+    /// so that `/todo` or `/h1` work too.
     pub fn keywords(self) -> &'static str {
         match self {
             BlockKind::Title => "",
