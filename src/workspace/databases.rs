@@ -11,7 +11,7 @@
 //! values of rows that are not loaded are kept in
 //! `Workspace::unloaded_property_values`.
 
-use super::Workspace;
+use super::{ViewsOwner, Workspace};
 use crate::block::BlockKind;
 use crate::database::{
     BoardColumn, Database, DatabaseError, OptionColor, PagePropertiesValues, PropertyType,
@@ -333,25 +333,29 @@ impl Workspace {
     /// order: right before the card `before`, or after the column's last
     /// card when `before` is `None`.
     ///
-    /// Refused if the view isn't a board grouping by a property, or the
-    /// page isn't a row of the database.
+    /// `owner` says whose board it is: a database's own view, or a view
+    /// block's (ADR 0023). Refused if the view isn't a board grouping by a
+    /// property, or the page isn't a row of the database.
     pub fn move_card(
         &mut self,
-        database_id: DocumentId,
+        owner: ViewsOwner,
         view_id: ViewId,
         row: DocumentId,
         option: Option<SelectOptionId>,
         before: Option<DocumentId>,
     ) -> Result<(), DatabaseError> {
+        let database_id = owner.database();
         let database = self
             .database(database_id)
             .ok_or(DatabaseError::NotADatabase(database_id))?;
         if !database.source().rows().contains(&row) {
             return Err(DatabaseError::NotARow(row));
         }
-        let view = database
-            .view(view_id)
-            .ok_or(DatabaseError::UnknownView(view_id))?;
+        let view = self
+            .views(owner)
+            .and_then(|views| views.iter().find(|view| view.id == view_id))
+            .ok_or(DatabaseError::UnknownView(view_id))?
+            .clone();
         let ViewLayout::Board {
             group_by: Some(group_by),
         } = view.layout
@@ -389,23 +393,18 @@ impl Workspace {
         };
         let gap = match before.filter(|&before| before != row) {
             Some(before) => index_of(before),
-            None => {
-                let view = database
-                    .view(view_id)
-                    .ok_or(DatabaseError::UnknownView(view_id))?
-                    .clone();
-                self.board_columns(database_id, &view, CalendarDate::today())
-                    .and_then(|columns| {
-                        columns
-                            .into_iter()
-                            .find(|column| column.option == option)?
-                            .rows
-                            .into_iter()
-                            .rfind(|&page| page != row)
-                    })
-                    .and_then(index_of)
-                    .map(|last| last + 1)
-            }
+            None => self
+                .board_columns(database_id, &view, CalendarDate::today())
+                .and_then(|columns| {
+                    columns
+                        .into_iter()
+                        .find(|column| column.option == option)?
+                        .rows
+                        .into_iter()
+                        .rfind(|&page| page != row)
+                })
+                .and_then(index_of)
+                .map(|last| last + 1),
         };
         if let Some(gap) = gap {
             self.edit_database(database_id, |database, _| {
@@ -628,7 +627,13 @@ mod tests {
         };
         workspace.start_undo_step(caret, EditKind::Other);
         workspace
-            .move_card(tasks, board, write, Some(options[2]), Some(ship))
+            .move_card(
+                ViewsOwner::Database(tasks),
+                board,
+                write,
+                Some(options[2]),
+                Some(ship),
+            )
             .unwrap();
         assert_eq!(
             column_rows(&workspace, tasks, board),
@@ -641,13 +646,21 @@ mod tests {
         );
         // Without a card to go before: the end of the column.
         workspace
-            .move_card(tasks, board, write, Some(options[2]), None)
+            .move_card(
+                ViewsOwner::Database(tasks),
+                board,
+                write,
+                Some(options[2]),
+                None,
+            )
             .unwrap();
         assert_eq!(
             column_rows(&workspace, tasks, board)[3],
             [read, ship, write]
         );
-        workspace.move_card(tasks, board, ship, None, None).unwrap();
+        workspace
+            .move_card(ViewsOwner::Database(tasks), board, ship, None, None)
+            .unwrap();
         assert_eq!(column_rows(&workspace, tasks, board)[0], [ship]);
         assert_eq!(workspace.validate(), Ok(()));
     }
@@ -657,7 +670,13 @@ mod tests {
         let (mut workspace, tasks, _, [write, ..], options) = tasks_board();
         let table = workspace.database(tasks).unwrap().views()[0].id;
         assert_eq!(
-            workspace.move_card(tasks, table, write, Some(options[0]), None),
+            workspace.move_card(
+                ViewsOwner::Database(tasks),
+                table,
+                write,
+                Some(options[0]),
+                None
+            ),
             Err(DatabaseError::NotABoard(table))
         );
     }
