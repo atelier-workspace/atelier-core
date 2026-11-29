@@ -36,7 +36,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
@@ -156,7 +156,20 @@ pub struct SqlitePageStore {
     _folder_lock: Option<File>,
     /// Reads the assets from other threads, through its own connection;
     /// `None` for a database in memory, which no other connection sees.
-    asset_reader: Option<AssetReader>,
+    asset_reader: Option<Arc<SqliteAssetReader>>,
+}
+
+impl Drop for SqlitePageStore {
+    /// Closes the image reader's connection before the store's own: SQLite
+    /// copies the write-ahead log into the database and deletes it (with
+    /// its shared memory) only when the last connection closes, and only a
+    /// connection that may write can. Without this, `workspace.db-wal` and
+    /// `workspace.db-shm` stayed in the folder after quitting.
+    fn drop(&mut self) {
+        if let Some(reader) = &self.asset_reader {
+            reader.close();
+        }
+    }
 }
 
 /// Reads assets through its own read-only connection to the database
@@ -165,7 +178,17 @@ pub struct SqlitePageStore {
 struct SqliteAssetReader {
     path: PathBuf,
     key: Option<WorkspaceKey>,
-    connection: Mutex<Option<Connection>>,
+    connection: Mutex<ReaderConnection>,
+}
+
+/// The image reader's connection.
+enum ReaderConnection {
+    /// No asset was read yet.
+    NotOpened,
+    Open(Connection),
+    /// The store is gone: reading again would leave the write-ahead log
+    /// behind (see `SqlitePageStore::drop`), so reads fail instead.
+    Closed,
 }
 
 impl SqliteAssetReader {
@@ -195,11 +218,32 @@ impl ReadStoredAssets for SqliteAssetReader {
             .connection
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let connection = match &mut *connection {
-            Some(connection) => connection,
-            closed => closed.insert(self.open()?),
-        };
-        select_asset(connection, asset_id)
+        if matches!(*connection, ReaderConnection::NotOpened) {
+            *connection = ReaderConnection::Open(self.open()?);
+        }
+        match &*connection {
+            ReaderConnection::Open(connection) => select_asset(connection, asset_id),
+            ReaderConnection::NotOpened | ReaderConnection::Closed => {
+                Err(StoreError::Database("the workspace is closed".to_string()))
+            }
+        }
+    }
+}
+
+impl SqliteAssetReader {
+    /// Closes the connection for good (waiting for a read in progress).
+    fn close(&self) {
+        *self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ReaderConnection::Closed;
+    }
+}
+
+/// The store keeps the reader too, to close it.
+impl ReadStoredAssets for Arc<SqliteAssetReader> {
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.as_ref().load_asset(asset_id)
     }
 }
 
@@ -300,10 +344,10 @@ impl SqlitePageStore {
             .pragma_update(None, "synchronous", "NORMAL")
             .map_err(database_error)?;
         let mut store = Self::with_connection(connection)?;
-        store.asset_reader = Some(AssetReader::new(SqliteAssetReader {
+        store.asset_reader = Some(Arc::new(SqliteAssetReader {
             path: path.to_path_buf(),
             key: key.cloned(),
-            connection: Mutex::new(None),
+            connection: Mutex::new(ReaderConnection::NotOpened),
         }));
         Ok(store)
     }
@@ -380,6 +424,32 @@ impl SqlitePageStore {
             _folder_lock: None,
             asset_reader: None,
         })
+    }
+
+    /// Checks the whole database file with SQLite's own check
+    /// (`PRAGMA integrity_check`): every page of the file, every index.
+    /// Reads the whole file, so it takes a while on a big workspace: for
+    /// tests, and later a "Check the workspace" command.
+    ///
+    /// Fails with [`StoreError::DamagedIndex`] listing what SQLite found.
+    pub fn check_integrity(&self) -> Result<(), StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("PRAGMA integrity_check")
+            .map_err(database_error)?;
+        let problems: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .map_err(database_error)?
+            .collect::<Result<_, _>>()
+            .map_err(database_error)?;
+        if problems == ["ok"] {
+            Ok(())
+        } else {
+            Err(StoreError::DamagedIndex(format!(
+                "the database file is damaged: {}",
+                problems.join("; ")
+            )))
+        }
     }
 
     /// The id of the workspace this database belongs to, `None` if it was
@@ -588,7 +658,9 @@ impl PageStore for SqlitePageStore {
     }
 
     fn asset_reader(&self) -> Option<AssetReader> {
-        self.asset_reader.clone()
+        self.asset_reader
+            .as_ref()
+            .map(|reader| AssetReader::new(Arc::clone(reader)))
     }
 
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError> {
@@ -633,9 +705,9 @@ impl PageStore for SqlitePageStore {
         }
         let finished = self.give_free_space_back(deadline)?;
         // The file only shrinks once the write-ahead log is copied into it.
-        // Closing the last connection does that, but the image reader's
-        // read-only connection may close last, and it can't: so it is done
-        // here, and the log is emptied.
+        // Closing the store does that too, but the store may live on a
+        // little (the app drops it later): so it is done here, and the log
+        // is emptied.
         self.connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .map_err(database_error)?;
@@ -876,9 +948,34 @@ pub(crate) fn encrypt_plain_database(path: &Path, key: &WorkspaceKey) -> Result<
         }
     }
     std::fs::rename(&encrypted_path, path).map_err(|error| io_error(path, &error))?;
+    // The rename reaches the disk before the stale log goes: after a power
+    // cut, the folder holds the plain file with its log, or the encrypted
+    // one (SQLite synced it when the export was committed).
+    sync_folder_of(path)?;
     // The plain file's log and shared memory are stale now.
     remove_if_present(&sibling(path, "wal"))?;
     remove_if_present(&sibling(path, "shm"))?;
+    Ok(())
+}
+
+/// Forces the folder holding `path` to the disk, so that a file just
+/// renamed or created in it stays after a power cut. On Windows a folder
+/// can't be opened this way, and renames are journaled by NTFS: nothing
+/// to do.
+pub(crate) fn sync_folder_of(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    if let Some(folder) = path.parent() {
+        let folder = if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        };
+        File::open(folder)
+            .and_then(|folder_file| folder_file.sync_all())
+            .map_err(|error| io_error(folder, &error))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

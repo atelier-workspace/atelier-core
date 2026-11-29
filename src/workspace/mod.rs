@@ -46,7 +46,8 @@ mod whiteboards;
 
 pub(crate) use assets::ReadStoredAssets;
 pub use assets::{
-    AssetError, AssetReader, ImageKind, MAX_FILE_BYTES, MAX_IMAGE_BYTES, PendingAsset, image_size,
+    AssetError, AssetReader, CloseError, ImageKind, MAX_FILE_BYTES, MAX_IMAGE_BYTES, PendingAsset,
+    image_size,
 };
 pub use database_views::{DataSourceState, ViewSource, ViewStart, ViewsOwner};
 pub use history::{EditKind, PageCaret};

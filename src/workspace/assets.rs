@@ -25,6 +25,37 @@ use std::time::{Duration, Instant};
 use super::{StoreError, TidyUp, Workspace};
 use crate::ids::AssetId;
 
+/// Why [`Workspace::close`] failed. Neither case loses a saved change.
+#[derive(Debug)]
+pub enum CloseError {
+    /// The changes couldn't be saved: the workspace comes back, with its
+    /// unsaved changes, to try again or to tell the user.
+    NotSaved {
+        /// The workspace, still open.
+        workspace: Box<Workspace>,
+        /// Why saving failed.
+        error: StoreError,
+    },
+    /// Everything was saved, but tidying the store up failed; it is tried
+    /// again at the next closing.
+    NotTidiedUp(StoreError),
+}
+
+impl fmt::Display for CloseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CloseError::NotSaved { error, .. } => {
+                write!(formatter, "the last changes couldn't be saved: {error}")
+            }
+            CloseError::NotTidiedUp(error) => {
+                write!(formatter, "the workspace couldn't be tidied up: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CloseError {}
+
 /// Reads the saved assets of a workspace from any thread, so a large photo
 /// is read without making the interface wait. Clones share the same
 /// connection to the database, and read in turn.
@@ -409,13 +440,23 @@ impl Workspace {
     /// It takes the workspace itself: the undo history goes with it, so
     /// nothing can bring a deleted image back.
     ///
-    /// Fails if saving fails (nothing is deleted then) or if the store
-    /// can't be tidied up (what was done stays done).
-    pub fn close(mut self, time_limit: Duration) -> Result<TidyUp, StoreError> {
+    /// Never loses a change: if saving fails (a full disk…), the workspace
+    /// is given back in [`CloseError::NotSaved`], with its changes, so the
+    /// app can try again or tell the user. If saving works but tidying up
+    /// fails, nothing is lost either ([`CloseError::NotTidiedUp`]): what
+    /// was done stays done, the rest waits for the next closing.
+    pub fn close(mut self, time_limit: Duration) -> Result<TidyUp, CloseError> {
         let deadline = Instant::now() + time_limit;
-        self.save_changes()?;
+        if let Err(error) = self.save_changes() {
+            return Err(CloseError::NotSaved {
+                workspace: Box::new(self),
+                error,
+            });
+        }
         let used = self.used_assets();
-        self.store.tidy_up(&used, deadline)
+        self.store
+            .tidy_up(&used, deadline)
+            .map_err(CloseError::NotTidiedUp)
     }
 
     /// The assets some document uses: its cover, its image and file

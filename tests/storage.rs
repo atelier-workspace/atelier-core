@@ -2,12 +2,15 @@
 //! again, through the public API only, the way the app does (ADR 0007).
 
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use atelier_core::{
-    BlockKind, Caret, CoverPattern, DocumentId, EditKind, PageCaret, PageCover, PageIcon,
-    SqlitePageStore, StoreError, TidyUp, TimeOfDay, Workspace, WorkspaceError, WorkspaceKey,
-    WorkspaceSettings,
+    AssetId, AssetReader, BlockKind, Caret, CloseError, CoverPattern, DocumentId, EditKind, Page,
+    PageCaret, PageCover, PageIcon, PagePropertiesValues, PageStore, SqlitePageStore, StoreChanges,
+    StoreError, StoredDocument, TidyUp, TimeOfDay, Whiteboard, Workspace, WorkspaceError,
+    WorkspaceKey, WorkspaceSettings,
 };
 
 /// Opens (or creates) the workspace saved in `path`.
@@ -393,11 +396,11 @@ fn a_deleted_file_leaves_the_database_and_the_disk_when_the_app_closes() {
     // Closed with something to undo: the undo history goes with the
     // workspace, so the file can go.
     assert_eq!(
-        workspace.close(Duration::from_secs(5)),
-        Ok(TidyUp {
+        workspace.close(Duration::from_secs(5)).unwrap(),
+        TidyUp {
             removed_assets: 1,
             finished: true
-        })
+        }
     );
     assert!(file_size() < 1_000_000, "its space went back to the disk");
 
@@ -414,21 +417,21 @@ fn what_closing_has_no_time_for_waits_for_the_next_closing() {
     let mut workspace = open();
     let unused = workspace.add_file(b"PK archive".to_vec()).unwrap();
     assert_eq!(
-        workspace.close(Duration::ZERO),
-        Ok(TidyUp {
+        workspace.close(Duration::ZERO).unwrap(),
+        TidyUp {
             removed_assets: 0,
             finished: false
-        }),
+        },
         "saved, but no time to delete"
     );
     let mut reopened = open();
     assert!(reopened.asset(unused).is_some());
     assert_eq!(
-        reopened.close(Duration::from_secs(5)),
-        Ok(TidyUp {
+        reopened.close(Duration::from_secs(5)).unwrap(),
+        TidyUp {
             removed_assets: 1,
             finished: true
-        })
+        }
     );
 }
 
@@ -452,11 +455,11 @@ fn the_space_goes_back_even_after_images_were_read_on_another_thread() {
     let read = std::thread::spawn(move || pending.read()).join().unwrap();
     assert!(read.unwrap().is_some());
     assert_eq!(
-        workspace.close(Duration::from_secs(5)),
-        Ok(TidyUp {
+        workspace.close(Duration::from_secs(5)).unwrap(),
+        TidyUp {
             removed_assets: 1,
             finished: true
-        })
+        }
     );
     let wal = folder.path().join("workspace.db-wal");
     let size_on_disk = std::fs::metadata(&path).unwrap().len()
@@ -466,4 +469,141 @@ fn the_space_goes_back_even_after_images_were_read_on_another_thread() {
         "{size_on_disk} bytes left on disk"
     );
     assert!(open_encrypted().asset(archive).is_none());
+}
+
+/// The files of the workspace folder, by name.
+fn files_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn closing_leaves_only_the_database_even_after_images_were_shown() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let mut workspace = open(&path);
+    let page = workspace.create_page("Trip");
+    let photo = workspace
+        .add_image(b"\x89PNG\r\n\x1a\n pixels".to_vec())
+        .unwrap();
+    workspace.edit_page(page, |page| page.place_image_block(0, photo));
+    workspace.save_changes().unwrap();
+    // The app shows the photo: its reader opens its own connection.
+    let pending = workspace.pending_asset(photo);
+    let read = std::thread::spawn(move || pending.read()).join().unwrap();
+    assert!(read.unwrap().is_some());
+    workspace.close(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        files_in(folder.path()),
+        ["workspace.db"],
+        "the write-ahead log and its shared memory are gone"
+    );
+}
+
+#[test]
+fn an_image_read_after_closing_fails_and_leaves_the_folder_tidy() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let mut workspace = open(&path);
+    let page = workspace.create_page("Trip");
+    let photo = workspace
+        .add_image(b"\x89PNG\r\n\x1a\n pixels".to_vec())
+        .unwrap();
+    workspace.edit_page(page, |page| page.place_image_block(0, photo));
+    workspace.save_changes().unwrap();
+    // An image still waiting to be read when the app quits.
+    let shown_before = workspace.pending_asset(photo);
+    let late = workspace.pending_asset(photo);
+    assert!(shown_before.read().unwrap().is_some());
+    workspace.close(Duration::from_secs(5)).unwrap();
+    assert!(late.read().is_err(), "the workspace is closed");
+    assert_eq!(files_in(folder.path()), ["workspace.db"]);
+    assert!(open(&path).asset(photo).is_some(), "nothing was lost");
+}
+
+/// A database file whose saves can be made to fail, like a full disk.
+struct FailingStore {
+    database: SqlitePageStore,
+    saves_fail: Arc<AtomicBool>,
+}
+
+impl PageStore for FailingStore {
+    fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
+        self.database.load_index()
+    }
+    fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError> {
+        self.database.load_page(page_id)
+    }
+    fn load_whiteboard(&self, whiteboard_id: DocumentId) -> Result<Option<Whiteboard>, StoreError> {
+        self.database.load_whiteboard(whiteboard_id)
+    }
+    fn load_property_values(
+        &self,
+        page_ids: &[DocumentId],
+    ) -> Result<Vec<(DocumentId, PagePropertiesValues)>, StoreError> {
+        self.database.load_property_values(page_ids)
+    }
+    fn load_settings(&self) -> Result<Option<WorkspaceSettings>, StoreError> {
+        self.database.load_settings()
+    }
+    fn load_workspace_name(&self) -> Result<Option<String>, StoreError> {
+        self.database.load_workspace_name()
+    }
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.database.load_asset(asset_id)
+    }
+    fn asset_reader(&self) -> Option<AssetReader> {
+        self.database.asset_reader()
+    }
+    fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError> {
+        self.database.remove_assets_except(kept)
+    }
+    fn tidy_up(&mut self, kept: &[AssetId], deadline: Instant) -> Result<TidyUp, StoreError> {
+        self.database.tidy_up(kept, deadline)
+    }
+    fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
+        if self.saves_fail.load(Ordering::SeqCst) {
+            return Err(StoreError::Database("database or disk is full".to_string()));
+        }
+        self.database.save_changes(changes)
+    }
+}
+
+#[test]
+fn closing_when_saving_fails_gives_the_workspace_back_with_its_changes() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let saves_fail = Arc::new(AtomicBool::new(false));
+    let mut workspace = Workspace::open(FailingStore {
+        database: SqlitePageStore::open(&path).unwrap(),
+        saves_fail: Arc::clone(&saves_fail),
+    })
+    .unwrap();
+    let page = workspace.create_page("Diary");
+    workspace.save_changes().unwrap();
+    workspace.edit_page(page, |page| page.blocks[0].text = "Last words".to_string());
+
+    saves_fail.store(true, Ordering::SeqCst);
+    let Err(CloseError::NotSaved { workspace, error }) = workspace.close(Duration::from_secs(5))
+    else {
+        panic!("closing can't succeed without saving");
+    };
+    assert_eq!(
+        error,
+        StoreError::Database("database or disk is full".to_string())
+    );
+    assert!(workspace.has_unsaved_changes(), "the changes are kept");
+
+    // Room on the disk again: the app tries again.
+    saves_fail.store(false, Ordering::SeqCst);
+    workspace.close(Duration::from_secs(5)).unwrap();
+    let mut reopened = open(&path);
+    assert_eq!(
+        reopened.open_page(page).unwrap().blocks[0].text,
+        "Last words"
+    );
 }

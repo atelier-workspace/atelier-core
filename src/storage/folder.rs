@@ -30,7 +30,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
 use super::SqlitePageStore;
-use super::sqlite::{encrypt_plain_database, io_error, is_plain_database};
+use super::sqlite::{encrypt_plain_database, io_error, is_plain_database, sync_folder_of};
 use crate::crypto::{KeyError, KeyVault, KeysFile, RecoveryPhrase, WorkspaceKey};
 use crate::ids::WorkspaceId;
 use crate::workspace::{StoreError, Workspace};
@@ -367,12 +367,21 @@ fn has_database(database_path: &Path) -> Result<bool, StoreError> {
     }
 }
 
-/// Writes `bytes` to `path` so that the file is never half written: into a
-/// temporary file first, then renamed over the old one.
+/// Writes `bytes` to `path` so that the file is never half written, even
+/// after a power cut: into a temporary file first, forced to the disk, then
+/// renamed over the old one, and the rename forced to the disk too.
+/// Without the first sync, the rename could reach the disk before the
+/// bytes, leaving an empty file.
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    use std::io::Write;
     let mut temporary_name = path.as_os_str().to_owned();
     temporary_name.push(".new");
     let temporary = PathBuf::from(temporary_name);
-    std::fs::write(&temporary, bytes).map_err(|error| io_error(&temporary, &error))?;
-    std::fs::rename(&temporary, path).map_err(|error| io_error(path, &error))
+    let mut file = File::create(&temporary).map_err(|error| io_error(&temporary, &error))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| io_error(&temporary, &error))?;
+    drop(file);
+    std::fs::rename(&temporary, path).map_err(|error| io_error(path, &error))?;
+    sync_folder_of(path)
 }

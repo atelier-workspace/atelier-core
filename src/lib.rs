@@ -104,8 +104,8 @@ pub use whiteboard::{
     CARD_SPACING, CanvasPoint, Whiteboard, WhiteboardCard, WhiteboardCardKind, WhiteboardError,
 };
 pub use workspace::{
-    AssetError, AssetReader, DataSourceState, DocumentInfo, DocumentKind, EditKind, ImageKind,
-    ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes,
+    AssetError, AssetReader, CloseError, DataSourceState, DocumentInfo, DocumentKind, EditKind,
+    ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes,
     MANY_ROWS_TO_COPY, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion,
     PagePlace, PageStore, PendingAsset, StoreChanges, StoreError, StoredDocument, TidyUp,
     ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings, image_size,

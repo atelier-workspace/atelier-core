@@ -9,7 +9,7 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    Block, BlockFont, BlockKind, BlockPlace, CalendarDate, CanvasPoint, Caret, DocumentId,
+    AssetId, Block, BlockFont, BlockKind, BlockPlace, CalendarDate, CanvasPoint, Caret, DocumentId,
     DocumentInfo, DocumentKind, EditKind, INLINE_OBJECT_CHARACTER, Page, PageCaret, PageIcon,
     PagePlace, SqlitePageStore, TextStyle, TimeOfDay, Whiteboard, Workspace, blocks_from_markdown,
     blocks_to_markdown, decode_blocks, decode_page, decode_whiteboard, encode_blocks, encode_page,
@@ -287,6 +287,14 @@ enum WorkspaceOperation {
     AddSubWhiteboard(Index, Index),
     /// Drag a card on a whiteboard's canvas.
     MoveCard(Index, Index, i16, i16),
+    /// Copy blocks of a page (first and last block) and paste them in
+    /// another page (at one of its blocks), through the clipboard's text.
+    CopyPasteBlocks(Index, Index, Index, Index, Index),
+    /// Drag blocks of a page (first and last block) above another of its
+    /// blocks, at a depth.
+    DragBlocks(Index, Index, Index, Index, u8),
+    /// Add an image to a page, at one of its blocks.
+    AddImage(Index, Index),
 }
 
 fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
@@ -319,6 +327,28 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
             .prop_map(|(page, block)| WorkspaceOperation::AddSubWhiteboard(page, block)),
         (any::<Index>(), any::<Index>(), any::<i16>(), any::<i16>())
             .prop_map(|(board, card, x, y)| WorkspaceOperation::MoveCard(board, card, x, y)),
+        (
+            any::<Index>(),
+            any::<Index>(),
+            any::<Index>(),
+            any::<Index>(),
+            any::<Index>()
+        )
+            .prop_map(|(from, start, end, to, at)| {
+                WorkspaceOperation::CopyPasteBlocks(from, start, end, to, at)
+            }),
+        (
+            any::<Index>(),
+            any::<Index>(),
+            any::<Index>(),
+            any::<Index>(),
+            0..4u8
+        )
+            .prop_map(|(page, start, end, before, depth)| {
+                WorkspaceOperation::DragBlocks(page, start, end, before, depth)
+            }),
+        (any::<Index>(), any::<Index>())
+            .prop_map(|(page, block)| WorkspaceOperation::AddImage(page, block)),
     ]
 }
 
@@ -390,6 +420,24 @@ fn workspace_contents(workspace: &mut Workspace) -> Vec<(DocumentInfo, Content)>
             (info, content)
         })
         .collect()
+}
+
+/// The images some page shows but the workspace can't read.
+fn missing_images(workspace: &mut Workspace) -> Vec<AssetId> {
+    let mut missing = Vec::new();
+    for (_, content) in workspace_contents(workspace) {
+        let Content::Page(page) = content else {
+            continue;
+        };
+        for block in &page.blocks {
+            if let BlockKind::Image { image } = block.kind
+                && workspace.asset(image).is_none()
+            {
+                missing.push(image);
+            }
+        }
+    }
+    missing
 }
 
 /// Runs one operation the way the app does: an undo step first, then the
@@ -539,6 +587,47 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
                 let position = CanvasPoint::new(f32::from(*x), f32::from(*y));
                 workspace.start_undo_step(caret_in(board_id), EditKind::Other);
                 assert!(workspace.move_whiteboard_card(board_id, *card.get(&cards), position));
+            }
+        }
+        WorkspaceOperation::CopyPasteBlocks(from, start, end, to, at) if !documents.is_empty() => {
+            let from_id = *from.get(&documents);
+            let blocks = workspace.open_page(from_id).unwrap().blocks.clone();
+            let (first, last) = (start.index(blocks.len()), end.index(blocks.len()));
+            let copied = encode_blocks(&blocks[first.min(last)..=first.max(last)]);
+            let to_id = *to.get(&documents);
+            let block_count = workspace.open_page(to_id).unwrap().blocks.len();
+            workspace.start_undo_step(caret_in(to_id), EditKind::Other);
+            workspace.edit_page(to_id, |page| {
+                page.paste_blocks(at.index(block_count), decode_blocks(&copied).unwrap())
+            });
+        }
+        WorkspaceOperation::DragBlocks(page, start, end, before, depth)
+            if !documents.is_empty() =>
+        {
+            let page_id = *page.get(&documents);
+            let block_count = workspace.open_page(page_id).unwrap().blocks.len();
+            let (first, last) = (start.index(block_count), end.index(block_count));
+            let place = BlockPlace {
+                before: before.index(block_count + 1),
+                depth: usize::from(*depth),
+            };
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            workspace.edit_page(page_id, |page| {
+                page.move_blocks(first.min(last)..first.max(last) + 1, place)
+            });
+        }
+        WorkspaceOperation::AddImage(page, block) if !documents.is_empty() => {
+            let page_id = *page.get(&documents);
+            let opened = workspace.open_page(page_id).unwrap();
+            if !opened.is_database() {
+                let block_count = opened.blocks.len();
+                let image = workspace
+                    .add_image(b"\x89PNG\r\n\x1a\n pixels".to_vec())
+                    .unwrap();
+                workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+                workspace.edit_page(page_id, |page| {
+                    page.place_image_block(block.index(block_count), image)
+                });
             }
         }
         _ => {}
@@ -819,6 +908,38 @@ proptest! {
         prop_assert_eq!(reopened.root_documents(), root_order.as_slice());
         prop_assert_eq!(workspace_contents(&mut reopened), before);
         prop_assert!(reopened.take_load_errors().is_empty());
+    }
+
+    /// A crash at any moment: after any sequence of actions with saves
+    /// along the way, the workspace dropped without saving (the app
+    /// killed) opens again exactly as its last save left it. Nothing
+    /// changed after that save reaches the disk, and nothing saved is
+    /// lost.
+    #[test]
+    fn a_workspace_dropped_without_saving_reopens_as_its_last_save(
+        operations in prop::collection::vec(workspace_operation(), 1..60),
+    ) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let mut workspace = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
+        let mut last_save = (workspace_contents(&mut workspace), Vec::new());
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+            if matches!(operation, WorkspaceOperation::Save) {
+                last_save = (
+                    workspace_contents(&mut workspace),
+                    workspace.root_documents().to_vec(),
+                );
+            }
+        }
+        drop(workspace);
+
+        let mut reopened = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
+        prop_assert_eq!(reopened.validate(), Ok(()));
+        prop_assert_eq!(reopened.root_documents(), last_save.1.as_slice());
+        prop_assert_eq!(workspace_contents(&mut reopened), last_save.0);
+        prop_assert!(reopened.take_load_errors().is_empty());
+        prop_assert_eq!(missing_images(&mut reopened), Vec::<AssetId>::new());
     }
 
     /// Undoing every step gives back the workspace as it was before the
