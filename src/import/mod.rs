@@ -13,17 +13,23 @@
 //!
 //! - `archive`: [`ExportFiles`], the files of one or several `.zip`
 //!   exports, read on demand;
+//! - `page_content`: [`read_page_content`], the content of one exported
+//!   page: its blocks ([`ImportedBlock`]) and notes for the report;
 //! - `page_export`: [`read_page_export`], the reader for HTML exports of a
 //!   few pages or of a whole workspace (`Title <id>.html` files, each with
 //!   a folder of its sub-pages).
 
 mod archive;
+mod page_content;
 mod page_export;
 
 pub use archive::ExportFiles;
+pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
 pub use page_export::read_page_export;
 
 use std::fmt;
+
+use crate::ids::DocumentId;
 
 /// What a document of an export is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +43,10 @@ pub enum ImportedKind {
 /// One document found in an export.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportedDocument {
+    /// The id it will have in the workspace, chosen when the export is
+    /// read: links between imported pages (sub-pages, mentions) point to it
+    /// before the documents exist.
+    pub id: DocumentId,
     /// The id the exporting app gave it. Used only during the import (to
     /// find a document met twice, or a link to it); never kept in the
     /// workspace.

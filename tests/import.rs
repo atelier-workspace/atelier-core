@@ -8,7 +8,10 @@
 
 use std::path::PathBuf;
 
-use atelier_core::{ExportFiles, ImportedKind, read_page_export};
+use atelier_core::{
+    BlockKind, ExportFiles, ImportedBlock, ImportedIcon, ImportedKind, read_page_content,
+    read_page_export,
+};
 
 const PROJECTS_DATABASE: &str = "426c94dd1d5b8012ab69df40a59fc557";
 const SAMPLE_PAGE: &str = "426c94dd1d5b809280adfe75968638a0";
@@ -117,5 +120,99 @@ fn a_database_and_a_page_showing_it_give_the_database_once() {
     assert_eq!(
         top_level,
         [PROJECTS_DATABASE, PAGE_SHOWING_PROJECTS, SAMPLE_PAGE]
+    );
+}
+
+#[test]
+fn the_sample_page_reads_into_blocks_files_and_notes() {
+    let mut export = export_of(&["sample-page.zip"]);
+    let tree = read_page_export(&export).unwrap();
+    let index = tree
+        .documents
+        .iter()
+        .position(|document| document.source_id == SAMPLE_PAGE)
+        .unwrap();
+    let page = read_page_content(&mut export, &tree, index).unwrap();
+    assert_eq!(page.title, "Sample page");
+    assert_eq!(page.icon, Some(ImportedIcon::Emoji("👋".into())));
+    let kinds: Vec<BlockKind> = page
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ImportedBlock::Ready(block) => Some(block.kind),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        BlockKind::Heading4,
+        BlockKind::Todo { checked: true },
+        BlockKind::Callout,
+        BlockKind::ToggleHeading3 { open: true },
+        BlockKind::Code,
+        BlockKind::Equation,
+        BlockKind::Divider,
+    ] {
+        assert!(kinds.contains(&expected), "{expected:?} is read");
+    }
+    let files = page
+        .blocks
+        .iter()
+        .filter(|block| matches!(block, ImportedBlock::File { .. }))
+        .count();
+    assert_eq!(files, 6, "image, file, PDF, audio, video, embed");
+    // Both sub-pages, in the page's order.
+    let sub_pages: Vec<&str> = page
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ImportedBlock::Ready(block) => match block.kind {
+                BlockKind::Page { page } => tree
+                    .documents
+                    .iter()
+                    .find(|document| document.id == page)
+                    .map(|document| document.title.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sub_pages,
+        ["Meeting notes placeholder", "Child page placeholder"]
+    );
+    assert!(page.notes.contains(&"tabs became toggles".to_string()));
+}
+
+#[test]
+fn a_workspace_export_finds_files_in_its_attachments_and_views_by_link() {
+    let mut export = export_of(&["workspace.zip"]);
+    let tree = read_page_export(&export).unwrap();
+    let position = |source_id: &str| {
+        tree.documents
+            .iter()
+            .position(|document| document.source_id == source_id)
+            .unwrap()
+    };
+    let sample = read_page_content(&mut export, &tree, position(SAMPLE_PAGE)).unwrap();
+    let image = sample
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            ImportedBlock::File {
+                path,
+                is_image: true,
+                ..
+            } => Some(path.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(image.contains("/attachments/"));
+    let showing = read_page_content(&mut export, &tree, position(PAGE_SHOWING_PROJECTS)).unwrap();
+    assert_eq!(
+        showing.blocks,
+        [ImportedBlock::DatabaseView {
+            database: tree.find(PROJECTS_DATABASE).unwrap().id,
+            depth: 0,
+        }]
     );
 }

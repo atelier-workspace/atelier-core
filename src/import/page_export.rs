@@ -31,6 +31,7 @@
 use std::collections::HashMap;
 
 use super::{ExportFiles, ImportError, ImportedDocument, ImportedKind, ImportedTree};
+use crate::ids::DocumentId;
 
 /// How many hexadecimal characters a document id has in a file name.
 const ID_LENGTH: usize = 32;
@@ -69,6 +70,7 @@ pub fn read_page_export(export: &ExportFiles) -> Result<ImportedTree, ImportErro
             Some(&index) => index,
             None => {
                 tree.documents.push(ImportedDocument {
+                    id: DocumentId::new(),
                     source_id: file.id.to_string(),
                     kind: ImportedKind::Page,
                     title: file.title.to_string(),

@@ -81,7 +81,8 @@ pub use database::{
 pub use dates::{CalendarDate, TimeOfDay};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
 pub use import::{
-    ExportFiles, ImportError, ImportedDocument, ImportedKind, ImportedTree, read_page_export,
+    ExportFiles, ImportError, ImportedBlock, ImportedDocument, ImportedIcon, ImportedKind,
+    ImportedPage, ImportedTree, read_page_content, read_page_export,
 };
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{

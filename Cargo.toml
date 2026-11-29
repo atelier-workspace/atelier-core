@@ -46,6 +46,12 @@ uuid = { version = "1.18", features = ["v7", "serde"] }
 # Only deflate, the compression those exports use, through `zlib-rs` (pure
 # Rust, no C library to build). MIT.
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Reads the HTML of other apps' exports into a tree, searched with CSS
+# selectors, for the import (ADR 0024). Built on html5ever (Servo's HTML
+# parser). ISC; its `selectors` and `cssparser` are MPL-2.0 (file-level
+# copyleft: only changes to their own files would have to be shared; we use
+# them unchanged). No default feature: they add a command-line tool.
+scraper = { version = "0.29.0", default-features = false }
 
 # Dev-dependencies are only compiled for tests, examples and benchmarks:
 # they never end up in the apps.
