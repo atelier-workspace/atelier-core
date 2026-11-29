@@ -239,6 +239,9 @@ pub enum AssetError {
         /// The largest size allowed, in bytes.
         limit: usize,
     },
+    /// The workspace couldn't write it to the disk (see
+    /// [`StoreError`](super::StoreError)), whose message this is.
+    NotSaved(String),
 }
 
 impl fmt::Display for AssetError {
@@ -253,6 +256,9 @@ impl fmt::Display for AssetError {
                 size.div_ceil(1024 * 1024),
                 limit / (1024 * 1024)
             ),
+            AssetError::NotSaved(reason) => {
+                write!(formatter, "the workspace couldn't save it: {reason}")
+            }
         }
     }
 }
@@ -286,6 +292,51 @@ impl Workspace {
             });
         }
         Ok(self.keep_new_asset(bytes))
+    }
+
+    /// Adds an image like [`Workspace::add_image`], but writes it to the
+    /// store at once instead of keeping it in memory until the next save:
+    /// an import adds many files, which must not all sit in memory. If the
+    /// import stops before a page uses it, the tidying when the app quits
+    /// deletes it (ADR 0022).
+    pub(crate) fn save_image_now(&mut self, bytes: Vec<u8>) -> Result<AssetId, AssetError> {
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(AssetError::TooLarge {
+                size: bytes.len(),
+                limit: MAX_IMAGE_BYTES,
+            });
+        }
+        if ImageKind::of(&bytes).is_none() {
+            return Err(AssetError::NotAnImage);
+        }
+        self.save_asset_now(&bytes)
+    }
+
+    /// Adds a file like [`Workspace::add_file`], but writes it to the store
+    /// at once (see [`Workspace::save_image_now`]).
+    pub(crate) fn save_file_now(&mut self, bytes: Vec<u8>) -> Result<AssetId, AssetError> {
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(AssetError::TooLarge {
+                size: bytes.len(),
+                limit: MAX_FILE_BYTES,
+            });
+        }
+        self.save_asset_now(&bytes)
+    }
+
+    /// Writes a new asset to the store, alone, and returns its id. Its
+    /// bytes are read back from the store when needed.
+    fn save_asset_now(&mut self, bytes: &[u8]) -> Result<AssetId, AssetError> {
+        let asset_id = AssetId::new();
+        let changes = super::StoreChanges {
+            saved_assets: vec![(asset_id, bytes)],
+            ..Default::default()
+        };
+        self.store
+            .save_changes(&changes)
+            .map_err(|error| AssetError::NotSaved(error.to_string()))?;
+        self.revision += 1;
+        Ok(asset_id)
     }
 
     /// Keeps the bytes of a new asset in memory until they are saved, and

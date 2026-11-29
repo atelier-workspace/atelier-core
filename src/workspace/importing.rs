@@ -3,7 +3,11 @@
 //!
 //! Every document of the import is built in memory first (pages with
 //! their blocks, databases with their title), then they are added
-//! together, so the workspace never holds half an import. Their places
+//! together, so the workspace never holds half an import. Pages are light
+//! (a few kilobytes each); their files are not, so each file is written to
+//! the disk as soon as it is read, and never kept in memory. If the import
+//! stops before its pages are added, the tidying when the app quits
+//! deletes these files, which nothing uses (ADR 0022). Their places
 //! follow the export: top-level documents go last at the top level, the
 //! others under their parent page. A database shown inside a page (a view
 //! block) moves to the top level, marked as made in a page, as one made in
@@ -14,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::Workspace;
+use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::database::View;
 use crate::ids::DocumentId;
@@ -355,10 +359,18 @@ fn file_block(
         return None;
     };
     let size = bytes.len() as u64;
-    if is_image && let Ok(image) = workspace.add_image(bytes.clone()) {
-        return Some(Block::new(BlockKind::Image { image }, "").at_depth(depth));
+    // Written to the disk at once: an import's files never sit in memory
+    // all together.
+    if is_image && ImageKind::of(&bytes).is_some() {
+        match workspace.save_image_now(bytes) {
+            Ok(image) => return Some(Block::new(BlockKind::Image { image }, "").at_depth(depth)),
+            Err(error) => {
+                note(notes, &format!("“{name}” was left out: {error}"));
+                return None;
+            }
+        }
     }
-    match workspace.add_file(bytes) {
+    match workspace.save_file_now(bytes) {
         Ok(file) => {
             if is_image {
                 note(notes, "an image Atelier can't show became a file");
@@ -399,7 +411,7 @@ fn page_cover(
     let image = export
         .read(path)
         .ok()
-        .and_then(|bytes| workspace.add_image(bytes).ok());
+        .and_then(|bytes| workspace.save_image_now(bytes).ok());
     if image.is_none() {
         note(notes, "its cover couldn't be added");
     }
@@ -455,6 +467,41 @@ mod tests {
             BlockKind::DatabaseView { database: books_id }
         );
         assert!(workspace.info(notes_id).unwrap().children.is_empty());
+    }
+
+    #[test]
+    fn imported_files_are_written_at_once_not_kept_in_memory() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n rest of the image";
+        let notes = format!("Notes {NOTES}.html");
+        let html = r#"<article><h1 class="page-title">Notes</h1><div class="page-body"><figure class="image"><a href="Notes/photo.png"><img src="Notes/photo.png"/></a></figure><figure><div class="source"><a href="Notes/list.txt">list.txt</a></div></figure></div></article>"#;
+        let mut export = ExportFiles::new();
+        export
+            .add_zip_bytes(
+                zip_of(&[
+                    (notes.as_str(), html.as_bytes()),
+                    ("Notes/photo.png", PNG),
+                    ("Notes/list.txt", b"eggs"),
+                ]),
+                "export.zip",
+            )
+            .unwrap();
+        let mut workspace = Workspace::new();
+        let report = workspace.import_export(&mut export).unwrap();
+        assert!(
+            workspace.loaded_assets.is_empty(),
+            "nothing waits in memory"
+        );
+        let page = workspace.page(report.created[0]).unwrap().clone();
+        let BlockKind::Image { image } = page.blocks[1].kind else {
+            panic!("an image block");
+        };
+        let BlockKind::File { file, size } = page.blocks[2].kind else {
+            panic!("a file block");
+        };
+        assert_eq!(size, 4);
+        assert_eq!(page.blocks[2].text, "list.txt");
+        assert_eq!(workspace.asset(image).as_deref(), Some(PNG));
+        assert_eq!(workspace.asset(file).as_deref(), Some(&b"eggs"[..]));
     }
 
     #[test]
