@@ -31,6 +31,7 @@
 //!   database row, a whiteboard card), for every operation on the tree.
 
 mod assets;
+mod collapsing;
 mod database_views;
 mod databases;
 mod history;

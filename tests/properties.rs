@@ -296,6 +296,11 @@ enum WorkspaceOperation {
     DragBlocks(Index, Index, Index, Index, u8),
     /// Add an image to a page, at one of its blocks.
     AddImage(Index, Index),
+    /// "Collapse to page" on blocks of a page (first and last block).
+    CollapseBlocks(Index, Index, Index),
+    /// "Collapse to page" on cards of a whiteboard: a run of cards, from
+    /// one card, taking every card of a given step.
+    CollapseCards(Index, Index, u8),
 }
 
 fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
@@ -350,6 +355,10 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
             }),
         (any::<Index>(), any::<Index>())
             .prop_map(|(page, block)| WorkspaceOperation::AddImage(page, block)),
+        (any::<Index>(), any::<Index>(), any::<Index>())
+            .prop_map(|(page, start, end)| WorkspaceOperation::CollapseBlocks(page, start, end)),
+        (any::<Index>(), any::<Index>(), 1..4u8)
+            .prop_map(|(board, first, step)| WorkspaceOperation::CollapseCards(board, first, step)),
     ]
 }
 
@@ -629,6 +638,28 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
                 workspace.edit_page(page_id, |page| {
                     page.place_image_block(block.index(block_count), image)
                 });
+            }
+        }
+        WorkspaceOperation::CollapseBlocks(page, start, end) if !documents.is_empty() => {
+            let page_id = *page.get(&documents);
+            let block_count = workspace.open_page(page_id).unwrap().blocks.len();
+            let (first, last) = (start.index(block_count), end.index(block_count));
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            // Refused in a database or the Bin: nothing to check.
+            workspace.collapse_blocks_to_page(page_id, first.min(last)..first.max(last) + 1);
+        }
+        WorkspaceOperation::CollapseCards(board, first, step) if !whiteboards.is_empty() => {
+            let board_id = *board.get(&whiteboards);
+            let cards = workspace.info(board_id).unwrap().children.clone();
+            if !cards.is_empty() {
+                let selected: Vec<DocumentId> = cards[first.index(cards.len())..]
+                    .iter()
+                    .step_by(usize::from(*step))
+                    .copied()
+                    .collect();
+                workspace.start_undo_step(caret_in(board_id), EditKind::Other);
+                // Refused on a board in the Bin: nothing to check.
+                workspace.collapse_cards_to_page(board_id, &selected);
             }
         }
         _ => {}

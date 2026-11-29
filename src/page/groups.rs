@@ -16,7 +16,9 @@
 //!   Cmd+Shift+Up and Cmd+Shift+Down;
 //! - [`Page::indent_blocks`] and [`Page::outdent_blocks`] are Tab and
 //!   Shift+Tab on a group;
-//! - [`Page::turn_blocks_into`] is "Turn into" on a group.
+//! - [`Page::turn_blocks_into`] is "Turn into" on a group;
+//! - `Page::take_group_into_page_block` is "Collapse to page", which the
+//!   workspace drives (`Workspace::collapse_blocks_to_page`).
 //!
 //! Page blocks stand for sub-pages, which only the workspace creates and
 //! deletes (ADR 0004): a group can move them, but deleting or duplicating a
@@ -27,6 +29,7 @@ use std::ops::Range;
 use super::Page;
 use crate::block::{Block, BlockKind};
 use crate::caret::Caret;
+use crate::ids::DocumentId;
 
 /// Where a moved group goes: before the block at index `before` (the number
 /// of blocks to go at the very end), with its shallowest block at `depth`.
@@ -212,6 +215,36 @@ impl Page {
             }
         };
         Some((range, caret))
+    }
+
+    /// "Collapse to page" on selected blocks: takes the group out of the
+    /// page, page blocks included, and puts a page block for `new_page` in
+    /// its place, at the depth of the group's first block. Returns the
+    /// blocks taken, nested as they were, their shallowest one at depth 0,
+    /// ready to be the content of the new page; and the index of the new
+    /// page block.
+    ///
+    /// Only the workspace calls this: it creates `new_page` and gives the
+    /// moved sub-pages their new parent. Returns `None`, and changes
+    /// nothing, if the group is empty (only the title selected).
+    pub(crate) fn take_group_into_page_block(
+        &mut self,
+        range: Range<usize>,
+        new_page: DocumentId,
+    ) -> Option<(Vec<Block>, usize)> {
+        let group = self.whole_group(&range)?;
+        let first_depth = self.blocks[group.start].depth;
+        let page_block = Block::new(BlockKind::Page { page: new_page }, "").at_depth(first_depth);
+        let mut taken: Vec<Block> = self.blocks.splice(group.clone(), [page_block]).collect();
+        // The blocks after the group may have been the children of a block
+        // that left: they move up.
+        self.normalize_depths();
+
+        let group_depth = taken.iter().map(|block| block.depth).min().unwrap_or(0);
+        for block in &mut taken {
+            block.depth -= group_depth;
+        }
+        Some((taken, group.start))
     }
 
     /// Cmd+D on selected blocks: copies the group right below itself, with
@@ -434,7 +467,6 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::DocumentId;
 
     /// A page from (kind, text, depth) triples.
     fn tree(blocks: &[(BlockKind, &str, usize)]) -> Page {
@@ -502,6 +534,54 @@ mod tests {
         assert_eq!(page.blocks[1].kind.linked_page(), Some(sub_page));
         let mut only_a_page_block = page.clone();
         assert_eq!(only_a_page_block.delete_blocks(1..2), None);
+    }
+
+    #[test]
+    fn collapsing_a_group_leaves_a_page_block_where_its_first_block_was() {
+        let new_page = DocumentId::new();
+        let mut page = sample();
+        // "a1" and "b": "a1" brings "a2", and "b" is shallower than "a1".
+        let (taken, index) = page.take_group_into_page_block(2..5, new_page).unwrap();
+        assert_eq!(index, 2);
+        assert_eq!(outline(&page), [("T", 0), ("a", 0), ("", 1), ("c", 0)]);
+        assert_eq!(page.blocks[2].kind.linked_page(), Some(new_page));
+        let taken_outline: Vec<(&str, usize)> = taken
+            .iter()
+            .map(|block| (block.text.as_str(), block.depth))
+            .collect();
+        assert_eq!(taken_outline, [("a1", 1), ("a2", 2), ("b", 0)]);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn collapsing_keeps_the_nesting_and_takes_page_blocks_along() {
+        let sub_page = DocumentId::new();
+        let mut page = tree(&[
+            (TITLE, "T", 0),
+            (TEXT, "a", 0),
+            (BULLET, "b", 0),
+            (BULLET, "b1", 1),
+            (BlockKind::Page { page: sub_page }, "", 2),
+            (TEXT, "c", 0),
+        ]);
+        let (taken, _) = page
+            .take_group_into_page_block(3..5, DocumentId::new())
+            .unwrap();
+        assert_eq!(taken.len(), 2);
+        assert_eq!((taken[0].depth, taken[1].depth), (0, 1));
+        assert_eq!(taken[1].kind.linked_page(), Some(sub_page));
+        assert_eq!(page.blocks[3].depth, 1, "the page block stays in b");
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn collapsing_only_the_title_does_nothing() {
+        let mut page = sample();
+        assert!(
+            page.take_group_into_page_block(0..1, DocumentId::new())
+                .is_none()
+        );
+        assert_eq!(outline(&page), outline(&sample()));
     }
 
     #[test]
