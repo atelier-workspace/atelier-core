@@ -12,6 +12,8 @@
 //! settings are ignored when the rows are shown, and dropped the next time
 //! the block's views change.
 
+use std::collections::HashSet;
+
 use super::Workspace;
 use crate::block::{Block, BlockKind};
 use crate::database::{DatabaseError, View, ViewLayout, ViewsEditor};
@@ -239,6 +241,31 @@ impl Workspace {
             Some(info) if info.kind == super::DocumentKind::Database => DataSourceState::Present,
             _ => DataSourceState::Deleted,
         }
+    }
+
+    /// The top-level documents the sidebar lists, in order: every one but
+    /// the databases made by a view block that a page out of the trash
+    /// still shows (the sidebar lists those under that page, ADR 0023).
+    /// Read from the index: no page is loaded.
+    pub fn top_level_in_sidebar(&self) -> Vec<DocumentId> {
+        let shown_in_pages: HashSet<DocumentId> = self
+            .index
+            .values()
+            .filter(|info| !self.is_in_trash(info.id))
+            .flat_map(|info| {
+                info.view_blocks
+                    .iter()
+                    .map(|view_block| view_block.database)
+            })
+            .collect();
+        self.root_documents
+            .iter()
+            .copied()
+            .filter(|document| {
+                let made_in_a_page = self.info(*document).is_some_and(|info| info.made_in_a_page);
+                !(made_in_a_page && shown_in_pages.contains(document))
+            })
+            .collect()
     }
 
     /// The pages out of the trash whose view blocks show `database_id`, in
@@ -483,6 +510,28 @@ mod tests {
         workspace.undo(caret);
         assert!(workspace.views(block_owner(notes, block, books)).is_some());
         assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn the_sidebar_lists_a_database_made_in_a_page_only_while_a_page_shows_it() {
+        let (mut workspace, notes, books, _) = notes_showing_books();
+        let tasks = workspace.create_database("Tasks");
+        // "Books" shows under "Notes"; "Tasks", made with "New database",
+        // stays at the top level even once a page shows it.
+        workspace
+            .create_database_view(
+                notes,
+                1,
+                ViewSource::Existing {
+                    database: tasks,
+                    start: ViewStart::NewView,
+                },
+            )
+            .unwrap();
+        assert_eq!(workspace.top_level_in_sidebar(), [notes, tasks]);
+        // No page shows "Books" any more: it comes back to the top level.
+        workspace.move_to_trash(notes).unwrap();
+        assert_eq!(workspace.top_level_in_sidebar(), [books, tasks]);
     }
 
     #[test]
