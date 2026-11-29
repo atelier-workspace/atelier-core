@@ -53,6 +53,7 @@ use crate::ids::WorkspaceId;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageCover, PageIcon};
 use crate::search::SearchableText;
+use crate::storage::BackupSource;
 use crate::storage::encode_settings;
 use crate::storage::{
     decode_page, decode_property_values, decode_whiteboard, encode_page, encode_property_values,
@@ -679,6 +680,26 @@ impl PageStore for SqlitePageStore {
             .map(|reader| AssetReader::new(Arc::clone(reader)))
     }
 
+    fn backup_source(&self) -> Result<Option<BackupSource>, StoreError> {
+        // Only a database in a file has a reader (one in memory has none).
+        let Some(reader) = &self.asset_reader else {
+            return Ok(None);
+        };
+        let workspace_id = match self.workspace_id()? {
+            Some(workspace_id) => workspace_id,
+            None => {
+                return Err(StoreError::DamagedIndex(
+                    "the workspace has no id to back up under".to_string(),
+                ));
+            }
+        };
+        Ok(Some(BackupSource::new(
+            reader.path.clone(),
+            reader.key.clone(),
+            workspace_id,
+        )))
+    }
+
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError> {
         let unused = unused_asset_ids(&self.connection, kept)?;
         let transaction = self.connection.transaction().map_err(database_error)?;
@@ -1104,7 +1125,7 @@ pub(crate) fn sync_folder_of(path: &Path) -> Result<(), StoreError> {
 }
 
 /// `workspace.db` → `workspace.db-<suffix>` (SQLite's own naming).
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push("-");
     name.push(suffix);
@@ -1112,7 +1133,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Deletes a file if it exists.
-fn remove_if_present(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn remove_if_present(path: &Path) -> Result<(), StoreError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1136,7 +1157,7 @@ impl SqlitePageStore {
 }
 
 /// A SQLite error, as a [`StoreError`].
-fn database_error(error: rusqlite::Error) -> StoreError {
+pub(crate) fn database_error(error: rusqlite::Error) -> StoreError {
     StoreError::Database(error.to_string())
 }
 

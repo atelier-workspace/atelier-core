@@ -408,6 +408,16 @@ impl Workspace {
             || !self.unsaved_assets.is_empty()
     }
 
+    /// What a backup of this workspace copies: its database file and key
+    /// (ADR 0032). `Ok(None)` for a workspace that lives in memory. A
+    /// backup copies what was **saved**: save the changes first.
+    ///
+    /// Fails if the database can't be read, or has no workspace id (a
+    /// database opened outside a workspace folder, in tests).
+    pub fn backup_source(&self) -> Result<Option<crate::BackupSource>, StoreError> {
+        self.store.backup_source()
+    }
+
     /// Writes every change since the last save to the store, in one
     /// transaction: created and changed pages, deleted documents, the
     /// order of pages that moved, the settings and the name. Does nothing if nothing

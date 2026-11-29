@@ -35,8 +35,9 @@
 //! | `page` | [`Page`]: creation, editing operations, invariants |
 //! | `whiteboard` | [`Whiteboard`]: an infinite canvas holding cards ([`WhiteboardCard`]) for its sub-documents (ADR 0025) |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]); the settings ([`WorkspaceSettings`]) |
-//! | `storage` | Saving documents: [`encode_page`], [`decode_page`], [`encode_whiteboard`], [`decode_whiteboard`] (versioned formats), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk) |
+//! | `storage` | Saving documents: [`encode_page`], [`decode_page`], [`encode_whiteboard`], [`decode_whiteboard`] (versioned formats), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk), [`BackupFolder`] and [`restore_backup`] (backups, ADR 0032) |
 //! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
+//! | `export` | Exporting documents to Markdown (databases also as CSV) or HTML, images and files decrypted (ADR 0032): [`ExportJob`] |
 //! | `import` | Importing other apps' exports (ADR 0024): [`ExportFiles`] (the archives), [`read_page_export`] (HTML page exports) into an [`ImportedTree`] |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
 //!
@@ -54,6 +55,7 @@ mod clipboard;
 mod crypto;
 mod database;
 mod dates;
+mod export;
 mod ids;
 mod import;
 mod markdown;
@@ -82,6 +84,7 @@ pub use database::{
     ViewLayout, ViewsEditor, can_group_by, comparable_text,
 };
 pub use dates::{CalendarDate, TimeOfDay};
+pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
 pub use import::{
     ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedDatabase, ImportedDocument,
@@ -98,11 +101,13 @@ pub use search::{
     excerpt, first_match, search_words,
 };
 pub use storage::{
-    DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
-    OpenedFolder, PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError,
-    SCHEMA_VERSION, SqlitePageStore, WHITEBOARD_FORMAT_VERSION, decode_page,
-    decode_property_values, decode_whiteboard, encode_page, encode_property_values,
-    encode_whiteboard, open_workspace_folder,
+    AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
+    BackupSource, BackupSummary, DATABASE_FILE_NAME, KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS,
+    KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase, OpenedFolder,
+    PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, SCHEMA_VERSION,
+    SqlitePageStore, WHITEBOARD_FORMAT_VERSION, decode_page, decode_property_values,
+    decode_whiteboard, encode_page, encode_property_values, encode_whiteboard, inspect_backup,
+    open_workspace_folder, restore_backup,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use whiteboard::{

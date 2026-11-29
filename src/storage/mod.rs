@@ -6,13 +6,21 @@
 //!   old saves stay readable; a whiteboard the same way
 //!   ([`encode_whiteboard`], [`decode_whiteboard`]);
 //! - `sqlite`: the database of a workspace ([`SqlitePageStore`]);
+//! - `backup`: backups of a workspace, and restoring one
+//!   ([`BackupFolder`], [`restore_backup`], ADR 0032);
 //! - `folder`: a workspace on disk, encrypted and locked
 //!   ([`open_workspace_folder`]).
 
+mod backup;
 mod folder;
 mod format;
 mod sqlite;
 
+pub use backup::{
+    AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
+    BackupSource, BackupSummary, KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS, inspect_backup,
+    restore_backup,
+};
 pub use folder::{
     DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
     OpenedFolder, open_workspace_folder,

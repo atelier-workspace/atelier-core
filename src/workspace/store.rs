@@ -252,6 +252,12 @@ pub trait PageStore {
         None
     }
 
+    /// What a backup of this store copies (its database file and key),
+    /// `Ok(None)` for a store that isn't a file (ADR 0032).
+    fn backup_source(&self) -> Result<Option<crate::storage::BackupSource>, StoreError> {
+        Ok(None)
+    }
+
     /// Deletes every asset but `kept`, and returns how many went.
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError>;
 

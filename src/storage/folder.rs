@@ -30,6 +30,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
 use super::SqlitePageStore;
+use super::backup::{BackupError, check_backup_of, install_file};
 use super::sqlite::{encrypt_plain_database, io_error, is_plain_database, sync_folder_of};
 use crate::crypto::{KeyError, KeyVault, KeysFile, RecoveryPhrase, WorkspaceKey};
 use crate::ids::WorkspaceId;
@@ -176,22 +177,52 @@ impl MissingDatabase {
         phrase: Option<&RecoveryPhrase>,
         vault: &mut dyn KeyVault,
     ) -> Result<Workspace, StoreError> {
-        let key = match (&self.key, phrase) {
-            (Some(key), _) => key.clone(),
-            (None, Some(phrase)) => {
-                let key = phrase.workspace_key().map_err(StoreError::Key)?;
-                if !self.keys_file.matches(&key).map_err(StoreError::Key)? {
-                    return Err(StoreError::Key(KeyError::WrongPhrase));
-                }
-                key
-            }
-            (None, None) => return Err(StoreError::Key(KeyError::WrongPhrase)),
-        };
+        let key = self.key_with(phrase)?;
         let database_path = self.folder.join(DATABASE_FILE_NAME);
         let mut store = SqlitePageStore::open_encrypted(&database_path, &key)?;
         store.set_workspace_id(self.keys_file.workspace_id())?;
         let _ = vault.store(self.keys_file.workspace_id(), &key);
         finish_opening(store, &mut self.lock)
+    }
+
+    /// Puts a backup of this workspace in place of the missing database,
+    /// then opens the workspace (ADR 0032). Needs the phrase if this
+    /// computer doesn't keep the key.
+    ///
+    /// Fails with [`BackupError::OtherWorkspace`] for another workspace's
+    /// backup, and [`BackupError::NotABackup`] for a file the key doesn't
+    /// open; the folder is then left as it was.
+    pub fn restore_backup(
+        &mut self,
+        backup: &Path,
+        phrase: Option<&RecoveryPhrase>,
+        vault: &mut dyn KeyVault,
+    ) -> Result<Workspace, BackupError> {
+        let key = self.key_with(phrase)?;
+        let workspace_id = self.keys_file.workspace_id();
+        check_backup_of(backup, Some(&key), workspace_id)?;
+        let database_path = self.folder.join(DATABASE_FILE_NAME);
+        install_file(backup, &database_path)?;
+        let mut store = SqlitePageStore::open_encrypted(&database_path, &key)?;
+        check_workspace_id(&mut store, workspace_id)?;
+        let _ = vault.store(workspace_id, &key);
+        Ok(finish_opening(store, &mut self.lock)?)
+    }
+
+    /// The workspace's key: the one this computer keeps, or the one
+    /// `phrase` gives if it is this workspace's.
+    fn key_with(&self, phrase: Option<&RecoveryPhrase>) -> Result<WorkspaceKey, StoreError> {
+        match (&self.key, phrase) {
+            (Some(key), _) => Ok(key.clone()),
+            (None, Some(phrase)) => {
+                let key = phrase.workspace_key().map_err(StoreError::Key)?;
+                if !self.keys_file.matches(&key).map_err(StoreError::Key)? {
+                    return Err(StoreError::Key(KeyError::WrongPhrase));
+                }
+                Ok(key)
+            }
+            (None, None) => Err(StoreError::Key(KeyError::WrongPhrase)),
+        }
     }
 }
 
@@ -329,7 +360,7 @@ fn finish_opening(
 }
 
 /// Locks `workspace.lock`, so no other app opens the workspace.
-fn lock_folder(folder: &Path) -> Result<File, StoreError> {
+pub(crate) fn lock_folder(folder: &Path) -> Result<File, StoreError> {
     let lock_path = folder.join(LOCK_FILE_NAME);
     let lock_file = OpenOptions::new()
         .create(true)

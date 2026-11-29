@@ -9,12 +9,13 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    AssetId, Block, BlockFont, BlockKind, BlockPlace, CONTENT_SEARCH_MIN_CHARACTERS, CalendarDate,
-    CanvasOffset, CanvasPoint, Caret, DocumentId, DocumentInfo, DocumentKind, EditKind,
-    INLINE_OBJECT_CHARACTER, Page, PageCaret, PageIcon, PagePlace, SearchFilter, SqlitePageStore,
-    TextStyle, TimeOfDay, Whiteboard, Workspace, blocks_from_markdown, blocks_to_markdown,
-    decode_blocks, decode_page, decode_whiteboard, encode_blocks, encode_page, encode_whiteboard,
-    next_boundary, next_word_end, previous_boundary, previous_word_start, search_words,
+    AssetId, BackupFolder, BackupKind, Block, BlockFont, BlockKind, BlockPlace,
+    CONTENT_SEARCH_MIN_CHARACTERS, CalendarDate, CanvasOffset, CanvasPoint, Caret, DocumentId,
+    DocumentInfo, DocumentKind, EditKind, ExportFormat, ExportJob, INLINE_OBJECT_CHARACTER, Page,
+    PageCaret, PageIcon, PagePlace, SearchFilter, SqlitePageStore, TextStyle, TimeOfDay,
+    Whiteboard, Workspace, WorkspaceId, blocks_from_markdown, blocks_to_markdown, decode_blocks,
+    decode_page, decode_whiteboard, encode_blocks, encode_page, encode_whiteboard, next_boundary,
+    next_word_end, previous_boundary, previous_word_start, restore_backup, search_words,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -496,6 +497,103 @@ fn missing_images(workspace: &mut Workspace) -> Vec<AssetId> {
         }
     }
     missing
+}
+
+/// The bytes of every image and file the documents use, by id.
+fn assets_of(workspace: &mut Workspace) -> Vec<(AssetId, Option<Vec<u8>>)> {
+    let mut assets = Vec::new();
+    for (_, content) in workspace_contents(workspace) {
+        let Content::Page(page) = content else {
+            continue;
+        };
+        for block in &page.blocks {
+            let asset = match block.kind {
+                BlockKind::Image { image } => image,
+                BlockKind::File { file, .. } => file,
+                _ => continue,
+            };
+            assets.push((asset, workspace.asset(asset).map(|bytes| bytes.to_vec())));
+        }
+    }
+    assets
+}
+
+/// Every file under `root`, by its path from `root` (with `/`), with its
+/// bytes.
+fn files_in(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                files.push((relative, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    files
+}
+
+/// The relative links of an exported file: `(…)` after `]` in Markdown,
+/// `href` and `src` in HTML, web addresses left out.
+fn local_links(text: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    for (opening, closing) in [("](", ')'), ("href=\"", '"'), ("src=\"", '"')] {
+        let mut rest = text;
+        while let Some(start) = rest.find(opening) {
+            let after = &rest[start + opening.len()..];
+            let end = after.find(closing).unwrap_or(after.len());
+            let link = &after[..end];
+            if !link.contains("://") && !link.starts_with("mailto:") {
+                links.push(link.replace("&amp;", "&"));
+            }
+            rest = &after[end..];
+        }
+    }
+    links
+}
+
+/// Where the relative `link` of the file at `from` leads, from the
+/// export's root: `..` climbs, `%XX` is decoded.
+fn follow_link(from: &str, link: &str) -> String {
+    let mut parts: Vec<String> = from.split('/').map(str::to_string).collect();
+    parts.pop();
+    for part in link.split('/') {
+        if part == ".." {
+            parts.pop();
+            continue;
+        }
+        let bytes = part.as_bytes();
+        let mut decoded = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            let hex = part.get(index + 1..index + 3);
+            match (
+                bytes[index],
+                hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()),
+            ) {
+                (b'%', Some(byte)) => {
+                    decoded.push(byte);
+                    index += 3;
+                }
+                (byte, _) => {
+                    decoded.push(byte);
+                    index += 1;
+                }
+            }
+        }
+        parts.push(String::from_utf8(decoded).unwrap());
+    }
+    parts.join("/")
 }
 
 /// Runs one operation the way the app does: an undo step first, then the
@@ -1071,6 +1169,121 @@ proptest! {
         prop_assert_eq!(workspace_contents(&mut reopened), last_save.0);
         prop_assert!(reopened.take_load_errors().is_empty());
         prop_assert_eq!(missing_images(&mut reopened), Vec::<AssetId>::new());
+    }
+
+    /// Never lose anything (ADR 0032): any workspace backed up, then
+    /// changed, then restored from the backup is exactly the workspace
+    /// that was backed up, images and files included.
+    #[test]
+    fn any_workspace_backed_up_then_restored_is_identical(
+        operations in prop::collection::vec(workspace_operation(), 1..40),
+        later_operations in prop::collection::vec(workspace_operation(), 1..10),
+    ) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let mut store = SqlitePageStore::open(&path).unwrap();
+        store.set_workspace_id(WorkspaceId::new()).unwrap();
+        let mut workspace = Workspace::open(store).unwrap();
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        workspace.save_changes().unwrap();
+        let backed_up = (
+            workspace_contents(&mut workspace),
+            workspace.root_documents().to_vec(),
+            assets_of(&mut workspace),
+        );
+        let source = workspace.backup_source().unwrap().unwrap();
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        let backup = backups
+            .back_up(&source, BackupKind::Regular, std::time::SystemTime::now())
+            .unwrap();
+        for operation in &later_operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        workspace.save_changes().unwrap();
+        drop(workspace);
+
+        restore_backup(&source, backup.path(), &backups, std::time::SystemTime::now()).unwrap();
+        let mut restored = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
+        prop_assert_eq!(restored.validate(), Ok(()));
+        prop_assert_eq!(restored.root_documents(), backed_up.1.as_slice());
+        prop_assert_eq!(workspace_contents(&mut restored), backed_up.0);
+        prop_assert_eq!(assets_of(&mut restored), backed_up.2);
+        prop_assert!(restored.take_load_errors().is_empty());
+    }
+
+    /// Never lose anything (ADR 0032): any workspace exported, to
+    /// Markdown or HTML, writes every document outside the Bin, every image
+    /// and file byte for byte, and no link that leads nowhere.
+    #[test]
+    fn any_workspace_exported_keeps_every_document_and_link(
+        operations in prop::collection::vec(workspace_operation(), 1..40),
+        html in any::<bool>(),
+    ) {
+        let mut workspace = Workspace::new();
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        let roots = workspace.root_documents().to_vec();
+        let outside_bin: Vec<DocumentId> = all_documents(&workspace)
+            .into_iter()
+            .filter(|&document| !workspace.is_in_trash(document))
+            .collect();
+        // Each image or file once, even if several blocks show it.
+        let mut used_assets: Vec<AssetId> = Vec::new();
+        for &document in &outside_bin {
+            let Some(page) = workspace.open_page(document).cloned() else {
+                continue;
+            };
+            for block in &page.blocks {
+                if let BlockKind::Image { image: asset } | BlockKind::File { file: asset, .. } = block.kind
+                    && !used_assets.contains(&asset)
+                {
+                    used_assets.push(asset);
+                }
+            }
+        }
+        let mut expected_assets: Vec<Vec<u8>> = used_assets
+            .iter()
+            .map(|&asset| workspace.asset(asset).unwrap().to_vec())
+            .collect();
+        let format = if html { ExportFormat::Html } else { ExportFormat::Markdown };
+        let folder = tempfile::tempdir().unwrap();
+        let destination = folder.path().join("Export");
+        match ExportJob::new(&workspace, &roots, format, &destination) {
+            Ok(job) => {
+                let report = job.run(&mut workspace).unwrap();
+                prop_assert_eq!(report.documents, outside_bin.len());
+                prop_assert_eq!(report.missing_attachments, 0);
+            }
+            Err(error) => {
+                prop_assert!(outside_bin.is_empty(), "{}", error);
+                return Ok(());
+            }
+        }
+        let files = files_in(&destination);
+        let mut written_assets: Vec<Vec<u8>> = files
+            .iter()
+            .filter(|(path, _)| path.starts_with("attachments/"))
+            .map(|(_, bytes)| bytes.clone())
+            .collect();
+        written_assets.sort();
+        expected_assets.sort();
+        prop_assert_eq!(written_assets, expected_assets);
+        for (path, bytes) in &files {
+            if !(path.ends_with(".md") || path.ends_with(".html")) {
+                continue;
+            }
+            let text = String::from_utf8(bytes.clone()).unwrap();
+            for link in local_links(&text) {
+                let target = follow_link(path, &link);
+                prop_assert!(
+                    files.iter().any(|(other, _)| *other == target),
+                    "{} links to {}, which isn't there", path, link
+                );
+            }
+        }
     }
 
     /// Undoing every step gives back the workspace as it was before the
