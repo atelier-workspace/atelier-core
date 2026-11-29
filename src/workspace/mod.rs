@@ -43,7 +43,9 @@ pub use assets::{
 };
 pub use database_views::{DataSourceState, ViewSource, ViewStart, ViewsOwner};
 pub use history::{EditKind, PageCaret};
-pub use importing::{ImportReport, ImportedPageNotes};
+pub use importing::{
+    ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes,
+};
 pub use invariants::WorkspaceError;
 pub use moving::{MANY_ROWS_TO_COPY, PagePlace};
 pub use settings::WorkspaceSettings;

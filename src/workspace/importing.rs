@@ -19,6 +19,7 @@
 //! its values, and the files of its file properties at its top.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
@@ -38,6 +39,8 @@ pub struct ImportReport {
     pub created: Vec<DocumentId>,
     /// The pages with something to report, in the import's order.
     pub pages: Vec<ImportedPageNotes>,
+    /// What concerns the whole import, not one page.
+    pub notes: Vec<String>,
 }
 
 /// The conversions made on one imported page.
@@ -51,44 +54,189 @@ pub struct ImportedPageNotes {
     pub notes: Vec<String>,
 }
 
-impl Workspace {
-    /// Imports an export: reads its documents ([`read_page_export`]) and
-    /// adds them to the workspace, after the top-level documents. Returns
-    /// what was created and converted. Like every change, it joins the
-    /// open undo step.
-    ///
-    /// Refused, changing nothing, when the export holds nothing to import.
-    pub fn import_export(&mut self, export: &mut ExportFiles) -> Result<ImportReport, ImportError> {
-        let tree = read_page_export(export)?;
-        Ok(self.import_tree(export, &tree))
+/// Where an import puts the top of its export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportDestination {
+    /// After the top-level documents (a whole workspace).
+    TopLevel,
+    /// Under this page, after its sub-pages (a page and its sub-pages).
+    Under(DocumentId),
+}
+
+/// How far an import has gone: `done` of `total` pieces of work (a
+/// database read, a document built).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportProgress {
+    /// The pieces done.
+    pub done: usize,
+    /// Every piece, done or not.
+    pub total: usize,
+}
+
+/// An import in progress, done a little at a time so the app stays
+/// responsive: [`ImportJob::work`] for a few milliseconds at a time, then
+/// [`ImportJob::finish`] adds everything to the workspace at once.
+///
+/// Nothing reaches the workspace's tree before `finish`: dropping the job
+/// cancels the import. Only its files are written as it goes (so they
+/// never all sit in memory); nothing uses them until `finish`, and the
+/// tidying when the app quits deletes them (ADR 0022).
+///
+/// ```
+/// use std::time::{Duration, Instant};
+/// use atelier_core::{ExportFiles, ImportDestination, ImportError, ImportJob, Workspace};
+///
+/// // An export without pages is refused at once.
+/// assert!(matches!(
+///     ImportJob::new(ExportFiles::new(), ImportDestination::TopLevel),
+///     Err(ImportError::NothingToImport)
+/// ));
+/// ```
+pub struct ImportJob {
+    export: ExportFiles,
+    writer: ImportWriter,
+    destination: ImportDestination,
+    /// The databases still to read, then the documents still to build.
+    to_read: Vec<usize>,
+    to_build: Vec<usize>,
+    progress: ImportProgress,
+}
+
+impl ImportJob {
+    /// Reads the export's documents ([`read_page_export`]) and gets ready
+    /// to import them at `destination`. Refused when the export holds
+    /// nothing to import.
+    pub fn new(export: ExportFiles, destination: ImportDestination) -> Result<Self, ImportError> {
+        let tree = read_page_export(&export)?;
+        let to_read: Vec<usize> = (0..tree.documents.len())
+            .rev()
+            .filter(|&index| tree.documents[index].kind == ImportedKind::Database)
+            .collect();
+        // Until the databases are read, their rows (and templates) aren't
+        // known: the total counts every document, refined once they are.
+        let total = to_read.len() + tree.documents.len();
+        Ok(Self {
+            export,
+            writer: ImportWriter::new(tree),
+            destination,
+            to_read,
+            to_build: Vec::new(),
+            progress: ImportProgress { done: 0, total },
+        })
     }
 
-    /// Adds the documents of `tree` to the workspace (see
-    /// [`Workspace::import_export`]).
-    pub fn import_tree(&mut self, export: &mut ExportFiles, tree: &ImportedTree) -> ImportReport {
-        let databases: HashMap<usize, ImportedDatabase> = (0..tree.documents.len())
-            .filter(|&index| tree.documents[index].kind == ImportedKind::Database)
-            .map(|index| (index, read_database_content(export, tree, index)))
+    /// How far the import has gone.
+    pub fn progress(&self) -> ImportProgress {
+        self.progress
+    }
+
+    /// Works until `deadline` (or the end), and returns whether everything
+    /// is built: [`ImportJob::finish`] can then be called.
+    pub fn work(&mut self, workspace: &mut Workspace, deadline: Instant) -> bool {
+        loop {
+            if let Some(database) = self.to_read.pop() {
+                self.writer.read_database(&mut self.export, database);
+            } else if !self.writer.planned {
+                self.plan_building();
+                continue;
+            } else if let Some(index) = self.to_build.pop() {
+                if self.writer.tree.documents[index].kind == ImportedKind::Database {
+                    self.writer
+                        .build_database(workspace, &mut self.export, index);
+                } else {
+                    self.writer.build_page(workspace, &mut self.export, index);
+                }
+            } else {
+                return true;
+            }
+            self.progress.done += 1;
+            if Instant::now() >= deadline {
+                return self.is_built();
+            }
+        }
+    }
+
+    /// Once the databases are read: what to build, databases first (the
+    /// pages showing them copy their views), then the pages, each in the
+    /// export's order.
+    fn plan_building(&mut self) {
+        self.writer.plan();
+        let tree = &self.writer.tree;
+        let (databases, pages): (Vec<usize>, Vec<usize>) = self
+            .writer
+            .order
+            .iter()
+            .partition(|&&index| tree.documents[index].kind == ImportedKind::Database);
+        // Taken from the end.
+        self.to_build = pages
+            .into_iter()
+            .rev()
+            .chain(databases.into_iter().rev())
             .collect();
-        let mut writer = ImportWriter::new(tree, databases);
-        // Databases first: the pages showing them copy their views.
-        for &index in &writer.order.clone() {
-            if tree.documents[index].kind == ImportedKind::Database {
-                writer.build_database(self, export, index);
+        self.progress.total = self.progress.done + self.to_build.len();
+    }
+
+    fn is_built(&self) -> bool {
+        self.to_read.is_empty() && self.writer.planned && self.to_build.is_empty()
+    }
+
+    /// Whether the import needs `page` to stay where it is: the page it
+    /// goes under, or one of that page's ancestors. The apps refuse to
+    /// move or delete such a page until the import ends.
+    pub fn protects(&self, workspace: &Workspace, page: DocumentId) -> bool {
+        match self.destination {
+            ImportDestination::TopLevel => false,
+            ImportDestination::Under(destination) => {
+                page == destination || workspace.ancestors(destination).contains(&page)
             }
         }
-        for &index in &writer.order.clone() {
-            if tree.documents[index].kind == ImportedKind::Page {
-                writer.build_page(self, export, index);
+    }
+
+    /// Adds everything built to the workspace at once (finishing the work
+    /// first if [`ImportJob::work`] didn't), and returns the report. Like
+    /// every change, it joins the open undo step: one undo step brings the
+    /// workspace back to before the import.
+    pub fn finish(mut self, workspace: &mut Workspace) -> ImportReport {
+        while !self.work(
+            workspace,
+            Instant::now() + std::time::Duration::from_secs(3600),
+        ) {}
+        let destination = match self.destination {
+            ImportDestination::Under(page)
+                if workspace
+                    .info(page)
+                    .is_some_and(|info| info.kind == super::DocumentKind::Page)
+                    && !workspace.is_in_trash(page) =>
+            {
+                Some(page)
             }
-        }
-        writer.add_to(self)
+            ImportDestination::Under(_) => {
+                self.writer.report.notes.push(
+                    "the page chosen to receive the import is gone: the import went to the top level".to_string(),
+                );
+                None
+            }
+            ImportDestination::TopLevel => None,
+        };
+        self.writer.add_to(workspace, destination)
+    }
+}
+
+impl Workspace {
+    /// Imports a whole export at once at the top level (see
+    /// [`ImportJob`], which the apps use to show progress). Refused,
+    /// changing nothing, when the export holds nothing to import.
+    pub fn import_export(&mut self, export: ExportFiles) -> Result<ImportReport, ImportError> {
+        Ok(ImportJob::new(export, ImportDestination::TopLevel)?.finish(self))
     }
 }
 
 /// The import being built.
-struct ImportWriter<'tree> {
-    tree: &'tree ImportedTree,
+struct ImportWriter {
+    tree: ImportedTree,
+    /// Whether `order` and `parent_of` are computed (after the databases
+    /// are read).
+    planned: bool,
     /// The documents imported, parents before children.
     order: Vec<usize>,
     /// The databases read, by index in the tree.
@@ -107,8 +255,31 @@ struct ImportWriter<'tree> {
     report: ImportReport,
 }
 
-impl<'tree> ImportWriter<'tree> {
-    fn new(tree: &'tree ImportedTree, databases: HashMap<usize, ImportedDatabase>) -> Self {
+impl ImportWriter {
+    fn new(tree: ImportedTree) -> Self {
+        Self {
+            tree,
+            planned: false,
+            order: Vec::new(),
+            databases: HashMap::new(),
+            property_ids: HashMap::new(),
+            parent_of: HashMap::new(),
+            built: HashMap::new(),
+            moved_to_top_level: HashSet::new(),
+            report: ImportReport::default(),
+        }
+    }
+
+    fn read_database(&mut self, export: &mut ExportFiles, index: usize) {
+        let database = read_database_content(export, &self.tree, index);
+        self.databases.insert(index, database);
+    }
+
+    /// Computes the documents to import and their parents, once the
+    /// databases are read (a database's children are its rows, not its
+    /// templates).
+    fn plan(&mut self) {
+        let tree = &self.tree;
         let mut order = Vec::new();
         let mut parent_of = HashMap::new();
         let mut pending: Vec<(usize, Option<usize>)> = tree
@@ -124,8 +295,7 @@ impl<'tree> ImportWriter<'tree> {
             order.push(index);
             parent_of.insert(index, parent);
             let document = &tree.documents[index];
-            match databases.get(&index) {
-                // A database's children are its rows: not its templates.
+            match self.databases.get(&index) {
                 Some(database) => pending.extend(
                     database
                         .rows
@@ -142,16 +312,9 @@ impl<'tree> ImportWriter<'tree> {
                 ),
             }
         }
-        Self {
-            tree,
-            order,
-            databases,
-            property_ids: HashMap::new(),
-            parent_of,
-            built: HashMap::new(),
-            moved_to_top_level: HashSet::new(),
-            report: ImportReport::default(),
-        }
+        self.order = order;
+        self.parent_of = parent_of;
+        self.planned = true;
     }
 
     fn id_of(&self, index: usize) -> DocumentId {
@@ -173,7 +336,7 @@ impl<'tree> ImportWriter<'tree> {
         index: usize,
     ) {
         let document = &self.tree.documents[index];
-        let content = read_page_content(export, self.tree, index);
+        let content = read_page_content(export, &self.tree, index);
         let mut notes = Vec::new();
         let title = content
             .as_ref()
@@ -218,7 +381,7 @@ impl<'tree> ImportWriter<'tree> {
     fn build_page(&mut self, workspace: &mut Workspace, export: &mut ExportFiles, index: usize) {
         let document = &self.tree.documents[index];
         let mut notes = Vec::new();
-        let content = read_page_content(export, self.tree, index).unwrap_or_else(|error| {
+        let content = read_page_content(export, &self.tree, index).unwrap_or_else(|error| {
             notes.push(format!("its content couldn't be read: {error}"));
             ImportedPage {
                 title: document.title.clone(),
@@ -404,32 +567,48 @@ impl<'tree> ImportWriter<'tree> {
     }
 
     /// Adds every built document to the workspace, parents' places first.
-    fn add_to(mut self, workspace: &mut Workspace) -> ImportReport {
+    /// The top of the export goes under `destination` (after its
+    /// sub-pages), or at the top level.
+    fn add_to(
+        mut self,
+        workspace: &mut Workspace,
+        destination: Option<DocumentId>,
+    ) -> ImportReport {
         workspace.remember_root_documents_before_change();
+        let mut under_destination = Vec::new();
         for &index in &self.order {
             let Some(mut page) = self.built.remove(&index) else {
                 continue;
             };
             let parent = self.parent_of[&index];
-            let at_top_level = parent.is_none() || self.moved_to_top_level.contains(&index);
-            if self.moved_to_top_level.contains(&index)
-                && let Some(database) = &mut page.database
-            {
+            let moved = self.moved_to_top_level.contains(&index);
+            if moved && let Some(database) = &mut page.database {
                 database.mark_made_in_a_page();
             }
-            page.parent = if at_top_level {
-                None
-            } else {
-                parent.map(|parent| self.tree.documents[parent].id)
+            page.parent = match parent {
+                _ if moved => None,
+                Some(parent) => Some(self.tree.documents[parent].id),
+                None => destination,
             };
             let page_id = page.id;
             workspace.remember_before_change(page_id);
-            if at_top_level {
+            if page.parent.is_none() {
                 workspace.root_documents.push(page_id);
                 workspace.root_order_changed = true;
+            } else if parent.is_none() && !moved {
+                under_destination.push(page_id);
             }
             workspace.add_loaded_page(page);
             self.report.created.push(page_id);
+        }
+        if let Some(destination) = destination
+            && !under_destination.is_empty()
+        {
+            workspace.edit_page(destination, |page| {
+                for imported in &under_destination {
+                    page.append_page_block(*imported);
+                }
+            });
         }
         self.report.pages.sort_by_key(|notes| {
             self.report
@@ -571,7 +750,7 @@ mod tests {
             )
             .unwrap();
         let mut workspace = Workspace::new();
-        let report = workspace.import_export(&mut export).unwrap();
+        let report = workspace.import_export(export).unwrap();
         assert_eq!(workspace.validate(), Ok(()));
         let [notes_id, books_id] = [report.created[0], report.created[1]];
         assert_eq!(workspace.root_documents(), [notes_id, books_id]);
@@ -603,7 +782,7 @@ mod tests {
             )
             .unwrap();
         let mut workspace = Workspace::new();
-        let report = workspace.import_export(&mut export).unwrap();
+        let report = workspace.import_export(export).unwrap();
         assert!(
             workspace.loaded_assets.is_empty(),
             "nothing waits in memory"
@@ -636,7 +815,7 @@ mod tests {
             )
             .unwrap();
         let mut workspace = Workspace::new();
-        let report = workspace.import_export(&mut export).unwrap();
+        let report = workspace.import_export(export).unwrap();
         assert_eq!(workspace.validate(), Ok(()));
         let notes_id = report.created[0];
         let block = &workspace.page(notes_id).unwrap().blocks[1];

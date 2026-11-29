@@ -7,11 +7,12 @@
 //! workspace in one export.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use atelier_core::{
-    BlockKind, Currency, DocumentId, DocumentKind, ExportFiles, ImportedBlock, ImportedIcon,
-    ImportedKind, NumberFormat, NumberStyle, OptionColor, PropertyType, PropertyValue,
-    SqlitePageStore, Workspace, read_page_content, read_page_export,
+    BlockKind, Currency, DocumentId, DocumentKind, ExportFiles, ImportDestination, ImportJob,
+    ImportedBlock, ImportedIcon, ImportedKind, NumberFormat, NumberStyle, OptionColor,
+    PropertyType, PropertyValue, SqlitePageStore, Workspace, read_page_content, read_page_export,
 };
 
 const PROJECTS_DATABASE: &str = "426c94dd1d5b8012ab69df40a59fc557";
@@ -227,7 +228,7 @@ fn title_in(workspace: &Workspace, document: DocumentId) -> String {
 fn importing_a_whole_workspace_creates_its_pages_files_and_databases() {
     let mut workspace = Workspace::new();
     let report = workspace
-        .import_export(&mut export_of(&["workspace.zip"]))
+        .import_export(export_of(&["workspace.zip"]))
         .unwrap();
     assert_eq!(workspace.validate(), Ok(()));
     let mut top_level: Vec<String> = workspace
@@ -300,7 +301,7 @@ fn importing_a_whole_workspace_creates_its_pages_files_and_databases() {
 fn a_page_showing_a_database_gets_a_view_block_on_it() {
     let mut workspace = Workspace::new();
     workspace
-        .import_export(&mut export_of(&["workspace.zip"]))
+        .import_export(export_of(&["workspace.zip"]))
         .unwrap();
     let find = |workspace: &Workspace, title: &str| {
         workspace
@@ -325,7 +326,7 @@ fn a_page_showing_a_database_gets_a_view_block_on_it() {
 fn page_exports_of_related_pages_import_their_database_once() {
     let mut workspace = Workspace::new();
     workspace
-        .import_export(&mut export_of(&[
+        .import_export(export_of(&[
             "projects-database.zip",
             "linked-view.zip",
             "sample-page.zip",
@@ -347,7 +348,7 @@ fn an_import_survives_saving_and_reopening() {
     let count = {
         let mut workspace = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
         workspace
-            .import_export(&mut export_of(&["workspace.zip"]))
+            .import_export(export_of(&["workspace.zip"]))
             .unwrap();
         workspace.save_changes().unwrap();
         workspace.root_documents().len()
@@ -363,10 +364,7 @@ fn a_linked_view_in_page_exports_shows_the_database_not_a_row() {
     // through them, never taken for one of them.
     let mut workspace = Workspace::new();
     workspace
-        .import_export(&mut export_of(&[
-            "projects-database.zip",
-            "linked-view.zip",
-        ]))
+        .import_export(export_of(&["projects-database.zip", "linked-view.zip"]))
         .unwrap();
     assert_eq!(workspace.validate(), Ok(()));
     let showing = workspace
@@ -389,7 +387,7 @@ fn a_linked_view_in_page_exports_shows_the_database_not_a_row() {
 fn an_imported_database_gets_its_properties_rows_and_values() {
     let mut workspace = Workspace::new();
     workspace
-        .import_export(&mut export_of(&["projects-database.zip"]))
+        .import_export(export_of(&["projects-database.zip"]))
         .unwrap();
     assert_eq!(workspace.validate(), Ok(()));
     let projects = workspace.root_documents()[0];
@@ -455,4 +453,78 @@ fn an_imported_database_gets_its_properties_rows_and_values() {
     let page = workspace.open_page(quarterly).unwrap();
     assert!(matches!(page.blocks[1].kind, BlockKind::Image { .. }));
     assert!(matches!(page.blocks[2].kind, BlockKind::File { .. }));
+}
+
+#[test]
+fn an_import_job_works_a_little_at_a_time_and_counts_its_progress() {
+    let mut workspace = Workspace::new();
+    let mut job =
+        ImportJob::new(export_of(&["workspace.zip"]), ImportDestination::TopLevel).unwrap();
+    let mut slices = 0;
+    // A deadline already passed: one piece of work per call.
+    while !job.work(&mut workspace, Instant::now()) {
+        slices += 1;
+        let progress = job.progress();
+        assert!(progress.done <= progress.total);
+    }
+    assert!(slices > 10, "the work was split");
+    let progress = job.progress();
+    assert_eq!(progress.done, progress.total);
+    // Nothing reaches the tree before the end.
+    assert!(workspace.root_documents().is_empty());
+    let report = job.finish(&mut workspace);
+    assert_eq!(workspace.root_documents().len(), 8);
+    assert_eq!(report.created.len(), 16);
+    assert_eq!(workspace.validate(), Ok(()));
+}
+
+#[test]
+fn a_page_export_can_go_under_a_page() {
+    let mut workspace = Workspace::new();
+    let notes = workspace.create_page("Notes");
+    let job = ImportJob::new(
+        export_of(&["sample-page.zip"]),
+        ImportDestination::Under(notes),
+    )
+    .unwrap();
+    // The page receiving the import and its ancestors must stay.
+    assert!(job.protects(&workspace, notes));
+    let report = job.finish(&mut workspace);
+    assert_eq!(workspace.validate(), Ok(()));
+    assert_eq!(workspace.root_documents(), [notes]);
+    let sample = report.created[0];
+    assert_eq!(workspace.info(sample).unwrap().parent, Some(notes));
+    assert_eq!(workspace.info(notes).unwrap().children, [sample]);
+}
+
+#[test]
+fn an_import_whose_page_went_away_goes_to_the_top_level() {
+    let mut workspace = Workspace::new();
+    let notes = workspace.create_page("Notes");
+    let job = ImportJob::new(
+        export_of(&["sample-page.zip"]),
+        ImportDestination::Under(notes),
+    )
+    .unwrap();
+    workspace.move_to_trash(notes).unwrap();
+    let report = job.finish(&mut workspace);
+    assert_eq!(workspace.validate(), Ok(()));
+    assert_eq!(workspace.info(report.created[0]).unwrap().parent, None);
+    assert_eq!(
+        report.notes,
+        ["the page chosen to receive the import is gone: the import went to the top level"]
+    );
+}
+
+#[test]
+fn dropping_an_import_job_leaves_the_tree_as_it_was() {
+    let mut workspace = Workspace::new();
+    let notes = workspace.create_page("Notes");
+    let mut job =
+        ImportJob::new(export_of(&["workspace.zip"]), ImportDestination::TopLevel).unwrap();
+    job.work(&mut workspace, Instant::now() + Duration::from_millis(5));
+    assert!(!job.protects(&workspace, notes));
+    drop(job);
+    assert_eq!(workspace.root_documents(), [notes]);
+    assert_eq!(workspace.validate(), Ok(()));
 }
