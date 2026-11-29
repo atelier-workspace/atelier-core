@@ -600,6 +600,10 @@ mod tests {
                 size: 1,
             },
             BlockKind::Equation,
+            BlockKind::ToggleHeading1 { open: true },
+            BlockKind::ToggleHeading2 { open: false },
+            BlockKind::ToggleHeading3 { open: true },
+            BlockKind::ToggleHeading4 { open: false },
         ];
         kinds
             .into_iter()
@@ -624,6 +628,10 @@ mod tests {
                     BlockKind::Image { .. } => 16,
                     BlockKind::File { .. } => 17,
                     BlockKind::Equation => 18,
+                    BlockKind::ToggleHeading1 { .. } => 19,
+                    BlockKind::ToggleHeading2 { .. } => 20,
+                    BlockKind::ToggleHeading3 { .. } => 21,
+                    BlockKind::ToggleHeading4 { .. } => 22,
                 };
                 (kind, saved_number)
             })

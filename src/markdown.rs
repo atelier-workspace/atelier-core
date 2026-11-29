@@ -9,6 +9,7 @@
 //! |---|---|
 //! | Text | `text` |
 //! | Headings 1 to 4 | `# text` to `#### text` (`#####` and `######` are read as heading 4) |
+//! | Toggle headings 1 to 4 | written as headings; read back as headings |
 //! | Bulleted list | `- text` (`*` and `+` are read too) |
 //! | Numbered list | `1. text` (numbered in order; `1)` is read too) |
 //! | To-do | `- [ ] text`, `- [x] text` |
@@ -102,10 +103,19 @@ pub fn blocks_to_markdown_with_titles(
             continue;
         }
         let marker = match block.kind {
-            BlockKind::Title | BlockKind::Heading1 => "# ".to_string(),
-            BlockKind::Heading2 => "## ".to_string(),
-            BlockKind::Heading3 => "### ".to_string(),
-            BlockKind::Heading4 => "#### ".to_string(),
+            // A toggle heading is written as a heading: Markdown can't fold.
+            BlockKind::Title
+            | BlockKind::Heading1
+            | BlockKind::ToggleHeading1 { .. }
+            | BlockKind::Heading2
+            | BlockKind::ToggleHeading2 { .. }
+            | BlockKind::Heading3
+            | BlockKind::ToggleHeading3 { .. }
+            | BlockKind::Heading4
+            | BlockKind::ToggleHeading4 { .. } => {
+                let level = block.kind.heading_level().unwrap_or(1);
+                format!("{} ", "#".repeat(usize::from(level)))
+            }
             BlockKind::Bulleted | BlockKind::Toggle { .. } => "- ".to_string(),
             BlockKind::Numbered => {
                 let number = next_numbers[depth];
@@ -660,11 +670,12 @@ mod tests {
             Block::new(BlockKind::Quote, "quote"),
             Block::new(BlockKind::Callout, "callout"),
             Block::new(BlockKind::Toggle { open: false }, "toggle"),
+            Block::new(BlockKind::ToggleHeading2 { open: false }, "Folded"),
             Block::new(BlockKind::Divider, ""),
         ];
         assert_eq!(
             blocks_to_markdown(&blocks),
-            "# One\n#### Four\ntext\n- bullet\n- [ ] to do\n- [x] done\n> quote\n> callout\n- toggle\n---"
+            "# One\n#### Four\ntext\n- bullet\n- [ ] to do\n- [x] done\n> quote\n> callout\n- toggle\n## Folded\n---"
         );
     }
 

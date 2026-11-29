@@ -143,11 +143,11 @@ impl Page {
     /// next sibling.
     pub(crate) fn position_after(&self, block_index: usize) -> (usize, usize) {
         let block = &self.blocks[block_index];
-        match block.kind {
-            BlockKind::Toggle { open: false } => (self.subtree_end(block_index), block.depth),
-            BlockKind::Toggle { open: true } => (block_index + 1, block.depth + 1),
-            _ if self.has_children(block_index) => (block_index + 1, block.depth + 1),
-            _ => (block_index + 1, block.depth),
+        match block.kind.toggle_open() {
+            Some(false) => (self.subtree_end(block_index), block.depth),
+            Some(true) => (block_index + 1, block.depth + 1),
+            None if self.has_children(block_index) => (block_index + 1, block.depth + 1),
+            None => (block_index + 1, block.depth),
         }
     }
 
@@ -254,9 +254,7 @@ impl Page {
         if !self.blocks[new_parent].kind.can_have_children() {
             return false;
         }
-        if let BlockKind::Toggle { open } = &mut self.blocks[new_parent].kind {
-            *open = true;
-        }
+        self.blocks[new_parent].kind.set_open(true);
         let branch_end = self.subtree_end(block_index);
         for block in &mut self.blocks[block_index..branch_end] {
             block.depth += 1;
@@ -314,14 +312,15 @@ impl Page {
         true
     }
 
-    /// Opens or closes a toggle, and returns where the cursor goes: if it
-    /// was inside the toggle's hidden children, it moves to the end of the
-    /// toggle's text. Does nothing on other blocks.
+    /// Opens or closes a toggle or a toggle heading, and returns where the
+    /// cursor goes: if it was inside the toggle's hidden children, it moves
+    /// to the end of the toggle's text. Does nothing on other blocks.
     pub fn toggle_open(&mut self, block_index: usize, caret: Caret) -> Caret {
-        let BlockKind::Toggle { open } = &mut self.blocks[block_index].kind else {
+        let kind = &mut self.blocks[block_index].kind;
+        let Some(open) = kind.toggle_open() else {
             return caret;
         };
-        *open = !*open;
+        kind.set_open(!open);
         if self.is_hidden(caret.block.min(self.blocks.len() - 1)) {
             return Caret::new(block_index, self.blocks[block_index].text.len());
         }
@@ -368,6 +367,7 @@ mod tests {
     }
 
     const OPEN: BlockKind = BlockKind::Toggle { open: true };
+    const CLOSED_HEADING: BlockKind = BlockKind::ToggleHeading4 { open: false };
     const CLOSED: BlockKind = BlockKind::Toggle { open: false };
     const TEXT: BlockKind = BlockKind::Paragraph;
 
@@ -449,6 +449,37 @@ mod tests {
         assert!(page.is_hidden(3));
         assert_eq!(page.next_visible(1), Some(4));
         assert_eq!(page.previous_visible(4), Some(1));
+    }
+
+    #[test]
+    fn a_closed_toggle_heading_hides_its_branch_until_it_opens() {
+        let mut page = tree(&[
+            (BlockKind::Title, "T", 0),
+            (CLOSED_HEADING, "Chapter", 0),
+            (TEXT, "inside", 1),
+            (TEXT, "after", 0),
+        ]);
+        assert_eq!(page.hidden_blocks(), [false, false, true, false]);
+        assert!(page.is_hidden(2));
+        let caret = page.toggle_open(1, Caret::new(2, 3));
+        assert_eq!(
+            page.blocks[1].kind,
+            BlockKind::ToggleHeading4 { open: true }
+        );
+        assert_eq!(page.hidden_blocks(), [false, false, false, false]);
+        assert_eq!(caret, Caret::new(2, 3), "the cursor was not hidden");
+    }
+
+    #[test]
+    fn closing_a_toggle_heading_brings_a_hidden_cursor_back_to_it() {
+        let mut page = tree(&[
+            (BlockKind::Title, "T", 0),
+            (BlockKind::ToggleHeading1 { open: true }, "Chapter", 0),
+            (TEXT, "inside", 1),
+        ]);
+        let caret = page.toggle_open(1, Caret::new(2, 3));
+        assert!(page.blocks[1].kind.is_closed_toggle());
+        assert_eq!(caret, Caret::new(1, "Chapter".len()));
     }
 
     #[test]

@@ -48,6 +48,8 @@ fn any_kind() -> impl Strategy<Value = BlockKind> {
             page: DocumentId::new()
         }),
         Just(BlockKind::Code),
+        any::<bool>().prop_map(|open| BlockKind::ToggleHeading1 { open }),
+        any::<bool>().prop_map(|open| BlockKind::ToggleHeading4 { open }),
     ]
 }
 

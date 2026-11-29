@@ -873,6 +873,69 @@ mod tests {
     }
 
     #[test]
+    fn enter_in_an_open_toggle_heading_writes_a_paragraph_inside_it() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::ToggleHeading2 { open: true }, "Chapter"),
+        ]);
+        let caret = page.split(Caret::new(1, 7));
+        assert_eq!(caret, Caret::new(2, 0));
+        assert_eq!(page.blocks[2].kind, BlockKind::Paragraph);
+        assert_eq!(page.blocks[2].depth, 1, "first child of the heading");
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn enter_on_a_closed_toggle_heading_adds_a_paragraph_after_its_branch() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::ToggleHeading1 { open: false }, "Chapter"),
+            (BlockKind::Paragraph, "hidden"),
+        ]);
+        page.blocks[2].depth = 1;
+        let caret = page.split(Caret::new(1, 7));
+        assert_eq!(caret, Caret::new(3, 0));
+        assert_eq!(
+            page.blocks[3].kind,
+            BlockKind::Paragraph,
+            "a heading is not continued like a toggle list"
+        );
+        assert_eq!(page.blocks[3].depth, 0);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn turning_a_heading_into_a_toggle_heading_keeps_its_children() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Heading3, "Chapter"),
+            (BlockKind::Paragraph, "child"),
+        ]);
+        page.blocks[2].depth = 1;
+        page.turn_into(1, BlockKind::ToggleHeading3 { open: true });
+        assert_eq!(
+            page.blocks[1].kind,
+            BlockKind::ToggleHeading3 { open: true }
+        );
+        assert_eq!(page.blocks[1].text, "Chapter");
+        assert_eq!(page.blocks[2].depth, 1);
+        page.turn_into(1, BlockKind::Heading1);
+        assert_eq!(page.blocks[2].depth, 1, "a heading keeps children too");
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn tab_never_nests_a_toggle_heading() {
+        let mut page = page_with(&[
+            (BlockKind::Title, ""),
+            (BlockKind::Paragraph, "above"),
+            (BlockKind::ToggleHeading2 { open: true }, "Chapter"),
+        ]);
+        assert!(!page.tab(2));
+        assert_eq!(page.blocks[2].depth, 0);
+    }
+
+    #[test]
     fn enter_at_the_end_of_a_bullet_with_children_adds_its_first_child() {
         let mut page = page_with(&[
             (BlockKind::Title, ""),

@@ -105,9 +105,7 @@ impl Page {
     fn reveal(&mut self, block_index: usize) {
         let mut ancestor = self.parent_of(block_index);
         while let Some(index) = ancestor {
-            if let BlockKind::Toggle { open } = &mut self.blocks[index].kind {
-                *open = true;
-            }
+            self.blocks[index].kind.set_open(true);
             ancestor = self.parent_of(index);
         }
     }
@@ -395,10 +393,13 @@ impl Page {
         changed
     }
 
-    /// "Turn into" on selected blocks: every text block of the group takes
-    /// the new type and keeps its text. Returns `false`, and changes
-    /// nothing, for a type without text (divider, page block) or the title,
-    /// which can't be given to several blocks.
+    /// "Turn into" on selected blocks: every top-level text block of the
+    /// group (its parent outside the group) takes the new type and keeps
+    /// its text. Their children keep their own type: selecting a block
+    /// selects its whole branch, but only the block itself is turned.
+    /// Returns `false`, and changes nothing, for a type without text
+    /// (divider, page block) or the title, which can't be given to several
+    /// blocks.
     pub fn turn_blocks_into(&mut self, range: Range<usize>, new_kind: BlockKind) -> bool {
         if !new_kind.has_text() || new_kind == BlockKind::Title {
             return false;
@@ -406,26 +407,23 @@ impl Page {
         let Some(group) = self.whole_group(&range) else {
             return false;
         };
-        let was_code: Vec<bool> = self.blocks[group.clone()]
-            .iter()
-            .map(|block| block.kind.holds_source())
-            .collect();
         let mut changed = false;
-        for block in &mut self.blocks[group.clone()] {
-            if block.kind.has_text() && block.kind != new_kind {
-                block.kind = new_kind;
-                // A code block has no styles.
-                if !new_kind.holds_styles() {
-                    block.clear_styles();
-                }
-                changed = true;
+        // From the last root up: splitting code lines into blocks then
+        // never moves a root still to turn.
+        for root in self.group_roots(&group).into_iter().rev() {
+            let block = &mut self.blocks[root];
+            if !block.kind.has_text() || block.kind == new_kind {
+                continue;
             }
-        }
-        // Lines of code become one block each: from the last block up, so
-        // the indexes of the blocks still to split don't move.
-        let group_start = group.start;
-        for index in group.rev() {
-            self.split_lines_into_blocks(index, was_code[index - group_start]);
+            let was_code = block.kind.holds_source();
+            block.kind = new_kind;
+            // A code block has no styles.
+            if !new_kind.holds_styles() {
+                block.clear_styles();
+            }
+            changed = true;
+            // Lines of code become one block each.
+            self.split_lines_into_blocks(root, was_code);
         }
         // A code block can't have children: they move up.
         self.normalize_depths();
@@ -893,5 +891,25 @@ mod tests {
         assert_eq!(page.blocks[3].kind, BULLET);
         assert!(!page.turn_blocks_into(1..4, BlockKind::Divider));
         assert!(!page.turn_blocks_into(1..4, TITLE));
+    }
+
+    #[test]
+    fn turn_into_on_a_selected_branch_changes_only_its_top_block() {
+        let mut page = tree(&[
+            (TITLE, "T", 0),
+            (BlockKind::ToggleHeading2 { open: true }, "Chapter", 0),
+            (TEXT, "child", 1),
+            (BULLET, "grandchild", 2),
+            (TEXT, "after", 0),
+        ]);
+        // Selecting the heading selects its whole branch.
+        let group = page.group_between(1, 1);
+        assert_eq!(group, 1..4);
+        assert!(page.turn_blocks_into(group, BlockKind::Heading2));
+        assert_eq!(page.blocks[1].kind, BlockKind::Heading2);
+        assert_eq!(page.blocks[2].kind, TEXT, "the children keep their type");
+        assert_eq!(page.blocks[3].kind, BULLET);
+        assert_eq!(outline(&page)[2..4], [("child", 1), ("grandchild", 2)]);
+        assert_eq!(page.validate(), Ok(()));
     }
 }

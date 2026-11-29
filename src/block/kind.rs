@@ -97,6 +97,28 @@ pub enum BlockKind {
     /// holds line breaks and no styles ([`BlockKind::holds_source`]). Added
     /// last: saved pages keep the other types' numbers.
     Equation,
+    /// Largest heading that folds its children, like a toggle
+    /// (`/toggle h1`). Added last: saved pages keep the other types'
+    /// numbers.
+    ToggleHeading1 {
+        /// Whether its children are shown. Saved with the page.
+        open: bool,
+    },
+    /// Section heading that folds its children (`/toggle h2`).
+    ToggleHeading2 {
+        /// Whether its children are shown. Saved with the page.
+        open: bool,
+    },
+    /// Sub-section heading that folds its children (`/toggle h3`).
+    ToggleHeading3 {
+        /// Whether its children are shown. Saved with the page.
+        open: bool,
+    },
+    /// Smallest heading that folds its children (`/toggle h4`).
+    ToggleHeading4 {
+        /// Whether its children are shown. Saved with the page.
+        open: bool,
+    },
 }
 
 impl BlockKind {
@@ -104,12 +126,16 @@ impl BlockKind {
     /// order. `Title` is excluded: a page has exactly one title. `Page` is
     /// excluded too: a page block needs a page, which only the
     /// [`Workspace`](crate::Workspace) can create.
-    pub const MENU: [BlockKind; 14] = [
+    pub const MENU: [BlockKind; 18] = [
         BlockKind::Paragraph,
         BlockKind::Heading1,
         BlockKind::Heading2,
         BlockKind::Heading3,
         BlockKind::Heading4,
+        BlockKind::ToggleHeading1 { open: true },
+        BlockKind::ToggleHeading2 { open: true },
+        BlockKind::ToggleHeading3 { open: true },
+        BlockKind::ToggleHeading4 { open: true },
         BlockKind::Bulleted,
         BlockKind::Numbered,
         BlockKind::Todo { checked: false },
@@ -146,6 +172,10 @@ impl BlockKind {
             BlockKind::Image { .. } => "Image",
             BlockKind::File { .. } => "File",
             BlockKind::Equation => "Equation",
+            BlockKind::ToggleHeading1 { .. } => "Toggle heading 1",
+            BlockKind::ToggleHeading2 { .. } => "Toggle heading 2",
+            BlockKind::ToggleHeading3 { .. } => "Toggle heading 3",
+            BlockKind::ToggleHeading4 { .. } => "Toggle heading 4",
         }
     }
 
@@ -172,6 +202,10 @@ impl BlockKind {
             BlockKind::Image { .. } => "image picture photo",
             BlockKind::File { .. } => "file attachment document pdf",
             BlockKind::Equation => "math latex formula tex",
+            BlockKind::ToggleHeading1 { .. } => "toggle h1 heading collapse fold",
+            BlockKind::ToggleHeading2 { .. } => "toggle h2 heading collapse fold",
+            BlockKind::ToggleHeading3 { .. } => "toggle h3 heading collapse fold",
+            BlockKind::ToggleHeading4 { .. } => "toggle h4 heading collapse fold",
         }
     }
 
@@ -198,7 +232,11 @@ impl BlockKind {
             | BlockKind::DatabaseView { .. }
             | BlockKind::Image { .. }
             | BlockKind::File { .. }
-            | BlockKind::Equation => None,
+            | BlockKind::Equation
+            | BlockKind::ToggleHeading1 { .. }
+            | BlockKind::ToggleHeading2 { .. }
+            | BlockKind::ToggleHeading3 { .. }
+            | BlockKind::ToggleHeading4 { .. } => None,
         }
     }
 
@@ -282,9 +320,53 @@ impl BlockKind {
         )
     }
 
-    /// Whether this is a toggle whose children are hidden.
+    /// Whether a block of this type folds its children, and if so whether
+    /// they are shown: `Some(open)` for a toggle and a toggle heading,
+    /// `None` for every other type. Every folding rule (hiding, opening,
+    /// where Enter writes) goes through it, so both kinds of toggle behave
+    /// alike.
+    pub fn toggle_open(self) -> Option<bool> {
+        match self {
+            BlockKind::Toggle { open }
+            | BlockKind::ToggleHeading1 { open }
+            | BlockKind::ToggleHeading2 { open }
+            | BlockKind::ToggleHeading3 { open }
+            | BlockKind::ToggleHeading4 { open } => Some(open),
+            _ => None,
+        }
+    }
+
+    /// Opens or closes a toggle or a toggle heading. Does nothing on other
+    /// types.
+    pub(crate) fn set_open(&mut self, new_open: bool) {
+        match self {
+            BlockKind::Toggle { open }
+            | BlockKind::ToggleHeading1 { open }
+            | BlockKind::ToggleHeading2 { open }
+            | BlockKind::ToggleHeading3 { open }
+            | BlockKind::ToggleHeading4 { open } => *open = new_open,
+            _ => {}
+        }
+    }
+
+    /// Whether this is a toggle or a toggle heading whose children are
+    /// hidden.
     pub fn is_closed_toggle(self) -> bool {
-        self == BlockKind::Toggle { open: false }
+        self.toggle_open() == Some(false)
+    }
+
+    /// The level of a heading, from 1 (largest) to 4, folding or not;
+    /// `None` for every other type, the page title included. Both kinds of
+    /// heading of one level look the same and are written the same in
+    /// Markdown.
+    pub fn heading_level(self) -> Option<u8> {
+        match self {
+            BlockKind::Heading1 | BlockKind::ToggleHeading1 { .. } => Some(1),
+            BlockKind::Heading2 | BlockKind::ToggleHeading2 { .. } => Some(2),
+            BlockKind::Heading3 | BlockKind::ToggleHeading3 { .. } => Some(3),
+            BlockKind::Heading4 | BlockKind::ToggleHeading4 { .. } => Some(4),
+            _ => None,
+        }
     }
 
     /// The sub-page a page block opens; `None` for every other type. Such
@@ -407,6 +489,40 @@ mod tests {
                 BlockKind::Toggle { open: true },
             ]
         );
+    }
+
+    #[test]
+    fn toggle_headings_fold_like_toggles_and_keep_their_level() {
+        let headings = [
+            BlockKind::ToggleHeading1 { open: true },
+            BlockKind::ToggleHeading2 { open: true },
+            BlockKind::ToggleHeading3 { open: true },
+            BlockKind::ToggleHeading4 { open: true },
+        ];
+        for (level, heading) in (1..=4).zip(headings) {
+            assert!(BlockKind::MENU.contains(&heading), "{heading:?}");
+            assert_eq!(heading.heading_level(), Some(level));
+            assert_eq!(heading.toggle_open(), Some(true));
+            assert!(heading.can_have_children());
+            assert!(!heading.nests_with_tab(), "a heading never nests with Tab");
+            let mut closed = heading;
+            closed.set_open(false);
+            assert!(closed.is_closed_toggle());
+            assert_eq!(closed.heading_level(), Some(level));
+        }
+        assert_eq!(BlockKind::Heading2.heading_level(), Some(2));
+        assert_eq!(BlockKind::Heading2.toggle_open(), None);
+        assert_eq!(BlockKind::Title.heading_level(), None);
+    }
+
+    #[test]
+    fn set_open_changes_nothing_on_other_types() {
+        let mut paragraph = BlockKind::Paragraph;
+        paragraph.set_open(false);
+        assert_eq!(paragraph, BlockKind::Paragraph);
+        let mut toggle = BlockKind::Toggle { open: true };
+        toggle.set_open(false);
+        assert!(toggle.is_closed_toggle());
     }
 
     #[test]
