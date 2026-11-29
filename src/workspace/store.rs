@@ -20,11 +20,13 @@ use super::assets::{AssetReader, ReadStoredAssets};
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageCover, PageIcon, ViewBlock};
+use crate::search::{SearchableText, title_holds_words};
 use crate::storage::{
     PageFormatError, decode_page, decode_property_values, decode_settings, decode_whiteboard,
     encode_page, encode_property_values, encode_settings, encode_whiteboard,
 };
 use crate::whiteboard::Whiteboard;
+use uuid::Uuid;
 
 /// One document as the store lists it at startup: what the sidebar needs,
 /// without the content.
@@ -265,7 +267,21 @@ pub trait PageStore {
         })
     }
 
-    /// Saves every change at once, or none of them.
+    /// The documents whose searchable text holds every one of `words` (from
+    /// [`search_words`](crate::search_words)) at the start of a word, most
+    /// relevant first (ADR 0027). Documents in the Bin are included: the
+    /// workspace filters. No words find nothing.
+    fn search_content(&self, words: &[String]) -> Result<Vec<DocumentId>, StoreError>;
+
+    /// The searchable text saved for a document, `Ok(None)` if the store
+    /// doesn't hold it: what search excerpts are cut from.
+    fn load_searchable_text(
+        &self,
+        document_id: DocumentId,
+    ) -> Result<Option<SearchableText>, StoreError>;
+
+    /// Saves every change at once, or none of them. The search index
+    /// follows: saved documents are indexed again, removed ones leave it.
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError>;
 }
 
@@ -295,6 +311,8 @@ struct MemoryRow {
     content: Vec<u8>,
     /// `None` when the page has no property values (no row in the table).
     property_values: Option<Vec<u8>>,
+    /// What the search looks at, like the `search` table.
+    searchable: SearchableText,
 }
 
 /// A [`PageStore`] in memory, for the tests and the generated workspaces
@@ -405,6 +423,41 @@ impl PageStore for MemoryPageStore {
         Ok(count_before - assets.len())
     }
 
+    fn search_content(&self, words: &[String]) -> Result<Vec<DocumentId>, StoreError> {
+        // Without FTS5's ranking: documents whose title holds more of the
+        // words come first, then any fixed order, so tests can rely on it.
+        let mut found: Vec<(usize, Uuid, DocumentId)> = self
+            .rows
+            .values()
+            .filter(|row| row.searchable.matches(words))
+            .map(|row| {
+                let words_in_title = words
+                    .iter()
+                    .filter(|word| {
+                        title_holds_words(&row.searchable.title, std::slice::from_ref(word))
+                    })
+                    .count();
+                (
+                    usize::MAX - words_in_title,
+                    row.document.id.0,
+                    row.document.id,
+                )
+            })
+            .collect();
+        found.sort();
+        Ok(found.into_iter().map(|(_, _, id)| id).collect())
+    }
+
+    fn load_searchable_text(
+        &self,
+        document_id: DocumentId,
+    ) -> Result<Option<SearchableText>, StoreError> {
+        Ok(self
+            .rows
+            .get(&document_id)
+            .map(|row| row.searchable.clone()))
+    }
+
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
         {
             let mut assets = self.assets.lock();
@@ -431,6 +484,7 @@ impl PageStore for MemoryPageStore {
                     content: encode_page(page),
                     property_values: (!page.properties.entries().is_empty())
                         .then(|| encode_property_values(&page.properties)),
+                    searchable: SearchableText::of_page(page),
                 },
             );
         }
@@ -443,6 +497,7 @@ impl PageStore for MemoryPageStore {
                     position,
                     content: encode_whiteboard(whiteboard),
                     property_values: None,
+                    searchable: SearchableText::of_whiteboard(whiteboard),
                 },
             );
         }

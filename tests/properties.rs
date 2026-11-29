@@ -9,11 +9,12 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    AssetId, Block, BlockFont, BlockKind, BlockPlace, CalendarDate, CanvasPoint, Caret, DocumentId,
-    DocumentInfo, DocumentKind, EditKind, INLINE_OBJECT_CHARACTER, Page, PageCaret, PageIcon,
-    PagePlace, SqlitePageStore, TextStyle, TimeOfDay, Whiteboard, Workspace, blocks_from_markdown,
-    blocks_to_markdown, decode_blocks, decode_page, decode_whiteboard, encode_blocks, encode_page,
-    encode_whiteboard, next_boundary, next_word_end, previous_boundary, previous_word_start,
+    AssetId, Block, BlockFont, BlockKind, BlockPlace, CONTENT_SEARCH_MIN_CHARACTERS, CalendarDate,
+    CanvasPoint, Caret, DocumentId, DocumentInfo, DocumentKind, EditKind, INLINE_OBJECT_CHARACTER,
+    Page, PageCaret, PageIcon, PagePlace, SearchFilter, SqlitePageStore, TextStyle, TimeOfDay,
+    Whiteboard, Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks, decode_page,
+    decode_whiteboard, encode_blocks, encode_page, encode_whiteboard, next_boundary, next_word_end,
+    previous_boundary, previous_word_start, search_words,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -1486,6 +1487,78 @@ proptest! {
         if let Some(date) = CalendarDate::parse(&typed, today) {
             prop_assert!(date.is_valid());
             prop_assert!(!date.label(today).is_empty());
+        }
+    }
+}
+
+// --- Search (ADR 0027) --------------------------------------------------------
+
+/// Text made of a few words that share their starts ("cafe", "café",
+/// "caf", "Cafés"…), with punctuation, so that prefixes, accents and case
+/// are all exercised.
+fn searchable_text() -> impl Strategy<Value = String> {
+    proptest::collection::vec(
+        "(caf|cafe|café|Cafés|CRÈME|creme|tea|t|Té|osaka|osa|42|4|-|, |: )",
+        0..8,
+    )
+    .prop_map(|words| words.join(" "))
+}
+
+/// The documents `query` finds in `workspace`, sorted: the two stores may
+/// rank content matches differently, but must find the same documents.
+fn found_set(workspace: &Workspace, query: &str) -> Vec<DocumentId> {
+    let mut found: Vec<DocumentId> = workspace
+        .search(query, SearchFilter::Everything, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|result| result.document)
+        .collect();
+    found.sort_by_key(|id| id.0);
+    found
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// The FTS5 index of the database and the memory store follow the same
+    /// rules: once saved, any pages are found by the same queries in both,
+    /// and every page is found by any word of its text.
+    #[test]
+    fn both_stores_find_the_same_documents(
+        pages in proptest::collection::vec((searchable_text(), searchable_text()), 1..6),
+        query in searchable_text(),
+    ) {
+        let mut in_memory = Workspace::new();
+        let mut on_disk = Workspace::open(SqlitePageStore::open_in_memory().unwrap()).unwrap();
+        let mut ids = Vec::new();
+        for (title, body) in &pages {
+            let id = in_memory.create_page(title.as_str());
+            let twin = on_disk.create_page(title.as_str());
+            for (workspace, page) in [(&mut in_memory, id), (&mut on_disk, twin)] {
+                workspace.edit_page(page, |page| page.blocks[1].text = body.clone());
+            }
+            ids.push((id, twin));
+        }
+        // Once saved, only the stores know the content: the loaded pages
+        // are not searched in memory.
+        in_memory.save_changes().unwrap();
+        on_disk.save_changes().unwrap();
+        let twins: std::collections::HashMap<DocumentId, DocumentId> =
+            ids.iter().map(|&(id, twin)| (twin, id)).collect();
+        let found_on_disk = |query: &str| -> Vec<DocumentId> {
+            let mut found: Vec<DocumentId> =
+                found_set(&on_disk, query).into_iter().map(|twin| twins[&twin]).collect();
+            found.sort_by_key(|id| id.0);
+            found
+        };
+
+        prop_assert_eq!(found_set(&in_memory, &query), found_on_disk(&query));
+        for ((_, body), (id, _)) in pages.iter().zip(&ids) {
+            for word in search_words(body) {
+                if word.chars().count() >= CONTENT_SEARCH_MIN_CHARACTERS {
+                    prop_assert!(found_on_disk(&word).contains(id), "{} in {:?}", word, body);
+                }
+            }
         }
     }
 }

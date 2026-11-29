@@ -58,6 +58,7 @@ mod ids;
 mod import;
 mod markdown;
 mod page;
+mod search;
 mod storage;
 mod text;
 mod whiteboard;
@@ -91,6 +92,10 @@ pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_
 pub use page::{
     BlockPlace, COVER_POSITION_MAX, CoverPattern, InvariantError, Page, PageCover, PageIcon,
     ViewBlock, is_openable_address,
+};
+pub use search::{
+    BlockMatch, CONTENT_SEARCH_MIN_CHARACTERS, Excerpt, SearchFilter, SearchResult, SearchableText,
+    excerpt, first_match, search_words,
 };
 pub use storage::{
     DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,

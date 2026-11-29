@@ -56,10 +56,19 @@ scraper = { version = "0.29.0", default-features = false }
 # Dev-dependencies are only compiled for tests, examples and benchmarks:
 # they never end up in the apps.
 [dev-dependencies]
+# Benchmarks (`cargo bench`), to hold the search to its performance budget
+# (ADR 0027). No default feature: no charts, no thread pool. MIT OR
+# Apache-2.0.
+criterion = { version = "0.8.2", default-features = false }
 # Property-based testing. MIT OR Apache-2.0.
 proptest = "1.12"
 # Temporary files and folders for database tests. MIT OR Apache-2.0.
 tempfile = "3.27"
+
+# The benchmarks print their own report (criterion), not the test harness's.
+[[bench]]
+name = "search"
+harness = false
 
 # Dependencies are optimized even in test builds: the key hardening
 # (Argon2id) is deliberately slow, and would be very slow unoptimized.

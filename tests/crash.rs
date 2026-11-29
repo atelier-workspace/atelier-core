@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use atelier_core::{
     AssetId, Block, BlockKind, DocumentId, ExportFiles, ImportDestination, ImportJob,
-    InsecureFileKeyVault, OpenedFolder, SqlitePageStore, StoreError, Workspace, WorkspaceKey,
-    open_workspace_folder,
+    InsecureFileKeyVault, OpenedFolder, SearchFilter, SqlitePageStore, StoreError, Workspace,
+    WorkspaceKey, open_workspace_folder,
 };
 
 /// Tells the child process which scenario to play.
@@ -337,7 +337,34 @@ fn check_diary(workspace: &mut Workspace, last_reported: u32, with_files: bool) 
             "the file of save {number} came back whole"
         );
     }
+    check_search_index(workspace, page, saved);
     saved
+}
+
+/// Checks that the search index says what save `saved` wrote, no more, no
+/// less: it is written in the same transaction as the page (ADR 0027). No
+/// line number up to `saved` starts with `saved + 1`, so that number is
+/// found only if a newer save leaked into the index.
+fn check_search_index(workspace: &Workspace, page: DocumentId, saved: u32) {
+    let found = |query: String| -> Vec<DocumentId> {
+        workspace
+            .search(&query, SearchFilter::Everything, 10)
+            .unwrap()
+            .into_iter()
+            .map(|result| result.document)
+            .collect()
+    };
+    if saved > 0 {
+        assert_eq!(
+            found(format!("line {saved}")),
+            [page],
+            "the last saved line is indexed"
+        );
+    }
+    assert!(
+        found(format!("line {}", saved + 1)).is_empty(),
+        "no newer line is indexed"
+    );
 }
 
 // --- The crash tests ---------------------------------------------------------

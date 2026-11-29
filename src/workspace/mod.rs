@@ -39,6 +39,7 @@ mod invariants;
 mod links;
 mod moving;
 mod name;
+mod search;
 mod settings;
 mod store;
 mod trash;

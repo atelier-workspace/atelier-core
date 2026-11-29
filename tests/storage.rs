@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use atelier_core::{
     AssetId, AssetReader, BlockKind, Caret, CloseError, CoverPattern, DocumentId, EditKind, Page,
-    PageCaret, PageCover, PageIcon, PagePropertiesValues, PageStore, SqlitePageStore, StoreChanges,
-    StoreError, StoredDocument, TidyUp, TimeOfDay, Whiteboard, Workspace, WorkspaceError,
-    WorkspaceKey, WorkspaceSettings,
+    PageCaret, PageCover, PageIcon, PagePropertiesValues, PageStore, SearchableText,
+    SqlitePageStore, StoreChanges, StoreError, StoredDocument, TidyUp, TimeOfDay, Whiteboard,
+    Workspace, WorkspaceError, WorkspaceKey, WorkspaceSettings,
 };
 
 /// Opens (or creates) the workspace saved in `path`.
@@ -564,6 +564,15 @@ impl PageStore for FailingStore {
     }
     fn tidy_up(&mut self, kept: &[AssetId], deadline: Instant) -> Result<TidyUp, StoreError> {
         self.database.tidy_up(kept, deadline)
+    }
+    fn search_content(&self, words: &[String]) -> Result<Vec<DocumentId>, StoreError> {
+        self.database.search_content(words)
+    }
+    fn load_searchable_text(
+        &self,
+        document_id: DocumentId,
+    ) -> Result<Option<SearchableText>, StoreError> {
+        self.database.load_searchable_text(document_id)
     }
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
         if self.saves_fail.load(Ordering::SeqCst) {

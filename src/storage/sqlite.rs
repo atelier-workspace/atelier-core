@@ -8,7 +8,12 @@
 //! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
 //! assets                 (id, content)          -- binary files, such as cover images
 //! meta                   (name, value)          -- the workspace's id and settings
+//! search                 (title, body)          -- FTS5 index of the searchable text (ADR 0027)
+//! search_rows            (row, id)              -- which `search` row holds which document
 //! ```
+//!
+//! `search` is kept in the same transaction as the documents it describes,
+//! so it always says what the saved documents say, even after a crash.
 //!
 //! Property values have their own table so a database reads the values of
 //! all its rows without reading their blocks. A page without values has no
@@ -47,6 +52,7 @@ use crate::database::PagePropertiesValues;
 use crate::ids::WorkspaceId;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageCover, PageIcon};
+use crate::search::SearchableText;
 use crate::storage::encode_settings;
 use crate::storage::{
     decode_page, decode_property_values, decode_whiteboard, encode_page, encode_property_values,
@@ -80,8 +86,9 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 8: it becomes `pages.block_assets`: the images and the files of its
 ///   blocks;
 /// - 9: `pages.view_blocks` (the database view blocks of a page, with
-///   postcard) and `pages.made_in_a_page` (0 or 1) added (ADR 0023).
-pub const SCHEMA_VERSION: u32 = 9;
+///   postcard) and `pages.made_in_a_page` (0 or 1) added (ADR 0023);
+/// - 10: `search` (an FTS5 index) and `search_rows` added (ADR 0027).
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// The tables of the current layout.
 const CREATE_TABLES: &str = "
@@ -116,6 +123,15 @@ const CREATE_TABLES: &str = "
         name TEXT PRIMARY KEY,
         value BLOB NOT NULL
     ) WITHOUT ROWID;
+    CREATE VIRTUAL TABLE search USING fts5 (
+        title, body,
+        tokenize = 'unicode61 remove_diacritics 2',
+        prefix = '2 3'
+    );
+    CREATE TABLE search_rows (
+        row INTEGER PRIMARY KEY,
+        id BLOB NOT NULL UNIQUE
+    );
 ";
 
 /// The name of a document kind in the `kind` column.
@@ -717,6 +733,49 @@ impl PageStore for SqlitePageStore {
         })
     }
 
+    fn search_content(&self, words: &[String]) -> Result<Vec<DocumentId>, StoreError> {
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The title weighs ten times the body in the ranking. bm25 gives
+        // lower scores to better matches.
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT search_rows.id
+                 FROM (SELECT rowid, bm25(search, 10.0, 1.0) AS score
+                       FROM search WHERE search MATCH ?1) AS found
+                 JOIN search_rows ON search_rows.row = found.rowid
+                 ORDER BY found.score, search_rows.row",
+            )
+            .map_err(database_error)?;
+        let rows = statement
+            .query_map(params![fts5_query(words)], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(database_error)?;
+        rows.map(|bytes| document_id_from_bytes(&bytes.map_err(database_error)?))
+            .collect()
+    }
+
+    fn load_searchable_text(
+        &self,
+        document_id: DocumentId,
+    ) -> Result<Option<SearchableText>, StoreError> {
+        self.connection
+            .prepare_cached(
+                "SELECT title, body FROM search
+                 WHERE rowid = (SELECT row FROM search_rows WHERE id = ?1)",
+            )
+            .map_err(database_error)?
+            .query_row(params![document_id.0.as_bytes()], |row| {
+                Ok(SearchableText {
+                    title: row.get(0)?,
+                    body: row.get(1)?,
+                })
+            })
+            .optional()
+            .map_err(database_error)
+    }
+
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
         // Everything happens in one transaction: if anything fails, nothing
         // is written (the transaction is rolled back when dropped).
@@ -760,6 +819,7 @@ impl PageStore for SqlitePageStore {
                 .map_err(database_error)?;
             for removed_id in &changes.removed_documents {
                 let id = removed_id.0.as_bytes();
+                remove_from_search(&transaction, id)?;
                 delete_page.execute(params![id]).map_err(database_error)?;
                 delete_content
                     .execute(params![id])
@@ -825,6 +885,7 @@ impl PageStore for SqlitePageStore {
                 save_content
                     .execute(params![id, encode_page(page)])
                     .map_err(database_error)?;
+                index_for_search(&transaction, id, &SearchableText::of_page(page))?;
                 if page.properties.entries().is_empty() {
                     delete_property_values
                         .execute(params![id])
@@ -859,6 +920,7 @@ impl PageStore for SqlitePageStore {
                 save_content
                     .execute(params![id, encode_whiteboard(whiteboard)])
                     .map_err(database_error)?;
+                index_for_search(&transaction, id, &SearchableText::of_whiteboard(whiteboard))?;
             }
 
             let mut set_position = transaction
@@ -875,6 +937,68 @@ impl PageStore for SqlitePageStore {
         }
         transaction.commit().map_err(database_error)
     }
+}
+
+/// The FTS5 query for `words` (from `search_words`): each word, quoted so
+/// that FTS5 reads no operator in it, as the start of a word (`*`), all of
+/// them required.
+fn fts5_query(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|word| format!("\"{}\"*", word.replace('"', "\"\"")))
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+/// Writes the searchable text of the document `id` (16 bytes) in the
+/// search index, replacing what was there.
+fn index_for_search(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &[u8],
+    text: &SearchableText,
+) -> Result<(), StoreError> {
+    transaction
+        .prepare_cached("INSERT INTO search_rows (id) VALUES (?1) ON CONFLICT (id) DO NOTHING")
+        .map_err(database_error)?
+        .execute(params![id])
+        .map_err(database_error)?;
+    let row: i64 = transaction
+        .prepare_cached("SELECT row FROM search_rows WHERE id = ?1")
+        .map_err(database_error)?
+        .query_row(params![id], |row| row.get(0))
+        .map_err(database_error)?;
+    transaction
+        .prepare_cached("DELETE FROM search WHERE rowid = ?1")
+        .map_err(database_error)?
+        .execute(params![row])
+        .map_err(database_error)?;
+    transaction
+        .prepare_cached("INSERT INTO search (rowid, title, body) VALUES (?1, ?2, ?3)")
+        .map_err(database_error)?
+        .execute(params![row, text.title, text.body])
+        .map_err(database_error)?;
+    Ok(())
+}
+
+/// Removes the document `id` (16 bytes) from the search index, if it is
+/// there.
+fn remove_from_search(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &[u8],
+) -> Result<(), StoreError> {
+    transaction
+        .prepare_cached(
+            "DELETE FROM search WHERE rowid = (SELECT row FROM search_rows WHERE id = ?1)",
+        )
+        .map_err(database_error)?
+        .execute(params![id])
+        .map_err(database_error)?;
+    transaction
+        .prepare_cached("DELETE FROM search_rows WHERE id = ?1")
+        .map_err(database_error)?
+        .execute(params![id])
+        .map_err(database_error)?;
+    Ok(())
 }
 
 /// A file system error on `path`, as a [`StoreError`].
@@ -1041,6 +1165,121 @@ mod tests {
                 ..StoreChanges::default()
             })
             .unwrap();
+    }
+
+    fn page_saying(title: &str, text: &str) -> Page {
+        let mut page = Page::new(title);
+        page.blocks[1].text = text.to_string();
+        page
+    }
+
+    fn search(store: &SqlitePageStore, query: &str) -> Vec<DocumentId> {
+        store
+            .search_content(&crate::search::search_words(query))
+            .unwrap()
+    }
+
+    #[test]
+    fn saved_pages_are_found_by_the_start_of_their_words_case_and_accents_ignored() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let cafe = page_saying("Breakfast", "Un café crème à Paris");
+        let osaka = page_saying("Trip to Osaka", "Book the ryokan");
+        save(&mut store, &[&cafe, &osaka]);
+        assert_eq!(search(&store, "CAFE creme"), [cafe.id]);
+        assert_eq!(
+            search(&store, "osa ryo"),
+            [osaka.id],
+            "title and body together"
+        );
+        assert_eq!(search(&store, "parí"), [cafe.id]);
+        assert!(
+            search(&store, "saka").is_empty(),
+            "inside a word is not a start"
+        );
+        assert!(
+            search(&store, "café osaka").is_empty(),
+            "every word is needed"
+        );
+        assert!(search(&store, "").is_empty());
+    }
+
+    #[test]
+    fn query_words_are_never_read_as_search_operators() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let page = page_saying("Logic", "this AND that OR NOT near");
+        save(&mut store, &[&page]);
+        for query in [
+            "and", "OR", "not", "near", "\"this", "that*", "(this)", "logic:", "-near",
+        ] {
+            assert_eq!(search(&store, query), [page.id], "{query}");
+        }
+    }
+
+    #[test]
+    fn a_title_match_ranks_before_a_body_match() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let in_body = page_saying("Notes", "kyoto kyoto kyoto");
+        let in_title = page_saying("Kyoto", "Temples");
+        save(&mut store, &[&in_body, &in_title]);
+        assert_eq!(search(&store, "kyoto"), [in_title.id, in_body.id]);
+    }
+
+    #[test]
+    fn the_index_follows_saves_and_removals() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let mut page = page_saying("Notes", "ryokan");
+        let whiteboard = Whiteboard::new("Ryokan map");
+        save(&mut store, &[&page]);
+        store
+            .save_changes(&StoreChanges {
+                saved_whiteboards: vec![&whiteboard],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(search(&store, "ryokan"), [whiteboard.id, page.id]);
+
+        page.blocks[1].text = "hotel".to_string();
+        save(&mut store, &[&page]);
+        assert_eq!(search(&store, "ryokan"), [whiteboard.id]);
+        assert_eq!(search(&store, "hotel"), [page.id]);
+        assert_eq!(
+            store.load_searchable_text(page.id).unwrap(),
+            Some(SearchableText::of_page(&page))
+        );
+
+        store
+            .save_changes(&StoreChanges {
+                removed_documents: vec![page.id, whiteboard.id],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert!(search(&store, "ryokan hotel").is_empty());
+        assert!(search(&store, "hotel").is_empty());
+        assert_eq!(store.load_searchable_text(page.id).unwrap(), None);
+        let rows: i64 = store
+            .connection
+            .query_row("SELECT count(*) FROM search_rows", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "no row is left behind");
+    }
+
+    #[test]
+    fn the_index_is_encrypted_with_the_rest_of_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        {
+            let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+            save(
+                &mut store,
+                &[&page_saying("Secret", "unmistakablesecretword")],
+            );
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let needle = b"unmistakablesecretword";
+        assert!(!bytes.windows(needle.len()).any(|window| window == needle));
+        let store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+        assert_eq!(search(&store, "unmistakable").len(), 1);
     }
 
     #[test]
