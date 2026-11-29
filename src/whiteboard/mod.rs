@@ -43,6 +43,46 @@ impl CanvasPoint {
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite()
     }
+
+    /// This point moved by `offset`: where a card goes when the selected
+    /// cards are dragged together.
+    ///
+    /// ```
+    /// use atelier_core::{CanvasOffset, CanvasPoint};
+    ///
+    /// let corner = CanvasPoint::new(10.0, 20.0);
+    /// assert_eq!(
+    ///     corner.moved_by(CanvasOffset::new(5.0, -20.0)),
+    ///     CanvasPoint::new(15.0, 0.0)
+    /// );
+    /// ```
+    pub fn moved_by(self, offset: CanvasOffset) -> Self {
+        Self::new(self.x + offset.x, self.y + offset.y)
+    }
+}
+
+/// A distance on a whiteboard's canvas, in canvas units: how far cards move
+/// when they are dragged. Apart from [`CanvasPoint`], since a distance is
+/// not a place: it can't be drawn, only added to a place.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CanvasOffset {
+    /// Distance to the right (to the left when negative).
+    pub x: f32,
+    /// Distance downwards (upwards when negative).
+    pub y: f32,
+}
+
+impl CanvasOffset {
+    /// The distance of `x` to the right and `y` downwards.
+    pub fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    /// Whether both distances are ordinary numbers (neither infinite nor
+    /// "not a number").
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
 }
 
 /// What a card on a whiteboard shows.

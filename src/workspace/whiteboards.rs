@@ -255,7 +255,7 @@ impl NewDocument {
 #[cfg(test)]
 mod tests {
     use crate::caret::Caret;
-    use crate::whiteboard::{CARD_SPACING, CanvasPoint};
+    use crate::whiteboard::{CARD_SPACING, CanvasOffset, CanvasPoint};
     use crate::{
         DocumentId, DocumentKind, EditKind, PageCaret, PagePlace, SqlitePageStore, Workspace,
     };
@@ -496,6 +496,68 @@ mod tests {
         let elsewhere = workspace.create_page("Elsewhere");
         assert!(!workspace.move_whiteboard_card(board, elsewhere, CanvasPoint::default()));
         assert!(!workspace.move_whiteboard_card(board, kyoto, CanvasPoint::new(f32::NAN, 0.0)));
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn selected_cards_move_together_in_one_undo_step_and_keep_the_sidebar_order() {
+        let (mut workspace, board, kyoto, books) = board_with_cards();
+        workspace.start_undo_step(caret_in(board), EditKind::Other);
+        let offset = CanvasOffset::new(-20.0, 35.0);
+        assert!(workspace.move_whiteboard_cards(board, &[books, kyoto], offset));
+
+        assert_eq!(
+            position_on(&workspace, board, kyoto),
+            CanvasPoint::new(-20.0, 35.0)
+        );
+        assert_eq!(
+            position_on(&workspace, board, books),
+            CanvasPoint::new(280.0, 135.0)
+        );
+        assert_eq!(workspace.info(board).unwrap().children, [kyoto, books]);
+        assert_eq!(workspace.validate(), Ok(()));
+
+        workspace.undo(caret_in(board));
+        assert_eq!(
+            position_on(&workspace, board, kyoto),
+            CanvasPoint::default()
+        );
+        assert_eq!(
+            position_on(&workspace, board, books),
+            CanvasPoint::new(300.0, 100.0)
+        );
+    }
+
+    #[test]
+    fn a_card_listed_twice_moves_once() {
+        let (mut workspace, board, kyoto, _) = board_with_cards();
+        let offset = CanvasOffset::new(10.0, 10.0);
+        assert!(workspace.move_whiteboard_cards(board, &[kyoto, kyoto], offset));
+        assert_eq!(
+            position_on(&workspace, board, kyoto),
+            CanvasPoint::new(10.0, 10.0)
+        );
+    }
+
+    #[test]
+    fn moving_cards_changes_nothing_when_one_of_them_cannot_move() {
+        let (mut workspace, board, kyoto, books) = board_with_cards();
+        let elsewhere = workspace.create_page("Elsewhere");
+        let offset = CanvasOffset::new(10.0, 10.0);
+
+        assert!(!workspace.move_whiteboard_cards(board, &[kyoto, elsewhere], offset));
+        assert!(!workspace.move_whiteboard_cards(board, &[], offset));
+        let not_a_number = CanvasOffset::new(f32::NAN, 0.0);
+        assert!(!workspace.move_whiteboard_cards(board, &[kyoto], not_a_number));
+        // Fine for Kyoto, but Books would land beyond the largest number.
+        workspace.move_whiteboard_card(board, books, CanvasPoint::new(f32::MAX, 0.0));
+        let huge = CanvasOffset::new(f32::MAX, 0.0);
+        assert!(!workspace.move_whiteboard_cards(board, &[kyoto, books], huge));
+
+        assert_eq!(
+            position_on(&workspace, board, kyoto),
+            CanvasPoint::default()
+        );
         assert_eq!(workspace.validate(), Ok(()));
     }
 

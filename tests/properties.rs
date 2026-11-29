@@ -10,11 +10,11 @@
 
 use atelier_core::{
     AssetId, Block, BlockFont, BlockKind, BlockPlace, CONTENT_SEARCH_MIN_CHARACTERS, CalendarDate,
-    CanvasPoint, Caret, DocumentId, DocumentInfo, DocumentKind, EditKind, INLINE_OBJECT_CHARACTER,
-    Page, PageCaret, PageIcon, PagePlace, SearchFilter, SqlitePageStore, TextStyle, TimeOfDay,
-    Whiteboard, Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks, decode_page,
-    decode_whiteboard, encode_blocks, encode_page, encode_whiteboard, next_boundary, next_word_end,
-    previous_boundary, previous_word_start, search_words,
+    CanvasOffset, CanvasPoint, Caret, DocumentId, DocumentInfo, DocumentKind, EditKind,
+    INLINE_OBJECT_CHARACTER, Page, PageCaret, PageIcon, PagePlace, SearchFilter, SqlitePageStore,
+    TextStyle, TimeOfDay, Whiteboard, Workspace, blocks_from_markdown, blocks_to_markdown,
+    decode_blocks, decode_page, decode_whiteboard, encode_blocks, encode_page, encode_whiteboard,
+    next_boundary, next_word_end, previous_boundary, previous_word_start, search_words,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -308,6 +308,14 @@ enum WorkspaceOperation {
     PlaceOnWhiteboard(Index, Index, i16, i16),
     /// Drop a page from the tree on a database: it becomes a row.
     PlaceInDatabase(Index, Index),
+    /// Drag the selected cards of a whiteboard together: a run of cards,
+    /// from one card, taking every card of a given step, moved by an
+    /// offset.
+    MoveCards(Index, Index, u8, i16, i16),
+    /// "Move to" on several documents: a run of documents, from one,
+    /// taking every one of a given step, moved before, after or inside a
+    /// target.
+    MovePages(Index, u8, Index, u8),
 }
 
 fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
@@ -376,6 +384,19 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
         ),
         (any::<Index>(), any::<Index>())
             .prop_map(|(page, database)| WorkspaceOperation::PlaceInDatabase(page, database)),
+        (
+            any::<Index>(),
+            any::<Index>(),
+            1..4u8,
+            any::<i16>(),
+            any::<i16>()
+        )
+            .prop_map(|(board, first, step, x, y)| {
+                WorkspaceOperation::MoveCards(board, first, step, x, y)
+            }),
+        (any::<Index>(), 1..4u8, any::<Index>(), 0..3u8).prop_map(|(first, step, target, side)| {
+            WorkspaceOperation::MovePages(first, step, target, side)
+        }),
     ]
 }
 
@@ -385,6 +406,16 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
 enum Content {
     Page(Page),
     Whiteboard(Whiteboard),
+}
+
+/// From `first`, every `step`-th item of `items`: a selection of several
+/// cards or documents. `items` must not be empty.
+fn every_step(items: &[DocumentId], first: Index, step: u8) -> Vec<DocumentId> {
+    items[first.index(items.len())..]
+        .iter()
+        .step_by(usize::from(step))
+        .copied()
+        .collect()
 }
 
 /// Whether a document is a whiteboard.
@@ -615,6 +646,29 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
                 workspace.start_undo_step(caret_in(board_id), EditKind::Other);
                 assert!(workspace.move_whiteboard_card(board_id, *card.get(&cards), position));
             }
+        }
+        WorkspaceOperation::MoveCards(board, first, step, x, y) if !whiteboards.is_empty() => {
+            let board_id = *board.get(&whiteboards);
+            let cards = workspace.info(board_id).unwrap().children.clone();
+            if !cards.is_empty() {
+                let selected = every_step(&cards, *first, *step);
+                let offset = CanvasOffset::new(f32::from(*x), f32::from(*y));
+                workspace.start_undo_step(caret_in(board_id), EditKind::Other);
+                assert!(workspace.move_whiteboard_cards(board_id, &selected, offset));
+            }
+        }
+        WorkspaceOperation::MovePages(first, step, target, side) if !all.is_empty() => {
+            let moved = every_step(&all, *first, *step);
+            let target_id = *target.get(&all);
+            let place = match side {
+                0 => PagePlace::Before(target_id),
+                1 => PagePlace::After(target_id),
+                _ => PagePlace::Inside(target_id),
+            };
+            workspace.start_undo_step(caret_in(target_id), EditKind::Other);
+            // Often refused (a page inside another, a database row…):
+            // whatever happens, the workspace must stay valid.
+            workspace.move_pages(&moved, place);
         }
         WorkspaceOperation::CopyPasteBlocks(from, start, end, to, at) if !documents.is_empty() => {
             let from_id = *from.get(&documents);
@@ -1455,6 +1509,97 @@ proptest! {
             None => workspace.root_documents().last().copied(),
         };
         prop_assert_eq!(listed_last, Some(page_id));
+    }
+
+    /// Cards dragged together by an offset, then back by the opposite
+    /// offset, are where they were; the other cards never move, and the
+    /// order of the cards (the sidebar's order) never changes.
+    #[test]
+    fn cards_dragged_together_and_back_return_to_their_places(
+        operations in prop::collection::vec(workspace_operation(), 1..30),
+        board in any::<Index>(),
+        first in any::<Index>(),
+        step in 1..4u8,
+        x in any::<i16>(),
+        y in any::<i16>(),
+    ) {
+        let mut workspace = Workspace::new();
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        let whiteboards = whiteboards_among(&workspace, &all_documents(&workspace));
+        if whiteboards.is_empty() {
+            return Ok(());
+        }
+        let board_id = *board.get(&whiteboards);
+        let children = workspace.info(board_id).unwrap().children.clone();
+        if children.is_empty() {
+            return Ok(());
+        }
+        let selected = every_step(&children, first, step);
+        let cards_before = workspace.whiteboard(board_id).unwrap().cards.clone();
+        let offset = CanvasOffset::new(f32::from(x), f32::from(y));
+
+        prop_assert!(workspace.move_whiteboard_cards(board_id, &selected, offset));
+        let cards_moved = workspace.whiteboard(board_id).unwrap().cards.clone();
+        prop_assert_eq!(cards_moved.len(), cards_before.len());
+        for (before, moved) in cards_before.iter().zip(&cards_moved) {
+            prop_assert_eq!(before.document(), moved.document());
+            let is_selected = before.document().is_some_and(|document| selected.contains(&document));
+            let expected = if is_selected { before.position.moved_by(offset) } else { before.position };
+            prop_assert_eq!(moved.position, expected);
+        }
+        prop_assert_eq!(&workspace.info(board_id).unwrap().children, &children);
+
+        let back = CanvasOffset::new(-offset.x, -offset.y);
+        prop_assert!(workspace.move_whiteboard_cards(board_id, &selected, back));
+        prop_assert_eq!(&workspace.whiteboard(board_id).unwrap().cards, &cards_before);
+        prop_assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    /// "Move to" on several documents is all or nothing: refused, nothing
+    /// changed; accepted, the documents sit side by side under their new
+    /// parent, in the order they were given.
+    #[test]
+    fn several_documents_move_all_together_or_not_at_all(
+        operations in prop::collection::vec(workspace_operation(), 1..30),
+        first in any::<Index>(),
+        step in 1..4u8,
+        target in any::<Index>(),
+        side in 0..3u8,
+    ) {
+        let mut workspace = Workspace::new();
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        let all = all_documents(&workspace);
+        if all.is_empty() {
+            return Ok(());
+        }
+        let moved = every_step(&all, first, step);
+        let target_id = *target.get(&all);
+        let place = match side {
+            0 => PagePlace::Before(target_id),
+            1 => PagePlace::After(target_id),
+            _ => PagePlace::Inside(target_id),
+        };
+        let tree_before: Vec<_> = all.iter().map(|&document| workspace.info(document).cloned()).collect();
+        let roots_before = workspace.root_documents().to_vec();
+
+        if workspace.move_pages(&moved, place) {
+            let new_parent = workspace.info(moved[0]).unwrap().parent;
+            let siblings = match new_parent {
+                Some(parent_id) => workspace.info(parent_id).unwrap().children.clone(),
+                None => workspace.root_documents().to_vec(),
+            };
+            let start = siblings.iter().position(|&sibling| sibling == moved[0]).unwrap();
+            prop_assert_eq!(&siblings[start..start + moved.len()], moved.as_slice());
+        } else {
+            let tree_after: Vec<_> = all.iter().map(|&document| workspace.info(document).cloned()).collect();
+            prop_assert_eq!(tree_after, tree_before);
+            prop_assert_eq!(workspace.root_documents(), roots_before.as_slice());
+        }
+        prop_assert_eq!(workspace.validate(), Ok(()));
     }
 
     /// Blocks copied in Atelier come back identical from the clipboard.

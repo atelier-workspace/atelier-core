@@ -145,6 +145,84 @@ impl Workspace {
         true
     }
 
+    /// Whether moving all of `pages` to `place` is allowed: each one could
+    /// move there on its own (see [`Workspace::can_move_page`]), none is
+    /// listed twice, and none is inside another one (it already moves with
+    /// it). Refused for an empty list.
+    pub fn can_move_pages(&self, pages: &[DocumentId], place: PagePlace) -> bool {
+        if pages.is_empty() {
+            return false;
+        }
+        pages.iter().enumerate().all(|(index, &page_id)| {
+            !pages[..index].contains(&page_id)
+                && self.can_move_page(page_id, place)
+                && !self
+                    .ancestors(page_id)
+                    .iter()
+                    .any(|ancestor| pages.contains(ancestor))
+        })
+    }
+
+    /// Moves `pages`, with their sub-pages, to `place`, side by side in the
+    /// order of the list: "Move to" on the cards selected on a whiteboard.
+    /// Returns whether they moved.
+    ///
+    /// All or nothing: when one of them can't move (see
+    /// [`Workspace::can_move_pages`], or a document that can't be read),
+    /// nothing changed. Like every change, it joins the open undo step, so
+    /// one undo puts them all back.
+    ///
+    /// ```
+    /// use atelier_core::{PagePlace, Workspace};
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let trip = workspace.create_page("Trip");
+    /// let kyoto = workspace.create_page("Kyoto");
+    /// let osaka = workspace.create_page("Osaka");
+    /// assert!(workspace.move_pages(&[osaka, kyoto], PagePlace::Inside(trip)));
+    /// assert_eq!(workspace.info(trip).unwrap().children, [osaka, kyoto]);
+    /// ```
+    pub fn move_pages(&mut self, pages: &[DocumentId], place: PagePlace) -> bool {
+        if !self.can_move_pages(pages, place) {
+            return false;
+        }
+        // Every document involved must be readable before the first one
+        // moves, or a later one could fail halfway.
+        let new_parent = match place {
+            PagePlace::Inside(target) => Some(target),
+            PagePlace::Before(target) | PagePlace::After(target) => {
+                self.info(target).and_then(|info| info.parent)
+            }
+        };
+        let old_parents: Vec<DocumentId> = pages
+            .iter()
+            .filter_map(|&page_id| self.info(page_id).and_then(|info| info.parent))
+            .collect();
+        let readable = pages
+            .iter()
+            .copied()
+            .chain(old_parents)
+            .chain(new_parent)
+            .all(|document_id| self.load(document_id));
+        if !readable {
+            return false;
+        }
+        let mut previous: Option<DocumentId> = None;
+        for &page_id in pages {
+            // After the first page, the next ones follow it, so that "after
+            // X" keeps the list's order instead of reversing it.
+            let page_place = match (place, previous) {
+                (PagePlace::After(_), Some(previous_page)) => PagePlace::After(previous_page),
+                _ => place,
+            };
+            // Checked above: a move refused here would only mean the page
+            // already sits at that place.
+            self.move_page(page_id, page_place);
+            previous = Some(page_id);
+        }
+        true
+    }
+
     /// Lists a document at `place`, under `new_parent`: in that page or
     /// whiteboard (with `link`, what listed it before, when it can be
     /// kept), or among the top-level documents.
@@ -441,6 +519,58 @@ mod tests {
 
     fn children(workspace: &Workspace, page: DocumentId) -> Vec<DocumentId> {
         workspace.info(page).unwrap().children.clone()
+    }
+
+    #[test]
+    fn several_pages_move_inside_a_page_in_the_order_given() {
+        let mut workspace = Workspace::new();
+        let trip = workspace.create_page("Trip");
+        let kyoto = workspace.create_page("Kyoto");
+        let osaka = workspace.create_page("Osaka");
+        workspace.start_undo_step(caret_in(trip), EditKind::Other);
+
+        assert!(workspace.move_pages(&[osaka, kyoto], PagePlace::Inside(trip)));
+
+        assert_eq!(children(&workspace, trip), [osaka, kyoto]);
+        assert_eq!(workspace.root_documents(), [trip]);
+        assert_eq!(workspace.validate(), Ok(()));
+        workspace.undo(caret_in(trip));
+        assert_eq!(workspace.root_documents(), [trip, kyoto, osaka]);
+        assert!(children(&workspace, trip).is_empty());
+    }
+
+    #[test]
+    fn several_pages_moved_after_a_page_keep_their_order() {
+        let mut workspace = Workspace::new();
+        let trip = workspace.create_page("Trip");
+        let notes = workspace.create_page("Notes");
+        let kyoto = workspace.create_sub_page(trip, 1, "Kyoto").unwrap();
+        let osaka = workspace.create_sub_page(trip, 1, "Osaka").unwrap();
+
+        assert!(workspace.move_pages(&[kyoto, osaka], PagePlace::After(trip)));
+
+        assert_eq!(workspace.root_documents(), [trip, kyoto, osaka, notes]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn several_pages_move_only_if_all_of_them_can() {
+        let mut workspace = Workspace::new();
+        let trip = workspace.create_page("Trip");
+        let kyoto = workspace.create_page("Kyoto");
+        let osaka = workspace.create_sub_page(kyoto, 1, "Osaka").unwrap();
+        let notes = workspace.create_page("Notes");
+
+        // Trip can't go inside itself, so Kyoto stays too.
+        assert!(!workspace.move_pages(&[kyoto, trip], PagePlace::Inside(trip)));
+        // Osaka already moves with Kyoto.
+        assert!(!workspace.move_pages(&[kyoto, osaka], PagePlace::Inside(notes)));
+        assert!(!workspace.move_pages(&[kyoto, kyoto], PagePlace::Inside(notes)));
+        assert!(!workspace.move_pages(&[], PagePlace::Inside(notes)));
+
+        assert_eq!(workspace.root_documents(), [trip, kyoto, notes]);
+        assert_eq!(children(&workspace, kyoto), [osaka]);
+        assert_eq!(workspace.validate(), Ok(()));
     }
 
     #[test]

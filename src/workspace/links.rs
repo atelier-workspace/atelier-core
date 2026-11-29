@@ -13,7 +13,7 @@ use super::{DocumentKind, Workspace};
 use crate::block::{Block, BlockKind};
 use crate::ids::DocumentId;
 use crate::page::PageIcon;
-use crate::whiteboard::{CanvasPoint, WhiteboardCard};
+use crate::whiteboard::{CanvasOffset, CanvasPoint, WhiteboardCard};
 
 /// What lists a document in its parent, taken out when the document
 /// moves: put back where it lands, it keeps what can be kept (a page
@@ -223,6 +223,70 @@ impl Workspace {
             Some(())
         })
         .flatten()
+        .is_some()
+    }
+
+    /// Moves the cards of `documents` on the whiteboard `whiteboard_id`, all
+    /// by the same `offset`: dragging the selected cards together. Like
+    /// [`Workspace::move_whiteboard_card`], the cards keep their places in
+    /// the order of the cards, so the sidebar's order never changes. A
+    /// document listed twice moves once.
+    ///
+    /// All or nothing: returns `false`, with nothing changed, when the list
+    /// is empty, a document has no card there, or a card would land at a
+    /// position that isn't finite.
+    ///
+    /// ```
+    /// use atelier_core::{CanvasOffset, CanvasPoint, DocumentKind, Workspace};
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let board = workspace.create_whiteboard("Trip ideas");
+    /// let mut place = |title, x| {
+    ///     workspace
+    ///         .create_on_whiteboard(board, DocumentKind::Page, title, CanvasPoint::new(x, 0.0))
+    ///         .unwrap()
+    /// };
+    /// let kyoto = place("Kyoto", 0.0);
+    /// let osaka = place("Osaka", 300.0);
+    ///
+    /// let offset = CanvasOffset::new(10.0, 50.0);
+    /// assert!(workspace.move_whiteboard_cards(board, &[kyoto, osaka], offset));
+    /// let cards = &workspace.whiteboard(board).unwrap().cards;
+    /// assert_eq!(cards[0].position, CanvasPoint::new(10.0, 50.0));
+    /// assert_eq!(cards[1].position, CanvasPoint::new(310.0, 50.0));
+    /// ```
+    pub fn move_whiteboard_cards(
+        &mut self,
+        whiteboard_id: DocumentId,
+        documents: &[DocumentId],
+        offset: CanvasOffset,
+    ) -> bool {
+        if documents.is_empty() || !offset.is_finite() {
+            return false;
+        }
+        let Some(board) = self.open_whiteboard(whiteboard_id) else {
+            return false;
+        };
+        // Every document needs a card here, and every card a finite place
+        // after the move, before anything changes.
+        let mut moved_cards: Vec<usize> = Vec::with_capacity(documents.len());
+        for &document in documents {
+            let Some(index) = board.card_of(document) else {
+                return false;
+            };
+            if !board.cards[index].position.moved_by(offset).is_finite() {
+                return false;
+            }
+            if !moved_cards.contains(&index) {
+                moved_cards.push(index);
+            }
+        }
+        self.edit_whiteboard(whiteboard_id, |board| {
+            for index in moved_cards {
+                let card = &mut board.cards[index];
+                card.position = card.position.moved_by(offset);
+            }
+        })
         .is_some()
     }
 }
