@@ -6,7 +6,8 @@
 //! whiteboard, it is the place of its card in the order of the cards (see
 //! the `links` module). Like every change, a move joins the open undo step.
 //! A database row stays in its database, and nothing moves into a
-//! database: rows are made there.
+//! database here: a page becomes a row only through
+//! `Workspace::move_page_into_database` (the `placing` module).
 //!
 //! A copy takes the page and all its sub-pages, with new ids. Mentions of a
 //! page of the copied branch point to its copy; mentions of other pages

@@ -40,6 +40,7 @@ mod invariants;
 mod links;
 mod moving;
 mod name;
+mod placing;
 mod search;
 mod settings;
 mod store;

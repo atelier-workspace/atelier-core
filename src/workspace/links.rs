@@ -135,8 +135,8 @@ impl Workspace {
     /// Otherwise a new page block, or a new card at the board's free
     /// position (see [`Whiteboard::free_position`]).
     ///
-    /// Databases are left out: rows are made in a database, never moved
-    /// there.
+    /// Databases are left out: a database lists its rows by itself (see
+    /// `Workspace::move_page_into_database`).
     ///
     /// [`Whiteboard::free_position`]: crate::Whiteboard::free_position
     pub(super) fn attach_link(

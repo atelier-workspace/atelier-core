@@ -466,7 +466,7 @@ impl Workspace {
     /// had all its values before, it still has them after, so the next
     /// [`Workspace::open_database`] needn't check every row. Filling many
     /// rows in a row then stays linear.
-    fn keeping_all_values<R>(
+    pub(super) fn keeping_all_values<R>(
         &mut self,
         database_id: DocumentId,
         change: impl FnOnce(&mut Self) -> R,

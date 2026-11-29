@@ -301,6 +301,13 @@ enum WorkspaceOperation {
     /// "Collapse to page" on cards of a whiteboard: a run of cards, from
     /// one card, taking every card of a given step.
     CollapseCards(Index, Index, u8),
+    /// Drop a document from the tree in a page, above one of its blocks,
+    /// at a depth (ADR 0029).
+    PlaceInPage(Index, Index, Index, u8),
+    /// Drop a document from the tree on a whiteboard, at a place.
+    PlaceOnWhiteboard(Index, Index, i16, i16),
+    /// Drop a page from the tree on a database: it becomes a row.
+    PlaceInDatabase(Index, Index),
 }
 
 fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
@@ -359,6 +366,16 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
             .prop_map(|(page, start, end)| WorkspaceOperation::CollapseBlocks(page, start, end)),
         (any::<Index>(), any::<Index>(), 1..4u8)
             .prop_map(|(board, first, step)| WorkspaceOperation::CollapseCards(board, first, step)),
+        (any::<Index>(), any::<Index>(), any::<Index>(), 0..4u8).prop_map(
+            |(document, page, before, depth)| {
+                WorkspaceOperation::PlaceInPage(document, page, before, depth)
+            }
+        ),
+        (any::<Index>(), any::<Index>(), any::<i16>(), any::<i16>()).prop_map(
+            |(document, board, x, y)| WorkspaceOperation::PlaceOnWhiteboard(document, board, x, y)
+        ),
+        (any::<Index>(), any::<Index>())
+            .prop_map(|(page, database)| WorkspaceOperation::PlaceInDatabase(page, database)),
     ]
 }
 
@@ -661,6 +678,34 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
                 // Refused on a board in the Bin: nothing to check.
                 workspace.collapse_cards_to_page(board_id, &selected);
             }
+        }
+        // The three placings are refused for the wrong kinds of documents,
+        // in the Bin, inside themselves: any pair is tried.
+        WorkspaceOperation::PlaceInPage(document, page, before, depth) if !all.is_empty() => {
+            let document_id = *document.get(&all);
+            let page_id = *page.get(&all);
+            let block_count = workspace
+                .open_page(page_id)
+                .map_or(1, |page| page.blocks.len());
+            let place = BlockPlace {
+                before: before.index(block_count + 1),
+                depth: usize::from(*depth),
+            };
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            workspace.move_page_into_page(document_id, page_id, place);
+        }
+        WorkspaceOperation::PlaceOnWhiteboard(document, board, x, y) if !all.is_empty() => {
+            let document_id = *document.get(&all);
+            let board_id = *board.get(&all);
+            let position = CanvasPoint::new(f32::from(*x), f32::from(*y));
+            workspace.start_undo_step(caret_in(board_id), EditKind::Other);
+            workspace.move_page_onto_whiteboard(document_id, board_id, position);
+        }
+        WorkspaceOperation::PlaceInDatabase(page, database) if !all.is_empty() => {
+            let page_id = *page.get(&all);
+            let database_id = *database.get(&all);
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            workspace.move_page_into_database(page_id, database_id);
         }
         _ => {}
     }

@@ -543,7 +543,7 @@ impl Page {
     }
 
     /// The index of the page block of `sub_page`.
-    fn page_block_index(&self, sub_page: DocumentId) -> Option<usize> {
+    pub(crate) fn page_block_index(&self, sub_page: DocumentId) -> Option<usize> {
         self.blocks
             .iter()
             .position(|block| block.kind.linked_page() == Some(sub_page))
