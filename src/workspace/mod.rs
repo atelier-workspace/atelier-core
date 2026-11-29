@@ -26,7 +26,9 @@
 //! - `store`: the [`PageStore`] trait, its errors and its in-memory version;
 //! - `invariants`: the rules a workspace always respects, checked by
 //!   [`Workspace::validate`];
-//! - `trash`: the trash ([`Workspace::move_to_trash`], ADR 0011).
+//! - `trash`: the trash ([`Workspace::move_to_trash`], ADR 0011);
+//! - `links`: how a document is listed by its parent (a page block, a
+//!   database row, a whiteboard card), for every operation on the tree.
 
 mod assets;
 mod database_views;
@@ -34,6 +36,7 @@ mod databases;
 mod history;
 mod importing;
 mod invariants;
+mod links;
 mod moving;
 mod name;
 mod settings;
@@ -610,7 +613,8 @@ impl Workspace {
     /// command: an empty paragraph there is replaced; any other block is kept
     /// and the page block goes right below it.
     ///
-    /// Returns `None`, and changes nothing, if the parent doesn't exist.
+    /// Returns `None`, and changes nothing, if the parent doesn't exist or
+    /// isn't a page (a database or a whiteboard).
     ///
     /// # Panics
     ///
@@ -621,6 +625,11 @@ impl Workspace {
         block_index: usize,
         title: impl Into<String>,
     ) -> Option<DocumentId> {
+        // A database lists its rows and a whiteboard its cards: page
+        // blocks only go in pages.
+        if self.kind_of(parent_id)? != DocumentKind::Page {
+            return None;
+        }
         let mut sub_page = Page::new(title);
         sub_page.parent = Some(parent_id);
         let sub_page_id = sub_page.id;
@@ -681,28 +690,31 @@ impl Workspace {
         }
     }
 
-    /// Takes a page out of the tree: removes its page block from its parent
-    /// (returning the index it had), its row from its database, or the page
-    /// from the top level.
+    /// Takes a document out of the tree: removes its page block from its
+    /// parent page (returning the index it had), its row from its
+    /// database, its card from its whiteboard, or the document from the
+    /// top level.
     fn detach_from_parent(
         &mut self,
-        page_id: DocumentId,
+        document_id: DocumentId,
         parent: Option<DocumentId>,
     ) -> Option<usize> {
         match parent {
-            Some(parent_id) => self
-                .edit_page(parent_id, |parent_page| match &mut parent_page.database {
-                    Some(database) => {
-                        database.source_mut().remove_row(page_id);
-                        None
-                    }
-                    None => parent_page.remove_page_block(page_id),
-                })
-                .flatten(),
+            Some(parent_id) => match self.kind_of(parent_id)? {
+                // The app wants the index the page block had, to put the
+                // cursor back near it.
+                DocumentKind::Page => self
+                    .edit_page(parent_id, |parent_page| {
+                        parent_page.remove_page_block(document_id)
+                    })
+                    .flatten(),
+                DocumentKind::Database | DocumentKind::Whiteboard => {
+                    self.take_link(parent_id, document_id);
+                    None
+                }
+            },
             None => {
-                self.remember_root_documents_before_change();
-                self.root_documents.retain(|&root_id| root_id != page_id);
-                self.root_order_changed = true;
+                self.take_from_top_level(document_id);
                 None
             }
         }

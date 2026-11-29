@@ -9,11 +9,11 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    Block, BlockFont, BlockKind, BlockPlace, CalendarDate, Caret, DocumentId, DocumentInfo,
-    EditKind, INLINE_OBJECT_CHARACTER, Page, PageCaret, PageIcon, PagePlace, SqlitePageStore,
-    TextStyle, TimeOfDay, Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks,
-    decode_page, encode_blocks, encode_page, next_boundary, next_word_end, previous_boundary,
-    previous_word_start,
+    Block, BlockFont, BlockKind, BlockPlace, CalendarDate, CanvasPoint, Caret, DocumentId,
+    DocumentInfo, DocumentKind, EditKind, INLINE_OBJECT_CHARACTER, Page, PageCaret, PageIcon,
+    PagePlace, SqlitePageStore, TextStyle, TimeOfDay, Whiteboard, Workspace, blocks_from_markdown,
+    blocks_to_markdown, decode_blocks, decode_page, decode_whiteboard, encode_blocks, encode_page,
+    encode_whiteboard, next_boundary, next_word_end, previous_boundary, previous_word_start,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -278,6 +278,15 @@ enum WorkspaceOperation {
     Redo,
     /// Save every change (the app does it 1 second after the last one).
     Save,
+    /// Create a top-level whiteboard.
+    AddWhiteboard,
+    /// Create a page (0), a database (1) or a whiteboard (2) on a
+    /// whiteboard, at a place on its canvas (ADR 0025).
+    AddOnWhiteboard(Index, u8, i16, i16),
+    /// `/whiteboard` in a page, at one of its blocks.
+    AddSubWhiteboard(Index, Index),
+    /// Drag a card on a whiteboard's canvas.
+    MoveCard(Index, Index, i16, i16),
 }
 
 fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
@@ -303,7 +312,47 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
         Just(WorkspaceOperation::Undo),
         Just(WorkspaceOperation::Redo),
         Just(WorkspaceOperation::Save),
+        Just(WorkspaceOperation::AddWhiteboard),
+        (any::<Index>(), 0..3u8, any::<i16>(), any::<i16>())
+            .prop_map(|(board, kind, x, y)| WorkspaceOperation::AddOnWhiteboard(board, kind, x, y)),
+        (any::<Index>(), any::<Index>())
+            .prop_map(|(page, block)| WorkspaceOperation::AddSubWhiteboard(page, block)),
+        (any::<Index>(), any::<Index>(), any::<i16>(), any::<i16>())
+            .prop_map(|(board, card, x, y)| WorkspaceOperation::MoveCard(board, card, x, y)),
     ]
+}
+
+/// What a user could see of one document: a page (or a database) or a
+/// whiteboard.
+#[derive(Clone, Debug, PartialEq)]
+enum Content {
+    Page(Page),
+    Whiteboard(Whiteboard),
+}
+
+/// Whether a document is a whiteboard.
+fn is_whiteboard(workspace: &Workspace, document_id: DocumentId) -> bool {
+    workspace
+        .info(document_id)
+        .is_some_and(|info| info.kind == DocumentKind::Whiteboard)
+}
+
+/// The whiteboards among `documents`.
+fn whiteboards_among(workspace: &Workspace, documents: &[DocumentId]) -> Vec<DocumentId> {
+    documents
+        .iter()
+        .copied()
+        .filter(|&document_id| is_whiteboard(workspace, document_id))
+        .collect()
+}
+
+/// The pages and databases among `documents`.
+fn pages_among(workspace: &Workspace, documents: &[DocumentId]) -> Vec<DocumentId> {
+    documents
+        .iter()
+        .copied()
+        .filter(|&document_id| !is_whiteboard(workspace, document_id))
+        .collect()
 }
 
 /// Every document of a workspace, parents before their children.
@@ -326,14 +375,19 @@ fn all_documents(workspace: &Workspace) -> Vec<DocumentId> {
     documents
 }
 
-/// Everything a user could see of a workspace: its tree and every page.
-fn workspace_contents(workspace: &mut Workspace) -> Vec<(DocumentInfo, Page)> {
+/// Everything a user could see of a workspace: its tree and every
+/// document.
+fn workspace_contents(workspace: &mut Workspace) -> Vec<(DocumentInfo, Content)> {
     all_documents(workspace)
         .into_iter()
         .map(|document_id| {
             let info = workspace.info(document_id).unwrap().clone();
-            let page = workspace.open_page(document_id).unwrap().clone();
-            (info, page)
+            let content = if is_whiteboard(workspace, document_id) {
+                Content::Whiteboard(workspace.open_whiteboard(document_id).unwrap().clone())
+            } else {
+                Content::Page(workspace.open_page(document_id).unwrap().clone())
+            };
+            (info, content)
         })
         .collect()
 }
@@ -341,8 +395,11 @@ fn workspace_contents(workspace: &mut Workspace) -> Vec<(DocumentInfo, Page)> {
 /// Runs one operation the way the app does: an undo step first, then the
 /// change. The cursor given to the undo step is at the start of the page.
 fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOperation) {
-    let documents = all_documents(workspace);
-    let some_page = documents.first().copied().unwrap_or_else(DocumentId::new);
+    let all = all_documents(workspace);
+    let some_page = all.first().copied().unwrap_or_else(DocumentId::new);
+    let whiteboards = whiteboards_among(workspace, &all);
+    // The operations made for pages pick pages; whiteboards have theirs.
+    let documents = pages_among(workspace, &all);
     let caret_in = |page| PageCaret {
         page,
         caret: Caret::new(0, 0),
@@ -356,9 +413,11 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
             let parent_id = *parent.get(&documents);
             let block_count = workspace.open_page(parent_id).unwrap().blocks.len();
             workspace.start_undo_step(caret_in(parent_id), EditKind::Other);
-            workspace
-                .create_sub_page(parent_id, block.index(block_count), "Sub-page")
-                .unwrap();
+            let created =
+                workspace.create_sub_page(parent_id, block.index(block_count), "Sub-page");
+            // Refused only in a database: its sub-documents are its rows.
+            let is_page = workspace.info(parent_id).unwrap().kind == DocumentKind::Page;
+            assert_eq!(created.is_some(), is_page);
         }
         WorkspaceOperation::TypeInTitle(page, text) if !documents.is_empty() => {
             let page_id = *page.get(&documents);
@@ -372,16 +431,21 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
                 page.replace_text(0, title_end..title_end, text)
             });
         }
-        WorkspaceOperation::Open(page) if !documents.is_empty() => {
-            workspace.open_page(*page.get(&documents)).unwrap();
+        WorkspaceOperation::Open(document) if !all.is_empty() => {
+            let document_id = *document.get(&all);
+            if is_whiteboard(workspace, document_id) {
+                workspace.open_whiteboard(document_id).unwrap();
+            } else {
+                workspace.open_page(document_id).unwrap();
+            }
         }
-        WorkspaceOperation::Delete(page) if !documents.is_empty() => {
-            let page_id = *page.get(&documents);
+        WorkspaceOperation::Delete(page) if !all.is_empty() => {
+            let page_id = *page.get(&all);
             workspace.start_undo_step(caret_in(page_id), EditKind::Other);
             workspace.delete_page(page_id).unwrap();
         }
-        WorkspaceOperation::MoveToTrash(page) if !documents.is_empty() => {
-            let page_id = *page.get(&documents);
+        WorkspaceOperation::MoveToTrash(page) if !all.is_empty() => {
+            let page_id = *page.get(&all);
             workspace.start_undo_step(caret_in(page_id), EditKind::Other);
             // Refused for a page already in the trash: nothing to check.
             workspace.move_to_trash(page_id);
@@ -393,7 +457,7 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
         }
         WorkspaceOperation::Mention(page, mentioned) if !documents.is_empty() => {
             let page_id = *page.get(&documents);
-            let mentioned_id = *mentioned.get(&documents);
+            let mentioned_id = *mentioned.get(&all);
             let blocks = &workspace.open_page(page_id).unwrap().blocks;
             if let Some(block_index) = blocks.iter().position(|block| block.kind.holds_styles()) {
                 workspace.start_undo_step(caret_in(page_id), EditKind::Other);
@@ -402,25 +466,25 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
                 });
             }
         }
-        WorkspaceOperation::MovePage(page, target, side) if !documents.is_empty() => {
-            let target_id = *target.get(&documents);
+        WorkspaceOperation::MovePage(page, target, side) if !all.is_empty() => {
+            let target_id = *target.get(&all);
             let place = match side {
                 0 => PagePlace::Before(target_id),
                 1 => PagePlace::After(target_id),
                 _ => PagePlace::Inside(target_id),
             };
-            let page_id = *page.get(&documents);
+            let page_id = *page.get(&all);
             workspace.start_undo_step(caret_in(page_id), EditKind::Other);
             workspace.move_page(page_id, place);
         }
-        WorkspaceOperation::CopyPage(page, target, side) if !documents.is_empty() => {
-            let target_id = *target.get(&documents);
+        WorkspaceOperation::CopyPage(page, target, side) if !all.is_empty() => {
+            let target_id = *target.get(&all);
             let place = match side {
                 0 => PagePlace::Before(target_id),
                 1 => PagePlace::After(target_id),
                 _ => PagePlace::Inside(target_id),
             };
-            let page_id = *page.get(&documents);
+            let page_id = *page.get(&all);
             workspace.start_undo_step(caret_in(page_id), EditKind::Other);
             workspace.copy_page(page_id, place);
         }
@@ -443,6 +507,39 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
         }
         WorkspaceOperation::Save => {
             workspace.save_changes().unwrap();
+        }
+        WorkspaceOperation::AddWhiteboard => {
+            workspace.start_undo_step(caret_in(some_page), EditKind::Other);
+            workspace.create_whiteboard("Board");
+        }
+        WorkspaceOperation::AddOnWhiteboard(board, kind, x, y) if !whiteboards.is_empty() => {
+            let board_id = *board.get(&whiteboards);
+            let kind = match kind {
+                0 => DocumentKind::Page,
+                1 => DocumentKind::Database,
+                _ => DocumentKind::Whiteboard,
+            };
+            let position = CanvasPoint::new(f32::from(*x), f32::from(*y));
+            workspace.start_undo_step(caret_in(board_id), EditKind::Other);
+            let created = workspace.create_on_whiteboard(board_id, kind, "On a board", position);
+            // Refused only on a board in the Bin.
+            assert_eq!(created.is_some(), !workspace.is_in_trash(board_id));
+        }
+        WorkspaceOperation::AddSubWhiteboard(parent, block) if !documents.is_empty() => {
+            let parent_id = *parent.get(&documents);
+            let block_count = workspace.open_page(parent_id).unwrap().blocks.len();
+            workspace.start_undo_step(caret_in(parent_id), EditKind::Other);
+            // Refused in a database: its sub-documents are its rows.
+            workspace.create_sub_whiteboard(parent_id, block.index(block_count), "Sub-board");
+        }
+        WorkspaceOperation::MoveCard(board, card, x, y) if !whiteboards.is_empty() => {
+            let board_id = *board.get(&whiteboards);
+            let cards = workspace.info(board_id).unwrap().children.clone();
+            if !cards.is_empty() {
+                let position = CanvasPoint::new(f32::from(*x), f32::from(*y));
+                workspace.start_undo_step(caret_in(board_id), EditKind::Other);
+                assert!(workspace.move_whiteboard_card(board_id, *card.get(&cards), position));
+            }
         }
         _ => {}
     }
@@ -849,18 +946,26 @@ proptest! {
         }
     }
 
-    /// Every page of a workspace, after pages are created, typed in, deleted,
-    /// undone and redone in any order, comes back identical.
+    /// Every document of a workspace (pages and whiteboards), after
+    /// documents are created, typed in, deleted, undone and redone in any
+    /// order, comes back identical.
     #[test]
-    fn every_page_of_any_workspace_saves_and_reads_back(
+    fn every_document_of_any_workspace_saves_and_reads_back(
         operations in prop::collection::vec(workspace_operation(), 1..40),
     ) {
         let mut workspace = Workspace::new();
         for operation in &operations {
             run_workspace_operation(&mut workspace, operation);
         }
-        for (_, page) in workspace_contents(&mut workspace) {
-            prop_assert_eq!(decode_page(&encode_page(&page)), Ok(page));
+        for (_, content) in workspace_contents(&mut workspace) {
+            match content {
+                Content::Page(page) => {
+                    prop_assert_eq!(decode_page(&encode_page(&page)), Ok(page));
+                }
+                Content::Whiteboard(board) => {
+                    prop_assert_eq!(decode_whiteboard(&encode_whiteboard(&board)), Ok(board));
+                }
+            }
         }
     }
 

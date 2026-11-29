@@ -260,7 +260,7 @@ impl Workspace {
     }
 
     /// The loaded version of a document, `None` if it isn't loaded.
-    fn loaded_version(&self, document_id: DocumentId) -> Option<DocumentVersion> {
+    pub(super) fn loaded_version(&self, document_id: DocumentId) -> Option<DocumentVersion> {
         if let Some(page) = self.loaded_pages.get(&document_id) {
             return Some(DocumentVersion::Page(page.clone()));
         }

@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 use crate::ids::DocumentId;
 use crate::page::PageIcon;
 
+/// How far apart, in canvas units, cards are placed when no place on the
+/// canvas was chosen (a document moved onto the board from the sidebar,
+/// or restored from the Bin): each new card goes this far to the right of
+/// the frontmost one.
+pub const CARD_SPACING: f32 = 280.0;
+
 /// A point on a whiteboard's canvas, in canvas units: the board's own
 /// coordinates, whatever the zoom. `x` grows to the right, `y` downwards.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -144,6 +150,48 @@ impl Whiteboard {
         self.cards.len() - 1
     }
 
+    /// Where a card goes when no place was chosen: to the right of the
+    /// frontmost card, or at the canvas's origin on an empty board.
+    pub fn free_position(&self) -> CanvasPoint {
+        match self.cards.last() {
+            Some(front_card) => {
+                CanvasPoint::new(front_card.position.x + CARD_SPACING, front_card.position.y)
+            }
+            None => CanvasPoint::default(),
+        }
+    }
+
+    /// Puts a card for `document` next to the card of `neighbor` in the
+    /// order of the cards (the id, and whether it goes after it, in front
+    /// of it), or in front of every card without a neighbor (or with a
+    /// neighbor that isn't on the board). A document already on the board
+    /// keeps a single card. Its place on the canvas is `position`.
+    pub fn insert_document_card(
+        &mut self,
+        document: DocumentId,
+        position: CanvasPoint,
+        neighbor: Option<(DocumentId, bool)>,
+    ) {
+        self.remove_document_card(document);
+        let index = neighbor
+            .and_then(|(neighbor_document, goes_after)| {
+                let neighbor_index = self.card_of(neighbor_document)?;
+                Some(if goes_after {
+                    neighbor_index + 1
+                } else {
+                    neighbor_index
+                })
+            })
+            .unwrap_or(self.cards.len());
+        self.cards.insert(
+            index,
+            WhiteboardCard {
+                position,
+                kind: WhiteboardCardKind::Document { document },
+            },
+        );
+    }
+
     /// Removes the card opening `document`, and returns the index it had,
     /// `None` if the board had none.
     pub fn remove_document_card(&mut self, document: DocumentId) -> Option<usize> {
@@ -263,6 +311,35 @@ mod tests {
         assert_eq!(board.remove_document_card(kyoto), Some(0));
         assert_eq!(board.remove_document_card(kyoto), None);
         assert!(board.cards.is_empty());
+    }
+
+    #[test]
+    fn a_free_position_is_right_of_the_front_card() {
+        let mut board = Whiteboard::new("Trip ideas");
+        assert_eq!(board.free_position(), CanvasPoint::default());
+        board.place_document_card(DocumentId::new(), CanvasPoint::new(10.0, 20.0));
+        assert_eq!(
+            board.free_position(),
+            CanvasPoint::new(10.0 + CARD_SPACING, 20.0)
+        );
+    }
+
+    #[test]
+    fn a_card_is_inserted_before_or_after_its_neighbor() {
+        let mut board = Whiteboard::new("Trip ideas");
+        let [kyoto, osaka, nara] = [DocumentId::new(), DocumentId::new(), DocumentId::new()];
+        board.place_document_card(kyoto, CanvasPoint::default());
+        board.place_document_card(osaka, CanvasPoint::default());
+
+        board.insert_document_card(nara, CanvasPoint::default(), Some((osaka, false)));
+        assert_eq!(board.sub_documents(), [kyoto, nara, osaka]);
+
+        board.insert_document_card(nara, CanvasPoint::default(), Some((osaka, true)));
+        assert_eq!(board.sub_documents(), [kyoto, osaka, nara]);
+
+        board.insert_document_card(kyoto, CanvasPoint::default(), None);
+        assert_eq!(board.sub_documents(), [osaka, nara, kyoto]);
+        assert_eq!(board.validate(), Ok(()));
     }
 
     #[test]

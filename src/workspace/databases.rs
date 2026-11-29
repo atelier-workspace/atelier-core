@@ -11,7 +11,7 @@
 //! values of rows that are not loaded are kept in
 //! `Workspace::unloaded_property_values`.
 
-use super::{ViewsOwner, Workspace};
+use super::{DocumentKind, ViewsOwner, Workspace};
 use crate::block::BlockKind;
 use crate::database::{
     BoardColumn, Database, DatabaseError, OptionColor, PagePropertiesValues, PropertyType,
@@ -42,7 +42,8 @@ impl Workspace {
     /// shown in the page itself is a view block instead
     /// ([`Workspace::create_database_view`]).
     ///
-    /// Returns `None`, and changes nothing, if the parent doesn't exist.
+    /// Returns `None`, and changes nothing, if the parent doesn't exist or
+    /// isn't a page (a database or a whiteboard).
     ///
     /// # Panics
     ///
@@ -53,6 +54,11 @@ impl Workspace {
         block_index: usize,
         title: impl Into<String>,
     ) -> Option<DocumentId> {
+        // A database lists its rows and a whiteboard its cards: page
+        // blocks only go in pages.
+        if self.kind_of(parent_id)? != DocumentKind::Page {
+            return None;
+        }
         let mut database_page = Page::new_database(title);
         database_page.parent = Some(parent_id);
         let database_id = database_page.id;

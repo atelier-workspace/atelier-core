@@ -13,10 +13,9 @@
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{PageDeletion, Workspace};
+use super::{DocumentKind, PageDeletion, Workspace};
 use crate::caret::Caret;
 use crate::ids::DocumentId;
-use crate::page::Page;
 
 impl Workspace {
     /// Delete or Backspace on selected blocks of a page: text blocks go, and
@@ -68,7 +67,7 @@ impl Workspace {
         let trashed_documents = self.branch(page_id);
         let page_block_index = self.detach_from_parent(page_id, parent);
         let trashed_at = seconds_since_1970();
-        self.edit_page(page_id, |page| page.trashed_at = Some(trashed_at))?;
+        self.set_trashed_at(page_id, Some(trashed_at))?;
         Some(PageDeletion {
             parent,
             page_block_index,
@@ -109,10 +108,11 @@ impl Workspace {
         false
     }
 
-    /// Takes a page out of the trash, with its sub-pages: back at the end of
-    /// its parent (a page block, or a row of its database, whose values are
-    /// matched to the database's properties again), or at the end of the
-    /// top level if that parent was deleted or is in the trash. Returns
+    /// Takes a document out of the trash, with its sub-documents: back at
+    /// the end of its parent (a page block, a row of its database, whose
+    /// values are matched to the database's properties again, or a card at
+    /// the whiteboard's free position), or at the end of the top level if
+    /// that parent was deleted or is in the trash. Returns
     /// where it went (`None` for the top level).
     ///
     /// Returns `None` too, and changes nothing, for a page that isn't in the
@@ -125,30 +125,24 @@ impl Workspace {
             .filter(|&parent_id| self.info(parent_id).is_some() && !self.is_in_trash(parent_id));
 
         match new_parent {
-            Some(parent_id) => {
+            Some(parent_id) if self.kind_of(parent_id)? == DocumentKind::Database => {
                 // A row comes back into its database: its values are matched
                 // to the properties again (they may have changed meanwhile).
                 let mut values =
                     self.edit_page(page_id, |page| std::mem::take(&mut page.properties))?;
-                self.edit_page(parent_id, |parent| match &mut parent.database {
-                    Some(database) => {
+                self.edit_page(parent_id, |parent| {
+                    if let Some(database) = &mut parent.database {
                         database.source_mut().adopt(&mut values);
                         database.source_mut().add_row(page_id);
                     }
-                    None => parent.append_page_block(page_id),
                 })?;
-                self.edit_page(page_id, |page| {
-                    page.properties = values;
-                    put_back(page, Some(parent_id));
-                })?;
+                self.edit_page(page_id, |page| page.properties = values)?;
             }
-            None => {
-                self.remember_root_documents_before_change();
-                self.root_documents.push(page_id);
-                self.root_order_changed = true;
-                self.edit_page(page_id, |page| put_back(page, None))?;
-            }
+            Some(parent_id) => self.attach_link(parent_id, page_id, None, None)?,
+            None => self.attach_at_top_level(page_id, None),
         }
+        self.set_trashed_at(page_id, None)?;
+        self.set_parent(page_id, new_parent)?;
         Some(new_parent)
     }
 
@@ -161,12 +155,6 @@ impl Workspace {
         }
         trashed.len()
     }
-}
-
-/// A page coming out of the trash, under `parent`.
-fn put_back(page: &mut Page, parent: Option<DocumentId>) {
-    page.trashed_at = None;
-    page.parent = parent;
 }
 
 /// Now, in seconds since 1970 (UTC). A clock set before 1970 gives 0.

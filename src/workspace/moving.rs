@@ -2,9 +2,11 @@
 //! its shortcuts): before or after another page, or inside it.
 //!
 //! A sub-page's place among its siblings is the place of its page block in
-//! its parent, so moving a page moves that block, with its id. Like every
-//! change, a move joins the open undo step. A database row stays in its
-//! database, and nothing moves into a database: rows are made there.
+//! its parent, so moving a page moves that block, with its id; on a
+//! whiteboard, it is the place of its card in the order of the cards (see
+//! the `links` module). Like every change, a move joins the open undo step.
+//! A database row stays in its database, and nothing moves into a
+//! database: rows are made there.
 //!
 //! A copy takes the page and all its sub-pages, with new ids. Mentions of a
 //! page of the copied branch point to its copy; mentions of other pages
@@ -12,10 +14,13 @@
 
 use std::collections::HashMap;
 
+use super::history::DocumentVersion;
+use super::links::{Neighbor, ParentLink};
 use super::{DocumentKind, Workspace};
-use crate::block::{Block, BlockKind, TextStyle};
+use crate::block::{BlockKind, TextStyle};
 use crate::ids::{BlockId, DocumentId};
 use crate::page::Page;
+use crate::whiteboard::{Whiteboard, WhiteboardCardKind};
 
 /// Added to the title of a copied page, to tell it from the original.
 const COPY_TITLE_SUFFIX: &str = " (copy)";
@@ -121,47 +126,44 @@ impl Workspace {
             return false;
         }
 
-        let page_block = match old_parent {
-            Some(parent_id) => self
-                .edit_page(parent_id, |parent| parent.take_page_block(page_id))
-                .flatten(),
+        let mut link = match old_parent {
+            Some(parent_id) => self.take_link(parent_id, page_id),
             None => {
-                self.remember_root_documents_before_change();
-                self.root_documents.retain(|&root_id| root_id != page_id);
-                self.root_order_changed = true;
+                self.take_from_top_level(page_id);
                 None
             }
         };
-        self.edit_page(page_id, |page| page.parent = new_parent);
-        self.attach_at(page_id, page_block, new_parent, place);
+        // A card keeps its place on the canvas only on its own board: the
+        // coordinates of another board mean nothing here.
+        if old_parent != new_parent && matches!(link, Some(ParentLink::Card(_))) {
+            link = None;
+        }
+        self.set_parent(page_id, new_parent);
+        self.attach_at(page_id, link, new_parent, place);
         self.revision += 1;
         true
     }
 
-    /// Lists a page at `place`, under `new_parent`: its page block there
-    /// (`page_block`, or a new one), or among the top-level pages.
+    /// Lists a document at `place`, under `new_parent`: in that page or
+    /// whiteboard (with `link`, what listed it before, when it can be
+    /// kept), or among the top-level documents.
     fn attach_at(
         &mut self,
-        page_id: DocumentId,
-        page_block: Option<Block>,
+        document_id: DocumentId,
+        link: Option<ParentLink>,
         new_parent: Option<DocumentId>,
         place: PagePlace,
     ) {
         match new_parent {
             Some(parent_id) => {
-                let page_block =
-                    page_block.unwrap_or_else(|| Block::new(BlockKind::Page { page: page_id }, ""));
-                let neighbor = match place {
+                let neighbor: Neighbor = match place {
                     PagePlace::Before(target) => Some((target, false)),
                     PagePlace::After(target) => Some((target, true)),
                     PagePlace::Inside(_) => None,
                 };
-                self.edit_page(parent_id, |parent| {
-                    parent.insert_page_block(page_block, neighbor);
-                });
+                self.attach_link(parent_id, document_id, link, neighbor);
             }
             None => {
-                self.remember_root_documents_before_change();
                 let target_index = self
                     .root_documents
                     .iter()
@@ -171,8 +173,7 @@ impl Workspace {
                     PagePlace::After(_) => target_index + 1,
                     _ => target_index,
                 };
-                self.root_documents.insert(index, page_id);
-                self.root_order_changed = true;
+                self.attach_at_top_level(document_id, Some(index));
             }
         }
     }
@@ -280,7 +281,7 @@ impl Workspace {
             if !self.load(document_id) {
                 return None;
             }
-            originals.push(self.loaded_pages.get(&document_id)?.clone());
+            originals.push(self.loaded_version(document_id)?);
         }
 
         let new_ids: HashMap<DocumentId, DocumentId> = branch
@@ -289,20 +290,35 @@ impl Workspace {
             .collect();
         let copy_id = *new_ids.get(&page_id)?;
         for original in &originals {
-            let mut copy = copied_page(original, &new_ids);
-            if rows == RowsOfCopiedDatabases::Left
-                && let Some(database) = &mut copy.database
-            {
-                database.source_mut().clear_rows();
-            }
-            if original.id == page_id {
-                copy.parent = new_parent;
-                if !copy.blocks[0].text.is_empty() {
-                    copy.blocks[0].text.push_str(COPY_TITLE_SUFFIX);
+            match original {
+                DocumentVersion::Page(original) => {
+                    let mut copy = copied_page(original, &new_ids);
+                    if rows == RowsOfCopiedDatabases::Left
+                        && let Some(database) = &mut copy.database
+                    {
+                        database.source_mut().clear_rows();
+                    }
+                    if original.id == page_id {
+                        copy.parent = new_parent;
+                        if !copy.blocks[0].text.is_empty() {
+                            copy.blocks[0].text.push_str(COPY_TITLE_SUFFIX);
+                        }
+                    }
+                    self.remember_before_change(copy.id);
+                    self.add_loaded_page(copy);
+                }
+                DocumentVersion::Whiteboard(original) => {
+                    let mut copy = copied_whiteboard(original, &new_ids);
+                    if original.id == page_id {
+                        copy.parent = new_parent;
+                        if !copy.title.is_empty() {
+                            copy.title.push_str(COPY_TITLE_SUFFIX);
+                        }
+                    }
+                    self.remember_before_change(copy.id);
+                    self.add_loaded_whiteboard(copy);
                 }
             }
-            self.remember_before_change(copy.id);
-            self.add_loaded_page(copy);
         }
         self.attach_at(copy_id, None, new_parent, place);
         self.revision += 1;
@@ -346,6 +362,23 @@ fn copied_page(original: &Page, new_ids: &HashMap<DocumentId, DocumentId>) -> Pa
     }
     if let Some(database) = &mut copy.database {
         database.source_mut().replace_rows(new_id_of);
+    }
+    copy
+}
+
+/// A copy of the whiteboard `original` under its new id, its cards opening
+/// the copies of its sub-documents (`new_ids`), at the same places.
+fn copied_whiteboard(
+    original: &Whiteboard,
+    new_ids: &HashMap<DocumentId, DocumentId>,
+) -> Whiteboard {
+    let new_id_of = |document: DocumentId| new_ids.get(&document).copied().unwrap_or(document);
+    let mut copy = original.clone();
+    copy.id = new_id_of(original.id);
+    copy.parent = original.parent.map(new_id_of);
+    for card in &mut copy.cards {
+        let WhiteboardCardKind::Document { document } = &mut card.kind;
+        *document = new_id_of(*document);
     }
     copy
 }
@@ -545,7 +578,8 @@ mod tests {
     fn mentions_inside_a_copied_branch_follow_the_copy() {
         let (mut workspace, [a, b, _, b1, _]) = tree();
         workspace.edit_page(b, |page| {
-            page.blocks.push(Block::new(BlockKind::Paragraph, ""));
+            page.blocks
+                .push(crate::block::Block::new(BlockKind::Paragraph, ""));
             let start = Caret::new(page.blocks.len() - 1, 0);
             let after_first = page.insert_mention(start, b1).unwrap();
             page.insert_mention(after_first, a);

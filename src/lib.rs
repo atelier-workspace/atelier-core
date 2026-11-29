@@ -101,7 +101,7 @@ pub use storage::{
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use whiteboard::{
-    CanvasPoint, Whiteboard, WhiteboardCard, WhiteboardCardKind, WhiteboardError,
+    CARD_SPACING, CanvasPoint, Whiteboard, WhiteboardCard, WhiteboardCardKind, WhiteboardError,
 };
 pub use workspace::{
     AssetError, AssetReader, DataSourceState, DocumentInfo, DocumentKind, EditKind, ImageKind,

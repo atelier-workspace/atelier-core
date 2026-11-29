@@ -7,9 +7,11 @@
 //! which keeps the index in step, lets undo keep the whiteboard as it was,
 //! and marks it as unsaved.
 
-use super::{DocumentInfo, Workspace};
+use super::{DocumentInfo, DocumentKind, Workspace};
+use crate::block::BlockKind;
 use crate::ids::DocumentId;
-use crate::whiteboard::Whiteboard;
+use crate::page::Page;
+use crate::whiteboard::{CanvasPoint, Whiteboard};
 use crate::workspace::StoreError;
 
 impl Workspace {
@@ -24,6 +26,99 @@ impl Workspace {
         self.root_order_changed = true;
         self.add_loaded_whiteboard(whiteboard);
         whiteboard_id
+    }
+
+    /// Creates an empty document of `kind` (a page, a database or a
+    /// whiteboard) on the whiteboard `whiteboard_id`, its card at
+    /// `position` in front of the other cards, and returns its id.
+    ///
+    /// Returns `None`, and changes nothing, if `whiteboard_id` isn't a
+    /// whiteboard of the tree (unknown, a page, or in the Bin) or if
+    /// `position` isn't a point of the canvas.
+    ///
+    /// ```
+    /// use atelier_core::{CanvasPoint, DocumentKind, Workspace};
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let board = workspace.create_whiteboard("Trip ideas");
+    /// let books = workspace
+    ///     .create_on_whiteboard(board, DocumentKind::Database, "Books", CanvasPoint::new(40.0, 0.0))
+    ///     .unwrap();
+    ///
+    /// assert_eq!(workspace.info(board).unwrap().children, [books]);
+    /// assert_eq!(workspace.info(books).unwrap().kind, DocumentKind::Database);
+    /// ```
+    pub fn create_on_whiteboard(
+        &mut self,
+        whiteboard_id: DocumentId,
+        kind: DocumentKind,
+        title: impl Into<String>,
+        position: CanvasPoint,
+    ) -> Option<DocumentId> {
+        let is_whiteboard_of_the_tree = self.kind_of(whiteboard_id)
+            == Some(DocumentKind::Whiteboard)
+            && !self.is_in_trash(whiteboard_id);
+        if !is_whiteboard_of_the_tree || !position.is_finite() {
+            return None;
+        }
+        let parent = Some(whiteboard_id);
+        let new_document = match kind {
+            DocumentKind::Page => NewDocument::Page(Page::new(title)),
+            DocumentKind::Database => NewDocument::Page(Page::new_database(title)),
+            DocumentKind::Whiteboard => NewDocument::Whiteboard(Whiteboard::new(title)),
+        };
+        let document_id = new_document.id();
+        self.edit_whiteboard(whiteboard_id, |whiteboard| {
+            whiteboard.place_document_card(document_id, position);
+        })?;
+        self.remember_before_change(document_id);
+        match new_document {
+            NewDocument::Page(mut page) => {
+                page.parent = parent;
+                self.add_loaded_page(page);
+            }
+            NewDocument::Whiteboard(mut whiteboard) => {
+                whiteboard.parent = parent;
+                self.add_loaded_whiteboard(whiteboard);
+            }
+        }
+        Some(document_id)
+    }
+
+    /// Creates an empty whiteboard as a sub-document of the page
+    /// `parent_id`, at `block_index`, the way `/whiteboard` does: the page
+    /// shows a link opening it (like [`Workspace::create_sub_page`]).
+    /// Returns its id.
+    ///
+    /// Returns `None`, and changes nothing, if the parent isn't a page (a
+    /// database's sub-documents are its rows).
+    ///
+    /// # Panics
+    ///
+    /// If `block_index` is past the last block of the parent.
+    pub fn create_sub_whiteboard(
+        &mut self,
+        parent_id: DocumentId,
+        block_index: usize,
+        title: impl Into<String>,
+    ) -> Option<DocumentId> {
+        if self.kind_of(parent_id)? != DocumentKind::Page {
+            return None;
+        }
+        let mut whiteboard = Whiteboard::new(title);
+        whiteboard.parent = Some(parent_id);
+        let whiteboard_id = whiteboard.id;
+        self.edit_page(parent_id, |parent| {
+            parent.place_page_block(
+                block_index,
+                BlockKind::Page {
+                    page: whiteboard_id,
+                },
+            )
+        })?;
+        self.remember_before_change(whiteboard_id);
+        self.add_loaded_whiteboard(whiteboard);
+        Some(whiteboard_id)
     }
 
     /// Loads a whiteboard if needed, and returns it. Returns `None` if
@@ -117,11 +212,54 @@ impl Workspace {
     }
 }
 
+/// A document being created, before it joins the workspace.
+enum NewDocument {
+    /// A page or a database.
+    Page(Page),
+    /// A whiteboard.
+    Whiteboard(Whiteboard),
+}
+
+impl NewDocument {
+    fn id(&self) -> DocumentId {
+        match self {
+            NewDocument::Page(page) => page.id,
+            NewDocument::Whiteboard(whiteboard) => whiteboard.id,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::caret::Caret;
-    use crate::whiteboard::CanvasPoint;
-    use crate::{DocumentKind, EditKind, PageCaret, SqlitePageStore, Workspace};
+    use crate::whiteboard::{CARD_SPACING, CanvasPoint};
+    use crate::{
+        DocumentId, DocumentKind, EditKind, PageCaret, PagePlace, SqlitePageStore, Workspace,
+    };
+
+    /// A top-level whiteboard "Board" holding a page "Kyoto" at (0, 0) and
+    /// a database "Books" at (300, 100).
+    fn board_with_cards() -> (Workspace, DocumentId, DocumentId, DocumentId) {
+        let mut workspace = Workspace::new();
+        let board = workspace.create_whiteboard("Board");
+        let kyoto = workspace
+            .create_on_whiteboard(board, DocumentKind::Page, "Kyoto", CanvasPoint::default())
+            .unwrap();
+        let books = workspace
+            .create_on_whiteboard(
+                board,
+                DocumentKind::Database,
+                "Books",
+                CanvasPoint::new(300.0, 100.0),
+            )
+            .unwrap();
+        (workspace, board, kyoto, books)
+    }
+
+    fn position_on(workspace: &Workspace, board: DocumentId, document: DocumentId) -> CanvasPoint {
+        let whiteboard = workspace.whiteboard(board).unwrap();
+        whiteboard.cards[whiteboard.card_of(document).unwrap()].position
+    }
 
     /// Where the cursor "is" for undo: whiteboards have no cursor yet, so
     /// the tests use the start of the given document.
@@ -260,5 +398,254 @@ mod tests {
             workspace.validate(),
             Err(crate::WorkspaceError::MissingDocument(unknown))
         );
+    }
+
+    #[test]
+    fn pages_databases_and_whiteboards_are_created_on_a_board() {
+        let (mut workspace, board, kyoto, books) = board_with_cards();
+        let sketches = workspace
+            .create_on_whiteboard(
+                board,
+                DocumentKind::Whiteboard,
+                "Sketches",
+                CanvasPoint::new(-80.0, 40.0),
+            )
+            .unwrap();
+
+        assert_eq!(
+            workspace.info(board).unwrap().children,
+            [kyoto, books, sketches]
+        );
+        assert_eq!(workspace.info(kyoto).unwrap().kind, DocumentKind::Page);
+        assert_eq!(workspace.info(books).unwrap().kind, DocumentKind::Database);
+        assert_eq!(
+            workspace.info(sketches).unwrap().kind,
+            DocumentKind::Whiteboard
+        );
+        assert_eq!(workspace.info(books).unwrap().parent, Some(board));
+        assert_eq!(
+            position_on(&workspace, board, books),
+            CanvasPoint::new(300.0, 100.0)
+        );
+        assert_eq!(workspace.ancestors(sketches), [board]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn nothing_is_created_on_a_page_a_trashed_board_or_off_the_canvas() {
+        let (mut workspace, board, kyoto, _) = board_with_cards();
+        let count = workspace.document_count();
+        let on = |workspace: &mut Workspace, parent, position| {
+            workspace.create_on_whiteboard(parent, DocumentKind::Page, "Nope", position)
+        };
+        assert!(on(&mut workspace, kyoto, CanvasPoint::default()).is_none());
+        assert!(on(&mut workspace, board, CanvasPoint::new(f32::INFINITY, 0.0)).is_none());
+        workspace.move_to_trash(board).unwrap();
+        assert!(on(&mut workspace, board, CanvasPoint::default()).is_none());
+        assert_eq!(workspace.document_count(), count);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn slash_whiteboard_links_a_new_board_from_a_page() {
+        let mut workspace = Workspace::new();
+        let notes = workspace.create_page("Notes");
+        let board = workspace.create_sub_whiteboard(notes, 1, "Ideas").unwrap();
+
+        assert_eq!(workspace.info(notes).unwrap().children, [board]);
+        assert_eq!(workspace.info(board).unwrap().parent, Some(notes));
+        assert_eq!(workspace.validate(), Ok(()));
+
+        let books = workspace.create_database("Books");
+        assert!(workspace.create_sub_whiteboard(books, 0, "Nope").is_none());
+    }
+
+    #[test]
+    fn a_card_dragged_on_the_canvas_keeps_its_place_in_the_sidebar() {
+        let (mut workspace, board, kyoto, books) = board_with_cards();
+        assert!(workspace.move_whiteboard_card(board, kyoto, CanvasPoint::new(50.0, 60.0)));
+        assert_eq!(
+            position_on(&workspace, board, kyoto),
+            CanvasPoint::new(50.0, 60.0)
+        );
+        assert_eq!(workspace.info(board).unwrap().children, [kyoto, books]);
+
+        let elsewhere = workspace.create_page("Elsewhere");
+        assert!(!workspace.move_whiteboard_card(board, elsewhere, CanvasPoint::default()));
+        assert!(!workspace.move_whiteboard_card(board, kyoto, CanvasPoint::new(f32::NAN, 0.0)));
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_page_moved_onto_a_board_gets_a_card_at_the_free_position() {
+        let (mut workspace, board, _, _) = board_with_cards();
+        let notes = workspace.create_page("Notes");
+
+        assert!(workspace.move_page(notes, PagePlace::Inside(board)));
+
+        assert_eq!(workspace.info(notes).unwrap().parent, Some(board));
+        assert_eq!(
+            position_on(&workspace, board, notes),
+            CanvasPoint::new(300.0 + CARD_SPACING, 100.0)
+        );
+        assert_eq!(workspace.info(board).unwrap().children.last(), Some(&notes));
+        assert!(!workspace.root_documents().contains(&notes));
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_card_moved_in_the_sidebar_keeps_its_place_on_the_canvas() {
+        let (mut workspace, board, kyoto, books) = board_with_cards();
+        assert!(workspace.move_page(kyoto, PagePlace::After(books)));
+        assert_eq!(workspace.info(board).unwrap().children, [books, kyoto]);
+        assert_eq!(
+            position_on(&workspace, board, kyoto),
+            CanvasPoint::default()
+        );
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn documents_move_between_boards_and_pages() {
+        let (mut workspace, board, kyoto, _) = board_with_cards();
+        let other_board = workspace.create_whiteboard("Other");
+        let notes = workspace.create_page("Notes");
+
+        assert!(workspace.move_page(kyoto, PagePlace::Inside(other_board)));
+        assert_eq!(workspace.info(other_board).unwrap().children, [kyoto]);
+        // The first board's coordinates mean nothing on the other one.
+        assert_eq!(
+            position_on(&workspace, other_board, kyoto),
+            CanvasPoint::default()
+        );
+
+        assert!(workspace.move_page(kyoto, PagePlace::Inside(notes)));
+        assert_eq!(workspace.info(notes).unwrap().children, [kyoto]);
+        assert!(workspace.whiteboard(other_board).unwrap().cards.is_empty());
+
+        assert!(workspace.move_page(board, PagePlace::Inside(notes)));
+        assert_eq!(workspace.info(notes).unwrap().children, [kyoto, board]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_board_never_moves_inside_itself() {
+        let (mut workspace, board, kyoto, _) = board_with_cards();
+        assert!(!workspace.move_page(board, PagePlace::Inside(kyoto)));
+        assert!(!workspace.move_page(board, PagePlace::Inside(board)));
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_board_goes_to_the_bin_with_its_cards_and_comes_back() {
+        let (mut workspace, board, kyoto, books) = board_with_cards();
+
+        workspace.move_to_trash(board).unwrap();
+        assert!(workspace.root_documents().is_empty());
+        assert_eq!(workspace.trash(), [board]);
+        assert!(workspace.is_in_trash(kyoto) && workspace.is_in_trash(books));
+        assert_eq!(workspace.validate(), Ok(()));
+
+        assert_eq!(workspace.restore(board), Some(None));
+        assert_eq!(workspace.root_documents(), [board]);
+        assert_eq!(workspace.info(board).unwrap().children, [kyoto, books]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_page_trashed_from_a_board_comes_back_at_the_free_position() {
+        let (mut workspace, board, kyoto, books) = board_with_cards();
+
+        let deletion = workspace.move_to_trash(kyoto).unwrap();
+        assert_eq!(deletion.parent, Some(board));
+        assert_eq!(workspace.info(board).unwrap().children, [books]);
+
+        assert_eq!(workspace.restore(kyoto), Some(Some(board)));
+        assert_eq!(workspace.info(board).unwrap().children, [books, kyoto]);
+        assert_eq!(
+            position_on(&workspace, board, kyoto),
+            CanvasPoint::new(300.0 + CARD_SPACING, 100.0)
+        );
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn deleting_a_board_for_good_takes_its_branch_and_undo_brings_it_back() {
+        let (mut workspace, board, kyoto, books) = board_with_cards();
+        workspace.start_undo_step(caret_in(board), EditKind::Other);
+
+        let deletion = workspace.delete_page(board).unwrap();
+
+        assert_eq!(deletion.deleted_documents, [board, kyoto, books]);
+        assert_eq!(workspace.document_count(), 0);
+        assert_eq!(workspace.validate(), Ok(()));
+
+        workspace.undo(caret_in(board));
+        assert_eq!(workspace.root_documents(), [board]);
+        assert_eq!(workspace.info(board).unwrap().children, [kyoto, books]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_copied_board_holds_copies_of_its_documents_at_the_same_places() {
+        let (mut workspace, board, kyoto, books) = board_with_cards();
+
+        let copy = workspace.copy_page(board, PagePlace::After(board)).unwrap();
+
+        assert_eq!(workspace.root_documents(), [board, copy]);
+        assert_eq!(workspace.info(copy).unwrap().title, "Board (copy)");
+        let copied_children = workspace.info(copy).unwrap().children.clone();
+        assert_eq!(copied_children.len(), 2);
+        assert!(!copied_children.contains(&kyoto) && !copied_children.contains(&books));
+        assert_eq!(workspace.info(copied_children[0]).unwrap().title, "Kyoto");
+        assert_eq!(
+            position_on(&workspace, copy, copied_children[1]),
+            CanvasPoint::new(300.0, 100.0)
+        );
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_board_and_its_cards_open_again_from_the_database() {
+        let mut workspace = Workspace::open(SqlitePageStore::open_in_memory().unwrap()).unwrap();
+        let board = workspace.create_whiteboard("Board");
+        let kyoto = workspace
+            .create_on_whiteboard(
+                board,
+                DocumentKind::Page,
+                "Kyoto",
+                CanvasPoint::new(5.0, 6.0),
+            )
+            .unwrap();
+        let books = workspace
+            .create_on_whiteboard(
+                board,
+                DocumentKind::Database,
+                "Books",
+                CanvasPoint::default(),
+            )
+            .unwrap();
+        workspace.move_page(kyoto, PagePlace::After(books));
+        workspace.save_changes().unwrap();
+        for number in 0..40 {
+            workspace.create_page(format!("Page {number}"));
+        }
+        workspace.save_changes().unwrap();
+        assert!(!workspace.is_loaded(board));
+
+        assert_eq!(workspace.info(board).unwrap().children, [books, kyoto]);
+        let reopened = workspace.open_whiteboard(board).unwrap();
+        assert_eq!(reopened.sub_documents(), [books, kyoto]);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn no_sub_page_is_created_in_a_database_or_a_whiteboard() {
+        let (mut workspace, board, _, books) = board_with_cards();
+        let count = workspace.document_count();
+        assert!(workspace.create_sub_page(books, 0, "Nope").is_none());
+        assert!(workspace.create_sub_page(board, 0, "Nope").is_none());
+        assert_eq!(workspace.document_count(), count);
+        assert_eq!(workspace.validate(), Ok(()));
     }
 }
