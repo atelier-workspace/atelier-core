@@ -142,7 +142,7 @@ fn join(folder: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::import::archive::tests::zip_of;
+    use crate::test_support::zip_of;
 
     const TRIP: &str = "0123456789abcdef0123456789abcdef";
     const KYOTO: &str = "11111111111111111111111111111111";

@@ -9,8 +9,8 @@
 use std::path::PathBuf;
 
 use atelier_core::{
-    BlockKind, ExportFiles, ImportedBlock, ImportedIcon, ImportedKind, read_page_content,
-    read_page_export,
+    BlockKind, DocumentId, DocumentKind, ExportFiles, ImportedBlock, ImportedIcon, ImportedKind,
+    SqlitePageStore, Workspace, read_page_content, read_page_export,
 };
 
 const PROJECTS_DATABASE: &str = "426c94dd1d5b8012ab69df40a59fc557";
@@ -215,4 +215,142 @@ fn a_workspace_export_finds_files_in_its_attachments_and_views_by_link() {
             depth: 0,
         }]
     );
+}
+
+/// The title of a document of the workspace.
+fn title_in(workspace: &Workspace, document: DocumentId) -> String {
+    workspace.info(document).unwrap().title.clone()
+}
+
+#[test]
+fn importing_a_whole_workspace_creates_its_pages_files_and_databases() {
+    let mut workspace = Workspace::new();
+    let report = workspace
+        .import_export(&mut export_of(&["workspace.zip"]))
+        .unwrap();
+    assert_eq!(workspace.validate(), Ok(()));
+    let mut top_level: Vec<String> = workspace
+        .top_level_in_sidebar()
+        .into_iter()
+        .map(|document| title_in(&workspace, document))
+        .collect();
+    top_level.sort();
+    assert_eq!(
+        top_level,
+        [
+            "About Sample Person",
+            "Empty database",
+            "Memories",
+            "Page imbrication",
+            "People",
+            "Project view in a Page",
+            "Projects - Database sample",
+            "Sample page",
+        ]
+    );
+    // Sub-pages keep their places.
+    let imbrication = workspace
+        .root_documents()
+        .iter()
+        .copied()
+        .find(|&document| title_in(&workspace, document) == "Page imbrication")
+        .unwrap();
+    let level_1 = workspace.info(imbrication).unwrap().children[0];
+    let level_2 = workspace.info(level_1).unwrap().children[0];
+    let level_3 = workspace.info(level_2).unwrap().children[0];
+    assert_eq!(title_in(&workspace, level_3), "Page Lvl 3");
+
+    // The sample page holds its blocks and its files, copied in.
+    let sample = workspace
+        .root_documents()
+        .iter()
+        .copied()
+        .find(|&document| title_in(&workspace, document) == "Sample page")
+        .unwrap();
+    let page = workspace.open_page(sample).unwrap().clone();
+    assert!(
+        page.blocks
+            .iter()
+            .any(|block| matches!(block.kind, BlockKind::Image { .. }))
+    );
+    let files = page
+        .blocks
+        .iter()
+        .filter(|block| matches!(block.kind, BlockKind::File { .. }))
+        .count();
+    assert_eq!(files, 5, "file, PDF, audio, video, embed");
+    assert!(page.icon.is_some());
+    // Every conversion is reported for its page.
+    let sample_notes = report
+        .pages
+        .iter()
+        .find(|notes| notes.page == sample)
+        .unwrap();
+    assert!(
+        sample_notes
+            .notes
+            .contains(&"tabs became toggles".to_string())
+    );
+    assert_eq!(report.created.len(), workspace.root_documents().len() + 4);
+}
+
+#[test]
+fn a_page_showing_a_database_gets_a_view_block_on_it() {
+    let mut workspace = Workspace::new();
+    workspace
+        .import_export(&mut export_of(&["workspace.zip"]))
+        .unwrap();
+    let find = |workspace: &Workspace, title: &str| {
+        workspace
+            .root_documents()
+            .iter()
+            .copied()
+            .find(|&document| title_in(workspace, document) == title)
+            .unwrap()
+    };
+    let projects = find(&workspace, "Projects - Database sample");
+    let showing = find(&workspace, "Project view in a Page");
+    let page = workspace.open_page(showing).unwrap();
+    assert_eq!(
+        page.blocks[1].kind,
+        BlockKind::DatabaseView { database: projects }
+    );
+    assert_eq!(page.blocks[1].views.len(), 1);
+    assert_eq!(workspace.validate(), Ok(()));
+}
+
+#[test]
+fn page_exports_of_related_pages_import_their_database_once() {
+    let mut workspace = Workspace::new();
+    workspace
+        .import_export(&mut export_of(&[
+            "projects-database.zip",
+            "linked-view.zip",
+            "sample-page.zip",
+        ]))
+        .unwrap();
+    assert_eq!(workspace.validate(), Ok(()));
+    let databases = workspace
+        .root_documents()
+        .iter()
+        .filter(|&&document| workspace.info(document).unwrap().kind == DocumentKind::Database)
+        .count();
+    assert_eq!(databases, 1);
+}
+
+#[test]
+fn an_import_survives_saving_and_reopening() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let count = {
+        let mut workspace = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
+        workspace
+            .import_export(&mut export_of(&["workspace.zip"]))
+            .unwrap();
+        workspace.save_changes().unwrap();
+        workspace.root_documents().len()
+    };
+    let reopened = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
+    assert_eq!(reopened.root_documents().len(), count);
+    assert_eq!(reopened.validate(), Ok(()));
 }

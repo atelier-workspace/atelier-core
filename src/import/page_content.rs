@@ -796,8 +796,8 @@ fn is_block_element(element: ElementRef) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::import::archive::tests::zip_of;
     use crate::import::read_page_export;
+    use crate::test_support::zip_of;
 
     const NOTES: &str = "0123456789abcdef0123456789abcdef";
     const KYOTO: &str = "11111111111111111111111111111111";

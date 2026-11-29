@@ -146,24 +146,9 @@ impl Default for ExportFiles {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::io::Write;
-
-    use zip::write::SimpleFileOptions;
-
+mod tests {
     use super::*;
-
-    /// A `.zip` archive holding these files.
-    pub(crate) fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        for (path, content) in files {
-            writer
-                .start_file(*path, SimpleFileOptions::default())
-                .unwrap();
-            writer.write_all(content).unwrap();
-        }
-        writer.finish().unwrap().into_inner()
-    }
+    use crate::test_support::zip_of;
 
     #[test]
     fn files_are_listed_in_order_and_read_on_demand() {
