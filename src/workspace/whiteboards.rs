@@ -172,6 +172,29 @@ impl Workspace {
         Some(edit_result)
     }
 
+    /// Renames a whiteboard. A title holds no line break: one typed or
+    /// pasted becomes a space. Returns `None`, with nothing changed, if
+    /// there is no such whiteboard.
+    ///
+    /// ```
+    /// use atelier_core::Workspace;
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let board = workspace.create_whiteboard("");
+    /// workspace.rename_whiteboard(board, "Trip\nideas");
+    /// assert_eq!(workspace.info(board).unwrap().title, "Trip ideas");
+    /// ```
+    pub fn rename_whiteboard(&mut self, whiteboard_id: DocumentId, title: &str) -> Option<()> {
+        let title: String = title
+            .chars()
+            .map(|character| match character {
+                '\n' | '\r' => ' ',
+                other => other,
+            })
+            .collect();
+        self.edit_whiteboard(whiteboard_id, |whiteboard| whiteboard.title = title)
+    }
+
     /// Adds a new whiteboard (or one brought back by undo) to the index and
     /// to the loaded whiteboards, as unsaved.
     pub(super) fn add_loaded_whiteboard(&mut self, whiteboard: Whiteboard) {
@@ -646,6 +669,29 @@ mod tests {
         assert!(workspace.create_sub_page(books, 0, "Nope").is_none());
         assert!(workspace.create_sub_page(board, 0, "Nope").is_none());
         assert_eq!(workspace.document_count(), count);
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_board_is_renamed_without_line_breaks() {
+        let mut workspace = Workspace::new();
+        let board = workspace.create_whiteboard("");
+        workspace.rename_whiteboard(board, "Trip\r\nideas").unwrap();
+        assert_eq!(workspace.whiteboard(board).unwrap().title, "Trip  ideas");
+        let notes = workspace.create_page("Notes");
+        assert!(workspace.rename_whiteboard(notes, "Nope").is_none());
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn the_icon_of_any_document_is_set_the_same_way() {
+        let (mut workspace, board, kyoto, books) = board_with_cards();
+        let icon = Some(crate::PageIcon::emoji("🗺️"));
+        for document in [board, kyoto, books] {
+            workspace.set_document_icon(document, icon.clone()).unwrap();
+            assert_eq!(workspace.info(document).unwrap().icon, icon);
+        }
+        assert_eq!(workspace.whiteboard(board).unwrap().icon, icon);
         assert_eq!(workspace.validate(), Ok(()));
     }
 }

@@ -12,6 +12,7 @@
 use super::{DocumentKind, Workspace};
 use crate::block::{Block, BlockKind};
 use crate::ids::DocumentId;
+use crate::page::PageIcon;
 use crate::whiteboard::{CanvasPoint, WhiteboardCard};
 
 /// What lists a document in its parent, taken out when the document
@@ -67,6 +68,33 @@ impl Workspace {
             DocumentKind::Whiteboard => self.edit_whiteboard(document_id, |whiteboard| {
                 whiteboard.trashed_at = trashed_at;
             }),
+        }
+    }
+
+    /// Sets the icon of a document, whatever its kind (`None`: no icon of
+    /// its own). Returns `None`, with nothing changed, if there is no such
+    /// document (or it can't be read).
+    ///
+    /// ```
+    /// use atelier_core::{PageIcon, Workspace};
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let board = workspace.create_whiteboard("Trip ideas");
+    /// workspace.set_document_icon(board, Some(PageIcon::emoji("🗺️")));
+    /// assert_eq!(workspace.info(board).unwrap().icon, Some(PageIcon::emoji("🗺️")));
+    /// ```
+    pub fn set_document_icon(
+        &mut self,
+        document_id: DocumentId,
+        icon: Option<PageIcon>,
+    ) -> Option<()> {
+        match self.kind_of(document_id)? {
+            DocumentKind::Page | DocumentKind::Database => {
+                self.edit_page(document_id, |page| page.icon = icon)
+            }
+            DocumentKind::Whiteboard => {
+                self.edit_whiteboard(document_id, |whiteboard| whiteboard.icon = icon)
+            }
         }
     }
 
