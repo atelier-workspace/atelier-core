@@ -21,9 +21,10 @@ use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageCover, PageIcon, ViewBlock};
 use crate::storage::{
-    PageFormatError, decode_page, decode_property_values, decode_settings, encode_page,
-    encode_property_values, encode_settings,
+    PageFormatError, decode_page, decode_property_values, decode_settings, decode_whiteboard,
+    encode_page, encode_property_values, encode_settings, encode_whiteboard,
 };
+use crate::whiteboard::Whiteboard;
 
 /// One document as the store lists it at startup: what the sidebar needs,
 /// without the content.
@@ -31,7 +32,7 @@ use crate::storage::{
 pub struct StoredDocument {
     /// The document.
     pub id: DocumentId,
-    /// Whether it is a page or a database (later: a whiteboard).
+    /// Whether it is a page, a database or a whiteboard.
     pub kind: DocumentKind,
     /// The document that contains it, `None` at the top level.
     pub parent: Option<DocumentId>,
@@ -71,6 +72,24 @@ impl StoredDocument {
             made_in_a_page: super::made_in_a_page(page),
         }
     }
+
+    /// The index entry of `whiteboard`, as the store keeps it. A whiteboard
+    /// mentions nothing and has no cover, assets or view blocks yet.
+    pub fn of_whiteboard(whiteboard: &Whiteboard) -> Self {
+        Self {
+            id: whiteboard.id,
+            kind: DocumentKind::Whiteboard,
+            parent: whiteboard.parent,
+            title: whiteboard.title.clone(),
+            icon: whiteboard.icon.clone(),
+            trashed_at: whiteboard.trashed_at,
+            mentions: Vec::new(),
+            cover: None,
+            block_assets: Vec::new(),
+            view_blocks: Vec::new(),
+            made_in_a_page: false,
+        }
+    }
 }
 
 /// Changes to save in one go: either all of them are saved, or none (a
@@ -80,6 +99,9 @@ pub struct StoreChanges<'workspace> {
     /// Pages created or changed: saved whole (index entry, content and
     /// property values).
     pub saved_pages: Vec<&'workspace Page>,
+    /// Whiteboards created or changed: saved whole (index entry and
+    /// cards).
+    pub saved_whiteboards: Vec<&'workspace Whiteboard>,
     /// Documents deleted (with their content). Ids the store doesn't hold
     /// are ignored.
     pub removed_documents: Vec<DocumentId>,
@@ -180,11 +202,13 @@ impl std::error::Error for StoreError {}
 /// Reads and writes the documents of a workspace.
 ///
 /// The workspace reads the index once at startup ([`load_index`]), a page's
-/// content when it is opened ([`load_page`]), and saves its changes in one
-/// transaction ([`save_changes`]).
+/// or a whiteboard's content when it is opened ([`load_page`],
+/// [`load_whiteboard`]), and saves its changes in one transaction
+/// ([`save_changes`]).
 ///
 /// [`load_index`]: PageStore::load_index
 /// [`load_page`]: PageStore::load_page
+/// [`load_whiteboard`]: PageStore::load_whiteboard
 /// [`save_changes`]: PageStore::save_changes
 pub trait PageStore {
     /// Every stored document. Documents with the same parent come in their
@@ -194,6 +218,11 @@ pub trait PageStore {
     /// The content of a page, with its property values, `Ok(None)` if the
     /// store doesn't hold it.
     fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError>;
+
+    /// The content of a whiteboard, `Ok(None)` if the store doesn't hold
+    /// it. Asking for a page here (or for a whiteboard with
+    /// [`load_page`](PageStore::load_page)) reports a damaged document.
+    fn load_whiteboard(&self, whiteboard_id: DocumentId) -> Result<Option<Whiteboard>, StoreError>;
 
     /// The property values of several pages, without their content: what a
     /// database needs to show its rows. Pages without values (or unknown to
@@ -322,6 +351,15 @@ impl PageStore for MemoryPageStore {
         Ok(Some(page))
     }
 
+    fn load_whiteboard(&self, whiteboard_id: DocumentId) -> Result<Option<Whiteboard>, StoreError> {
+        let Some(row) = self.rows.get(&whiteboard_id) else {
+            return Ok(None);
+        };
+        decode_whiteboard(&row.content)
+            .map(Some)
+            .map_err(|error| StoreError::DamagedPage(whiteboard_id, error))
+    }
+
     fn load_property_values(
         &self,
         page_ids: &[DocumentId],
@@ -396,6 +434,18 @@ impl PageStore for MemoryPageStore {
                 },
             );
         }
+        for whiteboard in &changes.saved_whiteboards {
+            let position = self.rows.get(&whiteboard.id).map_or(0, |row| row.position);
+            self.rows.insert(
+                whiteboard.id,
+                MemoryRow {
+                    document: StoredDocument::of_whiteboard(whiteboard),
+                    position,
+                    content: encode_whiteboard(whiteboard),
+                    property_values: None,
+                },
+            );
+        }
         for (_, ordered_ids) in &changes.orders {
             for (position, document_id) in ordered_ids.iter().enumerate() {
                 if let Some(row) = self.rows.get_mut(document_id) {
@@ -429,6 +479,25 @@ mod tests {
             .unwrap();
         assert_eq!(store.load_page(page.id), Ok(Some(page.clone())));
         assert_eq!(store.load_index(), Ok(vec![StoredDocument::of_page(&page)]));
+    }
+
+    #[test]
+    fn a_saved_whiteboard_loads_back_identical() {
+        let mut store = MemoryPageStore::default();
+        let mut board = Whiteboard::new("Trip ideas");
+        board.place_document_card(DocumentId::new(), crate::CanvasPoint::new(10.0, 20.0));
+        store
+            .save_changes(&StoreChanges {
+                saved_whiteboards: vec![&board],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(store.load_whiteboard(board.id), Ok(Some(board.clone())));
+        assert_eq!(
+            store.load_index(),
+            Ok(vec![StoredDocument::of_whiteboard(&board)])
+        );
+        assert!(store.load_page(board.id).is_err());
     }
 
     #[test]
@@ -470,6 +539,7 @@ mod tests {
         store
             .save_changes(&StoreChanges {
                 saved_pages: vec![&first, &second, &third],
+                saved_whiteboards: vec![],
                 removed_documents: vec![],
                 orders: vec![(None, &order)],
                 settings: None,

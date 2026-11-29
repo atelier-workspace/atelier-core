@@ -6,8 +6,9 @@
 //! - **the index**: one light [`DocumentInfo`] per document (title, icon,
 //!   parent, sub-pages), always in memory. It is all the sidebar,
 //!   breadcrumbs and page blocks need;
-//! - **page contents**: the blocks of a page, loaded only when it is opened,
-//!   and kept in a small cache so going back and forward is instant.
+//! - **contents**: the blocks of a page or the cards of a whiteboard,
+//!   loaded only when it is opened, and kept in a small cache so going
+//!   back and forward is instant.
 //!
 //! Both live in a [`PageStore`]: the encrypted database on disk, or memory.
 //! [`Workspace::open`] reads the index from it; [`Workspace::save_changes`]
@@ -19,6 +20,8 @@
 //! undo history keep the page as it was, and marks it as unsaved.
 //!
 //! - `databases`: databases and their rows ([`Workspace::open_database`]);
+//! - `whiteboards`: whiteboards and their cards
+//!   ([`Workspace::create_whiteboard`], ADR 0025);
 //! - `history`: undo and redo ([`Workspace::undo`]);
 //! - `store`: the [`PageStore`] trait, its errors and its in-memory version;
 //! - `invariants`: the rules a workspace always respects, checked by
@@ -36,6 +39,7 @@ mod name;
 mod settings;
 mod store;
 mod trash;
+mod whiteboards;
 
 pub(crate) use assets::ReadStoredAssets;
 pub use assets::{
@@ -59,6 +63,7 @@ use crate::block::BlockKind;
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageCover, PageIcon, ViewBlock};
+use crate::whiteboard::Whiteboard;
 use history::UndoHistory;
 
 /// How many pages stay loaded, at most, besides the pages in view (see
@@ -69,14 +74,17 @@ use history::UndoHistory;
 /// save.
 const LOADED_PAGES_CAPACITY: usize = 16;
 
-/// What kind of document an index entry describes. Whiteboards will be
-/// added here: they live in the same tree as pages.
+/// What kind of document an index entry describes. Every kind lives in
+/// the same tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentKind {
     /// A page of blocks.
     Page,
     /// A database: a page showing a table of its rows (ADR 0008).
     Database,
+    /// A whiteboard: an infinite canvas holding cards (ADR 0025). Unlike
+    /// databases, it is not a [`Page`]: it is a [`Whiteboard`].
+    Whiteboard,
 }
 
 impl DocumentKind {
@@ -97,7 +105,7 @@ impl DocumentKind {
 pub struct DocumentInfo {
     /// The document described.
     pub id: DocumentId,
-    /// Whether it is a page or a database (later: a whiteboard).
+    /// Whether it is a page, a database or a whiteboard.
     pub kind: DocumentKind,
     /// The document that contains it, `None` at the top level.
     pub parent: Option<DocumentId>,
@@ -106,7 +114,8 @@ pub struct DocumentInfo {
     /// Its icon, if it has one.
     pub icon: Option<PageIcon>,
     /// The documents it contains: in the order of their page blocks for a
-    /// page, the rows in their order for a database.
+    /// page, the rows in their order for a database, the cards back to
+    /// front for a whiteboard.
     pub children: Vec<DocumentId>,
     /// When it was moved to the trash, `None` if it isn't there. A trashed
     /// document keeps its `parent` (where it goes back when restored), but
@@ -146,6 +155,25 @@ impl DocumentInfo {
             block_assets: page.block_assets(),
             view_blocks: page.view_blocks(),
             made_in_a_page: made_in_a_page(page),
+        }
+    }
+
+    /// The index entry describing `whiteboard`, read from the whiteboard
+    /// itself.
+    fn of_whiteboard(whiteboard: &Whiteboard) -> Self {
+        Self {
+            id: whiteboard.id,
+            kind: DocumentKind::Whiteboard,
+            parent: whiteboard.parent,
+            title: whiteboard.title.clone(),
+            icon: whiteboard.icon.clone(),
+            children: whiteboard.sub_documents(),
+            trashed_at: whiteboard.trashed_at,
+            mentions: Vec::new(),
+            cover: None,
+            block_assets: Vec::new(),
+            view_blocks: Vec::new(),
+            made_in_a_page: false,
         }
     }
 }
@@ -207,6 +235,10 @@ pub struct Workspace {
     root_documents: Vec<DocumentId>,
     /// Full contents of the pages in use.
     loaded_pages: HashMap<DocumentId, Page>,
+    /// Full contents of the whiteboards in use. They share the loading
+    /// rules of pages: `recently_used`, `pages_in_view` and the unsaved
+    /// documents count both.
+    loaded_whiteboards: HashMap<DocumentId, Whiteboard>,
     /// The property values of database rows that are not loaded, read when
     /// their database was opened. A page is never both here and in
     /// `loaded_pages`: a loaded page holds its own values.
@@ -328,6 +360,7 @@ impl Workspace {
             index: HashMap::new(),
             root_documents: Vec::new(),
             loaded_pages: HashMap::new(),
+            loaded_whiteboards: HashMap::new(),
             unloaded_property_values: HashMap::new(),
             databases_with_all_values: HashMap::new(),
             recently_used: VecDeque::new(),
@@ -384,6 +417,11 @@ impl Workspace {
             .iter()
             .filter_map(|document_id| self.loaded_pages.get(document_id))
             .collect();
+        let saved_whiteboards: Vec<&Whiteboard> = self
+            .unsaved_documents
+            .iter()
+            .filter_map(|document_id| self.loaded_whiteboards.get(document_id))
+            .collect();
         // A changed page may have gained, lost or reordered sub-pages.
         let mut orders: Vec<(Option<DocumentId>, &[DocumentId])> = self
             .unsaved_documents
@@ -396,6 +434,7 @@ impl Workspace {
         }
         let changes = StoreChanges {
             saved_pages,
+            saved_whiteboards,
             removed_documents: self.deleted_documents.iter().copied().collect(),
             orders,
             settings: self.settings_changed.then_some(&self.settings),
@@ -745,9 +784,11 @@ impl Workspace {
         self.loaded_pages.get(&page_id)
     }
 
-    /// Whether a page's contents are in memory right now.
-    pub fn is_loaded(&self, page_id: DocumentId) -> bool {
-        self.loaded_pages.contains_key(&page_id)
+    /// Whether a document's contents (a page's or a whiteboard's) are in
+    /// memory right now.
+    pub fn is_loaded(&self, document_id: DocumentId) -> bool {
+        self.loaded_pages.contains_key(&document_id)
+            || self.loaded_whiteboards.contains_key(&document_id)
     }
 
     /// Changes a page: loads it if needed, runs `edit` on it, then updates
@@ -798,39 +839,53 @@ impl Workspace {
         Some(edit_result)
     }
 
-    /// Makes sure a page is loaded and marks it as just used. Returns `false`
-    /// if there is no such page, or if the store can't give it back (the
-    /// error is kept for [`Workspace::take_load_errors`]).
-    fn load(&mut self, page_id: DocumentId) -> bool {
-        if !self.index.contains_key(&page_id) {
+    /// Makes sure a document (a page or a whiteboard) is loaded and marks
+    /// it as just used. Returns `false` if there is no such document, or if
+    /// the store can't give it back (the error is kept for
+    /// [`Workspace::take_load_errors`]).
+    fn load(&mut self, document_id: DocumentId) -> bool {
+        let Some(kind) = self.index.get(&document_id).map(|info| info.kind) else {
             return false;
-        }
-        if !self.loaded_pages.contains_key(&page_id) {
-            let page = match self.store.load_page(page_id) {
-                Ok(Some(page)) if page.id == page_id => page,
-                Ok(Some(other_page)) => {
-                    self.load_errors.push(StoreError::DamagedIndex(format!(
-                        "page {} was saved under the id of page {}",
-                        other_page.id.0, page_id.0
-                    )));
-                    return false;
-                }
-                Ok(None) => {
-                    self.load_errors.push(StoreError::DamagedIndex(format!(
-                        "page {} is listed but its content is missing",
-                        page_id.0
-                    )));
-                    return false;
-                }
-                Err(error) => {
-                    self.load_errors.push(error);
-                    return false;
-                }
+        };
+        if !self.is_loaded(document_id) {
+            let read = match kind {
+                DocumentKind::Page | DocumentKind::Database => self.read_page(document_id),
+                DocumentKind::Whiteboard => self.read_whiteboard(document_id),
             };
-            self.unloaded_property_values.remove(&page_id);
-            self.loaded_pages.insert(page_id, page);
+            if !read {
+                return false;
+            }
         }
-        self.mark_recently_used(page_id);
+        self.mark_recently_used(document_id);
+        true
+    }
+
+    /// Reads a page from the store into the loaded pages. Returns `false`,
+    /// keeping the error, if the store can't give it back.
+    fn read_page(&mut self, page_id: DocumentId) -> bool {
+        let page = match self.store.load_page(page_id) {
+            Ok(Some(page)) if page.id == page_id => page,
+            Ok(Some(other_page)) => {
+                self.load_errors.push(StoreError::DamagedIndex(format!(
+                    "page {} was saved under the id of page {}",
+                    other_page.id.0, page_id.0
+                )));
+                return false;
+            }
+            Ok(None) => {
+                self.load_errors.push(StoreError::DamagedIndex(format!(
+                    "page {} is listed but its content is missing",
+                    page_id.0
+                )));
+                return false;
+            }
+            Err(error) => {
+                self.load_errors.push(error);
+                return false;
+            }
+        };
+        self.unloaded_property_values.remove(&page_id);
+        self.loaded_pages.insert(page_id, page);
         true
     }
 
@@ -859,8 +914,11 @@ impl Workspace {
                 break;
             };
             releasable_count -= 1;
-            if let Some(released_id) = self.recently_used.remove(position)
-                && let Some(released_page) = self.loaded_pages.remove(&released_id)
+            let Some(released_id) = self.recently_used.remove(position) else {
+                break;
+            };
+            self.loaded_whiteboards.remove(&released_id);
+            if let Some(released_page) = self.loaded_pages.remove(&released_id)
                 && self.is_database_row(&released_page)
             {
                 // Its database's table still shows its values.
@@ -887,6 +945,7 @@ impl std::fmt::Debug for Workspace {
             .debug_struct("Workspace")
             .field("documents", &self.index.len())
             .field("loaded_pages", &self.loaded_pages.len())
+            .field("loaded_whiteboards", &self.loaded_whiteboards.len())
             .field("unsaved_documents", &self.unsaved_documents.len())
             .finish_non_exhaustive()
     }

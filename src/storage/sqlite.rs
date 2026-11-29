@@ -4,7 +4,7 @@
 //!
 //! ```sql
 //! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page)  -- the index, read at startup
-//! page_content           (id, content)          -- a page's blocks, read when opened
+//! page_content           (id, content)          -- a page's blocks or a whiteboard's cards, read when opened
 //! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
 //! assets                 (id, content)          -- binary files, such as cover images
 //! meta                   (name, value)          -- the workspace's id and settings
@@ -21,7 +21,9 @@
 //! workspace's name is a `meta` row named `workspace_name`, its UTF-8 text;
 //! a workspace never named has no such row.
 //!
-//! `content` is a page in the saved format of [`encode_page`], and
+//! `content` is a page in the saved format of [`encode_page`] (or a
+//! whiteboard in that of [`encode_whiteboard`], when `pages.kind` is
+//! `whiteboard`), and
 //! `property_values` the values in the format of [`encode_property_values`]
 //! (both versioned).
 //! Ids are stored as 16 bytes. The layout's version is SQLite's
@@ -46,7 +48,11 @@ use crate::ids::WorkspaceId;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageCover, PageIcon};
 use crate::storage::encode_settings;
-use crate::storage::{decode_page, decode_property_values, encode_page, encode_property_values};
+use crate::storage::{
+    decode_page, decode_property_values, decode_whiteboard, encode_page, encode_property_values,
+    encode_whiteboard,
+};
+use crate::whiteboard::Whiteboard;
 use crate::workspace::{
     AssetReader, DocumentKind, PageStore, ReadStoredAssets, StoreChanges, StoreError,
     StoredDocument, TidyUp, WorkspaceSettings, settings_from_bytes,
@@ -117,6 +123,18 @@ fn kind_name(kind: DocumentKind) -> &'static str {
     match kind {
         DocumentKind::Page => "page",
         DocumentKind::Database => "database",
+        DocumentKind::Whiteboard => "whiteboard",
+    }
+}
+
+/// The document kind named `name` in the `kind` column, `None` for a name
+/// this build doesn't know.
+fn kind_from_name(name: &str) -> Option<DocumentKind> {
+    match name {
+        "page" => Some(DocumentKind::Page),
+        "database" => Some(DocumentKind::Database),
+        "whiteboard" => Some(DocumentKind::Whiteboard),
+        _ => None,
     }
 }
 
@@ -440,14 +458,10 @@ impl PageStore for SqlitePageStore {
                 view_blocks,
                 made_in_a_page,
             ) = row.map_err(database_error)?;
-            let kind = match kind.as_str() {
-                "page" => DocumentKind::Page,
-                "database" => DocumentKind::Database,
-                unknown => {
-                    return Err(StoreError::DamagedIndex(format!(
-                        "unknown kind of document \"{unknown}\""
-                    )));
-                }
+            let Some(kind) = kind_from_name(&kind) else {
+                return Err(StoreError::DamagedIndex(format!(
+                    "unknown kind of document \"{kind}\""
+                )));
             };
             documents.push(StoredDocument {
                 id: document_id_from_bytes(&id)?,
@@ -494,16 +508,7 @@ impl PageStore for SqlitePageStore {
     }
 
     fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError> {
-        let content: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT content FROM page_content WHERE id = ?1",
-                params![page_id.0.as_bytes()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database_error)?;
-        let Some(content) = content else {
+        let Some(content) = self.load_content(page_id)? else {
             return Ok(None);
         };
         let mut page =
@@ -512,6 +517,15 @@ impl PageStore for SqlitePageStore {
             page.properties = values;
         }
         Ok(Some(page))
+    }
+
+    fn load_whiteboard(&self, whiteboard_id: DocumentId) -> Result<Option<Whiteboard>, StoreError> {
+        let Some(content) = self.load_content(whiteboard_id)? else {
+            return Ok(None);
+        };
+        decode_whiteboard(&content)
+            .map(Some)
+            .map_err(|error| StoreError::DamagedPage(whiteboard_id, error))
     }
 
     fn load_property_values(
@@ -750,6 +764,31 @@ impl PageStore for SqlitePageStore {
                 }
             }
 
+            for whiteboard in &changes.saved_whiteboards {
+                let id = whiteboard.id.0.as_bytes();
+                save_page
+                    .execute(params![
+                        id,
+                        kind_name(DocumentKind::Whiteboard),
+                        whiteboard.parent.map(|parent| parent.0.as_bytes().to_vec()),
+                        whiteboard.title,
+                        whiteboard.icon.as_ref().map(PageIcon::to_stored_text),
+                        whiteboard
+                            .trashed_at
+                            .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
+                        Vec::<u8>::new(),
+                        None::<Vec<u8>>,
+                        Vec::<u8>::new(),
+                        postcard::to_allocvec(&Vec::<crate::page::ViewBlock>::new())
+                            .expect("an empty list can be encoded"),
+                        false,
+                    ])
+                    .map_err(database_error)?;
+                save_content
+                    .execute(params![id, encode_whiteboard(whiteboard)])
+                    .map_err(database_error)?;
+            }
+
             let mut set_position = transaction
                 .prepare_cached("UPDATE pages SET position = ?1 WHERE id = ?2")
                 .map_err(database_error)?;
@@ -860,6 +899,21 @@ fn remove_if_present(path: &Path) -> Result<(), StoreError> {
     }
 }
 
+impl SqlitePageStore {
+    /// The saved content of a document (a page or a whiteboard, in its
+    /// saved format), `Ok(None)` if the store doesn't hold it.
+    fn load_content(&self, document_id: DocumentId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT content FROM page_content WHERE id = ?1",
+                params![document_id.0.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)
+    }
+}
+
 /// A SQLite error, as a [`StoreError`].
 fn database_error(error: rusqlite::Error) -> StoreError {
     StoreError::Database(error.to_string())
@@ -890,6 +944,31 @@ mod tests {
                 ..StoreChanges::default()
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_whiteboard_is_saved_with_its_kind_and_loads_back_identical() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let notes = page_titled("Notes", None);
+        let mut board = Whiteboard::new("Trip ideas");
+        board.parent = Some(notes.id);
+        board.place_document_card(DocumentId::new(), crate::CanvasPoint::new(-4.0, 8.5));
+        store
+            .save_changes(&StoreChanges {
+                saved_pages: vec![&notes],
+                saved_whiteboards: vec![&board],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+
+        assert_eq!(store.load_whiteboard(board.id), Ok(Some(board.clone())));
+        let index = store.load_index().unwrap();
+        assert!(index.contains(&StoredDocument::of_whiteboard(&board)));
+        assert!(matches!(
+            store.load_page(board.id),
+            Err(StoreError::DamagedPage(id, _)) if id == board.id
+        ));
+        assert!(store.load_whiteboard(notes.id).is_err());
     }
 
     #[test]
@@ -978,6 +1057,7 @@ mod tests {
         store
             .save_changes(&StoreChanges {
                 saved_pages: vec![&top, &first, &second, &third],
+                saved_whiteboards: vec![],
                 removed_documents: vec![],
                 orders: vec![(Some(top.id), &order), (None, &roots)],
                 settings: None,
@@ -1234,6 +1314,7 @@ mod tests {
             store
                 .save_changes(&StoreChanges {
                     saved_pages: vec![&parent, &child],
+                    saved_whiteboards: vec![],
                     removed_documents: vec![],
                     orders: vec![(Some(parent.id), &children)],
                     settings: None,

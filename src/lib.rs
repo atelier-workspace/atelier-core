@@ -4,8 +4,8 @@
 //! workspace, the page model, its editing rules, undo, and saving it all to
 //! an encrypted database on disk; later sync.
 //!
-//! A **workspace** ([`Workspace`]) holds every page of a user, as a tree: a
-//! page can contain sub-pages. It keeps a light index of all pages in memory
+//! A **workspace** ([`Workspace`]) holds every document of a user, as a
+//! tree: pages, databases and whiteboards, each able to contain others. It keeps a light index of all pages in memory
 //! and loads page contents only when they are opened.
 //!
 //! A **page** is an ordered list of **blocks** (paragraphs, headings, list
@@ -33,8 +33,9 @@
 //! | `database` | [`Database`]: its data ([`DataSource`]: properties, [`Property`], [`PropertyType`]); the values of each page ([`PagePropertiesValues`], [`PropertyValue`]); its views ([`View`], [`ViewLayout`]); matching a page that enters a database |
 //! | `dates` | [`CalendarDate`], [`TimeOfDay`]: dates in the text, typed with `@` |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
+//! | `whiteboard` | [`Whiteboard`]: an infinite canvas holding cards ([`WhiteboardCard`]) for its sub-documents (ADR 0025) |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]); the settings ([`WorkspaceSettings`]) |
-//! | `storage` | Saving pages: [`encode_page`], [`decode_page`] (versioned format), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk) |
+//! | `storage` | Saving documents: [`encode_page`], [`decode_page`], [`encode_whiteboard`], [`decode_whiteboard`] (versioned formats), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk) |
 //! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
 //! | `import` | Importing other apps' exports (ADR 0024): [`ExportFiles`] (the archives), [`read_page_export`] (HTML page exports) into an [`ImportedTree`] |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
@@ -59,6 +60,7 @@ mod markdown;
 mod page;
 mod storage;
 mod text;
+mod whiteboard;
 mod workspace;
 
 #[cfg(test)]
@@ -93,10 +95,14 @@ pub use page::{
 pub use storage::{
     DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
     OpenedFolder, PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError,
-    SCHEMA_VERSION, SqlitePageStore, decode_page, decode_property_values, encode_page,
-    encode_property_values, open_workspace_folder,
+    SCHEMA_VERSION, SqlitePageStore, WHITEBOARD_FORMAT_VERSION, decode_page,
+    decode_property_values, decode_whiteboard, encode_page, encode_property_values,
+    encode_whiteboard, open_workspace_folder,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
+pub use whiteboard::{
+    CanvasPoint, Whiteboard, WhiteboardCard, WhiteboardCardKind, WhiteboardError,
+};
 pub use workspace::{
     AssetError, AssetReader, DataSourceState, DocumentInfo, DocumentKind, EditKind, ImageKind,
     ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes,

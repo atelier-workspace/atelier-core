@@ -7,6 +7,11 @@
 //! └───────────────────┴──────────────────────────────────────────────┘
 //! ```
 //!
+//! A whiteboard is saved the same way, with its own version
+//! ([`WHITEBOARD_FORMAT_VERSION`], ADR 0025): [`encode_whiteboard`] and
+//! [`decode_whiteboard`]. The same rules apply to `Whiteboard`,
+//! `WhiteboardCard` and `WhiteboardCardKind` as to pages.
+//!
 //! A page's property values are saved apart, in the same way (a version,
 //! then postcard), by [`encode_property_values`]: a database reads them for
 //! all its rows without reading their blocks. The workspace's settings are
@@ -62,11 +67,19 @@ use serde::Deserialize;
 
 use crate::database::PagePropertiesValues;
 use crate::page::{InvariantError, Page};
+use crate::whiteboard::{Whiteboard, WhiteboardError};
 use crate::workspace::WorkspaceSettings;
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
 pub const PAGE_FORMAT_VERSION: u16 = 14;
+
+/// The version written in front of every saved whiteboard. Raised
+/// whenever the saved shape of a whiteboard changes.
+///
+/// History: version 1, the first whiteboards (ADR 0025): id, parent,
+/// title, icon, date in the Bin, cards for sub-documents.
+pub const WHITEBOARD_FORMAT_VERSION: u16 = 1;
 
 /// The version written in front of every page's saved property values.
 pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 2;
@@ -98,6 +111,8 @@ pub enum PageFormatError {
     /// The bytes are a page, but one that breaks a page rule: saving never
     /// produces that, so the data was changed or damaged.
     InvalidPage(InvariantError),
+    /// The bytes are a whiteboard, but one that breaks a whiteboard rule.
+    InvalidWhiteboard(WhiteboardError),
 }
 
 impl fmt::Display for PageFormatError {
@@ -119,6 +134,12 @@ impl fmt::Display for PageFormatError {
             }
             PageFormatError::InvalidPage(error) => {
                 write!(formatter, "the saved page is not a valid page: {error}")
+            }
+            PageFormatError::InvalidWhiteboard(error) => {
+                write!(
+                    formatter,
+                    "the saved whiteboard is not a valid whiteboard: {error}"
+                )
             }
         }
     }
@@ -164,6 +185,43 @@ pub fn decode_page(bytes: &[u8]) -> Result<Page, PageFormatError> {
     };
     page.validate().map_err(PageFormatError::InvalidPage)?;
     Ok(page)
+}
+
+/// Turns a whiteboard into the bytes that are saved: the format version,
+/// then the whiteboard.
+///
+/// ```
+/// use atelier_core::{Whiteboard, decode_whiteboard, encode_whiteboard};
+///
+/// let board = Whiteboard::new("Trip ideas");
+/// let bytes = encode_whiteboard(&board);
+/// assert_eq!(decode_whiteboard(&bytes), Ok(board));
+/// ```
+pub fn encode_whiteboard(whiteboard: &Whiteboard) -> Vec<u8> {
+    let mut bytes = WHITEBOARD_FORMAT_VERSION.to_le_bytes().to_vec();
+    // Like a page, a whiteboard holds only strings, numbers, ids and enums.
+    let encoded_whiteboard =
+        postcard::to_allocvec(whiteboard).expect("every part of a whiteboard can be encoded");
+    bytes.extend_from_slice(&encoded_whiteboard);
+    bytes
+}
+
+/// Reads back a whiteboard saved by [`encode_whiteboard`], and checks its
+/// rules. Fails like [`decode_page`].
+pub fn decode_whiteboard(bytes: &[u8]) -> Result<Whiteboard, PageFormatError> {
+    if bytes.len() < VERSION_LENGTH {
+        return Err(PageFormatError::TooShort);
+    }
+    let (version_bytes, whiteboard_bytes) = bytes.split_at(VERSION_LENGTH);
+    let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
+    let whiteboard: Whiteboard = match version {
+        WHITEBOARD_FORMAT_VERSION => decode_all(whiteboard_bytes)?,
+        unknown => return Err(PageFormatError::UnknownVersion(unknown)),
+    };
+    whiteboard
+        .validate()
+        .map_err(PageFormatError::InvalidWhiteboard)?;
+    Ok(whiteboard)
 }
 
 /// Decodes postcard bytes that must hold exactly one `T`: extra bytes mean
@@ -564,6 +622,89 @@ mod tests {
         let mut all_blocks = vec![Block::new(BlockKind::Title, "Title")];
         all_blocks.extend(blocks);
         Page::from_blocks(all_blocks)
+    }
+
+    /// A whiteboard with fixed ids and one card, so its saved bytes are
+    /// always the same.
+    fn known_whiteboard() -> Whiteboard {
+        let mut board = Whiteboard::new("Kyoto");
+        board.id = DocumentId(Uuid::from_u128(7));
+        board.parent = Some(DocumentId(Uuid::from_u128(8)));
+        board.icon = Some(crate::page::PageIcon::emoji("✈️"));
+        board.place_document_card(
+            DocumentId(Uuid::from_u128(9)),
+            crate::whiteboard::CanvasPoint::new(1.5, -2.0),
+        );
+        board
+    }
+
+    #[test]
+    fn a_whiteboard_saved_then_read_back_is_identical() {
+        let board = known_whiteboard();
+        assert_eq!(decode_whiteboard(&encode_whiteboard(&board)), Ok(board));
+    }
+
+    #[test]
+    fn the_saved_bytes_of_a_known_whiteboard_never_change() {
+        // If this fails, the saved shape of a whiteboard changed: read the
+        // module documentation before updating it.
+        let hex: String = encode_whiteboard(&known_whiteboard())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(hex, KNOWN_WHITEBOARD_BYTES);
+    }
+
+    const KNOWN_WHITEBOARD_BYTES: &str = concat!(
+        "0100", // format version 1
+        "10",
+        "00000000000000000000000000000007", // id (16 bytes)
+        "01",
+        "10",
+        "00000000000000000000000000000008", // parent
+        "05",
+        "4b796f746f", // title "Kyoto"
+        "01",
+        "00",
+        "06",
+        "e29c88efb88f", // icon: an emoji "✈️"
+        "00",           // not in the Bin
+        "01",           // one card
+        "0000c03f",
+        "000000c0", // at x 1.5, y -2.0
+        "00",
+        "10",
+        "00000000000000000000000000000009", // a card for document 9
+    );
+
+    #[test]
+    fn a_whiteboard_from_an_unknown_version_is_refused() {
+        let mut bytes = encode_whiteboard(&known_whiteboard());
+        bytes[..2].copy_from_slice(&(WHITEBOARD_FORMAT_VERSION + 1).to_le_bytes());
+        assert_eq!(
+            decode_whiteboard(&bytes),
+            Err(PageFormatError::UnknownVersion(
+                WHITEBOARD_FORMAT_VERSION + 1
+            ))
+        );
+    }
+
+    #[test]
+    fn a_saved_whiteboard_breaking_its_rules_is_refused() {
+        let mut board = known_whiteboard();
+        let card = board.cards[0].clone();
+        board.cards.push(card);
+        assert_eq!(
+            decode_whiteboard(&encode_whiteboard(&board)),
+            Err(PageFormatError::InvalidWhiteboard(
+                WhiteboardError::DocumentPlacedTwice(DocumentId(Uuid::from_u128(9)))
+            ))
+        );
+    }
+
+    #[test]
+    fn a_page_is_not_read_as_a_whiteboard() {
+        assert!(decode_whiteboard(&encode_page(&known_page())).is_err());
     }
 
     fn assert_round_trip(page: &Page) {

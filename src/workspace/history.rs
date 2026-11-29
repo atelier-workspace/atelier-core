@@ -15,10 +15,11 @@
 //! rules. It costs one copy of the page per step; once blocks are a tree
 //! (ADR 0004, section 4), steps can copy only the blocks they change.
 
-use super::Workspace;
+use super::{DocumentKind, Workspace};
 use crate::caret::Caret;
 use crate::ids::DocumentId;
 use crate::page::Page;
+use crate::whiteboard::Whiteboard;
 
 /// How many steps can be undone. Older steps are forgotten, so a long
 /// session doesn't keep every version of its pages in memory.
@@ -49,6 +50,16 @@ pub enum EditKind {
     Other,
 }
 
+/// A document as an undo step keeps it: a page (or a database) or a
+/// whiteboard, whole.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum DocumentVersion {
+    /// A page or a database.
+    Page(Page),
+    /// A whiteboard.
+    Whiteboard(Whiteboard),
+}
+
 /// One action that can be undone (or redone): what to put back.
 #[derive(Debug)]
 struct UndoStep {
@@ -60,7 +71,7 @@ struct UndoStep {
     latest_caret: PageCaret,
     /// Each document this step changes, as it was before (`None`: it didn't
     /// exist yet).
-    documents: Vec<(DocumentId, Option<Page>)>,
+    documents: Vec<(DocumentId, Option<DocumentVersion>)>,
     /// The list of top-level documents as it was before, if this step
     /// changes it.
     root_documents: Option<Vec<DocumentId>>,
@@ -175,7 +186,7 @@ impl Workspace {
         }
         // A document that isn't in the index yet is being created.
         let version_before = if self.load(document_id) {
-            self.loaded_pages.get(&document_id).cloned()
+            self.loaded_version(document_id)
         } else {
             None
         };
@@ -248,21 +259,50 @@ impl Workspace {
         }
     }
 
+    /// The loaded version of a document, `None` if it isn't loaded.
+    fn loaded_version(&self, document_id: DocumentId) -> Option<DocumentVersion> {
+        if let Some(page) = self.loaded_pages.get(&document_id) {
+            return Some(DocumentVersion::Page(page.clone()));
+        }
+        self.loaded_whiteboards
+            .get(&document_id)
+            .cloned()
+            .map(DocumentVersion::Whiteboard)
+    }
+
+    /// The saved version of a document, read from the store: what a
+    /// document that isn't loaded holds (not loaded means saved and
+    /// unchanged).
+    fn stored_version(&self, document_id: DocumentId) -> Option<DocumentVersion> {
+        match self.index.get(&document_id)?.kind {
+            DocumentKind::Page | DocumentKind::Database => self
+                .store
+                .load_page(document_id)
+                .ok()
+                .flatten()
+                .map(DocumentVersion::Page),
+            DocumentKind::Whiteboard => self
+                .store
+                .load_whiteboard(document_id)
+                .ok()
+                .flatten()
+                .map(DocumentVersion::Whiteboard),
+        }
+    }
+
     /// Whether `version` (`None`: no such document) is what the workspace
     /// holds right now for this document.
-    fn is_current(&self, document_id: DocumentId, version: &Option<Page>) -> bool {
+    fn is_current(&self, document_id: DocumentId, version: &Option<DocumentVersion>) -> bool {
         let exists = self.index.contains_key(&document_id);
         match version {
             None => !exists,
-            Some(page) => {
+            Some(version) => {
                 exists
-                    && match self.loaded_pages.get(&document_id) {
-                        Some(current_page) => current_page == page,
-                        // Not loaded means saved and unchanged: the store has it.
-                        None => {
-                            self.store.load_page(document_id).ok().flatten().as_ref() == Some(page)
-                        }
-                    }
+                    && self
+                        .loaded_version(document_id)
+                        .or_else(|| self.stored_version(document_id))
+                        .as_ref()
+                        == Some(version)
             }
         }
     }
@@ -282,25 +322,32 @@ impl Workspace {
             opposite_step
                 .documents
                 .push((document_id, replaced_version));
-            if let Some(page) = version {
-                self.add_loaded_page(page);
+            match version {
+                Some(DocumentVersion::Page(page)) => self.add_loaded_page(page),
+                Some(DocumentVersion::Whiteboard(whiteboard)) => {
+                    self.add_loaded_whiteboard(whiteboard);
+                }
+                None => {}
             }
         }
         opposite_step
     }
 
-    /// Removes a document from the workspace (index and loaded pages) and
-    /// returns its page, `None` if there was no such document. The store
+    /// Removes a document from the workspace (index and loaded contents)
+    /// and returns it, `None` if there was no such document. The store
     /// forgets it at the next save.
-    pub(super) fn take_document(&mut self, document_id: DocumentId) -> Option<Page> {
+    pub(super) fn take_document(&mut self, document_id: DocumentId) -> Option<DocumentVersion> {
+        // Read before the index entry goes: the store is asked by kind.
+        let version = self
+            .loaded_version(document_id)
+            .or_else(|| self.stored_version(document_id));
         self.index.remove(&document_id)?;
         self.recently_used.retain(|&used_id| used_id != document_id);
         self.unloaded_property_values.remove(&document_id);
-        let loaded_page = self.loaded_pages.remove(&document_id);
-        // Not loaded means saved and unchanged: the store has it.
-        let page = loaded_page.or_else(|| self.store.load_page(document_id).ok().flatten());
+        self.loaded_pages.remove(&document_id);
+        self.loaded_whiteboards.remove(&document_id);
         self.mark_deleted(document_id);
-        page
+        version
     }
 }
 

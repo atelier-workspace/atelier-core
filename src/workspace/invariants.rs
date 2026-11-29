@@ -8,6 +8,7 @@ use std::fmt;
 use super::{DocumentKind, Workspace, sub_pages_of};
 use crate::ids::DocumentId;
 use crate::page::{InvariantError, PageCover};
+use crate::whiteboard::WhiteboardError;
 
 /// A broken workspace invariant, reported by [`Workspace::validate`].
 ///
@@ -17,8 +18,10 @@ use crate::page::{InvariantError, PageCover};
 pub enum WorkspaceError {
     /// A loaded page breaks one of its own rules.
     InvalidPage(DocumentId, InvariantError),
-    /// A loaded page disagrees with its index entry (id, parent, title,
-    /// icon or sub-pages).
+    /// A loaded whiteboard breaks one of its own rules.
+    InvalidWhiteboard(DocumentId, WhiteboardError),
+    /// A loaded page or whiteboard disagrees with its index entry (id,
+    /// kind, parent, title, icon or sub-documents).
     PageOutOfSync(DocumentId),
     /// This id is listed (as a top-level document, a parent or a child) or
     /// mentioned, but isn't in the index: a page deleted for good takes its
@@ -43,6 +46,13 @@ impl fmt::Display for WorkspaceError {
         match self {
             WorkspaceError::InvalidPage(page_id, error) => {
                 write!(formatter, "page {} is invalid: {error}", page_id.0)
+            }
+            WorkspaceError::InvalidWhiteboard(whiteboard_id, error) => {
+                write!(
+                    formatter,
+                    "whiteboard {} is invalid: {error}",
+                    whiteboard_id.0
+                )
             }
             WorkspaceError::PageOutOfSync(page_id) => {
                 write!(formatter, "page {} disagrees with the index", page_id.0)
@@ -148,7 +158,7 @@ impl Workspace {
         }
 
         for document_id in &self.unsaved_documents {
-            if !self.loaded_pages.contains_key(document_id) {
+            if !self.is_loaded(*document_id) {
                 return Err(WorkspaceError::UnsavedNotLoaded(*document_id));
             }
         }
@@ -174,6 +184,28 @@ impl Workspace {
                 && sub_pages_of(page) == info.children;
             if !agrees_with_index {
                 return Err(WorkspaceError::PageOutOfSync(*page_id));
+            }
+        }
+
+        for (whiteboard_id, whiteboard) in &self.loaded_whiteboards {
+            whiteboard
+                .validate()
+                .map_err(|error| WorkspaceError::InvalidWhiteboard(*whiteboard_id, error))?;
+            let info = self
+                .index
+                .get(whiteboard_id)
+                .ok_or(WorkspaceError::MissingDocument(*whiteboard_id))?;
+            let agrees_with_index = whiteboard.id == *whiteboard_id
+                && info.kind == DocumentKind::Whiteboard
+                && whiteboard.parent == info.parent
+                && whiteboard.title == info.title
+                && whiteboard.icon == info.icon
+                && whiteboard.trashed_at == info.trashed_at
+                && info.mentions.is_empty()
+                && whiteboard.sub_documents() == info.children
+                && !self.loaded_pages.contains_key(whiteboard_id);
+            if !agrees_with_index {
+                return Err(WorkspaceError::PageOutOfSync(*whiteboard_id));
             }
         }
         Ok(())
