@@ -1,19 +1,25 @@
-//! The reader of HTML page exports (ADR 0024), first step: the documents
-//! and how they nest, from the export's paths alone. Their content is read
-//! in later steps.
+//! The reader of HTML exports (ADR 0024), first step: the documents and how
+//! they nest, from the export's paths alone. Their content is read in later
+//! steps.
 //!
 //! In such an export, a page is a file `Title <id>.html`, where `<id>` is
-//! 32 hexadecimal characters. What the page holds (its files, its sub-pages
-//! or, for a database, its rows) sits in a folder named `Title` next to it:
+//! 32 hexadecimal characters. Its sub-pages (or, for a database, its rows)
+//! sit in a folder named `Title` next to it:
 //!
 //! ```text
 //! Trip 0123….html
-//! Trip/photo.png
 //! Trip/Kyoto 4567….html
 //! Books 89ab….html            a database: a CSV of the same name
-//! Books 89ab….csv             sits next to it
+//! Books 89ab….csv             (or `_all.csv`) sits next to it
 //! Books/Dune cdef….html       one of its rows
 //! ```
+//!
+//! The same reader takes an export of a few pages and an export of a whole
+//! workspace: the latter puts everything in one more folder, which no page
+//! owns, so its pages are at the top. Files (images, PDFs…) are not found
+//! by folder: a page export keeps them next to the page, a workspace export
+//! in a shared `attachments/` folder, and the page's content links to them
+//! in both cases (read in a later step).
 //!
 //! A database may come as a CSV without its HTML file: an export of a page
 //! that only shows it carries its rows, not its own page.
@@ -50,7 +56,7 @@ pub fn read_page_export(export: &ExportFiles) -> Result<ImportedTree, ImportErro
     let mut tree = ImportedTree::default();
     // Where each document is in `tree.documents`, by id.
     let mut index_of: HashMap<String, usize> = HashMap::new();
-    // The folder of each document's content (its files, sub-pages, rows).
+    // The folder of each document's sub-pages, or rows.
     let mut folder_of: Vec<String> = Vec::new();
     // The folder each document was found in.
     let mut found_in: Vec<String> = Vec::new();
@@ -68,7 +74,6 @@ pub fn read_page_export(export: &ExportFiles) -> Result<ImportedTree, ImportErro
                     title: file.title.to_string(),
                     children: Vec::new(),
                     content_path: String::new(),
-                    files: Vec::new(),
                 });
                 folder_of.push(join(file.folder, file.title));
                 found_in.push(file.folder.to_string());
@@ -97,19 +102,6 @@ pub fn read_page_export(export: &ExportFiles) -> Result<ImportedTree, ImportErro
             Some(&parent) if parent != index => tree.documents[parent].children.push(index),
             _ => tree.top_level.push(index),
         }
-    }
-    // The other files belong to the document whose folder holds them.
-    for path in export.paths() {
-        if document_file(path).is_some() {
-            continue;
-        }
-        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        if let Some(&owner) = owner_of_folder.get(folder) {
-            tree.documents[owner].files.push(path.clone());
-        }
-    }
-    for document in &mut tree.documents {
-        document.files.sort();
     }
     Ok(tree)
 }
@@ -166,14 +158,13 @@ mod tests {
     }
 
     #[test]
-    fn a_page_holds_its_files_and_sub_pages_from_its_folder() {
+    fn a_page_holds_the_sub_pages_of_its_folder() {
         let trip = format!("Trip {TRIP}.html");
         let kyoto = format!("Trip/Kyoto {KYOTO}.html");
         let export = export_of(&[&[
             (trip.as_str(), b""),
             ("Trip/photo.png", b""),
             (kyoto.as_str(), b""),
-            ("Trip/Kyoto/map.pdf", b""),
         ]]);
         let tree = read_page_export(&export).unwrap();
         assert_eq!(tree.top_level, [0]);
@@ -183,9 +174,30 @@ mod tests {
             ("Trip", ImportedKind::Page)
         );
         assert_eq!(trip_document.content_path, trip);
-        assert_eq!(trip_document.files, ["Trip/photo.png"]);
         assert_eq!(trip_document.children, [1]);
-        assert_eq!(tree.documents[1].files, ["Trip/Kyoto/map.pdf"]);
+        assert_eq!(tree.documents.len(), 2, "a file is not a document");
+    }
+
+    #[test]
+    fn a_workspace_export_puts_its_pages_in_one_more_folder() {
+        let trip = format!("Export-1/Trip {TRIP}.html");
+        let kyoto = format!("Export-1/Trip/Kyoto {KYOTO}.html");
+        let books = format!("Export-1/Books {BOOKS}_all.csv");
+        let export = export_of(&[&[
+            (trip.as_str(), b""),
+            (kyoto.as_str(), b""),
+            (books.as_str(), b""),
+            ("Export-1/attachments/0001/photo.png", b""),
+        ]]);
+        let tree = read_page_export(&export).unwrap();
+        let top_titles: Vec<&str> = tree
+            .top_level
+            .iter()
+            .map(|&index| tree.documents[index].title.as_str())
+            .collect();
+        assert_eq!(top_titles, ["Trip", "Books"]);
+        assert_eq!(tree.find(BOOKS).unwrap().kind, ImportedKind::Database);
+        assert_eq!(tree.find(TRIP).unwrap().children.len(), 1);
     }
 
     #[test]

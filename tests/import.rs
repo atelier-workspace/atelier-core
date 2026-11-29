@@ -2,8 +2,9 @@
 //!
 //! The fixtures in `tests/fixtures/notion/` are exports of a test
 //! workspace, without personal data: a page using most block types with
-//! two sub-pages, a database with most property types, and a page showing
-//! that database (whose export repeats the database's rows).
+//! two sub-pages, a database with most property types, a page showing
+//! that database (whose export repeats the database's rows), and the whole
+//! workspace in one export.
 
 use std::path::PathBuf;
 
@@ -28,7 +29,7 @@ fn export_of(names: &[&str]) -> ExportFiles {
 }
 
 #[test]
-fn a_page_export_gives_the_page_its_sub_pages_and_its_files() {
+fn a_page_export_gives_the_page_and_its_sub_pages() {
     let tree = read_page_export(&export_of(&["sample-page.zip"])).unwrap();
     let sample = tree.find(SAMPLE_PAGE).unwrap();
     assert_eq!(sample.title, "Sample page");
@@ -44,22 +45,49 @@ fn a_page_export_gives_the_page_its_sub_pages_and_its_files() {
         sub_pages,
         ["Child page placeholder", "Meeting notes placeholder"]
     );
-    let file_names: Vec<&str> = sample
-        .files
+}
+
+#[test]
+fn a_workspace_export_gives_every_top_level_page_and_database() {
+    let tree = read_page_export(&export_of(&["workspace.zip"])).unwrap();
+    let mut top_level: Vec<(&str, ImportedKind)> = tree
+        .top_level
         .iter()
-        .map(|path| path.rsplit_once('/').unwrap().1)
+        .map(|&index| {
+            let document = &tree.documents[index];
+            (document.title.as_str(), document.kind)
+        })
         .collect();
+    top_level.sort_by_key(|(title, _)| *title);
     assert_eq!(
-        file_names,
+        top_level,
         [
-            "placeholder-audio.wav",
-            "placeholder-embed.html",
-            "placeholder-file.txt",
-            "placeholder-image.png",
-            "placeholder-video.mp4",
-            "placeholder.pdf",
+            ("About Sample Person", ImportedKind::Page),
+            ("Empty database", ImportedKind::Database),
+            ("Memories", ImportedKind::Database),
+            ("Page imbrication", ImportedKind::Page),
+            ("People", ImportedKind::Database),
+            ("Project view in a Page", ImportedKind::Page),
+            ("Projects - Database sample", ImportedKind::Database),
+            ("Sample page", ImportedKind::Page),
         ]
     );
+    // Pages nest as deep as they were.
+    let mut deepest = tree
+        .top_level
+        .iter()
+        .map(|&index| &tree.documents[index])
+        .find(|document| document.title == "Page imbrication")
+        .unwrap();
+    let mut depth = 0;
+    while let Some(&child) = deepest.children.first() {
+        deepest = &tree.documents[child];
+        depth += 1;
+    }
+    assert_eq!((deepest.title.as_str(), depth), ("Page Lvl 3", 3));
+    // This export leaves out the meeting notes: one sub-page only.
+    assert_eq!(tree.find(SAMPLE_PAGE).unwrap().children.len(), 1);
+    assert_eq!(tree.find(PROJECTS_DATABASE).unwrap().children.len(), 4);
 }
 
 #[test]

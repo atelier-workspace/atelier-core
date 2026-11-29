@@ -4,7 +4,7 @@
 //!
 //! 1. a **reader**, one per app, turns that app's export into an
 //!    [`ImportedTree`]: the documents found, their kinds, titles and
-//!    places, and where their content and files are in the export;
+//!    places, and where their content is in the export;
 //! 2. one **writer**, shared by every reader, creates the documents in the
 //!    workspace (later steps of ADR 0024).
 //!
@@ -13,9 +13,9 @@
 //!
 //! - `archive`: [`ExportFiles`], the files of one or several `.zip`
 //!   exports, read on demand;
-//! - `page_export`: [`read_page_export`], the reader for HTML page exports
-//!   (`Title <id>.html` files, each with a folder of its files and
-//!   sub-pages).
+//! - `page_export`: [`read_page_export`], the reader for HTML exports of a
+//!   few pages or of a whole workspace (`Title <id>.html` files, each with
+//!   a folder of its sub-pages).
 
 mod archive;
 mod page_export;
@@ -49,11 +49,10 @@ pub struct ImportedDocument {
     /// [`ImportedTree::documents`], in the order of the export's files
     /// (the page's content gives their real order).
     pub children: Vec<usize>,
-    /// The path of its content in the export (an HTML file).
+    /// The path of its content in the export (an HTML file); empty for a
+    /// database exported without its page. Its files (images, PDFs…) are
+    /// the ones its content links to.
     pub content_path: String,
-    /// The paths of the files it holds in the export (images, PDFs…),
-    /// sorted.
-    pub files: Vec<String>,
 }
 
 /// The documents of an export and how they nest: what a reader gives the
