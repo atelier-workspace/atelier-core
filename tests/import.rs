@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use atelier_core::{
     BlockKind, Currency, DocumentId, DocumentKind, ExportFiles, ImportDestination, ImportJob,
-    ImportedBlock, ImportedIcon, ImportedKind, NumberFormat, NumberStyle, OptionColor,
+    ImportedBlock, ImportedIcon, ImportedKind, NumberFormat, NumberStyle, OptionColor, PageIcon,
     PropertyType, PropertyValue, SqlitePageStore, Workspace, read_page_content, read_page_export,
 };
 
@@ -527,4 +527,33 @@ fn dropping_an_import_job_leaves_the_tree_as_it_was() {
     drop(job);
     assert_eq!(workspace.root_documents(), [notes]);
     assert_eq!(workspace.validate(), Ok(()));
+}
+
+#[test]
+fn exported_symbols_become_the_closest_atelier_symbols() {
+    let mut workspace = Workspace::new();
+    let report = workspace
+        .import_export(export_of(&["projects-database.zip"]))
+        .unwrap();
+    let projects = workspace.root_documents()[0];
+    assert_eq!(
+        workspace.info(projects).unwrap().icon,
+        Some(PageIcon::symbol("layers"))
+    );
+    let notes = report
+        .pages
+        .iter()
+        .find(|notes| notes.page == projects)
+        .unwrap();
+    assert!(
+        notes
+            .notes
+            .contains(&"its icon became the closest Atelier symbol".to_string())
+    );
+    // An emoji stays an emoji.
+    let quarterly = workspace.open_database(projects).unwrap().source().rows()[0];
+    assert_eq!(
+        workspace.info(quarterly).unwrap().icon,
+        Some(PageIcon::emoji("📖"))
+    );
 }

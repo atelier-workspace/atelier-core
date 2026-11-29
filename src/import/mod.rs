@@ -15,6 +15,8 @@
 //!   exports, read on demand;
 //! - `database_content`: [`read_database_content`], the properties and
 //!   rows of one exported database;
+//! - `icons`: [`closest_symbol`], another app's symbols matched to
+//!   Atelier's;
 //! - `page_content`: [`read_page_content`], the content of one exported
 //!   page: its blocks ([`ImportedBlock`]) and notes for the report;
 //! - `page_export`: [`read_page_export`], the reader for HTML exports of a
@@ -23,6 +25,7 @@
 
 mod archive;
 mod database_content;
+mod icons;
 mod page_content;
 mod page_export;
 
@@ -30,6 +33,7 @@ pub use archive::ExportFiles;
 pub use database_content::{
     ImportedDatabase, ImportedProperty, ImportedRow, read_database_content,
 };
+pub use icons::{IMPORT_SYMBOLS, closest_symbol};
 pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
 pub use page_export::read_page_export;
 

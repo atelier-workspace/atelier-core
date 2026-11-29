@@ -27,7 +27,8 @@ use crate::database::View;
 use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
     ExportFiles, ImportError, ImportedBlock, ImportedDatabase, ImportedIcon, ImportedKind,
-    ImportedPage, ImportedTree, read_database_content, read_page_content, read_page_export,
+    ImportedPage, ImportedTree, closest_symbol, read_database_content, read_page_content,
+    read_page_export,
 };
 use crate::page::{Page, PageCover, PageIcon};
 
@@ -672,18 +673,24 @@ fn file_block(
     }
 }
 
-/// The page's icon: an emoji is kept; the other app's symbols wait for
-/// their Atelier match (ADR 0024, step 4).
+/// The page's icon: an emoji is kept; the other app's symbols become the
+/// closest Atelier symbol, or are left out (ADR 0024, step 4).
 fn page_icon(content: &ImportedPage, notes: &mut Vec<String>) -> Option<PageIcon> {
     match &content.icon {
         Some(ImportedIcon::Emoji(emoji)) => Some(PageIcon::emoji(emoji.clone())),
-        Some(ImportedIcon::Symbol(_)) => {
-            note(
-                notes,
-                "its icon was left out: Atelier has no such symbol yet",
-            );
-            None
-        }
+        Some(ImportedIcon::Symbol(name)) => match closest_symbol(name) {
+            Some(symbol) => {
+                note(notes, "its icon became the closest Atelier symbol");
+                Some(PageIcon::symbol(symbol))
+            }
+            None => {
+                note(
+                    notes,
+                    "its icon was left out: Atelier has no symbol close to it",
+                );
+                None
+            }
+        },
         None => None,
     }
 }
