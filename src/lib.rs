@@ -36,6 +36,7 @@
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]); the settings ([`WorkspaceSettings`]) |
 //! | `storage` | Saving pages: [`encode_page`], [`decode_page`] (versioned format), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk) |
 //! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
+//! | `import` | Importing other apps' exports (ADR 0024): [`ExportFiles`] (the archives), [`read_page_export`] (HTML page exports) into an [`ImportedTree`] |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
 //!
 //! ## Text positions
@@ -53,6 +54,7 @@ mod crypto;
 mod database;
 mod dates;
 mod ids;
+mod import;
 mod markdown;
 mod page;
 mod storage;
@@ -78,6 +80,9 @@ pub use database::{
 };
 pub use dates::{CalendarDate, TimeOfDay};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
+pub use import::{
+    ExportFiles, ImportError, ImportedDocument, ImportedKind, ImportedTree, read_page_export,
+};
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{
     BlockPlace, COVER_POSITION_MAX, CoverPattern, InvariantError, Page, PageCover, PageIcon,
