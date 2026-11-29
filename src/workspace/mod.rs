@@ -43,7 +43,7 @@ pub use assets::{
 pub use database_views::{DataSourceState, ViewSource, ViewStart, ViewsOwner};
 pub use history::{EditKind, PageCaret};
 pub use invariants::WorkspaceError;
-pub use moving::PagePlace;
+pub use moving::{MANY_ROWS_TO_COPY, PagePlace};
 pub use settings::WorkspaceSettings;
 pub(crate) use store::settings_from_bytes;
 pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocument, TidyUp};

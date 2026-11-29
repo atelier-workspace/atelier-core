@@ -53,6 +53,11 @@ impl DataSource {
         }
     }
 
+    /// Forgets every row, for a copied database whose rows are not copied.
+    pub(crate) fn clear_rows(&mut self) {
+        self.rows.clear();
+    }
+
     /// Adds a page at the end of the rows. Only the workspace calls this, as
     /// it also creates the page.
     pub(crate) fn add_row(&mut self, page: DocumentId) {

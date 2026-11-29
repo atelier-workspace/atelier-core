@@ -216,6 +216,41 @@ impl Workspace {
     /// assert_eq!(workspace.info(copy).unwrap().title, "Trip (copy)");
     /// ```
     pub fn copy_page(&mut self, page_id: DocumentId, place: PagePlace) -> Option<DocumentId> {
+        self.copy_branch(page_id, place, RowsOfCopiedDatabases::Copied)
+    }
+
+    /// Like [`Workspace::copy_page`], but the databases of the branch are
+    /// copied without their rows: their properties and views only
+    /// ("Duplicate without content", ADR 0023). The apps offer it when the
+    /// copy would hold many rows ([`MANY_ROWS_TO_COPY`]).
+    pub fn copy_page_without_rows(
+        &mut self,
+        page_id: DocumentId,
+        place: PagePlace,
+    ) -> Option<DocumentId> {
+        self.copy_branch(page_id, place, RowsOfCopiedDatabases::Left)
+    }
+
+    /// How many database rows copying `page_id` would copy: the rows of
+    /// every database of its branch (the page itself, or one under it).
+    /// Read from the index: no page is loaded.
+    pub fn rows_copied_with(&self, page_id: DocumentId) -> usize {
+        self.branch(page_id)
+            .into_iter()
+            .filter_map(|document| self.info(document))
+            .filter(|info| info.kind == DocumentKind::Database)
+            .map(|info| info.children.len())
+            .sum()
+    }
+
+    /// Copies a page and its branch (see [`Workspace::copy_page`]), with or
+    /// without the rows of its databases.
+    fn copy_branch(
+        &mut self,
+        page_id: DocumentId,
+        place: PagePlace,
+        rows: RowsOfCopiedDatabases,
+    ) -> Option<DocumentId> {
         if !self.can_copy_page(page_id, place) {
             return None;
         }
@@ -228,7 +263,18 @@ impl Workspace {
         if new_parent.is_some_and(|parent_id| !self.load(parent_id)) {
             return None;
         }
-        let branch = self.branch(page_id);
+        let mut branch = self.branch(page_id);
+        if rows == RowsOfCopiedDatabases::Left {
+            // A row's whole branch stays behind: the row and its sub-pages.
+            let left_behind: Vec<DocumentId> = branch
+                .iter()
+                .filter_map(|&document| self.info(document))
+                .filter(|info| info.kind == DocumentKind::Database)
+                .flat_map(|info| info.children.clone())
+                .flat_map(|row| self.branch(row))
+                .collect();
+            branch.retain(|document| !left_behind.contains(document));
+        }
         let mut originals = Vec::with_capacity(branch.len());
         for &document_id in &branch {
             if !self.load(document_id) {
@@ -244,6 +290,11 @@ impl Workspace {
         let copy_id = *new_ids.get(&page_id)?;
         for original in &originals {
             let mut copy = copied_page(original, &new_ids);
+            if rows == RowsOfCopiedDatabases::Left
+                && let Some(database) = &mut copy.database
+            {
+                database.source_mut().clear_rows();
+            }
             if original.id == page_id {
                 copy.parent = new_parent;
                 if !copy.blocks[0].text.is_empty() {
@@ -257,6 +308,20 @@ impl Workspace {
         self.revision += 1;
         Some(copy_id)
     }
+}
+
+/// Above this many rows, the apps ask before copying the databases of a
+/// page with their rows, or with their properties and views only
+/// ([`Workspace::copy_page_without_rows`], ADR 0023).
+pub const MANY_ROWS_TO_COPY: usize = 100;
+
+/// Whether a copied branch takes the rows of its databases along.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowsOfCopiedDatabases {
+    /// The rows are copied, with their sub-pages.
+    Copied,
+    /// The databases are copied empty: properties and views only.
+    Left,
 }
 
 /// A copy of `original` under its new id, with new block ids, and every
@@ -296,6 +361,35 @@ mod tests {
             page,
             caret: Caret::new(0, 0),
         }
+    }
+
+    #[test]
+    fn a_page_copied_without_rows_copies_its_databases_empty() {
+        let mut workspace = Workspace::new();
+        let notes = workspace.create_page("Notes");
+        let books = workspace.create_sub_database(notes, 1, "Books").unwrap();
+        let author = workspace
+            .add_property(books, "Author", crate::PropertyType::Text)
+            .unwrap();
+        let dune = workspace.add_database_row(books, "Dune").unwrap();
+        workspace.create_sub_page(dune, 1, "Notes on Dune").unwrap();
+        workspace.add_database_row(books, "Emma").unwrap();
+        assert_eq!(workspace.rows_copied_with(notes), 2);
+        let document_count = workspace.index.len();
+
+        let copy = workspace
+            .copy_page_without_rows(notes, PagePlace::After(notes))
+            .unwrap();
+        let books_copy = workspace.info(copy).unwrap().children[0];
+        workspace.open_database(books_copy);
+        let copied = workspace.database(books_copy).unwrap();
+        assert!(copied.source().rows().is_empty());
+        assert!(copied.source().property(author).is_some());
+        // Only the page and its database were copied: no row, no sub-page
+        // of a row.
+        assert_eq!(workspace.index.len(), document_count + 2);
+        assert_eq!(workspace.rows_copied_with(copy), 0);
+        assert_eq!(workspace.validate(), Ok(()));
     }
 
     /// Top-level pages a, b, c; b holds b1 and b2.

@@ -165,6 +165,12 @@ impl Database {
         self.views.iter().find(|candidate| candidate.id == view)
     }
 
+    /// Adds `view` after the database's views. Only the workspace calls
+    /// this ("Push to data source"), after tidying it for the data source.
+    pub(crate) fn push_view(&mut self, view: View) {
+        self.views.push(view);
+    }
+
     /// The views of the database, lent with its data source to change them
     /// (add a view, sort, filter, hide a property…).
     pub fn views_mut(&mut self) -> ViewsEditor<'_> {

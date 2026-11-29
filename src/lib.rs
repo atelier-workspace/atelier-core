@@ -92,7 +92,7 @@ pub use storage::{
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use workspace::{
     AssetError, AssetReader, DataSourceState, DocumentInfo, DocumentKind, EditKind, ImageKind,
-    MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion, PagePlace,
-    PageStore, PendingAsset, StoreChanges, StoreError, StoredDocument, TidyUp, ViewSource,
-    ViewStart, ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings, image_size,
+    MANY_ROWS_TO_COPY, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion,
+    PagePlace, PageStore, PendingAsset, StoreChanges, StoreError, StoredDocument, TidyUp,
+    ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings, image_size,
 };

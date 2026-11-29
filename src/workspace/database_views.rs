@@ -233,6 +233,52 @@ impl Workspace {
         Ok(result)
     }
 
+    /// "Push to data source": adds a copy of a view block's view to the
+    /// database's own views, after the last one, and returns its id. Its
+    /// name gets a number when the database already has a view of that
+    /// name ("Table 2"). The block keeps its view: nothing is ever synced
+    /// (ADR 0023). One undo step.
+    ///
+    /// Refused if `owner` isn't a view block, or the view isn't one of its
+    /// views.
+    pub fn push_view_to_data_source(
+        &mut self,
+        owner: ViewsOwner,
+        view_id: ViewId,
+    ) -> Result<ViewId, DatabaseError> {
+        let ViewsOwner::Block { block, .. } = owner else {
+            return Err(DatabaseError::UnknownView(view_id));
+        };
+        let database_id = owner.database();
+        let source = self
+            .open_database(database_id)
+            .ok_or(DatabaseError::NotADatabase(database_id))?
+            .source()
+            .clone();
+        if let ViewsOwner::Block { page, .. } = owner {
+            self.open_page(page);
+        }
+        let mut pushed = self
+            .views(owner)
+            .ok_or(DatabaseError::NotAViewBlock(block))?
+            .iter()
+            .find(|view| view.id == view_id)
+            .ok_or(DatabaseError::UnknownView(view_id))?
+            .copy_with_new_id();
+        pushed.tidy_for(&source);
+        let database_views = self
+            .views(ViewsOwner::Database(database_id))
+            .unwrap_or_default();
+        pushed.name = unused_view_name(&pushed.name, database_views);
+        let pushed_id = pushed.id;
+        self.edit_page(database_id, |database_page| {
+            if let Some(database) = &mut database_page.database {
+                database.push_view(pushed);
+            }
+        });
+        Ok(pushed_id)
+    }
+
     /// Whether the database a view block shows can still be shown: present,
     /// in the trash, or deleted for good.
     pub fn data_source_state(&self, database_id: DocumentId) -> DataSourceState {
@@ -282,6 +328,19 @@ impl Workspace {
             .map(|info| info.id)
             .collect()
     }
+}
+
+/// `name`, or `name` followed by the first number that no view in `views`
+/// is called ("Table 2", "Table 3"…).
+fn unused_view_name(name: &str, views: &[View]) -> String {
+    let is_taken = |candidate: &str| views.iter().any(|view| view.name == candidate);
+    if !is_taken(name) {
+        return name.to_string();
+    }
+    (2..)
+        .map(|number| format!("{name} {number}"))
+        .find(|candidate| !is_taken(candidate))
+        .expect("a list of views is finite")
 }
 
 /// Copies of `views` with fresh ids, for a block that starts from them.
@@ -532,6 +591,47 @@ mod tests {
         // No page shows "Books" any more: it comes back to the top level.
         workspace.move_to_trash(notes).unwrap();
         assert_eq!(workspace.top_level_in_sidebar(), [books, tasks]);
+    }
+
+    #[test]
+    fn pushing_a_block_view_adds_a_copy_to_the_database() {
+        let (mut workspace, notes, books, block) = notes_showing_books();
+        let owner = block_owner(notes, block, books);
+        let block_view = workspace.views(owner).unwrap()[0].id;
+        workspace
+            .edit_views(owner, |views| {
+                views.set_view_layout(block_view, ViewLayout::Gallery)
+            })
+            .unwrap();
+        let pushed = workspace
+            .push_view_to_data_source(owner, block_view)
+            .unwrap();
+        let database_views = workspace.database(books).unwrap().views();
+        assert_eq!(database_views.len(), 2);
+        let copy = &database_views[1];
+        // The database already had a "Table": the copy gets a number.
+        assert_eq!((copy.id, copy.name.as_str()), (pushed, "Table 2"));
+        assert_eq!(copy.layout, ViewLayout::Gallery);
+        assert_ne!(copy.id, block_view);
+        // Nothing is synced: the block keeps its own view.
+        assert_eq!(workspace.views(owner).unwrap()[0].id, block_view);
+        assert_eq!(workspace.validate(), Ok(()));
+        // A database's own view can't be pushed.
+        assert!(
+            workspace
+                .push_view_to_data_source(ViewsOwner::Database(books), pushed)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unused_view_names_get_the_first_free_number() {
+        let views = [
+            View::new("Table", ViewLayout::Table),
+            View::new("Table 2", ViewLayout::Table),
+        ];
+        assert_eq!(unused_view_name("Board", &views), "Board");
+        assert_eq!(unused_view_name("Table", &views), "Table 3");
     }
 
     #[test]
