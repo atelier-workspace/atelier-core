@@ -1,4 +1,4 @@
-//! Writing an import into the workspace (ADR 0024, step 2b): the shared
+//! Writing an import into the workspace (ADR 0024, steps 2b and 3): the shared
 //! writer that turns an [`ImportedTree`] into pages and databases.
 //!
 //! Every document of the import is built in memory first (pages with
@@ -13,18 +13,20 @@
 //! block) moves to the top level, marked as made in a page, as one made in
 //! Atelier would be (ADR 0023).
 //!
-//! A database's rows and values come in the next step (ADR 0024, step 3):
-//! for now an imported database holds its title and icon.
+//! Databases are read first ([`read_database_content`]): their rows are the
+//! pages they list (not their templates), and the pages that show them copy
+//! their views. A database gets its properties and rows; each row page gets
+//! its values, and the files of its file properties at its top.
 
 use std::collections::{HashMap, HashSet};
 
 use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::database::View;
-use crate::ids::DocumentId;
+use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
-    ExportFiles, ImportError, ImportedBlock, ImportedIcon, ImportedKind, ImportedPage,
-    ImportedTree, read_page_content, read_page_export,
+    ExportFiles, ImportError, ImportedBlock, ImportedDatabase, ImportedIcon, ImportedKind,
+    ImportedPage, ImportedTree, read_database_content, read_page_content, read_page_export,
 };
 use crate::page::{Page, PageCover, PageIcon};
 
@@ -64,7 +66,11 @@ impl Workspace {
     /// Adds the documents of `tree` to the workspace (see
     /// [`Workspace::import_export`]).
     pub fn import_tree(&mut self, export: &mut ExportFiles, tree: &ImportedTree) -> ImportReport {
-        let mut writer = ImportWriter::new(tree);
+        let databases: HashMap<usize, ImportedDatabase> = (0..tree.documents.len())
+            .filter(|&index| tree.documents[index].kind == ImportedKind::Database)
+            .map(|index| (index, read_database_content(export, tree, index)))
+            .collect();
+        let mut writer = ImportWriter::new(tree, databases);
         // Databases first: the pages showing them copy their views.
         for &index in &writer.order.clone() {
             if tree.documents[index].kind == ImportedKind::Database {
@@ -83,9 +89,13 @@ impl Workspace {
 /// The import being built.
 struct ImportWriter<'tree> {
     tree: &'tree ImportedTree,
-    /// The documents imported in this step, parents before children: the
-    /// rows of databases (and what they hold) wait for step 3.
+    /// The documents imported, parents before children.
     order: Vec<usize>,
+    /// The databases read, by index in the tree.
+    databases: HashMap<usize, ImportedDatabase>,
+    /// The properties each built database gave its imported properties, in
+    /// the same order (`None` when one was refused).
+    property_ids: HashMap<usize, Vec<Option<PropertyId>>>,
     /// The parent of each imported document (an index in the tree), `None`
     /// at the top level.
     parent_of: HashMap<usize, Option<usize>>,
@@ -98,7 +108,7 @@ struct ImportWriter<'tree> {
 }
 
 impl<'tree> ImportWriter<'tree> {
-    fn new(tree: &'tree ImportedTree) -> Self {
+    fn new(tree: &'tree ImportedTree, databases: HashMap<usize, ImportedDatabase>) -> Self {
         let mut order = Vec::new();
         let mut parent_of = HashMap::new();
         let mut pending: Vec<(usize, Option<usize>)> = tree
@@ -114,19 +124,29 @@ impl<'tree> ImportWriter<'tree> {
             order.push(index);
             parent_of.insert(index, parent);
             let document = &tree.documents[index];
-            if document.kind == ImportedKind::Page {
-                pending.extend(
+            match databases.get(&index) {
+                // A database's children are its rows: not its templates.
+                Some(database) => pending.extend(
+                    database
+                        .rows
+                        .iter()
+                        .rev()
+                        .map(|row| (row.document, Some(index))),
+                ),
+                None => pending.extend(
                     document
                         .children
                         .iter()
                         .rev()
                         .map(|&child| (child, Some(index))),
-                );
+                ),
             }
         }
         Self {
             tree,
             order,
+            databases,
+            property_ids: HashMap::new(),
             parent_of,
             built: HashMap::new(),
             moved_to_top_level: HashSet::new(),
@@ -163,6 +183,33 @@ impl<'tree> ImportWriter<'tree> {
         if let Ok(content) = &content {
             database.icon = page_icon(content, &mut notes);
             database.cover = page_cover(workspace, export, content, &mut notes);
+        }
+        if let (Some(imported), Some(built)) = (self.databases.get(&index), &mut database.database)
+        {
+            notes.extend(imported.notes.iter().cloned());
+            let source = built.source_mut();
+            let title_property = source.title_property().id;
+            // Renaming a property only fails for an unknown one.
+            let _ = source.rename_property(
+                title_property,
+                imported.title_name.clone(),
+                std::iter::empty(),
+            );
+            let ids = imported
+                .properties
+                .iter()
+                .map(|property| {
+                    let added = source.add_property(property.name.clone(), property.kind.clone());
+                    if added.is_err() {
+                        note(&mut notes, "a property couldn't be added");
+                    }
+                    added.ok()
+                })
+                .collect();
+            self.property_ids.insert(index, ids);
+            for row in &imported.rows {
+                source.add_row(self.id_of(row.document));
+            }
         }
         self.built.insert(index, database);
         self.keep_notes(index, title, notes);
@@ -227,7 +274,10 @@ impl<'tree> ImportWriter<'tree> {
                     }
                 }
                 ImportedBlock::DatabaseView { database, depth } => {
-                    let Some(database_index) = self.index_with_id(*database) else {
+                    let shown = self
+                        .index_with_id(*database)
+                        .filter(|&index| self.tree.documents[index].kind == ImportedKind::Database);
+                    let Some(database_index) = shown else {
                         note(
                             &mut notes,
                             "a database shown in the page isn't in the export",
@@ -269,10 +319,39 @@ impl<'tree> ImportWriter<'tree> {
                 ));
             }
         }
+        let parent = self.parent_of.get(&index).copied().flatten();
+        let row = parent.and_then(|database| {
+            self.databases
+                .get(&database)?
+                .rows
+                .iter()
+                .find(|row| row.document == index)
+                .map(|row| (database, row.clone()))
+        });
+        // A row's files (from its file properties) go first, after the
+        // title.
+        if let Some((_, row)) = &row {
+            let mut file_blocks = Vec::new();
+            for path in &row.files {
+                let name = path
+                    .rsplit_once('/')
+                    .map_or(path.as_str(), |(_, name)| name);
+                let is_image = has_image_extension(name);
+                if let Some(block) =
+                    file_block(workspace, export, path, name, is_image, 0, &mut notes)
+                {
+                    file_blocks.push(block);
+                }
+            }
+            blocks.splice(1..1, file_blocks);
+        }
         let mut page = Page::from_blocks(blocks);
         page.id = document.id;
         page.icon = page_icon(&content, &mut notes);
         page.cover = page_cover(workspace, export, &content, &mut notes);
+        if let Some((database_index, row)) = row {
+            self.set_values(database_index, &row.values, &mut page, &mut notes);
+        }
         page.normalize_depths();
         if page.validate().is_err() {
             for block in &mut page.blocks {
@@ -282,6 +361,36 @@ impl<'tree> ImportWriter<'tree> {
         }
         self.built.insert(index, page);
         self.keep_notes(index, content.title, notes);
+    }
+
+    /// Gives a row page its values in its database's properties.
+    fn set_values(
+        &self,
+        database_index: usize,
+        values: &[(usize, crate::database::PropertyValue)],
+        page: &mut Page,
+        notes: &mut Vec<String>,
+    ) {
+        let Some(source) = self
+            .built
+            .get(&database_index)
+            .and_then(|database| database.database.as_ref())
+            .map(|database| database.source())
+        else {
+            return;
+        };
+        let ids = &self.property_ids[&database_index];
+        for (property, value) in values {
+            let Some(Some(property_id)) = ids.get(*property) else {
+                continue;
+            };
+            if source
+                .set_value(&mut page.properties, *property_id, value.clone())
+                .is_err()
+            {
+                note(notes, "a value that doesn't fit its property was left out");
+            }
+        }
     }
 
     fn keep_notes(&mut self, index: usize, title: String, notes: Vec<String>) {
@@ -416,6 +525,14 @@ fn page_cover(
         note(notes, "its cover couldn't be added");
     }
     image.map(PageCover::centered)
+}
+
+/// Whether a file's name says it is an image Atelier shows.
+fn has_image_extension(name: &str) -> bool {
+    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    ["png", "jpg", "jpeg", "gif", "webp"]
+        .iter()
+        .any(|image| extension.eq_ignore_ascii_case(image))
 }
 
 /// Adds a note, once.

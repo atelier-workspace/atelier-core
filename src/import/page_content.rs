@@ -410,9 +410,11 @@ impl PageReader<'_> {
     /// A database shown in the page: found by the link to it, or by its
     /// rows, or by its title.
     fn read_database_view(&mut self, collection: ElementRef, depth: usize) {
+        // A link to the database itself (a table of rows links to rows,
+        // which are not it).
         let by_link = descendants(collection)
             .filter_map(|link| link.value().attr("href"))
-            .find_map(|href| self.document_with_id(&id_in_file_name(href)?));
+            .find_map(|href| self.database_with_id(&id_in_file_name(href)?));
         let by_rows = || {
             descendants(collection)
                 .filter_map(|row| row.value().attr("data-notion-page-id"))
@@ -630,6 +632,15 @@ impl PageReader<'_> {
         self.tree.find(&id).map(|document| document.id)
     }
 
+    /// The workspace id of the imported database with this source id.
+    fn database_with_id(&self, id: &str) -> Option<DocumentId> {
+        let id = id.replace('-', "");
+        self.tree
+            .find(&id)
+            .filter(|document| document.kind == ImportedKind::Database)
+            .map(|document| document.id)
+    }
+
     /// The database of the import holding this row.
     fn database_holding(&self, row: &str) -> Option<DocumentId> {
         let row = row.replace('-', "");
@@ -673,7 +684,7 @@ fn icon_of(written: &str) -> Option<ImportedIcon> {
 }
 
 /// A date written `2025-03-24`, or `2026-11-28T21:12` with a time.
-fn date_of(written: &str) -> Option<CalendarDate> {
+pub(super) fn date_of(written: &str) -> Option<CalendarDate> {
     let (day, time) = written.split_once('T').unwrap_or((written, ""));
     let mut parts = day.split('-');
     let year = parts.next()?.parse().ok()?;
@@ -687,7 +698,7 @@ fn date_of(written: &str) -> Option<CalendarDate> {
 }
 
 /// The id in a file name or link (`Title%20<id>.html`, `…_all.csv`).
-fn id_in_file_name(link: &str) -> Option<String> {
+pub(super) fn id_in_file_name(link: &str) -> Option<String> {
     let decoded = percent_decode(link);
     let name = decoded.rsplit('/').next()?;
     let stem = name
@@ -706,7 +717,7 @@ fn is_web_address(link: &str) -> bool {
 }
 
 /// A link's path with its `%20`-style escapes read back.
-fn percent_decode(link: &str) -> String {
+pub(super) fn percent_decode(link: &str) -> String {
     let bytes = link.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -730,7 +741,7 @@ fn percent_decode(link: &str) -> String {
 }
 
 /// `relative` seen from `folder`, with `..` and `.` resolved.
-fn resolve(folder: &str, relative: &str) -> String {
+pub(super) fn resolve(folder: &str, relative: &str) -> String {
     let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
     for part in relative.split('/') {
         match part {

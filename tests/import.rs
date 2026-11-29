@@ -9,7 +9,8 @@
 use std::path::PathBuf;
 
 use atelier_core::{
-    BlockKind, DocumentId, DocumentKind, ExportFiles, ImportedBlock, ImportedIcon, ImportedKind,
+    BlockKind, Currency, DocumentId, DocumentKind, ExportFiles, ImportedBlock, ImportedIcon,
+    ImportedKind, NumberFormat, NumberStyle, OptionColor, PropertyType, PropertyValue,
     SqlitePageStore, Workspace, read_page_content, read_page_export,
 };
 
@@ -291,7 +292,8 @@ fn importing_a_whole_workspace_creates_its_pages_files_and_databases() {
             .notes
             .contains(&"tabs became toggles".to_string())
     );
-    assert_eq!(report.created.len(), workspace.root_documents().len() + 4);
+    // The top level, 4 sub-pages and 4 database rows.
+    assert_eq!(report.created.len(), workspace.root_documents().len() + 8);
 }
 
 #[test]
@@ -353,4 +355,104 @@ fn an_import_survives_saving_and_reopening() {
     let reopened = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
     assert_eq!(reopened.root_documents().len(), count);
     assert_eq!(reopened.validate(), Ok(()));
+}
+
+#[test]
+fn a_linked_view_in_page_exports_shows_the_database_not_a_row() {
+    // The view's table links its rows first: the database is found
+    // through them, never taken for one of them.
+    let mut workspace = Workspace::new();
+    workspace
+        .import_export(&mut export_of(&[
+            "projects-database.zip",
+            "linked-view.zip",
+        ]))
+        .unwrap();
+    assert_eq!(workspace.validate(), Ok(()));
+    let showing = workspace
+        .root_documents()
+        .iter()
+        .copied()
+        .find(|&document| title_in(&workspace, document) == "Project view in a Page")
+        .unwrap();
+    let BlockKind::DatabaseView { database } = workspace.page(showing).unwrap().blocks[1].kind
+    else {
+        panic!("a view block");
+    };
+    assert_eq!(
+        workspace.info(database).unwrap().kind,
+        DocumentKind::Database
+    );
+}
+
+#[test]
+fn an_imported_database_gets_its_properties_rows_and_values() {
+    let mut workspace = Workspace::new();
+    workspace
+        .import_export(&mut export_of(&["projects-database.zip"]))
+        .unwrap();
+    assert_eq!(workspace.validate(), Ok(()));
+    let projects = workspace.root_documents()[0];
+    let database = workspace.open_database(projects).unwrap().clone();
+    let source = database.source();
+    assert_eq!(source.title_property().name, "Project name");
+    // Its three rows in the table's order; the template is left out.
+    let rows: Vec<String> = source
+        .rows()
+        .iter()
+        .map(|&row| title_in(&workspace, row))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "Quarterly sales planning",
+            "Revamp new hire onboarding",
+            "Public launch of iOS app",
+        ]
+    );
+    let property = |name: &str| {
+        source
+            .properties()
+            .iter()
+            .find(|property| property.name == name)
+            .unwrap()
+            .clone()
+    };
+    let budget = property("Budget");
+    assert_eq!(
+        budget.kind,
+        PropertyType::Number {
+            format: NumberFormat {
+                style: NumberStyle::Currency(Currency::Dollar),
+                decimal_places: None,
+            }
+        }
+    );
+    let priority = property("Priority");
+    let PropertyType::Select { options } = &priority.kind else {
+        panic!("a select");
+    };
+    let medium = options
+        .iter()
+        .find(|option| option.name == "Medium")
+        .unwrap();
+    assert_eq!(medium.color, OptionColor::Yellow);
+    let quarterly = source.rows()[0];
+    let values = workspace.property_values(quarterly).unwrap();
+    assert_eq!(
+        source.visible_value(values, budget.id),
+        Some(&PropertyValue::Number(12000.))
+    );
+    assert_eq!(
+        source.visible_value(values, priority.id),
+        Some(&PropertyValue::Select(medium.id))
+    );
+    assert_eq!(
+        source.visible_value(values, property("Assignee").id),
+        Some(&PropertyValue::Text("Sample Person".into()))
+    );
+    // The files of its file properties sit at the top of its page.
+    let page = workspace.open_page(quarterly).unwrap();
+    assert!(matches!(page.blocks[1].kind, BlockKind::Image { .. }));
+    assert!(matches!(page.blocks[2].kind, BlockKind::File { .. }));
 }
