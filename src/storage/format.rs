@@ -330,20 +330,31 @@ mod tests {
                 .source_mut()
                 .add_property("Score", crate::PropertyType::Text)
                 .unwrap();
-            let view = database.add_view("Short", crate::ViewLayout::Table);
-            database.set_property_hidden(view, score, true).unwrap();
+            let view = database
+                .views_mut()
+                .add_view("Short", crate::ViewLayout::Table);
+            database
+                .views_mut()
+                .set_property_hidden(view, score, true)
+                .unwrap();
             database
                 .source_mut()
                 .set_property_icon(score, Some(crate::PageIcon::emoji("⭐")))
                 .unwrap();
             database
+                .views_mut()
                 .set_view_icon(view, Some(crate::PageIcon::symbol("book")))
                 .unwrap();
-            database.set_column_width(view, score, 240.).unwrap();
             database
+                .views_mut()
+                .set_column_width(view, score, 240.)
+                .unwrap();
+            database
+                .views_mut()
                 .set_sort(view, score, crate::SortDirection::Descending)
                 .unwrap();
             database
+                .views_mut()
                 .add_filter(
                     view,
                     crate::Filter {

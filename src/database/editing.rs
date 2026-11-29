@@ -385,7 +385,7 @@ impl Database {
         pages_in_database: impl IntoIterator<Item = &'page mut PagePropertiesValues>,
     ) -> Result<(), DatabaseError> {
         self.source.remove_property(property, pages_in_database)?;
-        self.forget_property_in_views(property);
+        self.views_mut().forget_property(property);
         Ok(())
     }
 
@@ -402,8 +402,9 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         self.source
             .change_property_type(property, new_kind, pages_in_database)?;
-        self.tidy_filters_of(property);
-        self.tidy_boards_of(property);
+        let mut views = self.views_mut();
+        views.tidy_filters_of(property);
+        views.tidy_boards_of(property);
         Ok(())
     }
 
@@ -418,7 +419,7 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         self.source
             .remove_option(property, option, pages_in_database)?;
-        self.tidy_filters_of(property);
+        self.views_mut().tidy_filters_of(property);
         Ok(())
     }
 }

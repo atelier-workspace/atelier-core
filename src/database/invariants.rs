@@ -208,13 +208,13 @@ impl Database {
                 }
             }
             for filter in &view.filters {
-                self.check_filter(filter)?;
+                self.source.check_filter(filter)?;
             }
             if let super::ViewLayout::Board {
                 group_by: Some(property),
             } = view.layout
             {
-                self.check_group_by(property)?;
+                self.source.check_group_by(property)?;
             }
         }
         Ok(())

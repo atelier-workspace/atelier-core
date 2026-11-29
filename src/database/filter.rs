@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use super::date_filter::{DateComparison, DateTarget, date_matches};
 use super::{
-    Database, DatabaseError, PropertyType, PropertyValue, RowContent, View, comparable_text,
+    DataSource, DatabaseError, PropertyType, PropertyValue, RowContent, View, ViewsEditor,
+    comparable_text,
 };
 use crate::dates::CalendarDate;
 use crate::ids::{PropertyId, SelectOptionId, ViewId};
@@ -251,12 +252,12 @@ fn chosen_options(value: Option<&PropertyValue>) -> Vec<SelectOptionId> {
     }
 }
 
-impl Database {
+impl ViewsEditor<'_> {
     /// Adds a filter at the end of a view's filters, and returns its
     /// position. Refused, changing nothing, for an unknown view or
     /// property, or a condition that doesn't fit the property's type.
     pub fn add_filter(&mut self, view: ViewId, filter: Filter) -> Result<usize, DatabaseError> {
-        self.check_filter(&filter)?;
+        self.source.check_filter(&filter)?;
         let view = self.view_mut(view)?;
         view.filters.push(filter);
         Ok(view.filters.len() - 1)
@@ -264,14 +265,14 @@ impl Database {
 
     /// Replaces the filter at `position` in a view's filters (to change
     /// its property or its condition). Refused like
-    /// [`Database::add_filter`], or for a position with no filter.
+    /// [`ViewsEditor::add_filter`], or for a position with no filter.
     pub fn set_filter(
         &mut self,
         view: ViewId,
         position: usize,
         filter: Filter,
     ) -> Result<(), DatabaseError> {
-        self.check_filter(&filter)?;
+        self.source.check_filter(&filter)?;
         let slot = self
             .view_mut(view)?
             .filters
@@ -292,6 +293,36 @@ impl Database {
         Ok(())
     }
 
+    /// Keeps the filters on a property valid after its options or its type
+    /// changed: removed options leave the option lists, and filters whose
+    /// condition no longer fits the type are removed.
+    pub(super) fn tidy_filters_of(&mut self, property: PropertyId) {
+        let Some(kind) = self
+            .source
+            .property(property)
+            .map(|found| found.kind.clone())
+        else {
+            return;
+        };
+        let known_options = kind.option_ids();
+        for view in self.views.iter_mut() {
+            for filter in &mut view.filters {
+                if filter.property != property {
+                    continue;
+                }
+                if let FilterCondition::IsAnyOf(options) | FilterCondition::IsNoneOf(options) =
+                    &mut filter.condition
+                {
+                    options.retain(|option| known_options.contains(option));
+                }
+            }
+            view.filters
+                .retain(|filter| filter.property != property || filter.condition.fits(&kind));
+        }
+    }
+}
+
+impl DataSource {
     /// Whether a row passes every filter of a view, seen from `today`.
     pub(super) fn passes_filters(
         &self,
@@ -300,14 +331,14 @@ impl Database {
         today: CalendarDate,
     ) -> bool {
         view.filters.iter().all(|filter| {
-            let Some(property) = self.source.property(filter.property) else {
+            let Some(property) = self.property(filter.property) else {
                 return true;
             };
             if property.kind == PropertyType::Title {
                 let title = PropertyValue::Text(row.title.to_string());
                 return filter.condition.matches(Some(&title), today);
             }
-            let value = self.source.visible_value(row.values, property.id);
+            let value = self.visible_value(row.values, property.id);
             filter.condition.matches(value, today)
         })
     }
@@ -326,7 +357,7 @@ impl Database {
     ) -> Vec<(PropertyId, PropertyValue)> {
         let mut values: Vec<(PropertyId, PropertyValue)> = Vec::new();
         for filter in &view.filters {
-            let Some(property) = self.source.property(filter.property) else {
+            let Some(property) = self.property(filter.property) else {
                 continue;
             };
             if !property.kind.stores_value()
@@ -368,41 +399,12 @@ impl Database {
     /// fit the property's type.
     pub(super) fn check_filter(&self, filter: &Filter) -> Result<(), DatabaseError> {
         let property = self
-            .source
             .property(filter.property)
             .ok_or(DatabaseError::UnknownProperty(filter.property))?;
         if !filter.condition.fits(&property.kind) {
             return Err(DatabaseError::FilterNotAccepted(filter.property));
         }
         Ok(())
-    }
-
-    /// Keeps the filters on a property valid after its options or its type
-    /// changed: removed options leave the option lists, and filters whose
-    /// condition no longer fits the type are removed.
-    pub(super) fn tidy_filters_of(&mut self, property: PropertyId) {
-        let Some(kind) = self
-            .source
-            .property(property)
-            .map(|found| found.kind.clone())
-        else {
-            return;
-        };
-        let known_options = kind.option_ids();
-        for view in &mut self.views {
-            for filter in &mut view.filters {
-                if filter.property != property {
-                    continue;
-                }
-                if let FilterCondition::IsAnyOf(options) | FilterCondition::IsNoneOf(options) =
-                    &mut filter.condition
-                {
-                    options.retain(|option| known_options.contains(option));
-                }
-            }
-            view.filters
-                .retain(|filter| filter.property != property || filter.condition.fits(&kind));
-        }
     }
 }
 
@@ -411,6 +413,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::database::Database;
     use crate::database::{OptionColor, PagePropertiesValues};
     use crate::ids::DocumentId;
 
@@ -432,6 +435,7 @@ mod tests {
             })
             .collect();
         database
+            .source()
             .rows_in_view(
                 &database.views()[0],
                 &contents,
@@ -503,6 +507,7 @@ mod tests {
             ],
         );
         database
+            .views_mut()
             .add_filter(
                 view,
                 filter(cell, FilterCondition::TextContains("EMILE".into())),
@@ -511,6 +516,7 @@ mod tests {
         assert_eq!(shown_titles(&database, &rows), ["a"]);
 
         database
+            .views_mut()
             .set_filter(
                 view,
                 0,
@@ -520,6 +526,7 @@ mod tests {
         assert_eq!(shown_titles(&database, &rows), ["b"]);
 
         database
+            .views_mut()
             .set_filter(
                 view,
                 0,
@@ -537,6 +544,7 @@ mod tests {
         );
         let title = database.source().title_property().id;
         database
+            .views_mut()
             .add_filter(
                 view,
                 filter(title, FilterCondition::TextContains("dune".into())),
@@ -550,6 +558,7 @@ mod tests {
         let (mut database, rows, cell, view) =
             database_with(PropertyType::Text, vec![("a", text("x")), ("b", None)]);
         database
+            .views_mut()
             .add_filter(
                 view,
                 filter(cell, FilterCondition::TextContains("  ".into())),
@@ -569,10 +578,12 @@ mod tests {
             ],
         );
         database
+            .views_mut()
             .add_filter(view, filter(cell, FilterCondition::IsEmpty))
             .unwrap();
         assert_eq!(shown_titles(&database, &rows), ["blank", "missing"]);
         database
+            .views_mut()
             .set_filter(view, 0, filter(cell, FilterCondition::IsNotEmpty))
             .unwrap();
         assert_eq!(shown_titles(&database, &rows), ["filled"]);
@@ -592,12 +603,14 @@ mod tests {
             ],
         );
         database
+            .views_mut()
             .add_filter(
                 view,
                 filter(cell, FilterCondition::NumberGreaterThan(Some(10.))),
             )
             .unwrap();
         database
+            .views_mut()
             .add_filter(
                 view,
                 filter(cell, FilterCondition::NumberLessThan(Some(50.))),
@@ -605,6 +618,7 @@ mod tests {
             .unwrap();
         assert_eq!(shown_titles(&database, &rows), ["twenty"]);
         database
+            .views_mut()
             .set_filter(
                 view,
                 1,
@@ -643,10 +657,12 @@ mod tests {
                 .unwrap();
         }
         database
+            .views_mut()
             .add_filter(view, filter(cell, FilterCondition::IsAnyOf(vec![novel])))
             .unwrap();
         assert_eq!(shown_titles(&database, &rows), ["novel", "both"]);
         database
+            .views_mut()
             .set_filter(
                 view,
                 0,
@@ -667,6 +683,7 @@ mod tests {
             ],
         );
         database
+            .views_mut()
             .add_filter(view, filter(cell, FilterCondition::IsChecked(false)))
             .unwrap();
         assert_eq!(shown_titles(&database, &rows), ["unticked", "never"]);
@@ -684,9 +701,11 @@ mod tests {
         );
         let title = database.source().title_property().id;
         database
+            .views_mut()
             .add_filter(view, filter(cell, FilterCondition::IsNotEmpty))
             .unwrap();
         database
+            .views_mut()
             .set_sort(view, title, crate::database::SortDirection::Ascending)
             .unwrap();
         assert_eq!(shown_titles(&database, &rows), ["Dune", "Sapiens"]);
@@ -698,16 +717,20 @@ mod tests {
     fn filters_that_do_not_fit_are_refused() {
         let (mut database, _, cell, view) = database_with(PropertyType::Text, vec![]);
         assert_eq!(
-            database.add_filter(view, filter(cell, FilterCondition::IsChecked(true))),
+            database
+                .views_mut()
+                .add_filter(view, filter(cell, FilterCondition::IsChecked(true))),
             Err(DatabaseError::FilterNotAccepted(cell))
         );
         let unknown = PropertyId::new();
         assert_eq!(
-            database.add_filter(view, filter(unknown, FilterCondition::IsEmpty)),
+            database
+                .views_mut()
+                .add_filter(view, filter(unknown, FilterCondition::IsEmpty)),
             Err(DatabaseError::UnknownProperty(unknown))
         );
         assert_eq!(
-            database.remove_filter(view, 0),
+            database.views_mut().remove_filter(view, 0),
             Err(DatabaseError::UnknownFilter(0))
         );
         assert!(database.view(view).unwrap().filters.is_empty());
@@ -717,7 +740,9 @@ mod tests {
             .add_property("Created", PropertyType::CreatedTime)
             .unwrap();
         assert_eq!(
-            database.add_filter(view, filter(created, FilterCondition::IsEmpty)),
+            database
+                .views_mut()
+                .add_filter(view, filter(created, FilterCondition::IsEmpty)),
             Err(DatabaseError::FilterNotAccepted(created))
         );
     }
@@ -737,12 +762,14 @@ mod tests {
                 .unwrap()
         });
         database
+            .views_mut()
             .add_filter(
                 view,
                 filter(cell, FilterCondition::IsAnyOf(vec![red, blue])),
             )
             .unwrap();
         database
+            .views_mut()
             .add_filter(view, filter(cell, FilterCondition::IsNotEmpty))
             .unwrap();
 
@@ -832,10 +859,10 @@ mod tests {
                 FilterCondition::TextIs("x".into()),
             ),
         ] {
-            database.add_filter(view, new_filter).unwrap();
+            database.views_mut().add_filter(view, new_filter).unwrap();
         }
         assert_eq!(
-            database.values_for_new_row(
+            database.source().values_for_new_row(
                 database.view(view).unwrap(),
                 CalendarDate::new(2026, 11, 27).unwrap()
             ),
@@ -861,6 +888,7 @@ mod tests {
             ],
         );
         database
+            .views_mut()
             .add_filter(
                 view,
                 filter(cell, FilterCondition::DateBefore(Some(DateTarget::Today))),
@@ -868,6 +896,7 @@ mod tests {
             .unwrap();
         assert_eq!(shown_titles(&database, &rows), ["last week"]);
         database
+            .views_mut()
             .set_filter(
                 view,
                 0,
@@ -876,6 +905,7 @@ mod tests {
             .unwrap();
         assert_eq!(shown_titles(&database, &rows), ["this week", "today"]);
         database
+            .views_mut()
             .set_filter(view, 0, filter(cell, FilterCondition::DateOnOrAfter(None)))
             .unwrap();
         assert_eq!(
@@ -888,7 +918,9 @@ mod tests {
     fn date_filters_fit_date_properties_only_and_fill_new_rows() {
         let (mut database, _, cell, view) = database_with(PropertyType::Text, vec![]);
         assert_eq!(
-            database.add_filter(view, filter(cell, FilterCondition::DateIs(None))),
+            database
+                .views_mut()
+                .add_filter(view, filter(cell, FilterCondition::DateIs(None))),
             Err(DatabaseError::FilterNotAccepted(cell))
         );
         let due = database
@@ -896,6 +928,7 @@ mod tests {
             .add_property("Due", PropertyType::Date)
             .unwrap();
         database
+            .views_mut()
             .add_filter(
                 view,
                 filter(due, FilterCondition::DateIs(Some(DateTarget::Tomorrow))),
@@ -903,7 +936,9 @@ mod tests {
             .unwrap();
         let today = CalendarDate::new(2026, 11, 27).unwrap();
         assert_eq!(
-            database.values_for_new_row(database.view(view).unwrap(), today),
+            database
+                .source()
+                .values_for_new_row(database.view(view).unwrap(), today),
             vec![(
                 due,
                 PropertyValue::Date {
@@ -938,7 +973,7 @@ mod tests {
                 1 => FilterCondition::NumberGreaterThan(wanted),
                 _ => FilterCondition::NumberLessThan(wanted),
             };
-            database.add_filter(view, filter(cell, condition.clone())).unwrap();
+            database.views_mut().add_filter(view, filter(cell, condition.clone())).unwrap();
             let shown: Vec<usize> = shown_titles(&database, &rows)
                 .iter()
                 .map(|title| title.parse().unwrap())

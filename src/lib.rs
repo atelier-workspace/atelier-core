@@ -74,7 +74,7 @@ pub use database::{
     FIRST_VIEW_NAME, Filter, FilterCondition, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, NumberFormat,
     NumberStyle, OptionColor, PagePropertiesValues, PageProperty, Property, PropertyType,
     PropertyValue, RowContent, SelectOption, Sort, SortDirection, StatusGroup, StatusOption, View,
-    ViewLayout, can_group_by, comparable_text,
+    ViewLayout, ViewsEditor, can_group_by, comparable_text,
 };
 pub use dates::{CalendarDate, TimeOfDay};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};

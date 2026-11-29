@@ -11,7 +11,10 @@
 //! ([`ViewLayout::Board`]). Only select and status properties can group a
 //! board for now: a multi-select would put a row in several columns.
 
-use super::{Database, DatabaseError, PropertyType, PropertyValue, RowContent, View, ViewLayout};
+use super::{
+    DataSource, DatabaseError, PropertyType, PropertyValue, RowContent, View, ViewLayout,
+    ViewsEditor,
+};
 use crate::dates::CalendarDate;
 use crate::ids::{DocumentId, PropertyId, SelectOptionId, ViewId};
 
@@ -51,21 +54,7 @@ fn options_in_column_order(kind: &PropertyType) -> Vec<SelectOptionId> {
     }
 }
 
-impl Database {
-    /// The property a new board of this database groups by: its first
-    /// status property, or else its first select property.
-    pub fn default_group_by(&self) -> Option<PropertyId> {
-        let first_of = |wanted: fn(&PropertyType) -> bool| {
-            self.source
-                .properties()
-                .iter()
-                .find(|property| wanted(&property.kind))
-                .map(|property| property.id)
-        };
-        first_of(|kind| matches!(kind, PropertyType::Status { .. }))
-            .or_else(|| first_of(|kind| matches!(kind, PropertyType::Select { .. })))
-    }
-
+impl ViewsEditor<'_> {
     /// Makes a board group its rows by another property, or by none.
     /// Refused for a view that isn't a board, or a property that can't
     /// group a board (see [`can_group_by`]).
@@ -75,7 +64,7 @@ impl Database {
         group_by: Option<PropertyId>,
     ) -> Result<(), DatabaseError> {
         if let Some(property) = group_by {
-            self.check_group_by(property)?;
+            self.source.check_group_by(property)?;
         }
         match &mut self.view_mut(view)?.layout {
             ViewLayout::Board { group_by: current } => {
@@ -86,23 +75,11 @@ impl Database {
         }
     }
 
-    /// Refuses a property that doesn't exist or can't group a board.
-    pub(super) fn check_group_by(&self, property: PropertyId) -> Result<(), DatabaseError> {
-        let definition = self
-            .source
-            .property(property)
-            .ok_or(DatabaseError::UnknownProperty(property))?;
-        if !can_group_by(&definition.kind) {
-            return Err(DatabaseError::CannotGroupBy(property));
-        }
-        Ok(())
-    }
-
     /// Boards that group by `property` stop grouping when it no longer can
     /// (removed, or changed to another type).
     pub(super) fn tidy_boards_of(&mut self, property: PropertyId) {
-        let still_groups = self.check_group_by(property).is_ok();
-        for view in &mut self.views {
+        let still_groups = self.source.check_group_by(property).is_ok();
+        for view in self.views.iter_mut() {
             if let ViewLayout::Board { group_by } = &mut view.layout
                 && *group_by == Some(property)
                 && !still_groups
@@ -110,6 +87,32 @@ impl Database {
                 *group_by = None;
             }
         }
+    }
+}
+
+impl DataSource {
+    /// The property a new board of this database groups by: its first
+    /// status property, or else its first select property.
+    pub fn default_group_by(&self) -> Option<PropertyId> {
+        let first_of = |wanted: fn(&PropertyType) -> bool| {
+            self.properties()
+                .iter()
+                .find(|property| wanted(&property.kind))
+                .map(|property| property.id)
+        };
+        first_of(|kind| matches!(kind, PropertyType::Status { .. }))
+            .or_else(|| first_of(|kind| matches!(kind, PropertyType::Select { .. })))
+    }
+
+    /// Refuses a property that doesn't exist or can't group a board.
+    pub(super) fn check_group_by(&self, property: PropertyId) -> Result<(), DatabaseError> {
+        let definition = self
+            .property(property)
+            .ok_or(DatabaseError::UnknownProperty(property))?;
+        if !can_group_by(&definition.kind) {
+            return Err(DatabaseError::CannotGroupBy(property));
+        }
+        Ok(())
     }
 
     /// The columns of a board: the rows `view` shows (filtered and sorted,
@@ -127,7 +130,7 @@ impl Database {
         else {
             return None;
         };
-        let property = self.source.property(group_by)?;
+        let property = self.property(group_by)?;
         let mut columns: Vec<BoardColumn> = std::iter::once(None)
             .chain(
                 options_in_column_order(&property.kind)
@@ -144,7 +147,7 @@ impl Database {
         for page in self.rows_in_view(view, rows, today) {
             let option = values_by_page
                 .get(&page)
-                .and_then(|row| self.source.visible_value(row.values, group_by))
+                .and_then(|row| self.visible_value(row.values, group_by))
                 .and_then(|value| match value {
                     PropertyValue::Select(option) | PropertyValue::Status(option) => Some(*option),
                     _ => None,
@@ -164,6 +167,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::database::Database;
     use crate::database::{OptionColor, PagePropertiesValues, StatusGroup};
 
     /// A Friday.
@@ -187,7 +191,7 @@ mod tests {
             .source_mut()
             .add_property("Status", PropertyType::status_with_default_options())
             .unwrap();
-        let view = database.add_view(
+        let view = database.views_mut().add_view(
             "Board",
             ViewLayout::Board {
                 group_by: Some(status),
@@ -229,7 +233,9 @@ mod tests {
                 values,
             })
             .collect();
-        let columns = database.board_columns(database.view(view)?, &contents, today())?;
+        let columns = database
+            .source()
+            .board_columns(database.view(view)?, &contents, today())?;
         Some(
             columns
                 .into_iter()
@@ -275,6 +281,7 @@ mod tests {
         assert_eq!(columns.len(), 5);
         let contents: Vec<RowContent> = Vec::new();
         let options: Vec<Option<SelectOptionId>> = database
+            .source()
             .board_columns(database.view(view).unwrap(), &contents, today())
             .unwrap()
             .into_iter()
@@ -297,14 +304,14 @@ mod tests {
         let (mut database, _, view, rows) = board_with(&[("Dune", Some(0))]);
         let table = database.views()[0].id;
         assert_eq!(column_titles(&database, table, &rows), None);
-        database.set_board_group_by(view, None).unwrap();
+        database.views_mut().set_board_group_by(view, None).unwrap();
         assert_eq!(column_titles(&database, view, &rows), None);
     }
 
     #[test]
     fn the_default_group_is_the_first_status_then_the_first_select() {
         let mut database = Database::new();
-        assert_eq!(database.default_group_by(), None);
+        assert_eq!(database.source().default_group_by(), None);
         let kind = database
             .source_mut()
             .add_property(
@@ -314,12 +321,12 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(database.default_group_by(), Some(kind));
+        assert_eq!(database.source().default_group_by(), Some(kind));
         let status = database
             .source_mut()
             .add_property("Status", PropertyType::status_with_default_options())
             .unwrap();
-        assert_eq!(database.default_group_by(), Some(status));
+        assert_eq!(database.source().default_group_by(), Some(status));
     }
 
     #[test]
@@ -330,12 +337,12 @@ mod tests {
             .add_property("Note", PropertyType::Text)
             .unwrap();
         assert_eq!(
-            database.set_board_group_by(view, Some(note)),
+            database.views_mut().set_board_group_by(view, Some(note)),
             Err(DatabaseError::CannotGroupBy(note))
         );
         let table = database.views()[0].id;
         assert_eq!(
-            database.set_board_group_by(table, Some(status)),
+            database.views_mut().set_board_group_by(table, Some(status)),
             Err(DatabaseError::NotABoard(table))
         );
         database.views[1].layout = ViewLayout::Board {
@@ -369,7 +376,10 @@ mod tests {
                 },
             )
             .unwrap();
-        database.set_board_group_by(view, Some(kind)).unwrap();
+        database
+            .views_mut()
+            .set_board_group_by(view, Some(kind))
+            .unwrap();
         database
             .remove_property(kind, [&mut PagePropertiesValues::new()])
             .unwrap();

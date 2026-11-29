@@ -21,8 +21,8 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Database, DatabaseError, PagePropertiesValues, PropertyType, PropertyValue, View,
-    comparable_text,
+    DataSource, DatabaseError, PagePropertiesValues, PropertyType, PropertyValue, View,
+    ViewsEditor, comparable_text,
 };
 use crate::dates::CalendarDate;
 use crate::ids::{DocumentId, PropertyId, ViewId};
@@ -60,7 +60,7 @@ pub struct RowContent<'row> {
     pub values: &'row PagePropertiesValues,
 }
 
-impl Database {
+impl ViewsEditor<'_> {
     /// Sorts a view by a property. A property the view doesn't sort by yet
     /// becomes its last sort (the least important); one it already sorts by
     /// keeps its place and takes the new direction.
@@ -92,7 +92,9 @@ impl Database {
             .retain(|sort| sort.property != property);
         Ok(())
     }
+}
 
+impl DataSource {
     /// The rows a view shows, in the order it shows them. `rows` are the
     /// rows in their manual order (the order of [`DataSource::rows`](super::DataSource::rows)); the
     /// result keeps those passing the view's filters (see `filter`), seen
@@ -106,7 +108,7 @@ impl Database {
     /// let mut database = Database::new();
     /// let view = database.views()[0].id;
     /// let title = database.source().title_property().id;
-    /// database.set_sort(view, title, SortDirection::Ascending)?;
+    /// database.views_mut().set_sort(view, title, SortDirection::Ascending)?;
     ///
     /// let no_values = PagePropertiesValues::new();
     /// let (dune, emma) = (DocumentId::new(), DocumentId::new());
@@ -116,7 +118,7 @@ impl Database {
     /// ];
     /// let view = database.view(view).unwrap();
     /// let today = CalendarDate::new(2026, 11, 27).unwrap();
-    /// assert_eq!(database.rows_in_view(view, &rows, today), [dune, emma]);
+    /// assert_eq!(database.source().rows_in_view(view, &rows, today), [dune, emma]);
     /// # Ok::<(), atelier_core::DatabaseError>(())
     /// ```
     pub fn rows_in_view(
@@ -149,11 +151,11 @@ impl Database {
     /// The sort key of one cell of a row, `None` if the cell is empty (or
     /// the property doesn't exist).
     fn cell_sort_key(&self, row: &RowContent, property: PropertyId) -> Option<SortKey> {
-        let property = self.source.property(property)?;
+        let property = self.property(property)?;
         if property.kind == PropertyType::Title {
             return text_key(row.title);
         }
-        let value = self.source.visible_value(row.values, property.id)?;
+        let value = self.visible_value(row.values, property.id)?;
         sort_key(&property.kind, value)
     }
 }
@@ -327,6 +329,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::database::Database;
     use crate::database::{OptionColor, StatusGroup};
     use crate::ids::SelectOptionId;
 
@@ -358,6 +361,7 @@ mod tests {
             })
             .collect();
         database
+            .source()
             .rows_in_view(
                 &database.views()[0],
                 &contents,
@@ -408,12 +412,15 @@ mod tests {
         let (mut database, _, cell, view) = database_with(PropertyType::Text, vec![]);
         let title = database.source().title_property().id;
         database
+            .views_mut()
             .set_sort(view, cell, SortDirection::Ascending)
             .unwrap();
         database
+            .views_mut()
             .set_sort(view, title, SortDirection::Ascending)
             .unwrap();
         database
+            .views_mut()
             .set_sort(view, cell, SortDirection::Descending)
             .unwrap();
         assert_eq!(
@@ -429,7 +436,7 @@ mod tests {
                 },
             ]
         );
-        database.remove_sort(view, cell).unwrap();
+        database.views_mut().remove_sort(view, cell).unwrap();
         assert_eq!(database.view(view).unwrap().sorts.len(), 1);
         assert_eq!(database.validate(), Ok(()));
     }
@@ -439,12 +446,16 @@ mod tests {
         let (mut database, _, cell, view) = database_with(PropertyType::Text, vec![]);
         let unknown_property = PropertyId::new();
         assert_eq!(
-            database.set_sort(view, unknown_property, SortDirection::Ascending),
+            database
+                .views_mut()
+                .set_sort(view, unknown_property, SortDirection::Ascending),
             Err(DatabaseError::UnknownProperty(unknown_property))
         );
         let unknown_view = ViewId::new();
         assert_eq!(
-            database.set_sort(unknown_view, cell, SortDirection::Ascending),
+            database
+                .views_mut()
+                .set_sort(unknown_view, cell, SortDirection::Ascending),
             Err(DatabaseError::UnknownView(unknown_view))
         );
         assert!(database.view(view).unwrap().sorts.is_empty());
@@ -454,6 +465,7 @@ mod tests {
     fn removing_a_property_removes_its_sorts() {
         let (mut database, _, cell, view) = database_with(PropertyType::Text, vec![]);
         database
+            .views_mut()
             .set_sort(view, cell, SortDirection::Ascending)
             .unwrap();
         database
@@ -505,6 +517,7 @@ mod tests {
         );
         let title = database.source().title_property().id;
         database
+            .views_mut()
             .set_sort(view, title, SortDirection::Ascending)
             .unwrap();
         assert_eq!(
@@ -512,6 +525,7 @@ mod tests {
             ["Dune", "Émile", "emma", ""]
         );
         database
+            .views_mut()
             .set_sort(view, title, SortDirection::Descending)
             .unwrap();
         assert_eq!(
@@ -534,6 +548,7 @@ mod tests {
             ],
         );
         database
+            .views_mut()
             .set_sort(view, cell, SortDirection::Ascending)
             .unwrap();
         assert_eq!(
@@ -541,6 +556,7 @@ mod tests {
             ["minus two", "three", "ten", "none"]
         );
         database
+            .views_mut()
             .set_sort(view, cell, SortDirection::Descending)
             .unwrap();
         assert_eq!(
@@ -574,6 +590,7 @@ mod tests {
             .set_value(&mut rows[1].values, cell, PropertyValue::Select(low))
             .unwrap();
         database
+            .views_mut()
             .set_sort(view, cell, SortDirection::Ascending)
             .unwrap();
         // "Low" comes first in the menu, though "High" is first in A to Z.
@@ -613,6 +630,7 @@ mod tests {
                 .unwrap();
         }
         database
+            .views_mut()
             .set_sort(view, cell, SortDirection::Ascending)
             .unwrap();
         assert_eq!(
@@ -631,6 +649,7 @@ mod tests {
             ],
         );
         database
+            .views_mut()
             .set_sort(view, cell, SortDirection::Ascending)
             .unwrap();
         assert_eq!(titles_in_view(&database, &rows), ["unticked", "ticked"]);
@@ -649,6 +668,7 @@ mod tests {
         );
         let title = database.source().title_property().id;
         database
+            .views_mut()
             .set_sort(view, cell, SortDirection::Ascending)
             .unwrap();
         // Without a second sort, equal authors keep the manual order.
@@ -657,6 +677,7 @@ mod tests {
             ["Emma", "Persuasion", "Dune", "Children of Dune"]
         );
         database
+            .views_mut()
             .set_sort(view, title, SortDirection::Ascending)
             .unwrap();
         assert_eq!(
@@ -776,6 +797,7 @@ mod tests {
             ],
         );
         database
+            .views_mut()
             .set_sort(view, cell, SortDirection::Ascending)
             .unwrap();
         assert_eq!(
@@ -808,7 +830,7 @@ mod tests {
             } else {
                 SortDirection::Ascending
             };
-            database.set_sort(view, cell, direction).unwrap();
+            database.views_mut().set_sort(view, cell, direction).unwrap();
             let titles = titles_in_view(&database, &rows);
 
             let mut sorted_titles = titles.clone();

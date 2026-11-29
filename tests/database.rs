@@ -720,18 +720,22 @@ impl World {
             }
             Operation::AddView(database) => {
                 let database = database.index(DATABASES);
-                self.databases[database].add_view("View", ViewLayout::Table);
+                self.databases[database]
+                    .views_mut()
+                    .add_view("View", ViewLayout::Table);
             }
             Operation::RemoveView(database, view) => {
                 let database = database.index(DATABASES);
                 let view = *view.get(&self.view_ids(database));
-                let _ = self.databases[database].remove_view(view);
+                let _ = self.databases[database].views_mut().remove_view(view);
             }
             Operation::SetPropertyHidden(database, view, property, hidden) => {
                 let database = database.index(DATABASES);
                 let view = *view.get(&self.view_ids(database));
                 let property = *property.get(&self.property_ids(database));
-                let _ = self.databases[database].set_property_hidden(view, property, *hidden);
+                let _ = self.databases[database]
+                    .views_mut()
+                    .set_property_hidden(view, property, *hidden);
             }
         }
     }

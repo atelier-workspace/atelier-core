@@ -26,7 +26,7 @@
 //! - `sort`: [`Sort`], ordering a view's rows by its properties;
 //! - `filter`: [`Filter`], choosing which rows a view shows;
 //! - `view`: [`View`], one way of showing the database (a tab), and
-//!   changing views;
+//!   [`ViewsEditor`], changing a list of views;
 //! - `board`: [`BoardColumn`], a board's rows in columns;
 //! - `invariants`: the rules of a database, checked by
 //!   [`Database::validate`].
@@ -63,7 +63,7 @@ pub use property::{
 pub use sort::{RowContent, Sort, SortDirection};
 pub use value::PropertyValue;
 pub use view::{
-    ColumnWidth, FIRST_VIEW_NAME, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, View, ViewLayout,
+    ColumnWidth, FIRST_VIEW_NAME, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, View, ViewLayout, ViewsEditor,
 };
 
 use serde::{Deserialize, Serialize};

@@ -267,7 +267,7 @@ impl Workspace {
     }
 
     /// The rows a view of a database shows, in the order it shows them (see
-    /// [`Database::rows_in_view`]). Rows whose values are not in memory
+    /// [`DataSource::rows_in_view`](crate::DataSource::rows_in_view)). Rows whose values are not in memory
     /// have empty cells. Relative days in filters ("before today") are seen
     /// from `today`. Refused if `database_id` is not a loaded database (call
     /// [`Workspace::open_database`] first) or the view doesn't exist.
@@ -301,11 +301,11 @@ impl Workspace {
             .ok_or(DatabaseError::NotADatabase(database_id))?;
         let no_values = PagePropertiesValues::new();
         let rows = self.row_contents(database, &no_values);
-        Ok(database.rows_in_view(view, &rows, today))
+        Ok(database.source().rows_in_view(view, &rows, today))
     }
 
     /// The columns of a board view of a database (see
-    /// [`Database::board_columns`]), for `view` whether or not it is saved.
+    /// [`DataSource::board_columns`](crate::DataSource::board_columns)), for `view` whether or not it is saved.
     /// `None` when the database isn't loaded, the view isn't a board, or it
     /// groups by nothing.
     pub fn board_columns(
@@ -317,7 +317,7 @@ impl Workspace {
         let database = self.database(database_id)?;
         let no_values = PagePropertiesValues::new();
         let rows = self.row_contents(database, &no_values);
-        database.board_columns(view, &rows, today)
+        database.source().board_columns(view, &rows, today)
     }
 
     /// What views need to know of each row of `database`, in the
@@ -670,7 +670,9 @@ mod tests {
         }
         let board = workspace
             .edit_database(tasks, |database, _| {
-                Ok(database.add_view("Board", ViewLayout::Board { group_by: None }))
+                Ok(database
+                    .views_mut()
+                    .add_view("Board", ViewLayout::Board { group_by: None }))
             })
             .unwrap();
         (workspace, tasks, board, rows, options)
@@ -887,7 +889,9 @@ mod tests {
         workspace.start_undo_step(caret, EditKind::Other);
         workspace
             .edit_database(books, |database, _| {
-                database.set_sort(view, title, crate::SortDirection::Ascending)
+                database
+                    .views_mut()
+                    .set_sort(view, title, crate::SortDirection::Ascending)
             })
             .unwrap();
         assert_eq!(
@@ -924,7 +928,7 @@ mod tests {
         workspace.start_undo_step(caret, EditKind::Other);
         workspace
             .edit_database(books, |database, _| {
-                database.add_filter(
+                database.views_mut().add_filter(
                     view,
                     crate::Filter {
                         property: title,
@@ -961,7 +965,7 @@ mod tests {
         workspace.start_undo_step(caret, EditKind::Other);
         workspace
             .edit_database(books, |database, _| {
-                database.set_property_hidden(view, score, true)
+                database.views_mut().set_property_hidden(view, score, true)
             })
             .unwrap();
         let shows_score =
