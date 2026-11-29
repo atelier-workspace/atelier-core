@@ -220,9 +220,10 @@ impl Page {
     /// "Collapse to page" on selected blocks: takes the group out of the
     /// page, page blocks included, and puts a page block for `new_page` in
     /// its place, at the depth of the group's first block. Returns the
-    /// blocks taken, nested as they were, their shallowest one at depth 0,
-    /// ready to be the content of the new page; and the index of the new
-    /// page block.
+    /// blocks taken, nested as they were, their shallowest one at depth 0;
+    /// and the index of the new page block. A group that starts deeper than
+    /// it ends still starts deeper than 0: the new page normalises its
+    /// depths once the blocks are under its title.
     ///
     /// Only the workspace calls this: it creates `new_page` and gives the
     /// moved sub-pages their new parent. Returns `None`, and changes
