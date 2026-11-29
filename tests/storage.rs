@@ -311,7 +311,8 @@ fn a_workspace_whose_pages_dont_form_a_tree_is_not_opened() {
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute(
-            "INSERT INTO pages (id, kind, parent, position, title, mentions, block_assets) VALUES (?1, 'page', ?2, 0, 'Orphan', x'', x'')",
+            "INSERT INTO pages (id, kind, parent, position, title, mentions, block_assets, view_blocks, made_in_a_page) \
+             VALUES (?1, 'page', ?2, 0, 'Orphan', x'', x'', x'00', 0)",
             [
                 DocumentId::new().0.as_bytes().as_slice(),
                 DocumentId::new().0.as_bytes().as_slice(),

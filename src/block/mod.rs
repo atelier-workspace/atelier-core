@@ -15,6 +15,7 @@ pub use marks::{INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 
 use serde::{Deserialize, Serialize};
 
+use crate::database::View;
 use crate::ids::BlockId;
 
 /// One block of a page.
@@ -37,6 +38,12 @@ pub struct Block {
     /// The font family the block's text is drawn in (ADR 0013, step 2). A
     /// code block is always drawn in a fixed-width font, whatever this is.
     pub font: BlockFont,
+    /// The views a [`BlockKind::DatabaseView`] block shows its database
+    /// through, in tab order: copies, never synced with the database's own
+    /// views (ADR 0023). Kept in the block so copies, moves, the clipboard
+    /// and undo carry them. Empty for every other block, and never empty
+    /// for a database view.
+    pub views: Vec<View>,
 }
 
 /// The font family of a block's text. New fonts go last: saved pages store
@@ -79,6 +86,7 @@ impl Block {
             depth: 0,
             marks: Vec::new(),
             font: BlockFont::Sans,
+            views: Vec::new(),
         }
     }
 

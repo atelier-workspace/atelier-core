@@ -82,14 +82,18 @@ use serde::{Deserialize, Serialize};
 /// Methods that change a property also update the values of the pages in
 /// the database, which the caller passes in.
 ///
-/// Saved, a database is its properties, its rows, then its views, one after
-/// the other: the same bytes as before the data source was split out.
+/// Saved, a database is its properties, its rows, its views, then whether
+/// it was made in a page, one after the other.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Database {
     /// The properties and rows.
     source: DataSource,
     /// The ways of showing the database, in tab order: at least one.
     views: Vec<View>,
+    /// Whether it was made by a view block in a page ("New data source",
+    /// ADR 0023): it then sits at the top level, but the sidebar lists it
+    /// only through the pages that show it, as long as one does.
+    made_in_a_page: bool,
 }
 
 impl Database {
@@ -99,7 +103,20 @@ impl Database {
         Self {
             source: DataSource::new(),
             views: vec![View::new(FIRST_VIEW_NAME, ViewLayout::Table)],
+            made_in_a_page: false,
         }
+    }
+
+    /// Whether it was made by a view block in a page, and is listed in the
+    /// sidebar only through the pages that show it (ADR 0023).
+    pub fn is_made_in_a_page(&self) -> bool {
+        self.made_in_a_page
+    }
+
+    /// Marks a database made by a view block in a page. Only the workspace
+    /// calls this, as it also makes the block.
+    pub(crate) fn mark_made_in_a_page(&mut self) {
+        self.made_in_a_page = true;
     }
 
     /// The data of the database: its properties and its rows.

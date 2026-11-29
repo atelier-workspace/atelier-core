@@ -31,7 +31,11 @@
 //!   time: their property snapshots gain the same `icon`;
 //! - version 11 (column widths): a view gains `column_widths` (last);
 //! - version 12 (sorts): a view gains `sorts` (last);
-//! - version 13 (filters): a view gains `filters` (last).
+//! - version 13 (filters): a view gains `filters` (last);
+//! - version 14 (database view blocks, ADR 0023): each block gains `views`
+//!   (last), the inline database block becomes a view block that is no
+//!   longer its database's link, and a database gains `made_in_a_page`
+//!   (last).
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -62,7 +66,7 @@ use crate::workspace::WorkspaceSettings;
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 13;
+pub const PAGE_FORMAT_VERSION: u16 = 14;
 
 /// The version written in front of every page's saved property values.
 pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 2;
@@ -252,6 +256,7 @@ mod tests {
             depth: 0,
             marks: Vec::new(),
             font: crate::block::BlockFont::Sans,
+            views: Vec::new(),
         };
         let mut page = Page::from_blocks(vec![
             block(1, BlockKind::Title, "Kyoto"),
@@ -301,17 +306,17 @@ mod tests {
     }
 
     #[test]
-    fn a_database_is_saved_as_its_properties_rows_and_views_in_a_row() {
+    fn a_database_is_saved_as_its_fields_in_a_row() {
         // The saved shape of a database: its properties, the order of its
-        // rows, then its views, one after the other. Keeping this shape keeps
-        // saved workspaces readable when the code groups these fields
-        // differently (ADR 0023, step 1).
+        // rows, its views, then whether it was made in a page, one after
+        // the other, however the code groups these fields (ADR 0023).
         let page = reading_list_page();
         let database = page.database.as_ref().unwrap();
         let fields_in_a_row = (
             database.source().properties(),
             database.source().rows(),
             database.views(),
+            database.is_made_in_a_page(),
         );
         assert_eq!(
             postcard::to_allocvec(database).unwrap(),
@@ -459,11 +464,11 @@ mod tests {
         assert_round_trip(&page);
     }
 
-    /// The bytes of `known_page()` in format version 13, in hexadecimal.
+    /// The bytes of `known_page()` in format version 14, in hexadecimal.
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "0d00",                                 // format version 13
+        "0e00",                                 // format version 14
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
         "010006e29c88efb88f",                   // icon: Some, emoji, "✈️" (6 bytes)
@@ -473,17 +478,20 @@ mod tests {
         "00",                                   // depth 0
         "00",                                   // no styles
         "00",                                   // font: sans
+        "00",                                   // no views
         "1000000000000000000000000000000002",   // block 2: id
         "080104426f6f6b",                       // To-do (variant 8), ticked, "Book"
         "00",                                   // depth 0
         "00",                                   // no styles
         "00",                                   // font: sans
+        "00",                                   // no views
         "1000000000000000000000000000000003",   // block 3: id
         "0d1000000000000000000000000000000009", // Page block (variant 13), sub-page id
         "00",                                   // no text
         "01",                                   // depth 1: inside the to-do
         "00",                                   // no styles
         "00",                                   // font: sans
+        "00",                                   // no views
         "00",                                   // database: None
         "00",                                   // trashed_at: None
         "00",                                   // cover: None
@@ -583,7 +591,7 @@ mod tests {
             BlockKind::Divider,
             BlockKind::Page { page: sub_page },
             BlockKind::Code,
-            BlockKind::Database { database: sub_page },
+            BlockKind::DatabaseView { database: sub_page },
             BlockKind::Image {
                 image: crate::ids::AssetId(uuid::Uuid::from_u128(17)),
             },
@@ -612,7 +620,7 @@ mod tests {
                     BlockKind::Divider => 12,
                     BlockKind::Page { .. } => 13,
                     BlockKind::Code => 14,
-                    BlockKind::Database { .. } => 15,
+                    BlockKind::DatabaseView { .. } => 15,
                     BlockKind::Image { .. } => 16,
                     BlockKind::File { .. } => 17,
                     BlockKind::Equation => 18,
@@ -641,7 +649,11 @@ mod tests {
             .filter(|(kind, _)| *kind != BlockKind::Title)
             .map(|(kind, _)| {
                 let text = if kind.has_text() { "text" } else { "" };
-                Block::new(kind, text)
+                let mut block = Block::new(kind, text);
+                if matches!(kind, BlockKind::DatabaseView { .. }) {
+                    block.views = vec![crate::View::new("Table", crate::ViewLayout::Table)];
+                }
+                block
             })
             .chain([Block::new(BlockKind::Todo { checked: true }, "done")])
             .collect();
@@ -738,10 +750,11 @@ mod tests {
         let bytes = encode_page(&page);
         assert_eq!(decode_page(&bytes).as_ref(), Ok(&page));
         // Per block: an id (17 bytes), a type and a text length (a few
-        // bytes). No hidden bloat on big pages.
+        // bytes), and one byte for its empty list of views (ADR 0023). No
+        // hidden bloat on big pages.
         let overhead_per_block = (bytes.len() - text_bytes) / page.blocks.len();
         assert!(
-            overhead_per_block <= 22,
+            overhead_per_block <= 23,
             "{overhead_per_block} bytes per block"
         );
     }

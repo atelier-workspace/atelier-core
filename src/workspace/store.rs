@@ -19,7 +19,7 @@ use super::WorkspaceSettings;
 use super::assets::{AssetReader, ReadStoredAssets};
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
-use crate::page::{Page, PageCover, PageIcon};
+use crate::page::{Page, PageCover, PageIcon, ViewBlock};
 use crate::storage::{
     PageFormatError, decode_page, decode_property_values, decode_settings, encode_page,
     encode_property_values, encode_settings,
@@ -48,6 +48,10 @@ pub struct StoredDocument {
     pub cover: Option<AssetId>,
     /// The assets its blocks use (see [`Page::block_assets`]).
     pub block_assets: Vec<AssetId>,
+    /// The databases its view blocks show (see [`Page::view_blocks`]).
+    pub view_blocks: Vec<ViewBlock>,
+    /// For a database: whether it was made by a view block in a page.
+    pub made_in_a_page: bool,
 }
 
 impl StoredDocument {
@@ -63,6 +67,8 @@ impl StoredDocument {
             mentions: page.mentioned_pages(),
             cover: page.cover.and_then(PageCover::image),
             block_assets: page.block_assets(),
+            view_blocks: page.view_blocks(),
+            made_in_a_page: super::made_in_a_page(page),
         }
     }
 }

@@ -93,6 +93,34 @@ impl View {
     pub fn shows(&self, property: PropertyId) -> bool {
         !self.hidden_properties.contains(&property)
     }
+
+    /// A copy of this view with a fresh id: the same name, layout and
+    /// settings (a view block starting from one of its database's views).
+    pub fn copy_with_new_id(&self) -> Self {
+        Self {
+            id: ViewId::new(),
+            ..self.clone()
+        }
+    }
+
+    /// Drops the settings that no longer fit `source`: hidden properties,
+    /// widths, sorts and filters on properties it doesn't have (or filters
+    /// whose condition no longer fits their type), and a board's grouping
+    /// by a property that can't group one. A view block's views need it:
+    /// the data source they show changes without knowing them (ADR 0023).
+    pub fn tidy_for(&mut self, source: &DataSource) {
+        let exists = |property: PropertyId| source.property(property).is_some();
+        self.hidden_properties.retain(|&property| exists(property));
+        self.column_widths.retain(|column| exists(column.property));
+        self.sorts.retain(|sort| exists(sort.property));
+        self.filters
+            .retain(|filter| source.check_filter(filter).is_ok());
+        if let ViewLayout::Board { group_by } = &mut self.layout
+            && group_by.is_some_and(|property| source.check_group_by(property).is_err())
+        {
+            *group_by = None;
+        }
+    }
 }
 
 /// How a view lays out the rows of a database.

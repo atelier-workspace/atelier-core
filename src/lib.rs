@@ -81,7 +81,7 @@ pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, 
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{
     BlockPlace, COVER_POSITION_MAX, CoverPattern, InvariantError, Page, PageCover, PageIcon,
-    is_openable_address,
+    ViewBlock, is_openable_address,
 };
 pub use storage::{
     DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
@@ -91,8 +91,8 @@ pub use storage::{
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use workspace::{
-    AssetError, AssetReader, DatabaseDisplay, DocumentInfo, DocumentKind, EditKind, ImageKind,
+    AssetError, AssetReader, DataSourceState, DocumentInfo, DocumentKind, EditKind, ImageKind,
     MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion, PagePlace,
-    PageStore, PendingAsset, StoreChanges, StoreError, StoredDocument, TidyUp, Workspace,
-    WorkspaceError, WorkspaceSettings, image_size,
+    PageStore, PendingAsset, StoreChanges, StoreError, StoredDocument, TidyUp, ViewSource,
+    ViewStart, ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings, image_size,
 };

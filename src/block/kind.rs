@@ -64,14 +64,15 @@ pub enum BlockKind {
     /// whose text holds line breaks: Enter adds a line, Enter on an empty
     /// last line leaves the block. It has no children.
     Code,
-    /// A sub-database shown in the page itself: its views, its rows and
-    /// "New page", where a [`BlockKind::Page`] block would only show its
-    /// title. Otherwise it behaves as a page block: it holds no text, and
-    /// it is the sub-database's link ([`BlockKind::linked_page`]), so the
-    /// trash, moves and copies treat it the same way. Added last: saved
-    /// pages keep the other types' numbers.
-    Database {
-        /// The sub-database shown.
+    /// A database shown in the page (ADR 0023): its rows, through the
+    /// views the block keeps ([`Block::views`](crate::Block::views)), which
+    /// are copies, never synced with the database's own views. The database
+    /// lives elsewhere: the block is not its link (unlike
+    /// [`BlockKind::Page`]), so deleting, moving or copying the block never
+    /// touches the database. Holds no text. Saved in the place the old
+    /// inline database block had.
+    DatabaseView {
+        /// The database shown.
         database: DocumentId,
     },
     /// An image, as wide as the text at most, never cropped. Holds no
@@ -141,7 +142,7 @@ impl BlockKind {
             BlockKind::Divider => "Divider",
             BlockKind::Page { .. } => "Page",
             BlockKind::Code => "Code",
-            BlockKind::Database { .. } => "Database",
+            BlockKind::DatabaseView { .. } => "Database",
             BlockKind::Image { .. } => "Image",
             BlockKind::File { .. } => "File",
             BlockKind::Equation => "Equation",
@@ -167,7 +168,7 @@ impl BlockKind {
             BlockKind::Divider => "hr line separator",
             BlockKind::Page { .. } => "page subpage document",
             BlockKind::Code => "code snippet program monospace",
-            BlockKind::Database { .. } => "database table inline",
+            BlockKind::DatabaseView { .. } => "database table inline",
             BlockKind::Image { .. } => "image picture photo",
             BlockKind::File { .. } => "file attachment document pdf",
             BlockKind::Equation => "math latex formula tex",
@@ -194,7 +195,7 @@ impl BlockKind {
             BlockKind::Title
             | BlockKind::Paragraph
             | BlockKind::Page { .. }
-            | BlockKind::Database { .. }
+            | BlockKind::DatabaseView { .. }
             | BlockKind::Image { .. }
             | BlockKind::File { .. }
             | BlockKind::Equation => None,
@@ -230,7 +231,7 @@ impl BlockKind {
             self,
             BlockKind::Divider
                 | BlockKind::Page { .. }
-                | BlockKind::Database { .. }
+                | BlockKind::DatabaseView { .. }
                 | BlockKind::Image { .. }
                 | BlockKind::File { .. }
         )
@@ -286,14 +287,25 @@ impl BlockKind {
         self == BlockKind::Toggle { open: false }
     }
 
-    /// The sub-page a page block opens, or the sub-database a database
-    /// block shows; `None` for every other type. Such a block is the link
-    /// of its sub-page in the page.
+    /// The sub-page a page block opens; `None` for every other type. Such
+    /// a block is the link of its sub-page in the page. A database view
+    /// block is not a link: its database lives elsewhere (ADR 0023).
     pub fn linked_page(self) -> Option<DocumentId> {
         match self {
-            BlockKind::Page { page } | BlockKind::Database { database: page } => Some(page),
+            BlockKind::Page { page } => Some(page),
             _ => None,
         }
+    }
+
+    /// Whether only the [`Workspace`](crate::Workspace) makes blocks of this
+    /// type, as they need a document: a page block (its sub-page) and a
+    /// database view (its database). The page never turns a block into
+    /// one, nor inserts one.
+    pub fn needs_a_document(self) -> bool {
+        matches!(
+            self,
+            BlockKind::Page { .. } | BlockKind::DatabaseView { .. }
+        )
     }
 
     /// Whether Enter at the end of this block creates another one of the same
@@ -339,6 +351,17 @@ mod tests {
             let created = BlockKind::from_markdown_prefix(&format!("{shortcut} "));
             assert_eq!(created, Some(kind), "{shortcut}");
         }
+    }
+
+    #[test]
+    fn a_database_view_is_not_a_link_but_needs_its_database() {
+        let kind = BlockKind::DatabaseView {
+            database: DocumentId::new(),
+        };
+        assert!(!kind.has_text());
+        assert_eq!(kind.linked_page(), None);
+        assert!(kind.needs_a_document());
+        assert!(!BlockKind::Paragraph.needs_a_document());
     }
 
     #[test]

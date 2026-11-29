@@ -21,15 +21,6 @@ use crate::dates::CalendarDate;
 use crate::ids::{DocumentId, PropertyId, SelectOptionId, ViewId};
 use crate::page::Page;
 
-/// How a new sub-database appears in its parent page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DatabaseDisplay {
-    /// Its views and rows are shown in the page ([`BlockKind::Database`]).
-    Inline,
-    /// Only its title is shown, a link opening it ([`BlockKind::Page`]).
-    FullPage,
-}
-
 impl Workspace {
     /// Creates an empty top-level database, listed last in the sidebar, and
     /// returns its id. It has a single property, the title ("Name").
@@ -45,9 +36,11 @@ impl Workspace {
     }
 
     /// Creates an empty database as a sub-page of `parent_id`, at
-    /// `block_index` (like [`Workspace::create_sub_page`], which `/database`
-    /// mirrors), and returns its id. It has a single property, the title.
-    /// `display` says whether the page shows it inline or as a link.
+    /// `block_index` (like [`Workspace::create_sub_page`], which
+    /// `/Database – Full page` mirrors), and returns its id. It has a single
+    /// property, the title; the page shows a link opening it. A database
+    /// shown in the page itself is a view block instead
+    /// ([`Workspace::create_database_view`]).
     ///
     /// Returns `None`, and changes nothing, if the parent doesn't exist.
     ///
@@ -59,19 +52,12 @@ impl Workspace {
         parent_id: DocumentId,
         block_index: usize,
         title: impl Into<String>,
-        display: DatabaseDisplay,
     ) -> Option<DocumentId> {
         let mut database_page = Page::new_database(title);
         database_page.parent = Some(parent_id);
         let database_id = database_page.id;
-        let block_kind = match display {
-            DatabaseDisplay::Inline => BlockKind::Database {
-                database: database_id,
-            },
-            DatabaseDisplay::FullPage => BlockKind::Page { page: database_id },
-        };
         self.edit_page(parent_id, |parent| {
-            parent.place_page_block(block_index, block_kind)
+            parent.place_page_block(block_index, BlockKind::Page { page: database_id })
         })?;
         self.remember_before_change(database_id);
         self.add_loaded_page(database_page);
@@ -513,7 +499,7 @@ mod tests {
     use super::*;
     use crate::caret::Caret;
     use crate::database::{NumberFormat, OptionColor};
-    use crate::workspace::{DocumentKind, EditKind, PageCaret, PagePlace};
+    use crate::workspace::{DocumentKind, EditKind, PageCaret};
     use crate::{MemoryPageStore, SqlitePageStore};
 
     fn score_kind() -> PropertyType {
@@ -557,85 +543,11 @@ mod tests {
     fn a_database_can_be_created_inside_a_page() {
         let mut workspace = Workspace::new();
         let notes = workspace.create_page("Notes");
-        let books = workspace
-            .create_sub_database(notes, 1, "Books", DatabaseDisplay::FullPage)
-            .unwrap();
+        let books = workspace.create_sub_database(notes, 1, "Books").unwrap();
         assert_eq!(workspace.info(books).unwrap().kind, DocumentKind::Database);
         assert_eq!(workspace.info(books).unwrap().parent, Some(notes));
         assert_eq!(workspace.info(notes).unwrap().children, [books]);
         workspace.add_database_row(books, "Dune").unwrap();
-        assert_eq!(workspace.validate(), Ok(()));
-    }
-
-    /// A "Notes" page with an inline "Books" database (its second block),
-    /// holding one row.
-    fn notes_with_inline_books() -> (Workspace, DocumentId, DocumentId) {
-        let mut workspace = Workspace::new();
-        let notes = workspace.create_page("Notes");
-        let books = workspace
-            .create_sub_database(notes, 1, "Books", DatabaseDisplay::Inline)
-            .unwrap();
-        workspace.add_database_row(books, "Dune").unwrap();
-        (workspace, notes, books)
-    }
-
-    #[test]
-    fn an_inline_database_is_a_database_block_in_its_page() {
-        let (workspace, notes, books) = notes_with_inline_books();
-        let page = workspace.page(notes).unwrap();
-        assert_eq!(page.blocks[1].kind, BlockKind::Database { database: books });
-        assert_eq!(page.blocks[1].kind.linked_page(), Some(books));
-        assert_eq!(workspace.info(notes).unwrap().children, [books]);
-        assert_eq!(workspace.validate(), Ok(()));
-    }
-
-    #[test]
-    fn trashing_an_inline_database_removes_its_block_and_undo_brings_it_back() {
-        let (mut workspace, notes, books) = notes_with_inline_books();
-        let caret = PageCaret {
-            page: notes,
-            caret: Caret::new(0, 0),
-        };
-        workspace.start_undo_step(caret, EditKind::Other);
-        workspace.move_to_trash(books).unwrap();
-        let block_kinds = |workspace: &Workspace| -> Vec<BlockKind> {
-            workspace
-                .page(notes)
-                .unwrap()
-                .blocks
-                .iter()
-                .map(|block| block.kind)
-                .collect()
-        };
-        assert!(!block_kinds(&workspace).contains(&BlockKind::Database { database: books }));
-        workspace.undo(caret);
-        assert!(block_kinds(&workspace).contains(&BlockKind::Database { database: books }));
-        assert_eq!(workspace.validate(), Ok(()));
-    }
-
-    #[test]
-    fn copying_a_page_copies_its_inline_database_and_links_the_copy() {
-        let (mut workspace, notes, books) = notes_with_inline_books();
-        let notes_copy = workspace.copy_page(notes, PagePlace::After(notes)).unwrap();
-        let books_copy = workspace.info(notes_copy).unwrap().children[0];
-        assert_ne!(books_copy, books);
-        workspace.open_page(notes_copy);
-        assert_eq!(
-            workspace.page(notes_copy).unwrap().blocks[1].kind,
-            BlockKind::Database {
-                database: books_copy
-            }
-        );
-        workspace.open_database(books_copy);
-        assert_eq!(
-            workspace
-                .database(books_copy)
-                .unwrap()
-                .source()
-                .rows()
-                .len(),
-            1
-        );
         assert_eq!(workspace.validate(), Ok(()));
     }
 

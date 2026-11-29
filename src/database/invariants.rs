@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use super::{DataSource, Database, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, PropertyType};
-use crate::ids::{DocumentId, PropertyId, SelectOptionId, ViewId};
+use crate::ids::{BlockId, DocumentId, PropertyId, SelectOptionId, ViewId};
 
 /// Why a database operation was refused, or which rule a database breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub enum DatabaseError {
     NotARow(DocumentId),
     /// No view with this id.
     UnknownView(ViewId),
+    /// No database view block with this id in the page.
+    NotAViewBlock(BlockId),
     /// Two views share this id.
     DuplicateView(ViewId),
     /// A database has no view: it always has at least one.
@@ -113,6 +115,9 @@ impl fmt::Display for DatabaseError {
                 write!(formatter, "page {:?} is not in a database", id.0)
             }
             DatabaseError::UnknownView(id) => write!(formatter, "no view {:?}", id.0),
+            DatabaseError::NotAViewBlock(id) => {
+                write!(formatter, "block {:?} is not a database view", id.0)
+            }
             DatabaseError::DuplicateView(id) => {
                 write!(formatter, "view {:?} appears twice", id.0)
             }

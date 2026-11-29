@@ -3,7 +3,7 @@
 //! One file per workspace, with these tables:
 //!
 //! ```sql
-//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets)  -- the index, read at startup
+//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page)  -- the index, read at startup
 //! page_content           (id, content)          -- a page's blocks, read when opened
 //! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
 //! assets                 (id, content)          -- binary files, such as cover images
@@ -72,8 +72,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 7: `pages.images` added (the ids of the images its blocks show, 16
 ///   bytes each), for the same reason;
 /// - 8: it becomes `pages.block_assets`: the images and the files of its
-///   blocks.
-pub const SCHEMA_VERSION: u32 = 8;
+///   blocks;
+/// - 9: `pages.view_blocks` (the database view blocks of a page, with
+///   postcard) and `pages.made_in_a_page` (0 or 1) added (ADR 0023).
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// The tables of the current layout.
 const CREATE_TABLES: &str = "
@@ -87,7 +89,9 @@ const CREATE_TABLES: &str = "
         trashed_at INTEGER,
         mentions BLOB NOT NULL,
         cover BLOB,
-        block_assets BLOB NOT NULL
+        block_assets BLOB NOT NULL,
+        view_blocks BLOB NOT NULL,
+        made_in_a_page INTEGER NOT NULL
     ) WITHOUT ROWID;
     CREATE INDEX pages_by_parent ON pages (parent, position);
     CREATE TABLE page_content (
@@ -399,7 +403,8 @@ impl PageStore for SqlitePageStore {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets FROM pages \
+                "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets, \
+                 view_blocks, made_in_a_page FROM pages \
                  ORDER BY parent, position",
             )
             .map_err(database_error)?;
@@ -415,13 +420,26 @@ impl PageStore for SqlitePageStore {
                     row.get::<_, Vec<u8>>(6)?,
                     row.get::<_, Option<Vec<u8>>>(7)?,
                     row.get::<_, Vec<u8>>(8)?,
+                    row.get::<_, Vec<u8>>(9)?,
+                    row.get::<_, bool>(10)?,
                 ))
             })
             .map_err(database_error)?;
         let mut documents = Vec::new();
         for row in rows {
-            let (id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets) =
-                row.map_err(database_error)?;
+            let (
+                id,
+                kind,
+                parent,
+                title,
+                icon,
+                trashed_at,
+                mentions,
+                cover,
+                block_assets,
+                view_blocks,
+                made_in_a_page,
+            ) = row.map_err(database_error)?;
             let kind = match kind.as_str() {
                 "page" => DocumentKind::Page,
                 "database" => DocumentKind::Database,
@@ -466,6 +484,10 @@ impl PageStore for SqlitePageStore {
                         })
                     })
                     .collect::<Result<_, _>>()?,
+                view_blocks: postcard::from_bytes(&view_blocks).map_err(|_| {
+                    StoreError::DamagedIndex("the view blocks of a page can't be read".to_string())
+                })?,
+                made_in_a_page,
             });
         }
         Ok(documents)
@@ -665,13 +687,14 @@ impl PageStore for SqlitePageStore {
             // until their parent's order is written below.
             let mut save_page = transaction
                 .prepare_cached(
-                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets)
-                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9)
+                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                      ON CONFLICT (id) DO UPDATE SET
                         kind = excluded.kind, parent = excluded.parent,
                         title = excluded.title, icon = excluded.icon,
                         trashed_at = excluded.trashed_at, mentions = excluded.mentions,
-                        cover = excluded.cover, block_assets = excluded.block_assets",
+                        cover = excluded.cover, block_assets = excluded.block_assets,
+                        view_blocks = excluded.view_blocks, made_in_a_page = excluded.made_in_a_page",
                 )
                 .map_err(database_error)?;
             let mut save_content = transaction
@@ -708,6 +731,9 @@ impl PageStore for SqlitePageStore {
                             .iter()
                             .flat_map(|asset| *asset.0.as_bytes())
                             .collect::<Vec<u8>>(),
+                        postcard::to_allocvec(&page.view_blocks())
+                            .expect("view blocks hold only ids and text"),
+                        crate::workspace::made_in_a_page(page),
                     ])
                     .map_err(database_error)?;
                 save_content

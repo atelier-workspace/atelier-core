@@ -8,7 +8,7 @@
 //! in hexadecimal.
 //!
 //! ```text
-//! atelier-blocks/1:0302…
+//! atelier-blocks/2:0302…
 //! ```
 //!
 //! A clipboard only lives while the app runs, so an unknown version is
@@ -19,7 +19,8 @@ use crate::block::Block;
 
 /// What starts the text of copied blocks, with the version of their
 /// encoding.
-const PREFIX: &str = "atelier-blocks/1:";
+/// Version 2: blocks gained their views (ADR 0023).
+const PREFIX: &str = "atelier-blocks/2:";
 
 /// Writes blocks as clipboard text (see the module documentation).
 pub fn encode_blocks(blocks: &[Block]) -> String {
@@ -66,7 +67,7 @@ mod tests {
             Block::new(BlockKind::Callout, "note"),
         ];
         let text = encode_blocks(&blocks);
-        assert!(text.starts_with("atelier-blocks/1:"));
+        assert!(text.starts_with("atelier-blocks/2:"));
         assert_eq!(decode_blocks(&text), Some(blocks));
     }
 
@@ -74,17 +75,17 @@ mod tests {
     fn other_text_is_not_read_as_blocks() {
         assert_eq!(decode_blocks("- a Markdown list"), None);
         assert_eq!(
-            decode_blocks("atelier-blocks/2:00"),
+            decode_blocks("atelier-blocks/1:00"),
             None,
             "another version"
         );
         assert_eq!(
-            decode_blocks("atelier-blocks/1:0"),
+            decode_blocks("atelier-blocks/2:0"),
             None,
             "cut in half a byte"
         );
         assert_eq!(
-            decode_blocks("atelier-blocks/1:zz"),
+            decode_blocks("atelier-blocks/2:zz"),
             None,
             "not hexadecimal"
         );

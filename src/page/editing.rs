@@ -173,7 +173,7 @@ impl Page {
         match kind {
             BlockKind::Title
             | BlockKind::Page { .. }
-            | BlockKind::Database { .. }
+            | BlockKind::DatabaseView { .. }
             | BlockKind::Image { .. }
             | BlockKind::File { .. } => None,
             // Lines of code can't go into a paragraph: only an empty code
@@ -432,8 +432,7 @@ impl Page {
     pub fn turn_into(&mut self, block_index: usize, new_kind: BlockKind) -> Option<Caret> {
         let current_kind = self.blocks[block_index].kind;
         let involves_title = current_kind == BlockKind::Title || new_kind == BlockKind::Title;
-        let involves_page_block =
-            current_kind.linked_page().is_some() || new_kind.linked_page().is_some();
+        let involves_page_block = current_kind.needs_a_document() || new_kind.needs_a_document();
         if involves_title || involves_page_block {
             return None;
         }
@@ -476,7 +475,7 @@ impl Page {
     /// one; found by the property tests) and for a page block (only the
     /// [`Workspace`](crate::Workspace) creates them).
     pub fn insert_block_after(&mut self, block_index: usize, kind: BlockKind) -> Option<Caret> {
-        if kind == BlockKind::Title || kind.linked_page().is_some() {
+        if kind == BlockKind::Title || kind.needs_a_document() {
             return None;
         }
         let (new_index, depth) = self.position_after(block_index);
@@ -493,9 +492,8 @@ impl Page {
     }
 
     /// Puts the block of a new sub-page at `block_index`, and returns the
-    /// index where it landed. `page_block_kind` is the block linking it: a
-    /// [`BlockKind::Page`], or a [`BlockKind::Database`] showing a
-    /// sub-database in the page. Like the `/page` command, it replaces an
+    /// index where it landed. `page_block_kind` is the block linking it, a
+    /// [`BlockKind::Page`]. Like the `/page` command, it replaces an
     /// empty paragraph there; any other block is kept and the new block goes
     /// right below it. Only the workspace calls this, as it also creates the
     /// page.

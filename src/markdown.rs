@@ -118,7 +118,7 @@ pub fn blocks_to_markdown_with_titles(
             BlockKind::Divider => "---".to_string(),
             BlockKind::Paragraph
             | BlockKind::Page { .. }
-            | BlockKind::Database { .. }
+            | BlockKind::DatabaseView { .. }
             | BlockKind::Image { .. }
             | BlockKind::File { .. }
             | BlockKind::Equation

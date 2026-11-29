@@ -26,6 +26,7 @@
 //! - `trash`: the trash ([`Workspace::move_to_trash`], ADR 0011).
 
 mod assets;
+mod database_views;
 mod databases;
 mod history;
 mod invariants;
@@ -39,7 +40,7 @@ pub(crate) use assets::ReadStoredAssets;
 pub use assets::{
     AssetError, AssetReader, ImageKind, MAX_FILE_BYTES, MAX_IMAGE_BYTES, PendingAsset, image_size,
 };
-pub use databases::DatabaseDisplay;
+pub use database_views::{DataSourceState, ViewSource, ViewStart, ViewsOwner};
 pub use history::{EditKind, PageCaret};
 pub use invariants::WorkspaceError;
 pub use moving::PagePlace;
@@ -53,7 +54,7 @@ use std::sync::Arc;
 use crate::block::BlockKind;
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
-use crate::page::{Page, PageCover, PageIcon};
+use crate::page::{Page, PageCover, PageIcon, ViewBlock};
 use history::UndoHistory;
 
 /// How many pages stay loaded, at most, besides the pages in view (see
@@ -116,6 +117,13 @@ pub struct DocumentInfo {
     /// The assets its blocks use (see [`Page::block_assets`]: images and
     /// files), for the same reason.
     pub block_assets: Vec<AssetId>,
+    /// The databases its view blocks show (see [`Page::view_blocks`]): the
+    /// sidebar lists them under the page, and a database made in a page is
+    /// known to be still shown, without loading any page (ADR 0023).
+    pub view_blocks: Vec<ViewBlock>,
+    /// For a database: whether it was made by a view block in a page
+    /// ([`Database::is_made_in_a_page`](crate::Database::is_made_in_a_page)).
+    pub made_in_a_page: bool,
 }
 
 impl DocumentInfo {
@@ -132,8 +140,17 @@ impl DocumentInfo {
             mentions: page.mentioned_pages(),
             cover: page.cover.and_then(PageCover::image),
             block_assets: page.block_assets(),
+            view_blocks: page.view_blocks(),
+            made_in_a_page: made_in_a_page(page),
         }
     }
+}
+
+/// Whether `page` is a database made by a view block in a page.
+pub(crate) fn made_in_a_page(page: &Page) -> bool {
+    page.database
+        .as_ref()
+        .is_some_and(|database| database.is_made_in_a_page())
 }
 
 /// The sub-pages of a page: in the order of their page blocks, or the rows
@@ -284,6 +301,8 @@ impl Workspace {
                 mentions: document.mentions,
                 cover: document.cover,
                 block_assets: document.block_assets,
+                view_blocks: document.view_blocks,
+                made_in_a_page: document.made_in_a_page,
             };
             workspace.index.insert(info.id, info);
         }
@@ -768,6 +787,8 @@ impl Workspace {
             info.mentions = page.mentioned_pages();
             info.cover = page.cover.and_then(PageCover::image);
             info.block_assets = page.block_assets();
+            info.view_blocks = page.view_blocks();
+            info.made_in_a_page = made_in_a_page(page);
         }
         self.mark_unsaved(page_id);
         Some(edit_result)
@@ -878,7 +899,6 @@ impl Default for Workspace {
 mod tests {
     use super::*;
     use crate::block::{Block, BlockKind};
-    use crate::workspace::DatabaseDisplay;
 
     /// Puts a mention of `mentioned` at the start of `page_id`'s first
     /// paragraph.
@@ -1098,12 +1118,7 @@ mod tests {
         let tables: Vec<DocumentId> = (0..LOADED_PAGES_CAPACITY + 4)
             .map(|number| {
                 workspace
-                    .create_sub_database(
-                        notes,
-                        1,
-                        format!("Table {number}"),
-                        DatabaseDisplay::Inline,
-                    )
+                    .create_sub_database(notes, 1, format!("Table {number}"))
                     .unwrap()
             })
             .collect();

@@ -17,6 +17,7 @@
 //! - `invariants`: the rules a page always respects, and how to check them.
 
 mod appearance;
+mod database_views;
 mod dates;
 mod editing;
 mod equations;
@@ -29,6 +30,7 @@ mod styles;
 mod tree;
 
 pub use appearance::{COVER_POSITION_MAX, CoverPattern, PageCover, PageIcon};
+pub use database_views::ViewBlock;
 pub use groups::BlockPlace;
 pub use invariants::InvariantError;
 pub use styles::is_openable_address;

@@ -52,6 +52,9 @@ pub enum InvariantError {
     InvalidIcon,
     /// The cover's framing is out of its range.
     InvalidCover,
+    /// The block at this index is a database view without views, or
+    /// another block holding views (ADR 0023).
+    MisplacedViews(usize),
 }
 
 impl fmt::Display for InvariantError {
@@ -93,6 +96,10 @@ impl fmt::Display for InvariantError {
             }
             InvariantError::InvalidIcon => write!(formatter, "the page icon is invalid"),
             InvariantError::InvalidCover => write!(formatter, "the page cover is invalid"),
+            InvariantError::MisplacedViews(index) => write!(
+                formatter,
+                "block {index} has views but is not a database view, or is one without views"
+            ),
         }
     }
 }
@@ -143,6 +150,10 @@ impl Page {
             let styles_allowed = block.kind.holds_styles() || block.marks.is_empty();
             if !styles_allowed || !marks::are_valid(&block.marks, &block.text) {
                 return Err(InvariantError::InvalidStyles(index));
+            }
+            let is_view_block = matches!(block.kind, BlockKind::DatabaseView { .. });
+            if is_view_block == block.views.is_empty() {
+                return Err(InvariantError::MisplacedViews(index));
             }
             let deepest_allowed = match index.checked_sub(1).map(|above| &self.blocks[above]) {
                 None => 0,
