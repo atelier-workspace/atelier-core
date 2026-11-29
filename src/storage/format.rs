@@ -1,0 +1,1117 @@
+//! The format a page is saved in: a format version, then the page encoded
+//! with postcard (compact binary).
+//!
+//! ```text
+//! ┌───────────────────┬──────────────────────────────────────────────┐
+//! │ version (2 bytes) │ the page: id, parent, icon, blocks, database │
+//! └───────────────────┴──────────────────────────────────────────────┘
+//! ```
+//!
+//! A whiteboard is saved the same way, with its own version
+//! ([`WHITEBOARD_FORMAT_VERSION`], ADR 0025): [`encode_whiteboard`] and
+//! [`decode_whiteboard`]. The same rules apply to `Whiteboard`,
+//! `WhiteboardCard` and `WhiteboardCardKind` as to pages.
+//!
+//! A page's property values are saved apart, in the same way (a version,
+//! then postcard), by [`encode_property_values`]: a database reads them for
+//! all its rows without reading their blocks. The workspace's settings are
+//! saved the same way too (`encode_settings`).
+//!
+//! History of the page format:
+//!
+//! - version 1: id, parent, icon, blocks;
+//! - version 2 (databases, ADR 0008): `database` added last. Version 1
+//!   pages are read as pages that are not databases;
+//! - version 3 (nested blocks, ADR 0004): each block gains `depth` (last),
+//!   and a toggle gains `open`;
+//! - version 4 (the trash, ADR 0011): `trashed_at` added after `database`;
+//! - version 5 (text styles, ADR 0013): each block gains `marks` (last);
+//! - version 6 (a font per block, ADR 0013): each block gains `font` (last);
+//! - version 7 (icons and covers): `icon` is an emoji or a symbol, and
+//!   `cover` is added after `trashed_at`;
+//! - version 8 (cover patterns): `cover` is an image or a pattern;
+//! - version 9 (database views, ADR 0008): a database gains `views` (last);
+//! - version 10 (property and view icons): a property and a view each gain
+//!   `icon` (last). The property values went to version 2 at the same
+//!   time: their property snapshots gain the same `icon`;
+//! - version 11 (column widths): a view gains `column_widths` (last);
+//! - version 12 (sorts): a view gains `sorts` (last);
+//! - version 13 (filters): a view gains `filters` (last);
+//! - version 14 (database view blocks, ADR 0023): each block gains `views`
+//!   (last), the inline database block becomes a view block that is no
+//!   longer its database's link, and a database gains `made_in_a_page`
+//!   (last).
+//!
+//! Postcard writes fields **by position, not by name**, and an enum variant
+//! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
+//! readable only if the saved types keep their shape:
+//!
+//! - never reorder the fields of `Page` or `Block`, or the variants of
+//!   `BlockKind`;
+//! - a new `BlockKind` variant goes **last**;
+//! - any other change (a new field, a renamed variant…) needs a new
+//!   [`PAGE_FORMAT_VERSION`].
+//!
+//! Until the first release, older versions are **not converted** (ADR
+//! 0009): only prototypes wrote them, so [`decode_page`] refuses them with
+//! [`PageFormatError::OlderPrototype`], and a new workspace is created.
+//! From the first release on, each new version comes with the conversion
+//! of the older ones.
+//!
+//! The test `the_saved_bytes_of_a_known_page_never_change` fails as soon as
+//! one of these rules is broken by accident.
+
+use std::fmt;
+
+use serde::Deserialize;
+
+use crate::database::PagePropertiesValues;
+use crate::page::{InvariantError, Page};
+use crate::whiteboard::{Whiteboard, WhiteboardError};
+use crate::workspace::WorkspaceSettings;
+
+/// The version written in front of every saved page. Raised whenever the
+/// saved shape of a page changes (see the module documentation).
+pub const PAGE_FORMAT_VERSION: u16 = 14;
+
+/// The version written in front of every saved whiteboard. Raised
+/// whenever the saved shape of a whiteboard changes.
+///
+/// History: version 1, the first whiteboards (ADR 0025): id, parent,
+/// title, icon, date in the Bin, cards for sub-documents.
+pub const WHITEBOARD_FORMAT_VERSION: u16 = 1;
+
+/// The version written in front of every page's saved property values.
+pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 2;
+
+/// The version written in front of the saved settings of a workspace.
+/// Raised whenever `WorkspaceSettings` changes shape (a new setting).
+const SETTINGS_FORMAT_VERSION: u16 = 1;
+
+/// Number of bytes taken by the version, in front of the page.
+const VERSION_LENGTH: usize = 2;
+
+/// Why saved bytes could not be read back as a page.
+///
+/// If this happens with data the app saved itself, the file is damaged or
+/// was written by a newer version of Atelier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageFormatError {
+    /// Fewer bytes than the version needs.
+    TooShort,
+    /// Written by an older prototype of Atelier, in a format version this
+    /// build no longer reads (ADR 0009: no conversions before the first
+    /// release).
+    OlderPrototype(u16),
+    /// Written by a version of the format this build doesn't know (a newer
+    /// Atelier, most likely).
+    UnknownVersion(u16),
+    /// The bytes after the version are not a page.
+    Damaged(String),
+    /// The bytes are a page, but one that breaks a page rule: saving never
+    /// produces that, so the data was changed or damaged.
+    InvalidPage(InvariantError),
+    /// The bytes are a whiteboard, but one that breaks a whiteboard rule.
+    InvalidWhiteboard(WhiteboardError),
+}
+
+impl fmt::Display for PageFormatError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PageFormatError::TooShort => {
+                write!(formatter, "the saved page is too short to be read")
+            }
+            PageFormatError::OlderPrototype(version) => write!(
+                formatter,
+                "the page was saved by an older prototype of Atelier (format version {version}), which this version no longer reads"
+            ),
+            PageFormatError::UnknownVersion(version) => write!(
+                formatter,
+                "the page was saved in format version {version}, which this version of Atelier can't read"
+            ),
+            PageFormatError::Damaged(reason) => {
+                write!(formatter, "the saved page is damaged: {reason}")
+            }
+            PageFormatError::InvalidPage(error) => {
+                write!(formatter, "the saved page is not a valid page: {error}")
+            }
+            PageFormatError::InvalidWhiteboard(error) => {
+                write!(
+                    formatter,
+                    "the saved whiteboard is not a valid whiteboard: {error}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PageFormatError {}
+
+/// Turns a page into the bytes that are saved: the format version, then
+/// the page.
+///
+/// ```
+/// use atelier_core::{Page, decode_page, encode_page};
+///
+/// let page = Page::new("Ideas");
+/// let bytes = encode_page(&page);
+/// assert_eq!(decode_page(&bytes), Ok(page));
+/// ```
+pub fn encode_page(page: &Page) -> Vec<u8> {
+    let mut bytes = PAGE_FORMAT_VERSION.to_le_bytes().to_vec();
+    // Postcard only fails on types it can't represent, and a page holds
+    // none: strings, numbers, ids and enums.
+    let encoded_page = postcard::to_allocvec(page).expect("every part of a page can be encoded");
+    bytes.extend_from_slice(&encoded_page);
+    bytes
+}
+
+/// Reads back a page saved by [`encode_page`], and checks that it respects
+/// every page rule.
+///
+/// Fails if the bytes are too short, come from an unknown format version,
+/// are damaged, or hold an invalid page: a damaged save is reported, never
+/// shown as a broken page.
+pub fn decode_page(bytes: &[u8]) -> Result<Page, PageFormatError> {
+    if bytes.len() < VERSION_LENGTH {
+        return Err(PageFormatError::TooShort);
+    }
+    let (version_bytes, page_bytes) = bytes.split_at(VERSION_LENGTH);
+    let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
+    let page: Page = match version {
+        PAGE_FORMAT_VERSION => decode_all::<Page>(page_bytes)?,
+        1..PAGE_FORMAT_VERSION => return Err(PageFormatError::OlderPrototype(version)),
+        unknown => return Err(PageFormatError::UnknownVersion(unknown)),
+    };
+    page.validate().map_err(PageFormatError::InvalidPage)?;
+    Ok(page)
+}
+
+/// Turns a whiteboard into the bytes that are saved: the format version,
+/// then the whiteboard.
+///
+/// ```
+/// use atelier_core::{Whiteboard, decode_whiteboard, encode_whiteboard};
+///
+/// let board = Whiteboard::new("Trip ideas");
+/// let bytes = encode_whiteboard(&board);
+/// assert_eq!(decode_whiteboard(&bytes), Ok(board));
+/// ```
+pub fn encode_whiteboard(whiteboard: &Whiteboard) -> Vec<u8> {
+    let mut bytes = WHITEBOARD_FORMAT_VERSION.to_le_bytes().to_vec();
+    // Like a page, a whiteboard holds only strings, numbers, ids and enums.
+    let encoded_whiteboard =
+        postcard::to_allocvec(whiteboard).expect("every part of a whiteboard can be encoded");
+    bytes.extend_from_slice(&encoded_whiteboard);
+    bytes
+}
+
+/// Reads back a whiteboard saved by [`encode_whiteboard`], and checks its
+/// rules. Fails like [`decode_page`].
+pub fn decode_whiteboard(bytes: &[u8]) -> Result<Whiteboard, PageFormatError> {
+    if bytes.len() < VERSION_LENGTH {
+        return Err(PageFormatError::TooShort);
+    }
+    let (version_bytes, whiteboard_bytes) = bytes.split_at(VERSION_LENGTH);
+    let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
+    let whiteboard: Whiteboard = match version {
+        WHITEBOARD_FORMAT_VERSION => decode_all(whiteboard_bytes)?,
+        unknown => return Err(PageFormatError::UnknownVersion(unknown)),
+    };
+    whiteboard
+        .validate()
+        .map_err(PageFormatError::InvalidWhiteboard)?;
+    Ok(whiteboard)
+}
+
+/// Decodes postcard bytes that must hold exactly one `T`: extra bytes mean
+/// the data is damaged.
+fn decode_all<'bytes, T: Deserialize<'bytes>>(bytes: &'bytes [u8]) -> Result<T, PageFormatError> {
+    let (decoded, extra_bytes) = postcard::take_from_bytes::<T>(bytes)
+        .map_err(|error| PageFormatError::Damaged(error.to_string()))?;
+    if !extra_bytes.is_empty() {
+        return Err(PageFormatError::Damaged(format!(
+            "{} unexpected bytes after the saved data",
+            extra_bytes.len()
+        )));
+    }
+    Ok(decoded)
+}
+
+/// Turns a page's property values into the bytes that are saved: the
+/// format version, then the values.
+pub fn encode_property_values(values: &PagePropertiesValues) -> Vec<u8> {
+    let mut bytes = PROPERTY_VALUES_FORMAT_VERSION.to_le_bytes().to_vec();
+    let encoded_values =
+        postcard::to_allocvec(values).expect("every part of a property value can be encoded");
+    bytes.extend_from_slice(&encoded_values);
+    bytes
+}
+
+/// Reads back property values saved by [`encode_property_values`], and
+/// checks their rules. Fails like [`decode_page`].
+pub fn decode_property_values(bytes: &[u8]) -> Result<PagePropertiesValues, PageFormatError> {
+    if bytes.len() < VERSION_LENGTH {
+        return Err(PageFormatError::TooShort);
+    }
+    let (version_bytes, values_bytes) = bytes.split_at(VERSION_LENGTH);
+    let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
+    let values: PagePropertiesValues = match version {
+        PROPERTY_VALUES_FORMAT_VERSION => decode_all(values_bytes)?,
+        1..PROPERTY_VALUES_FORMAT_VERSION => return Err(PageFormatError::OlderPrototype(version)),
+        unknown => return Err(PageFormatError::UnknownVersion(unknown)),
+    };
+    values.validate().map_err(|error| {
+        PageFormatError::InvalidPage(InvariantError::InvalidPropertyValues(error))
+    })?;
+    Ok(values)
+}
+
+/// Turns a workspace's settings into bytes to save: the version, then
+/// postcard.
+pub(crate) fn encode_settings(settings: &WorkspaceSettings) -> Vec<u8> {
+    let mut bytes = SETTINGS_FORMAT_VERSION.to_le_bytes().to_vec();
+    let encoded_settings = postcard::to_allocvec(settings).expect("every setting can be encoded");
+    bytes.extend_from_slice(&encoded_settings);
+    bytes
+}
+
+/// Reads back settings saved by [`encode_settings`]. Fails like
+/// [`decode_page`], and on a setting out of its range (a time of day of
+/// 25:00).
+pub(crate) fn decode_settings(bytes: &[u8]) -> Result<WorkspaceSettings, PageFormatError> {
+    if bytes.len() < VERSION_LENGTH {
+        return Err(PageFormatError::TooShort);
+    }
+    let (version_bytes, settings_bytes) = bytes.split_at(VERSION_LENGTH);
+    let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
+    let settings: WorkspaceSettings = match version {
+        SETTINGS_FORMAT_VERSION => decode_all(settings_bytes)?,
+        unknown => return Err(PageFormatError::UnknownVersion(unknown)),
+    };
+    if !settings.is_valid() {
+        return Err(PageFormatError::Damaged(
+            "a setting is out of its range".to_string(),
+        ));
+    }
+    Ok(settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::block::{Block, BlockKind};
+    use crate::ids::{BlockId, DocumentId};
+
+    /// A page with fixed ids, so its saved bytes are always the same.
+    fn known_page() -> Page {
+        let block = |number: u128, kind, text: &str| Block {
+            id: BlockId(Uuid::from_u128(number)),
+            kind,
+            text: text.to_string(),
+            depth: 0,
+            marks: Vec::new(),
+            font: crate::block::BlockFont::Sans,
+            views: Vec::new(),
+        };
+        let mut page = Page::from_blocks(vec![
+            block(1, BlockKind::Title, "Kyoto"),
+            block(2, BlockKind::Todo { checked: true }, "Book"),
+            block(
+                3,
+                BlockKind::Page {
+                    page: DocumentId(Uuid::from_u128(9)),
+                },
+                "",
+            ),
+        ]);
+        // The page block is a child of the to-do.
+        page.blocks[2].depth = 1;
+        page.id = DocumentId(Uuid::from_u128(7));
+        page.parent = Some(DocumentId(Uuid::from_u128(8)));
+        page.icon = Some(crate::page::PageIcon::emoji("✈️"));
+        page
+    }
+
+    #[test]
+    fn a_page_saved_then_read_back_is_identical() {
+        let page = known_page();
+        assert_eq!(decode_page(&encode_page(&page)), Ok(page));
+    }
+
+    #[test]
+    fn saved_bytes_start_with_the_format_version() {
+        let bytes = encode_page(&known_page());
+        assert_eq!(bytes[..2], PAGE_FORMAT_VERSION.to_le_bytes());
+    }
+
+    #[test]
+    fn the_saved_bytes_of_a_known_page_never_change() {
+        // If this fails, the saved shape of a page changed: old saves can no
+        // longer be read. Read the module documentation before updating it.
+        let hex: String = encode_page(&known_page())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(hex, KNOWN_PAGE_BYTES);
+    }
+
+    #[test]
+    fn a_database_page_comes_back_identical() {
+        assert_round_trip(&reading_list_page());
+    }
+
+    #[test]
+    fn a_database_is_saved_as_its_fields_in_a_row() {
+        // The saved shape of a database: its properties, the order of its
+        // rows, its views, then whether it was made in a page, one after
+        // the other, however the code groups these fields (ADR 0023).
+        let page = reading_list_page();
+        let database = page.database.as_ref().unwrap();
+        let fields_in_a_row = (
+            database.source().properties(),
+            database.source().rows(),
+            database.views(),
+            database.is_made_in_a_page(),
+        );
+        assert_eq!(
+            postcard::to_allocvec(database).unwrap(),
+            postcard::to_allocvec(&fields_in_a_row).unwrap()
+        );
+    }
+
+    /// A database page using every saved part of a database: a row, a
+    /// second property with an icon, and a second view with a hidden
+    /// property, an icon, a column width, a sort and a filter.
+    fn reading_list_page() -> Page {
+        let mut page = Page::new_database("Reading list");
+        if let Some(database) = &mut page.database {
+            database.source_mut().add_row(DocumentId::new());
+            let score = database
+                .source_mut()
+                .add_property("Score", crate::PropertyType::Text)
+                .unwrap();
+            let view = database
+                .views_mut()
+                .add_view("Short", crate::ViewLayout::Table);
+            database
+                .views_mut()
+                .set_property_hidden(view, score, true)
+                .unwrap();
+            database
+                .source_mut()
+                .set_property_icon(score, Some(crate::PageIcon::emoji("⭐")))
+                .unwrap();
+            database
+                .views_mut()
+                .set_view_icon(view, Some(crate::PageIcon::symbol("book")))
+                .unwrap();
+            database
+                .views_mut()
+                .set_column_width(view, score, 240.)
+                .unwrap();
+            database
+                .views_mut()
+                .set_sort(view, score, crate::SortDirection::Descending)
+                .unwrap();
+            database
+                .views_mut()
+                .add_filter(
+                    view,
+                    crate::Filter {
+                        property: score,
+                        condition: crate::FilterCondition::TextContains("good".into()),
+                    },
+                )
+                .unwrap();
+        }
+        page
+    }
+
+    #[test]
+    fn property_values_come_back_identical() {
+        let score = crate::Property::new("Score", crate::PropertyType::Text);
+        let mut values = PagePropertiesValues::new();
+        values.set(&score, crate::PropertyValue::Text("Great".into()));
+        let bytes = encode_property_values(&values);
+        assert_eq!(bytes[..2], PROPERTY_VALUES_FORMAT_VERSION.to_le_bytes());
+        assert_eq!(decode_property_values(&bytes), Ok(values));
+    }
+
+    #[test]
+    fn date_values_come_back_identical() {
+        // `PropertyType::Date` and `PropertyValue::Date` were added last:
+        // the format versions didn't change.
+        let due = crate::Property::new("Due", crate::PropertyType::Date);
+        let mut values = PagePropertiesValues::new();
+        values.set(
+            &due,
+            crate::PropertyValue::Date {
+                start: crate::CalendarDate::new(2026, 12, 24).unwrap(),
+                end: crate::CalendarDate::new(2026, 12, 28)
+                    .map(|end| end.with_time(crate::TimeOfDay::new(18, 0))),
+            },
+        );
+        let bytes = encode_property_values(&values);
+        assert_eq!(decode_property_values(&bytes), Ok(values));
+
+        let mut page = Page::new_database("Tasks");
+        if let Some(database) = &mut page.database {
+            database
+                .source_mut()
+                .add_property("Due", crate::PropertyType::Date)
+                .unwrap();
+        }
+        assert_round_trip(&page);
+    }
+
+    #[test]
+    fn damaged_property_values_are_refused() {
+        let score = crate::Property::new("Score", crate::PropertyType::Text);
+        let mut values = PagePropertiesValues::new();
+        values.set(&score, crate::PropertyValue::Text("Great".into()));
+        let bytes = encode_property_values(&values);
+        for length in 0..bytes.len() {
+            assert!(
+                decode_property_values(&bytes[..length]).is_err(),
+                "cut at {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn pages_from_older_prototypes_are_refused() {
+        for version in 1..PAGE_FORMAT_VERSION {
+            let mut bytes = encode_page(&known_page());
+            bytes[..2].copy_from_slice(&version.to_le_bytes());
+            assert_eq!(
+                decode_page(&bytes),
+                Err(PageFormatError::OlderPrototype(version))
+            );
+        }
+    }
+
+    #[test]
+    fn property_values_from_older_prototypes_are_refused() {
+        let mut bytes = encode_property_values(&PagePropertiesValues::new());
+        bytes[..2].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            decode_property_values(&bytes),
+            Err(PageFormatError::OlderPrototype(1))
+        );
+    }
+
+    #[test]
+    fn a_page_in_the_trash_comes_back_identical() {
+        let mut page = known_page();
+        page.trashed_at = Some(1_795_000_000);
+        assert_round_trip(&page);
+    }
+
+    #[test]
+    fn nested_blocks_and_closed_toggles_come_back_identical() {
+        let mut page = Page::new("Nested");
+        page.blocks = vec![
+            Block::new(BlockKind::Title, "Nested"),
+            Block::new(BlockKind::Toggle { open: false }, "toggle"),
+            Block::new(BlockKind::Bulleted, "child").at_depth(1),
+            Block::new(BlockKind::Paragraph, "grandchild").at_depth(2),
+        ];
+        assert_round_trip(&page);
+    }
+
+    /// The bytes of `known_page()` in format version 14, in hexadecimal.
+    /// Ids are `10` (16 bytes) then their bytes, texts their length then
+    /// their UTF-8 bytes, `01` before an optional value means "present".
+    const KNOWN_PAGE_BYTES: &str = concat!(
+        "0e00",                                 // format version 14
+        "1000000000000000000000000000000007",   // page id (16 bytes)
+        "011000000000000000000000000000000008", // parent: Some, then its id
+        "010006e29c88efb88f",                   // icon: Some, emoji, "✈️" (6 bytes)
+        "03",                                   // 3 blocks
+        "1000000000000000000000000000000001",   // block 1: id
+        "00054b796f746f",                       // Title (variant 0), "Kyoto"
+        "00",                                   // depth 0
+        "00",                                   // no styles
+        "00",                                   // font: sans
+        "00",                                   // no views
+        "1000000000000000000000000000000002",   // block 2: id
+        "080104426f6f6b",                       // To-do (variant 8), ticked, "Book"
+        "00",                                   // depth 0
+        "00",                                   // no styles
+        "00",                                   // font: sans
+        "00",                                   // no views
+        "1000000000000000000000000000000003",   // block 3: id
+        "0d1000000000000000000000000000000009", // Page block (variant 13), sub-page id
+        "00",                                   // no text
+        "01",                                   // depth 1: inside the to-do
+        "00",                                   // no styles
+        "00",                                   // font: sans
+        "00",                                   // no views
+        "00",                                   // database: None
+        "00",                                   // trashed_at: None
+        "00",                                   // cover: None
+    );
+
+    #[test]
+    fn an_unknown_version_is_refused() {
+        let mut bytes = encode_page(&known_page());
+        bytes[..2].copy_from_slice(&99u16.to_le_bytes());
+        assert_eq!(
+            decode_page(&bytes),
+            Err(PageFormatError::UnknownVersion(99))
+        );
+    }
+
+    #[test]
+    fn too_few_bytes_are_refused() {
+        assert_eq!(decode_page(&[]), Err(PageFormatError::TooShort));
+        assert_eq!(decode_page(&[1]), Err(PageFormatError::TooShort));
+    }
+
+    #[test]
+    fn a_cut_off_page_is_reported_as_damaged() {
+        let bytes = encode_page(&known_page());
+        let cut = &bytes[..bytes.len() - 3];
+        assert!(matches!(decode_page(cut), Err(PageFormatError::Damaged(_))));
+    }
+
+    #[test]
+    fn extra_bytes_after_the_page_are_reported_as_damaged() {
+        let mut bytes = encode_page(&known_page());
+        bytes.push(0);
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_saved_page_that_breaks_a_page_rule_is_refused() {
+        // No title: a page the editor can never produce.
+        let page = Page::from_blocks(vec![Block::new(BlockKind::Paragraph, "orphan")]);
+        assert_eq!(
+            decode_page(&encode_page(&page)),
+            Err(PageFormatError::InvalidPage(
+                InvariantError::FirstBlockNotTitle
+            ))
+        );
+    }
+
+    #[test]
+    fn two_blocks_with_the_same_id_are_refused() {
+        // Every block has its own id (sync and the block tree rely on it):
+        // a save that repeats one is damaged.
+        let mut page = known_page();
+        let first_id = page.blocks[1].id;
+        page.blocks[2].id = first_id;
+        assert_eq!(
+            decode_page(&encode_page(&page)),
+            Err(PageFormatError::InvalidPage(
+                InvariantError::DuplicateBlockId(2)
+            ))
+        );
+    }
+
+    // --- Every valid page comes back identical -------------------------
+
+    /// A page holding `blocks` after its title, with fresh ids.
+    fn page_with_blocks(blocks: Vec<Block>) -> Page {
+        let mut all_blocks = vec![Block::new(BlockKind::Title, "Title")];
+        all_blocks.extend(blocks);
+        Page::from_blocks(all_blocks)
+    }
+
+    /// A whiteboard with fixed ids and one card, so its saved bytes are
+    /// always the same.
+    fn known_whiteboard() -> Whiteboard {
+        let mut board = Whiteboard::new("Kyoto");
+        board.id = DocumentId(Uuid::from_u128(7));
+        board.parent = Some(DocumentId(Uuid::from_u128(8)));
+        board.icon = Some(crate::page::PageIcon::emoji("✈️"));
+        board.place_document_card(
+            DocumentId(Uuid::from_u128(9)),
+            crate::whiteboard::CanvasPoint::new(1.5, -2.0),
+        );
+        board
+    }
+
+    #[test]
+    fn a_whiteboard_saved_then_read_back_is_identical() {
+        let board = known_whiteboard();
+        assert_eq!(decode_whiteboard(&encode_whiteboard(&board)), Ok(board));
+    }
+
+    #[test]
+    fn the_saved_bytes_of_a_known_whiteboard_never_change() {
+        // If this fails, the saved shape of a whiteboard changed: read the
+        // module documentation before updating it.
+        let hex: String = encode_whiteboard(&known_whiteboard())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(hex, KNOWN_WHITEBOARD_BYTES);
+    }
+
+    const KNOWN_WHITEBOARD_BYTES: &str = concat!(
+        "0100", // format version 1
+        "10",
+        "00000000000000000000000000000007", // id (16 bytes)
+        "01",
+        "10",
+        "00000000000000000000000000000008", // parent
+        "05",
+        "4b796f746f", // title "Kyoto"
+        "01",
+        "00",
+        "06",
+        "e29c88efb88f", // icon: an emoji "✈️"
+        "00",           // not in the Bin
+        "01",           // one card
+        "0000c03f",
+        "000000c0", // at x 1.5, y -2.0
+        "00",
+        "10",
+        "00000000000000000000000000000009", // a card for document 9
+    );
+
+    #[test]
+    fn a_whiteboard_from_an_unknown_version_is_refused() {
+        let mut bytes = encode_whiteboard(&known_whiteboard());
+        bytes[..2].copy_from_slice(&(WHITEBOARD_FORMAT_VERSION + 1).to_le_bytes());
+        assert_eq!(
+            decode_whiteboard(&bytes),
+            Err(PageFormatError::UnknownVersion(
+                WHITEBOARD_FORMAT_VERSION + 1
+            ))
+        );
+    }
+
+    #[test]
+    fn a_saved_whiteboard_breaking_its_rules_is_refused() {
+        let mut board = known_whiteboard();
+        let card = board.cards[0].clone();
+        board.cards.push(card);
+        assert_eq!(
+            decode_whiteboard(&encode_whiteboard(&board)),
+            Err(PageFormatError::InvalidWhiteboard(
+                WhiteboardError::DocumentPlacedTwice(DocumentId(Uuid::from_u128(9)))
+            ))
+        );
+    }
+
+    #[test]
+    fn a_page_is_not_read_as_a_whiteboard() {
+        assert!(decode_whiteboard(&encode_page(&known_page())).is_err());
+    }
+
+    fn assert_round_trip(page: &Page) {
+        assert_eq!(decode_page(&encode_page(page)).as_ref(), Ok(page));
+    }
+
+    /// Every block type, in the order of `BlockKind`. The `match` has no
+    /// catch-all: adding a variant fails to compile here until it is added
+    /// with its saved number.
+    fn every_kind_with_its_saved_number() -> Vec<(BlockKind, u8)> {
+        let sub_page = DocumentId(Uuid::from_u128(42));
+        let kinds = [
+            BlockKind::Title,
+            BlockKind::Paragraph,
+            BlockKind::Heading1,
+            BlockKind::Heading2,
+            BlockKind::Heading3,
+            BlockKind::Heading4,
+            BlockKind::Bulleted,
+            BlockKind::Numbered,
+            BlockKind::Todo { checked: false },
+            BlockKind::Toggle { open: true },
+            BlockKind::Quote,
+            BlockKind::Callout,
+            BlockKind::Divider,
+            BlockKind::Page { page: sub_page },
+            BlockKind::Code,
+            BlockKind::DatabaseView { database: sub_page },
+            BlockKind::Image {
+                image: crate::ids::AssetId(uuid::Uuid::from_u128(17)),
+            },
+            BlockKind::File {
+                file: crate::ids::AssetId(uuid::Uuid::from_u128(18)),
+                size: 1,
+            },
+            BlockKind::Equation,
+            BlockKind::ToggleHeading1 { open: true },
+            BlockKind::ToggleHeading2 { open: false },
+            BlockKind::ToggleHeading3 { open: true },
+            BlockKind::ToggleHeading4 { open: false },
+        ];
+        kinds
+            .into_iter()
+            .map(|kind| {
+                let saved_number = match kind {
+                    BlockKind::Title => 0,
+                    BlockKind::Paragraph => 1,
+                    BlockKind::Heading1 => 2,
+                    BlockKind::Heading2 => 3,
+                    BlockKind::Heading3 => 4,
+                    BlockKind::Heading4 => 5,
+                    BlockKind::Bulleted => 6,
+                    BlockKind::Numbered => 7,
+                    BlockKind::Todo { .. } => 8,
+                    BlockKind::Toggle { .. } => 9,
+                    BlockKind::Quote => 10,
+                    BlockKind::Callout => 11,
+                    BlockKind::Divider => 12,
+                    BlockKind::Page { .. } => 13,
+                    BlockKind::Code => 14,
+                    BlockKind::DatabaseView { .. } => 15,
+                    BlockKind::Image { .. } => 16,
+                    BlockKind::File { .. } => 17,
+                    BlockKind::Equation => 18,
+                    BlockKind::ToggleHeading1 { .. } => 19,
+                    BlockKind::ToggleHeading2 { .. } => 20,
+                    BlockKind::ToggleHeading3 { .. } => 21,
+                    BlockKind::ToggleHeading4 { .. } => 22,
+                };
+                (kind, saved_number)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_block_type_keeps_its_saved_number() {
+        // Reordering `BlockKind` would silently turn saved headings into
+        // lists: each type must keep its number forever.
+        for (kind, saved_number) in every_kind_with_its_saved_number() {
+            let block = Block::new(kind, "");
+            let bytes = postcard::to_allocvec(&block).unwrap();
+            // A block is its id (1 length byte + 16 bytes), then its type.
+            assert_eq!(bytes[17], saved_number, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn every_block_type_comes_back_identical() {
+        let blocks = every_kind_with_its_saved_number()
+            .into_iter()
+            .filter(|(kind, _)| *kind != BlockKind::Title)
+            .map(|(kind, _)| {
+                let text = if kind.has_text() { "text" } else { "" };
+                let mut block = Block::new(kind, text);
+                if matches!(kind, BlockKind::DatabaseView { .. }) {
+                    block.views = vec![crate::View::new("Table", crate::ViewLayout::Table)];
+                }
+                block
+            })
+            .chain([Block::new(BlockKind::Todo { checked: true }, "done")])
+            .collect();
+        assert_round_trip(&page_with_blocks(blocks));
+    }
+
+    #[test]
+    fn unusual_texts_come_back_identical() {
+        let texts = [
+            String::new(),
+            " ".to_string(),
+            "\t tabs \t and spaces   ".to_string(),
+            "NUL \0 inside".to_string(),
+            "é è ê ë ç œ æ ß".to_string(),
+            "e\u{301} (e + combining accent)".to_string(),
+            "👨‍👩‍👧‍👦 🏳️‍🌈 👍🏽 🇫🇷".to_string(),
+            "مرحبا بالعالم (right to left)".to_string(),
+            "日本語のテキスト、中文、한국어".to_string(),
+            "\u{200b}zero width\u{feff}".to_string(),
+            "\u{1F600}".repeat(1_000),
+            "a".repeat(200_000),
+        ];
+        let blocks = texts
+            .iter()
+            .map(|text| Block::new(BlockKind::Paragraph, text.clone()))
+            .collect();
+        assert_round_trip(&page_with_blocks(blocks));
+    }
+
+    #[test]
+    fn missing_and_empty_optional_parts_come_back_identical() {
+        let mut page = known_page();
+        page.parent = None;
+        page.icon = None;
+        assert_round_trip(&page);
+        page.icon = Some(crate::page::PageIcon::symbol("airplane"));
+        assert_round_trip(&page);
+        page.icon = Some(crate::page::PageIcon::emoji("👨‍👩‍👧‍👦"));
+        assert_round_trip(&page);
+    }
+
+    #[test]
+    fn a_page_with_a_symbol_and_a_cover_comes_back_identical() {
+        let mut page = known_page();
+        page.icon = Some(crate::page::PageIcon::symbol("grid-2x2"));
+        page.cover = Some(crate::page::PageCover::Image {
+            image: crate::ids::AssetId::new(),
+            vertical_position: 35,
+        });
+        assert_round_trip(&page);
+    }
+
+    #[test]
+    fn a_page_with_a_pattern_cover_comes_back_identical() {
+        for pattern in crate::page::CoverPattern::ALL {
+            let mut page = known_page();
+            page.cover = Some(crate::page::PageCover::Pattern(pattern));
+            assert_round_trip(&page);
+        }
+    }
+
+    #[test]
+    fn a_saved_page_with_an_invalid_icon_or_cover_is_refused() {
+        let mut bad_icon = known_page();
+        bad_icon.icon = Some(crate::page::PageIcon::symbol("../secret"));
+        assert_eq!(
+            decode_page(&encode_page(&bad_icon)),
+            Err(PageFormatError::InvalidPage(InvariantError::InvalidIcon))
+        );
+        let mut bad_cover = known_page();
+        bad_cover.cover = Some(crate::page::PageCover::Image {
+            image: crate::ids::AssetId::new(),
+            vertical_position: 101,
+        });
+        assert_eq!(
+            decode_page(&encode_page(&bad_cover)),
+            Err(PageFormatError::InvalidPage(InvariantError::InvalidCover))
+        );
+    }
+
+    #[test]
+    fn a_page_with_only_its_title_comes_back_identical() {
+        assert_round_trip(&Page::from_blocks(vec![Block::new(BlockKind::Title, "")]));
+    }
+
+    #[test]
+    fn a_page_of_twenty_thousand_blocks_comes_back_identical_and_stays_compact() {
+        let sentence = "Lorem ipsum dolor sit amet, consectetur adipiscing elit sed do.";
+        let blocks: Vec<Block> = (0..20_000)
+            .map(|number| Block::new(BlockKind::Bulleted, format!("{number} {sentence}")))
+            .collect();
+        let text_bytes: usize = blocks.iter().map(|block| block.text.len()).sum();
+        let page = page_with_blocks(blocks);
+        let bytes = encode_page(&page);
+        assert_eq!(decode_page(&bytes).as_ref(), Ok(&page));
+        // Per block: an id (17 bytes), a type and a text length (a few
+        // bytes), and one byte for its empty list of views (ADR 0023). No
+        // hidden bloat on big pages.
+        let overhead_per_block = (bytes.len() - text_bytes) / page.blocks.len();
+        assert!(
+            overhead_per_block <= 23,
+            "{overhead_per_block} bytes per block"
+        );
+    }
+
+    #[test]
+    fn saving_the_same_page_twice_gives_the_same_bytes() {
+        let page = known_page();
+        let bytes = encode_page(&page);
+        assert_eq!(encode_page(&page), bytes);
+        // Read back, then saved again: still the same bytes.
+        assert_eq!(encode_page(&decode_page(&bytes).unwrap()), bytes);
+    }
+
+    // --- Damaged or foreign bytes are refused --------------------------------
+
+    /// Where `needle` starts in `bytes`.
+    fn position_of(bytes: &[u8], needle: &[u8]) -> usize {
+        bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("the needle is in the saved page")
+    }
+
+    #[test]
+    fn version_zero_and_next_versions_are_refused() {
+        for version in [0u16, PAGE_FORMAT_VERSION + 1, u16::MAX] {
+            let mut bytes = encode_page(&known_page());
+            bytes[..2].copy_from_slice(&version.to_le_bytes());
+            assert_eq!(
+                decode_page(&bytes),
+                Err(PageFormatError::UnknownVersion(version))
+            );
+        }
+    }
+
+    #[test]
+    fn the_version_is_read_little_endian() {
+        // Bytes `00 01` are version 256, not 1: a big-endian writer would be
+        // caught here.
+        let mut bytes = encode_page(&known_page());
+        bytes[..2].copy_from_slice(&[0, 1]);
+        assert_eq!(
+            decode_page(&bytes),
+            Err(PageFormatError::UnknownVersion(256))
+        );
+    }
+
+    #[test]
+    fn a_version_alone_is_reported_as_damaged() {
+        let bytes = PAGE_FORMAT_VERSION.to_le_bytes();
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_page_cut_anywhere_is_refused() {
+        let bytes = encode_page(&known_page());
+        for length in 0..bytes.len() {
+            assert!(decode_page(&bytes[..length]).is_err(), "cut at {length}");
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_utf8_is_reported_as_damaged() {
+        let mut bytes = encode_page(&known_page());
+        let kyoto = position_of(&bytes, b"Kyoto");
+        // 0xff never appears in UTF-8.
+        bytes[kyoto] = 0xff;
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_huge_text_length_is_refused_without_reserving_memory() {
+        // The length of "Kyoto" (5) replaced by about 4 billion: the reader
+        // must notice the bytes aren't there, not try to reserve 4 GB.
+        let bytes = encode_page(&known_page());
+        let kyoto = position_of(&bytes, b"Kyoto");
+        let mut damaged = bytes[..kyoto - 1].to_vec();
+        damaged.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]);
+        damaged.extend_from_slice(&bytes[kyoto..]);
+        assert!(matches!(
+            decode_page(&damaged),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_huge_block_count_is_refused_without_reserving_memory() {
+        let bytes = encode_page(&known_page());
+        // The block count (3) comes right after the icon.
+        let block_count = position_of(&bytes, "✈️".as_bytes()) + "✈️".len();
+        assert_eq!(bytes[block_count], 3);
+        let mut damaged = bytes[..block_count].to_vec();
+        damaged.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]);
+        damaged.extend_from_slice(&bytes[block_count + 1..]);
+        assert!(matches!(
+            decode_page(&damaged),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_block_count_larger_than_the_blocks_saved_is_refused() {
+        let mut bytes = encode_page(&known_page());
+        let block_count = position_of(&bytes, "✈️".as_bytes()) + "✈️".len();
+        bytes[block_count] = 4;
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn an_unknown_block_type_is_reported_as_damaged() {
+        let mut bytes = encode_page(&known_page());
+        // "Book" is the text of the to-do: its type (8) is two bytes before
+        // its text length.
+        let book = position_of(&bytes, b"Book");
+        assert_eq!(bytes[book - 3], 8);
+        bytes[book - 3] = 0x7f;
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_tick_that_is_neither_true_nor_false_is_reported_as_damaged() {
+        let mut bytes = encode_page(&known_page());
+        let book = position_of(&bytes, b"Book");
+        assert_eq!(bytes[book - 2], 1, "the to-do is ticked");
+        bytes[book - 2] = 2;
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn an_optional_part_marked_neither_present_nor_absent_is_damaged() {
+        let mut bytes = encode_page(&known_page());
+        // The parent is marked present (1) right after the page id.
+        assert_eq!(bytes[2 + 17], 1);
+        bytes[2 + 17] = 2;
+        assert!(matches!(
+            decode_page(&bytes),
+            Err(PageFormatError::Damaged(_))
+        ));
+    }
+
+    // --- Readable pages that break a page rule are refused -------------------
+
+    #[test]
+    fn every_broken_page_rule_is_refused_on_reading() {
+        let title = || Block::new(BlockKind::Title, "T");
+        let cases = [
+            (Page::from_blocks(vec![]), InvariantError::Empty),
+            (
+                Page::from_blocks(vec![Block::new(BlockKind::Paragraph, "x")]),
+                InvariantError::FirstBlockNotTitle,
+            ),
+            (
+                Page::from_blocks(vec![title(), title()]),
+                InvariantError::ExtraTitle(1),
+            ),
+            (
+                Page::from_blocks(vec![Block::new(BlockKind::Title, "a\nb")]),
+                InvariantError::LineBreak(0),
+            ),
+            (
+                Page::from_blocks(vec![title(), Block::new(BlockKind::Paragraph, "a\rb")]),
+                InvariantError::LineBreak(1),
+            ),
+            (
+                Page::from_blocks(vec![title(), Block::new(BlockKind::Divider, "text")]),
+                InvariantError::UnexpectedText(1),
+            ),
+        ];
+        for (page, broken_rule) in cases {
+            assert_eq!(
+                decode_page(&encode_page(&page)),
+                Err(PageFormatError::InvalidPage(broken_rule))
+            );
+        }
+    }
+
+    #[test]
+    fn every_error_reads_as_a_sentence() {
+        let errors = [
+            PageFormatError::TooShort,
+            PageFormatError::OlderPrototype(2),
+            PageFormatError::UnknownVersion(3),
+            PageFormatError::Damaged("unexpected end".to_string()),
+            PageFormatError::InvalidPage(InvariantError::Empty),
+        ];
+        for error in errors {
+            let message = error.to_string();
+            assert!(message.starts_with("the "), "{message}");
+            assert!(!message.ends_with('.'), "{message}");
+        }
+        assert_eq!(
+            PageFormatError::UnknownVersion(3).to_string(),
+            "the page was saved in format version 3, which this version of Atelier can't read"
+        );
+    }
+}

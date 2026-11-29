@@ -1,0 +1,162 @@
+//! Importing pages and databases exported by other apps (ADR 0024).
+//!
+//! An import runs in two halves:
+//!
+//! 1. a **reader**, one per app, turns that app's export into an
+//!    [`ImportedTree`]: the documents found, their kinds, titles and
+//!    places, and where their content is in the export;
+//! 2. one **writer**, shared by every reader, creates the documents in the
+//!    workspace (later steps of ADR 0024).
+//!
+//! Rules that hold for every app (a database met twice is created once,
+//! every conversion is reported) therefore live in one place.
+//!
+//! - `archive`: [`ExportFiles`], the files of one or several `.zip`
+//!   exports, read on demand;
+//! - `database_content`: [`read_database_content`], the properties and
+//!   rows of one exported database;
+//! - `icons`: [`closest_symbol`], another app's symbols matched to
+//!   Atelier's;
+//! - `page_content`: [`read_page_content`], the content of one exported
+//!   page: its blocks ([`ImportedBlock`]) and notes for the report;
+//! - `page_export`: [`read_page_export`], the reader for HTML exports of a
+//!   few pages or of a whole workspace (`Title <id>.html` files, each with
+//!   a folder of its sub-pages).
+
+mod archive;
+mod database_content;
+mod icons;
+mod page_content;
+mod page_export;
+
+pub use archive::ExportFiles;
+pub use database_content::{
+    ImportedDatabase, ImportedProperty, ImportedRow, read_database_content,
+};
+pub use icons::{IMPORT_SYMBOLS, closest_symbol};
+pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
+pub use page_export::read_page_export;
+
+use std::fmt;
+
+use crate::ids::DocumentId;
+
+/// What a document of an export is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportedKind {
+    /// A page: blocks and sub-pages.
+    Page,
+    /// A database: properties and rows (its children).
+    Database,
+}
+
+/// One document found in an export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedDocument {
+    /// The id it will have in the workspace, chosen when the export is
+    /// read: links between imported pages (sub-pages, mentions) point to it
+    /// before the documents exist.
+    pub id: DocumentId,
+    /// The id the exporting app gave it. Used only during the import (to
+    /// find a document met twice, or a link to it); never kept in the
+    /// workspace.
+    pub source_id: String,
+    /// A page or a database.
+    pub kind: ImportedKind,
+    /// Its title, as the export names it.
+    pub title: String,
+    /// Its sub-pages, or its rows for a database, as indexes in
+    /// [`ImportedTree::documents`], in the order of the export's files
+    /// (the page's content gives their real order).
+    pub children: Vec<usize>,
+    /// The path of its content in the export (an HTML file); empty for a
+    /// database exported without its page. Its files (images, PDFs…) are
+    /// the ones its content links to.
+    pub content_path: String,
+}
+
+/// The documents of an export and how they nest: what a reader gives the
+/// writer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportedTree {
+    /// Every document, each once, whatever the number of archives it
+    /// appeared in.
+    pub documents: Vec<ImportedDocument>,
+    /// The documents at the top of the export, as indexes in
+    /// [`ImportedTree::documents`], in the order they were found.
+    pub top_level: Vec<usize>,
+}
+
+impl ImportedTree {
+    /// The document with this source id, if the export holds it.
+    pub fn find(&self, source_id: &str) -> Option<&ImportedDocument> {
+        self.documents
+            .iter()
+            .find(|document| document.source_id == source_id)
+    }
+}
+
+/// Why an import can't go on. Shown to the user: each reads as a sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportError {
+    /// This file isn't a `.zip` archive, or is too damaged to be read.
+    NotAnArchive {
+        /// The file's name.
+        file_name: String,
+    },
+    /// A file inside an archive can't be read.
+    UnreadableFile {
+        /// Its path in the export.
+        path: String,
+    },
+    /// The export holds no page this reader understands.
+    NothingToImport,
+}
+
+impl fmt::Display for ImportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ImportError::NotAnArchive { file_name } => {
+                write!(
+                    formatter,
+                    "“{file_name}” isn't a .zip archive, or it is damaged"
+                )
+            }
+            ImportError::UnreadableFile { path } => {
+                write!(formatter, "“{path}” can't be read in the export")
+            }
+            ImportError::NothingToImport => {
+                write!(formatter, "the export holds no page to import")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ImportError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_read_as_sentences() {
+        let messages = [
+            ImportError::NotAnArchive {
+                file_name: "notes.pdf".into(),
+            },
+            ImportError::UnreadableFile {
+                path: "Notes/a.png".into(),
+            },
+            ImportError::NothingToImport,
+        ]
+        .map(|error| error.to_string());
+        assert_eq!(
+            messages,
+            [
+                "“notes.pdf” isn't a .zip archive, or it is damaged",
+                "“Notes/a.png” can't be read in the export",
+                "the export holds no page to import",
+            ]
+        );
+    }
+}

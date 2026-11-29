@@ -1,7 +1,7 @@
 //! Integration tests: realistic editing sessions, played through the public
 //! API exactly as the desktop app does.
 //!
-//! Unit tests (in `src/lib.rs`) check one operation at a time. These tests
+//! Unit tests (next to the code, in `src/`) check one operation at a time. These tests
 //! chain many operations together, the way a person writes: one character at
 //! a time, with Enter and Backspace. They catch problems that only appear when
 //! operations are combined.
@@ -29,20 +29,23 @@ impl Session {
     }
 
     /// Types `text` one character at a time, like a keyboard. After each
-    /// space, Markdown shortcuts are checked, as the editor does.
+    /// character, Markdown shortcuts are checked, as the editor does.
     fn type_text(&mut self, text: &str) -> &mut Self {
-        for ch in text.chars() {
-            let at = self.caret;
-            let mut buf = [0u8; 4];
+        for character in text.chars() {
+            let caret = self.caret;
+            let mut utf8_buffer = [0u8; 4];
             self.caret = self
                 .page
-                .replace_text(at.block, at.offset..at.offset, ch.encode_utf8(&mut buf))
+                .replace_text(
+                    caret.block,
+                    caret.offset..caret.offset,
+                    character.encode_utf8(&mut utf8_buffer),
+                )
                 .expect("the cursor is always in a block that holds text");
-            if ch == ' '
-                && let Some(caret) = self.page.apply_markdown_shortcut(self.caret)
-            {
-                self.caret = caret;
-            }
+            self.caret = self
+                .page
+                .apply_markdown_shortcut(self.caret)
+                .unwrap_or(self.caret);
         }
         self.check()
     }
@@ -55,16 +58,16 @@ impl Session {
 
     /// Presses Backspace once.
     fn backspace(&mut self) -> &mut Self {
-        let at = self.caret;
-        if at.offset == 0 {
-            if let Some(caret) = self.page.backspace_at_start(at.block) {
-                self.caret = caret;
+        let caret = self.caret;
+        if caret.offset == 0 {
+            if let Some(new_caret) = self.page.backspace_at_start(caret.block) {
+                self.caret = new_caret;
             }
         } else {
-            let start = previous_boundary(&self.page.blocks[at.block].text, at.offset);
+            let start = previous_boundary(&self.page.blocks[caret.block].text, caret.offset);
             self.caret = self
                 .page
-                .replace_text(at.block, start..at.offset, "")
+                .replace_text(caret.block, start..caret.offset, "")
                 .expect("the cursor is always in a block that holds text");
         }
         self.check()
@@ -82,18 +85,21 @@ impl Session {
         self.page
             .blocks
             .iter()
-            .map(|b| (b.kind, b.text.as_str()))
+            .map(|block| (block.kind, block.text.as_str()))
             .collect()
     }
 }
 
 #[test]
 fn writing_a_heading_and_a_paragraph() {
-    let mut s = Session::new("Journal");
-    s.type_text("# Lundi").enter().type_text("Il fait beau.");
+    let mut session = Session::new("Journal");
+    session
+        .type_text("# Lundi")
+        .enter()
+        .type_text("Il fait beau.");
 
     assert_eq!(
-        s.blocks(),
+        session.blocks(),
         [
             (BlockKind::Title, "Journal"),
             (BlockKind::Heading1, "Lundi"),
@@ -104,8 +110,9 @@ fn writing_a_heading_and_a_paragraph() {
 
 #[test]
 fn writing_a_todo_list_and_ending_it() {
-    let mut s = Session::new("Courses");
-    s.type_text("[] Pain")
+    let mut session = Session::new("Courses");
+    session
+        .type_text("[] Pain")
         .enter()
         .type_text("Lait")
         .enter()
@@ -114,7 +121,7 @@ fn writing_a_todo_list_and_ending_it() {
         .type_text("Fin.");
 
     assert_eq!(
-        s.blocks(),
+        session.blocks(),
         [
             (BlockKind::Title, "Courses"),
             (BlockKind::Todo { checked: false }, "Pain"),
@@ -126,53 +133,98 @@ fn writing_a_todo_list_and_ending_it() {
 
 #[test]
 fn numbered_list_counts_its_items() {
-    let mut s = Session::new("Étapes");
-    s.type_text("1. Préparer")
+    let mut session = Session::new("Étapes");
+    session
+        .type_text("1. Préparer")
         .enter()
         .type_text("Cuire")
         .enter()
         .type_text("Servir");
 
-    let numbers: Vec<usize> = (1..=3).map(|i| s.page.list_number(i)).collect();
+    let numbers: Vec<usize> = (1..=3)
+        .map(|index| session.page.list_number(index))
+        .collect();
     assert_eq!(numbers, [1, 2, 3]);
 }
 
 #[test]
 fn backspace_undoes_a_list_item_step_by_step() {
-    let mut s = Session::new("T");
-    s.type_text("Avant").enter().type_text("- x");
-    assert_eq!(s.page.blocks[2].kind, BlockKind::Bulleted);
+    let mut session = Session::new("T");
+    session.type_text("Avant").enter().type_text("- x");
+    assert_eq!(session.page.blocks[2].kind, BlockKind::Bulleted);
 
     // Delete "x", then the bullet becomes text, then it merges upward.
-    s.backspace().backspace().backspace();
+    session.backspace().backspace().backspace();
 
     assert_eq!(
-        s.blocks(),
+        session.blocks(),
         [(BlockKind::Title, "T"), (BlockKind::Paragraph, "Avant")]
     );
-    assert_eq!(s.caret, Caret::new(1, 5));
+    assert_eq!(session.caret, Caret::new(1, 5));
 }
 
 #[test]
 fn emoji_and_accents_are_deleted_whole() {
-    let mut s = Session::new("T");
-    s.type_text("Café 👍🏽");
+    let mut session = Session::new("T");
+    session.type_text("Café 👍🏽");
 
     // The skin-toned thumbs-up is two Unicode characters but one grapheme:
     // a single Backspace removes it entirely, never half of it.
-    s.backspace();
-    assert_eq!(s.page.blocks[1].text, "Café ");
-    s.backspace().backspace();
-    assert_eq!(s.page.blocks[1].text, "Caf");
+    session.backspace();
+    assert_eq!(session.page.blocks[1].text, "Café ");
+    session.backspace().backspace();
+    assert_eq!(session.page.blocks[1].text, "Caf");
+}
+
+#[test]
+fn writing_headings_of_every_level() {
+    let mut session = Session::new("Plan");
+    session
+        .type_text("# Un")
+        .enter()
+        .type_text("## Deux")
+        .enter()
+        .type_text("### Trois")
+        .enter()
+        .type_text("#### Quatre");
+
+    assert_eq!(
+        session.blocks(),
+        [
+            (BlockKind::Title, "Plan"),
+            (BlockKind::Heading1, "Un"),
+            (BlockKind::Heading2, "Deux"),
+            (BlockKind::Heading3, "Trois"),
+            (BlockKind::Heading4, "Quatre"),
+        ]
+    );
+}
+
+#[test]
+fn typing_three_dashes_creates_a_divider() {
+    let mut session = Session::new("Divider Test");
+    session.type_text("---");
+
+    // The divider appears on the third dash, with no space or Enter needed,
+    // and the cursor moves to a new empty paragraph below it.
+    assert_eq!(
+        session.blocks(),
+        [
+            (BlockKind::Title, "Divider Test"),
+            (BlockKind::Divider, ""),
+            (BlockKind::Paragraph, ""),
+        ]
+    );
+    assert_eq!(session.caret, Caret::new(2, 0));
 }
 
 #[test]
 fn shortcuts_only_apply_at_the_start_of_a_paragraph() {
-    let mut s = Session::new("T");
-    s.type_text("Prix : 1. Cher # vraiment");
+    let mut session = Session::new("T");
+    session.type_text("Prix : 1. Cher # vraiment");
 
     assert_eq!(
-        s.blocks(),
+        session.blocks(),
         [
             (BlockKind::Title, "T"),
             (BlockKind::Paragraph, "Prix : 1. Cher # vraiment"),
@@ -182,15 +234,16 @@ fn shortcuts_only_apply_at_the_start_of_a_paragraph() {
 
 #[test]
 fn typing_in_the_title_then_enter_starts_the_body() {
-    let mut s = Session::new("");
-    s.caret = Caret::new(0, 0);
-    s.type_text("Ma page")
+    let mut session = Session::new("");
+    session.caret = Caret::new(0, 0);
+    session
+        .type_text("Ma page")
         .enter()
         .type_text("Premier paragraphe");
 
-    assert_eq!(s.page.title(), "Ma page");
+    assert_eq!(session.page.title(), "Ma page");
     assert_eq!(
-        s.blocks(),
+        session.blocks(),
         [
             (BlockKind::Title, "Ma page"),
             (BlockKind::Paragraph, "Premier paragraphe"),
@@ -202,18 +255,19 @@ fn typing_in_the_title_then_enter_starts_the_body() {
 #[test]
 fn a_long_session_keeps_the_page_valid() {
     // Many mixed actions in a row; `check()` runs after each one.
-    let mut s = Session::new("Brouillon");
-    for i in 0..50 {
-        s.type_text(&format!("## Partie {i}"))
+    let mut session = Session::new("Brouillon");
+    for part in 0..50 {
+        session
+            .type_text(&format!("## Partie {part}"))
             .enter()
             .type_text("- point")
             .enter()
             .enter()
             .type_text("texte");
-        if i % 3 == 0 {
-            s.backspace().backspace();
+        if part % 3 == 0 {
+            session.backspace().backspace();
         }
-        s.enter();
+        session.enter();
     }
-    assert!(s.page.blocks.len() > 100);
+    assert!(session.page.blocks.len() > 100);
 }

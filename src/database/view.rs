@@ -1,0 +1,729 @@
+//! Views: the ways a database is shown, one tab each (ADR 0008).
+//!
+//! A database has one or more views. Each one has a name, a layout (a
+//! table today; a gallery and a board later) and its own settings: which
+//! properties it hides, its column widths, its sorts (see `sort`) and its
+//! filters (see `filter`). Conditional colors come later.
+//!
+//! Views only change how the database is **shown**: hiding a property in a
+//! view never touches the property or the values of the pages.
+
+use serde::{Deserialize, Serialize};
+
+use super::{DataSource, Database, DatabaseError, Filter, Property, Sort};
+use crate::ids::{PropertyId, ViewId};
+use crate::page::PageIcon;
+
+/// Name of the view every new database starts with.
+pub const FIRST_VIEW_NAME: &str = "Table";
+
+/// The narrowest a table column can be, in pixels: room for an icon and a
+/// few letters.
+pub const MIN_COLUMN_WIDTH: f32 = 80.;
+
+/// The widest a table column can be, in pixels.
+pub const MAX_COLUMN_WIDTH: f32 = 800.;
+
+/// The width a view gives one property's column, chosen by resizing it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnWidth {
+    /// The property of the column.
+    pub property: PropertyId,
+    /// Its width in pixels, between [`MIN_COLUMN_WIDTH`] and
+    /// [`MAX_COLUMN_WIDTH`].
+    pub width: f32,
+}
+
+/// One view of a database: a tab above its rows.
+///
+/// The fields can be read by anyone, but only changed through a
+/// [`ViewsEditor`] (`add_view`, `rename_view`, `set_property_hidden`…),
+/// which keeps the rules of [`Database::validate`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct View {
+    /// Stable identifier: the app remembers the shown view by it.
+    pub id: ViewId,
+    /// Name shown in the view's tab.
+    pub name: String,
+    /// How the rows are laid out.
+    pub layout: ViewLayout,
+    /// The properties this view doesn't show, each listed once. Never the
+    /// title, which every view shows.
+    pub hidden_properties: Vec<PropertyId>,
+    /// The icon chosen for the view, shown in its tab. `None` shows its
+    /// layout's icon.
+    pub icon: Option<PageIcon>,
+    /// The widths chosen for some columns, each property listed once. The
+    /// others keep the app's default width for their type.
+    pub column_widths: Vec<ColumnWidth>,
+    /// How the view orders the rows, most important first: the second sort
+    /// only orders rows the first one finds equal, and so on. Each property
+    /// is listed once. Empty: the manual order.
+    pub sorts: Vec<Sort>,
+    /// Which rows the view shows: only those passing every filter. A
+    /// property can be filtered more than once. Empty: every row.
+    pub filters: Vec<Filter>,
+}
+
+impl View {
+    /// Creates a view with a fresh id, showing every property.
+    pub fn new(name: impl Into<String>, layout: ViewLayout) -> Self {
+        Self {
+            id: ViewId::new(),
+            name: name.into(),
+            layout,
+            hidden_properties: Vec::new(),
+            icon: None,
+            column_widths: Vec::new(),
+            sorts: Vec::new(),
+            filters: Vec::new(),
+        }
+    }
+
+    /// The width chosen for a property's column, `None` if it has its
+    /// default width.
+    pub fn column_width(&self, property: PropertyId) -> Option<f32> {
+        self.column_widths
+            .iter()
+            .find(|column| column.property == property)
+            .map(|column| column.width)
+    }
+
+    /// Whether this view shows the property: it does unless it hides it.
+    pub fn shows(&self, property: PropertyId) -> bool {
+        !self.hidden_properties.contains(&property)
+    }
+
+    /// A copy of this view with a fresh id: the same name, layout and
+    /// settings (a view block starting from one of its database's views).
+    pub fn copy_with_new_id(&self) -> Self {
+        Self {
+            id: ViewId::new(),
+            ..self.clone()
+        }
+    }
+
+    /// Drops the settings that no longer fit `source`: hidden properties,
+    /// widths, sorts and filters on properties it doesn't have (or filters
+    /// whose condition no longer fits their type), and a board's grouping
+    /// by a property that can't group one. A view block's views need it:
+    /// the data source they show changes without knowing them (ADR 0023).
+    pub fn tidy_for(&mut self, source: &DataSource) {
+        let exists = |property: PropertyId| source.property(property).is_some();
+        self.hidden_properties.retain(|&property| exists(property));
+        self.column_widths.retain(|column| exists(column.property));
+        self.sorts.retain(|sort| exists(sort.property));
+        self.filters
+            .retain(|filter| source.check_filter(filter).is_ok());
+        if let ViewLayout::Board { group_by } = &mut self.layout
+            && group_by.is_some_and(|property| source.check_group_by(property).is_err())
+        {
+            *group_by = None;
+        }
+    }
+}
+
+/// How a view lays out the rows of a database.
+///
+/// A new layout goes **last**: the saved format stores a layout by its
+/// position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewLayout {
+    /// A header with the properties, then one line per page.
+    Table,
+    /// A grid of cards: each page's title, then its shown properties.
+    Gallery,
+    /// Cards in columns, one per option of a select or status property
+    /// (see `board`).
+    Board {
+        /// The property whose options make the columns; `None` until one
+        /// is chosen (the database has no select or status property).
+        group_by: Option<PropertyId>,
+    },
+}
+
+impl ViewLayout {
+    /// Name of the layout, shown in the view menu.
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewLayout::Table => "Table",
+            ViewLayout::Gallery => "Gallery",
+            ViewLayout::Board { .. } => "Board",
+        }
+    }
+}
+
+impl Database {
+    /// The views of the database, in tab order. There is always at least
+    /// one.
+    pub fn views(&self) -> &[View] {
+        &self.views
+    }
+
+    /// The view with this id, if it exists.
+    pub fn view(&self, view: ViewId) -> Option<&View> {
+        self.views.iter().find(|candidate| candidate.id == view)
+    }
+
+    /// Adds `view` after the database's views. Only the workspace calls
+    /// this ("Push to data source"), after tidying it for the data source.
+    pub(crate) fn push_view(&mut self, view: View) {
+        self.views.push(view);
+    }
+
+    /// The views of the database, lent with its data source to change them
+    /// (add a view, sort, filter, hide a property…).
+    pub fn views_mut(&mut self) -> ViewsEditor<'_> {
+        ViewsEditor {
+            source: &self.source,
+            views: &mut self.views,
+        }
+    }
+}
+
+/// A list of views and the data source they show, borrowed together to
+/// change the views (ADR 0023).
+///
+/// The same code changes a database's own views
+/// ([`Database::views_mut`]) and the views of a block that shows a
+/// database in a page: the data source is only read, to refuse a view
+/// setting on a property that doesn't exist or doesn't fit (a sort, a
+/// filter, a board's grouping…).
+///
+/// ```
+/// use atelier_core::{Database, SortDirection};
+///
+/// let mut database = Database::new();
+/// let view = database.views()[0].id;
+/// let title = database.source().title_property().id;
+/// database.views_mut().set_sort(view, title, SortDirection::Descending)?;
+/// assert_eq!(database.view(view).unwrap().sorts.len(), 1);
+/// # Ok::<(), atelier_core::DatabaseError>(())
+/// ```
+pub struct ViewsEditor<'a> {
+    /// The data the views show, to check the properties they name.
+    pub(super) source: &'a DataSource,
+    /// The views changed.
+    pub(super) views: &'a mut Vec<View>,
+}
+
+impl<'a> ViewsEditor<'a> {
+    /// Lends `views` and the data source they show, to change the views.
+    pub fn new(source: &'a DataSource, views: &'a mut Vec<View>) -> Self {
+        Self { source, views }
+    }
+}
+
+impl ViewsEditor<'_> {
+    /// Adds a view after the existing ones, showing every property, and
+    /// returns its id. A board grouping by nothing, or by a property that
+    /// can't group one, groups by the default property
+    /// ([`DataSource::default_group_by`]).
+    pub fn add_view(&mut self, name: impl Into<String>, layout: ViewLayout) -> ViewId {
+        let layout = match layout {
+            ViewLayout::Board {
+                group_by: Some(property),
+            } if self.source.check_group_by(property).is_ok() => layout,
+            ViewLayout::Board { .. } => ViewLayout::Board {
+                group_by: self.source.default_group_by(),
+            },
+            other => other,
+        };
+        let view = View::new(name, layout);
+        let view_id = view.id;
+        self.views.push(view);
+        view_id
+    }
+
+    /// Renames a view.
+    pub fn rename_view(
+        &mut self,
+        view: ViewId,
+        new_name: impl Into<String>,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.name = new_name.into();
+        Ok(())
+    }
+
+    /// Changes how a view lays out the rows. Its other settings stay. A
+    /// board that groups by nothing groups by the database's first status
+    /// or select property ([`DataSource::default_group_by`]). Refused for a
+    /// board grouping by a property that can't group one.
+    pub fn set_view_layout(
+        &mut self,
+        view: ViewId,
+        layout: ViewLayout,
+    ) -> Result<(), DatabaseError> {
+        let layout = match layout {
+            ViewLayout::Board { group_by: None } => ViewLayout::Board {
+                group_by: self.source.default_group_by(),
+            },
+            ViewLayout::Board {
+                group_by: Some(property),
+            } => {
+                self.source.check_group_by(property)?;
+                layout
+            }
+            other => other,
+        };
+        self.view_mut(view)?.layout = layout;
+        Ok(())
+    }
+
+    /// Removes a view. Refused for the last one: a database is always shown
+    /// some way.
+    pub fn remove_view(&mut self, view: ViewId) -> Result<(), DatabaseError> {
+        let index = self.view_index(view)?;
+        if self.views.len() == 1 {
+            return Err(DatabaseError::CannotRemoveLastView);
+        }
+        self.views.remove(index);
+        Ok(())
+    }
+
+    /// Moves a view to another tab position. A position past the end moves
+    /// it to the last tab.
+    pub fn move_view(&mut self, view: ViewId, new_index: usize) -> Result<(), DatabaseError> {
+        let index = self.view_index(view)?;
+        let moved = self.views.remove(index);
+        let new_index = new_index.min(self.views.len());
+        self.views.insert(new_index, moved);
+        Ok(())
+    }
+
+    /// Hides a property in a view, or shows it again. Hiding a hidden
+    /// property, or showing a shown one, changes nothing. Refused for the
+    /// title, which every view shows.
+    pub fn set_property_hidden(
+        &mut self,
+        view: ViewId,
+        property: PropertyId,
+        hidden: bool,
+    ) -> Result<(), DatabaseError> {
+        let index = self.source.property_index(property)?;
+        if index == 0 {
+            return Err(DatabaseError::CannotHideTitle);
+        }
+        let view = self.view_mut(view)?;
+        if hidden {
+            if view.shows(property) {
+                view.hidden_properties.push(property);
+            }
+        } else {
+            view.hidden_properties
+                .retain(|&candidate| candidate != property);
+        }
+        Ok(())
+    }
+
+    /// Gives a view an icon, or `None` to show its layout's icon again.
+    /// Refused for a blank emoji or a malformed symbol name.
+    pub fn set_view_icon(
+        &mut self,
+        view: ViewId,
+        icon: Option<PageIcon>,
+    ) -> Result<(), DatabaseError> {
+        check_icon(icon.as_ref())?;
+        self.view_mut(view)?.icon = icon;
+        Ok(())
+    }
+
+    /// Gives a property's column a width in a view. The width is kept
+    /// between [`MIN_COLUMN_WIDTH`] and [`MAX_COLUMN_WIDTH`]: a narrower or
+    /// wider one is brought back to the nearest bound. Refused for a width
+    /// that isn't a number.
+    pub fn set_column_width(
+        &mut self,
+        view: ViewId,
+        property: PropertyId,
+        width: f32,
+    ) -> Result<(), DatabaseError> {
+        if width.is_nan() {
+            return Err(DatabaseError::InvalidColumnWidth(property));
+        }
+        self.source.property_index(property)?;
+        let width = width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+        let view = self.view_mut(view)?;
+        match view
+            .column_widths
+            .iter_mut()
+            .find(|column| column.property == property)
+        {
+            Some(column) => column.width = width,
+            None => view.column_widths.push(ColumnWidth { property, width }),
+        }
+        Ok(())
+    }
+
+    /// Forgets a removed property in every view.
+    pub(super) fn forget_property(&mut self, property: PropertyId) {
+        for view in self.views.iter_mut() {
+            view.hidden_properties
+                .retain(|&candidate| candidate != property);
+            view.column_widths
+                .retain(|column| column.property != property);
+            view.sorts.retain(|sort| sort.property != property);
+            view.filters.retain(|filter| filter.property != property);
+            if let ViewLayout::Board { group_by } = &mut view.layout
+                && *group_by == Some(property)
+            {
+                *group_by = None;
+            }
+        }
+    }
+
+    pub(super) fn view_index(&self, view: ViewId) -> Result<usize, DatabaseError> {
+        self.views
+            .iter()
+            .position(|candidate| candidate.id == view)
+            .ok_or(DatabaseError::UnknownView(view))
+    }
+
+    pub(super) fn view_mut(&mut self, view: ViewId) -> Result<&mut View, DatabaseError> {
+        self.views
+            .iter_mut()
+            .find(|candidate| candidate.id == view)
+            .ok_or(DatabaseError::UnknownView(view))
+    }
+}
+
+impl DataSource {
+    /// The properties a view shows, in column order. The title is always
+    /// among them.
+    pub fn shown_properties<'source>(
+        &'source self,
+        view: &'source View,
+    ) -> impl Iterator<Item = &'source Property> {
+        self.properties
+            .iter()
+            .filter(|property| view.shows(property.id))
+    }
+}
+
+/// Refuses an icon that breaks its rules (see [`PageIcon`]).
+pub(super) fn check_icon(icon: Option<&PageIcon>) -> Result<(), DatabaseError> {
+    if icon.is_some_and(|icon| !icon.is_valid()) {
+        return Err(DatabaseError::InvalidIcon);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::{PagePropertiesValues, PropertyType};
+
+    #[test]
+    fn an_editor_changes_views_kept_apart_from_the_database() {
+        // The views of a block showing the database in a page: a copy,
+        // changed through the same editor, checked against the same source.
+        let (database, author, view) = books();
+        let mut block_views = database.views().to_vec();
+        let mut editor = ViewsEditor::new(database.source(), &mut block_views);
+        editor
+            .set_sort(view, author, crate::SortDirection::Ascending)
+            .unwrap();
+        let stranger = PropertyId::new();
+        assert_eq!(
+            editor.set_sort(view, stranger, crate::SortDirection::Ascending),
+            Err(DatabaseError::UnknownProperty(stranger))
+        );
+        assert_eq!(block_views[0].sorts.len(), 1);
+        assert!(database.views()[0].sorts.is_empty());
+    }
+
+    /// A database with an "Author" property, and the id of its first view.
+    fn books() -> (Database, PropertyId, ViewId) {
+        let mut database = Database::new();
+        let author = database
+            .source_mut()
+            .add_property("Author", PropertyType::Text)
+            .unwrap();
+        let first_view = database.views()[0].id;
+        (database, author, first_view)
+    }
+
+    #[test]
+    fn a_new_database_has_one_table_view_showing_everything() {
+        let database = Database::new();
+        assert_eq!(database.views().len(), 1);
+        let view = &database.views()[0];
+        assert_eq!(view.name, FIRST_VIEW_NAME);
+        assert_eq!(view.layout, ViewLayout::Table);
+        assert!(view.hidden_properties.is_empty());
+    }
+
+    #[test]
+    fn a_hidden_property_is_not_shown_by_that_view_only() {
+        let (mut database, author, first_view) = books();
+        let second_view = database.views_mut().add_view("All", ViewLayout::Table);
+        database
+            .views_mut()
+            .set_property_hidden(first_view, author, true)
+            .unwrap();
+
+        let shown_in = |database: &Database, view: ViewId| -> Vec<PropertyId> {
+            let view = database.view(view).unwrap();
+            database
+                .source()
+                .shown_properties(view)
+                .map(|property| property.id)
+                .collect()
+        };
+        let title = database.source().title_property().id;
+        assert_eq!(shown_in(&database, first_view), vec![title]);
+        assert_eq!(shown_in(&database, second_view), vec![title, author]);
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn hiding_twice_lists_the_property_once_and_showing_brings_it_back() {
+        let (mut database, author, view) = books();
+        database
+            .views_mut()
+            .set_property_hidden(view, author, true)
+            .unwrap();
+        database
+            .views_mut()
+            .set_property_hidden(view, author, true)
+            .unwrap();
+        assert_eq!(database.view(view).unwrap().hidden_properties, vec![author]);
+        database
+            .views_mut()
+            .set_property_hidden(view, author, false)
+            .unwrap();
+        assert!(database.view(view).unwrap().shows(author));
+    }
+
+    #[test]
+    fn the_title_cannot_be_hidden() {
+        let (mut database, _, view) = books();
+        let title = database.source().title_property().id;
+        assert_eq!(
+            database.views_mut().set_property_hidden(view, title, true),
+            Err(DatabaseError::CannotHideTitle)
+        );
+    }
+
+    #[test]
+    fn removing_a_property_forgets_it_in_every_view() {
+        let (mut database, author, view) = books();
+        database
+            .views_mut()
+            .set_property_hidden(view, author, true)
+            .unwrap();
+        let mut page = PagePropertiesValues::new();
+        database.remove_property(author, [&mut page]).unwrap();
+        assert!(database.view(view).unwrap().hidden_properties.is_empty());
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn the_last_view_cannot_be_removed() {
+        let (mut database, _, first_view) = books();
+        assert_eq!(
+            database.views_mut().remove_view(first_view),
+            Err(DatabaseError::CannotRemoveLastView)
+        );
+        let second_view = database.views_mut().add_view("Second", ViewLayout::Table);
+        database.views_mut().remove_view(first_view).unwrap();
+        assert_eq!(database.views().len(), 1);
+        assert_eq!(database.views()[0].id, second_view);
+    }
+
+    #[test]
+    fn views_are_renamed_and_moved() {
+        let (mut database, _, first_view) = books();
+        let second_view = database.views_mut().add_view("Second", ViewLayout::Table);
+        database
+            .views_mut()
+            .rename_view(first_view, "My view")
+            .unwrap();
+        database.views_mut().move_view(first_view, 99).unwrap();
+        let names: Vec<&str> = database
+            .views()
+            .iter()
+            .map(|view| view.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Second", "My view"]);
+        database.views_mut().move_view(first_view, 0).unwrap();
+        assert_eq!(database.views()[1].id, second_view);
+    }
+
+    #[test]
+    fn unknown_views_are_refused() {
+        let (mut database, author, _) = books();
+        let unknown = ViewId::new();
+        assert_eq!(
+            database.views_mut().rename_view(unknown, "Lost"),
+            Err(DatabaseError::UnknownView(unknown))
+        );
+        assert_eq!(
+            database
+                .views_mut()
+                .set_property_hidden(unknown, author, true),
+            Err(DatabaseError::UnknownView(unknown))
+        );
+        assert_eq!(
+            database.views_mut().remove_view(unknown),
+            Err(DatabaseError::UnknownView(unknown))
+        );
+    }
+
+    #[test]
+    fn properties_and_views_get_and_lose_an_icon() {
+        let (mut database, author, view) = books();
+        database
+            .source_mut()
+            .set_property_icon(author, Some(PageIcon::emoji("✍️")))
+            .unwrap();
+        database
+            .views_mut()
+            .set_view_icon(view, Some(PageIcon::symbol("book")))
+            .unwrap();
+        assert_eq!(
+            database.source().property(author).unwrap().icon,
+            Some(PageIcon::emoji("✍️"))
+        );
+        assert_eq!(
+            database.view(view).unwrap().icon,
+            Some(PageIcon::symbol("book"))
+        );
+        database.views_mut().set_view_icon(view, None).unwrap();
+        assert_eq!(database.view(view).unwrap().icon, None);
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn invalid_icons_are_refused() {
+        let (mut database, author, view) = books();
+        assert_eq!(
+            database
+                .source_mut()
+                .set_property_icon(author, Some(PageIcon::emoji("  "))),
+            Err(DatabaseError::InvalidIcon)
+        );
+        assert_eq!(
+            database
+                .views_mut()
+                .set_view_icon(view, Some(PageIcon::symbol("Not A Name"))),
+            Err(DatabaseError::InvalidIcon)
+        );
+        database.views[0].icon = Some(PageIcon::emoji(""));
+        assert_eq!(database.validate(), Err(DatabaseError::InvalidIcon));
+    }
+
+    #[test]
+    fn a_value_snapshot_keeps_the_property_icon() {
+        let (mut database, author, _) = books();
+        database
+            .source_mut()
+            .set_property_icon(author, Some(PageIcon::emoji("✍️")))
+            .unwrap();
+        let mut page = PagePropertiesValues::new();
+        database
+            .source()
+            .set_value(
+                &mut page,
+                author,
+                crate::database::PropertyValue::Text("Herbert".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            page.entry(author).unwrap().property.icon,
+            Some(PageIcon::emoji("✍️"))
+        );
+    }
+
+    #[test]
+    fn a_column_width_is_kept_between_the_minimum_and_the_maximum() {
+        let (mut database, author, view) = books();
+        database
+            .views_mut()
+            .set_column_width(view, author, 250.)
+            .unwrap();
+        assert_eq!(
+            database.view(view).unwrap().column_width(author),
+            Some(250.)
+        );
+        database
+            .views_mut()
+            .set_column_width(view, author, 10.)
+            .unwrap();
+        assert_eq!(
+            database.view(view).unwrap().column_width(author),
+            Some(MIN_COLUMN_WIDTH)
+        );
+        database
+            .views_mut()
+            .set_column_width(view, author, f32::INFINITY)
+            .unwrap();
+        assert_eq!(
+            database.view(view).unwrap().column_width(author),
+            Some(MAX_COLUMN_WIDTH)
+        );
+        assert_eq!(database.view(view).unwrap().column_widths.len(), 1);
+        assert_eq!(
+            database
+                .views_mut()
+                .set_column_width(view, author, f32::NAN),
+            Err(DatabaseError::InvalidColumnWidth(author))
+        );
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn column_widths_belong_to_one_view_and_go_with_their_property() {
+        let (mut database, author, first_view) = books();
+        let second_view = database.views_mut().add_view("Second", ViewLayout::Table);
+        database
+            .views_mut()
+            .set_column_width(first_view, author, 300.)
+            .unwrap();
+        assert_eq!(
+            database.view(second_view).unwrap().column_width(author),
+            None
+        );
+        database
+            .remove_property(author, [&mut PagePropertiesValues::new()])
+            .unwrap();
+        assert!(database.view(first_view).unwrap().column_widths.is_empty());
+    }
+
+    #[test]
+    fn validate_reports_broken_views() {
+        let (mut database, author, view) = books();
+        database.views[0].hidden_properties.push(PropertyId::new());
+        assert!(matches!(
+            database.validate(),
+            Err(DatabaseError::UnknownProperty(_))
+        ));
+
+        database.views[0].hidden_properties = vec![author, author];
+        assert_eq!(
+            database.validate(),
+            Err(DatabaseError::DuplicateProperty(author))
+        );
+
+        database.views[0].hidden_properties = vec![database.source().title_property().id];
+        assert_eq!(database.validate(), Err(DatabaseError::CannotHideTitle));
+
+        database.views[0].hidden_properties.clear();
+        database.views[0].column_widths = vec![ColumnWidth {
+            property: author,
+            width: 5.,
+        }];
+        assert_eq!(
+            database.validate(),
+            Err(DatabaseError::InvalidColumnWidth(author))
+        );
+
+        database.views[0].column_widths.clear();
+        let copy = database.views[0].clone();
+        database.views.push(copy);
+        assert_eq!(database.validate(), Err(DatabaseError::DuplicateView(view)));
+
+        database.views.clear();
+        assert_eq!(database.validate(), Err(DatabaseError::NoView));
+    }
+}

@@ -1,0 +1,1835 @@
+//! The SQLite database of a workspace (ADR 0003, ADR 0007).
+//!
+//! One file per workspace, with these tables:
+//!
+//! ```sql
+//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page)  -- the index, read at startup
+//! page_content           (id, content)          -- a page's blocks or a whiteboard's cards, read when opened
+//! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
+//! assets                 (id, content)          -- binary files, such as cover images
+//! meta                   (name, value)          -- the workspace's id and settings
+//! search                 (title, body)          -- FTS5 index of the searchable text (ADR 0027)
+//! search_rows            (row, id)              -- which `search` row holds which document
+//! ```
+//!
+//! `search` is kept in the same transaction as the documents it describes,
+//! so it always says what the saved documents say, even after a crash.
+//!
+//! Property values have their own table so a database reads the values of
+//! all its rows without reading their blocks. A page without values has no
+//! row there.
+//!
+//! The workspace id is kept inside the (encrypted) database too, so a
+//! database put in the wrong folder is recognized. The workspace's
+//! settings are a `meta` row named `settings`, in their own versioned
+//! format: a new setting changes that format, not the tables. The
+//! workspace's name is a `meta` row named `workspace_name`, its UTF-8 text;
+//! a workspace never named has no such row.
+//!
+//! `content` is a page in the saved format of [`encode_page`] (or a
+//! whiteboard in that of [`encode_whiteboard`], when `pages.kind` is
+//! `whiteboard`), and
+//! `property_values` the values in the format of [`encode_property_values`]
+//! (both versioned).
+//! Ids are stored as 16 bytes. The layout's version is SQLite's
+//! `user_version` ([`SCHEMA_VERSION`]): a database from a newer Atelier is
+//! refused rather than misread.
+//!
+//! The app opens its database with a key ([`SqlitePageStore::open_encrypted`]):
+//! SQLCipher then encrypts every page of the file as SQLite writes it. The
+//! folder around it (lock, keys file) is handled by `storage::folder`.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use uuid::Uuid;
+
+use crate::crypto::WorkspaceKey;
+use crate::database::PagePropertiesValues;
+use crate::ids::WorkspaceId;
+use crate::ids::{AssetId, DocumentId};
+use crate::page::{Page, PageCover, PageIcon};
+use crate::search::SearchableText;
+use crate::storage::encode_settings;
+use crate::storage::{
+    decode_page, decode_property_values, decode_whiteboard, encode_page, encode_property_values,
+    encode_whiteboard,
+};
+use crate::whiteboard::Whiteboard;
+use crate::workspace::{
+    AssetReader, DocumentKind, PageStore, ReadStoredAssets, StoreChanges, StoreError,
+    StoredDocument, TidyUp, WorkspaceSettings, settings_from_bytes,
+};
+
+/// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
+/// starts with random-looking bytes instead.
+const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
+
+/// The version of the database layout this build writes and reads. Raised
+/// whenever a table changes. Until the first release, older layouts are
+/// refused rather than migrated (ADR 0009).
+///
+/// - 1: `pages`, `page_content`, `meta`;
+/// - 2: `page_properties_values` added (databases, ADR 0008);
+/// - 3: `pages.trashed_at` added (the trash, ADR 0011);
+/// - 4: `pages.mentions` added (the mentioned pages' ids, 16 bytes each,
+///   for the backlinks, ADR 0013);
+/// - 5: `pages.icon` says whether it is an emoji or a symbol, and `assets`
+///   added (binary files such as cover images);
+/// - 6: `pages.cover` added (the cover's image id), so unused images can be
+///   found without loading any page;
+/// - 7: `pages.images` added (the ids of the images its blocks show, 16
+///   bytes each), for the same reason;
+/// - 8: it becomes `pages.block_assets`: the images and the files of its
+///   blocks;
+/// - 9: `pages.view_blocks` (the database view blocks of a page, with
+///   postcard) and `pages.made_in_a_page` (0 or 1) added (ADR 0023);
+/// - 10: `search` (an FTS5 index) and `search_rows` added (ADR 0027).
+pub const SCHEMA_VERSION: u32 = 10;
+
+/// The tables of the current layout.
+const CREATE_TABLES: &str = "
+    CREATE TABLE pages (
+        id BLOB PRIMARY KEY,
+        kind TEXT NOT NULL,
+        parent BLOB,
+        position INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        icon TEXT,
+        trashed_at INTEGER,
+        mentions BLOB NOT NULL,
+        cover BLOB,
+        block_assets BLOB NOT NULL,
+        view_blocks BLOB NOT NULL,
+        made_in_a_page INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX pages_by_parent ON pages (parent, position);
+    CREATE TABLE page_content (
+        id BLOB PRIMARY KEY,
+        content BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE page_properties_values (
+        id BLOB PRIMARY KEY,
+        property_values BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE assets (
+        id BLOB PRIMARY KEY,
+        content BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE meta (
+        name TEXT PRIMARY KEY,
+        value BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE VIRTUAL TABLE search USING fts5 (
+        title, body,
+        tokenize = 'unicode61 remove_diacritics 2',
+        prefix = '2 3'
+    );
+    CREATE TABLE search_rows (
+        row INTEGER PRIMARY KEY,
+        id BLOB NOT NULL UNIQUE
+    );
+";
+
+/// The name of a document kind in the `kind` column.
+fn kind_name(kind: DocumentKind) -> &'static str {
+    match kind {
+        DocumentKind::Page => "page",
+        DocumentKind::Database => "database",
+        DocumentKind::Whiteboard => "whiteboard",
+    }
+}
+
+/// The document kind named `name` in the `kind` column, `None` for a name
+/// this build doesn't know.
+fn kind_from_name(name: &str) -> Option<DocumentKind> {
+    match name {
+        "page" => Some(DocumentKind::Page),
+        "database" => Some(DocumentKind::Database),
+        "whiteboard" => Some(DocumentKind::Whiteboard),
+        _ => None,
+    }
+}
+
+/// A [`PageStore`] in a SQLite database file.
+///
+/// ```
+/// use atelier_core::{SqlitePageStore, Workspace};
+///
+/// let mut workspace = Workspace::open(SqlitePageStore::open_in_memory()?)?;
+/// workspace.create_page("Ideas");
+/// workspace.save_changes()?;
+/// # Ok::<(), atelier_core::StoreError>(())
+/// ```
+pub struct SqlitePageStore {
+    connection: Connection,
+    /// The locked `workspace.lock` of the workspace folder, kept as long as
+    /// the store: released when the store is dropped, or by the OS if the
+    /// app crashes (see `storage::folder`).
+    _folder_lock: Option<File>,
+    /// Reads the assets from other threads, through its own connection;
+    /// `None` for a database in memory, which no other connection sees.
+    asset_reader: Option<Arc<SqliteAssetReader>>,
+}
+
+impl Drop for SqlitePageStore {
+    /// Closes the image reader's connection before the store's own: SQLite
+    /// copies the write-ahead log into the database and deletes it (with
+    /// its shared memory) only when the last connection closes, and only a
+    /// connection that may write can. Without this, `workspace.db-wal` and
+    /// `workspace.db-shm` stayed in the folder after quitting.
+    fn drop(&mut self) {
+        if let Some(reader) = &self.asset_reader {
+            reader.close();
+        }
+    }
+}
+
+/// Reads assets through its own read-only connection to the database
+/// file, opened at the first read. The write-ahead log lets it read while
+/// the workspace writes; it sees what was saved before each read.
+struct SqliteAssetReader {
+    path: PathBuf,
+    key: Option<WorkspaceKey>,
+    connection: Mutex<ReaderConnection>,
+}
+
+/// The image reader's connection.
+enum ReaderConnection {
+    /// No asset was read yet.
+    NotOpened,
+    Open(Connection),
+    /// The store is gone: reading again would leave the write-ahead log
+    /// behind (see `SqlitePageStore::drop`), so reads fail instead.
+    Closed,
+}
+
+impl SqliteAssetReader {
+    /// Opens the read-only connection, with the workspace's key.
+    fn open(&self) -> Result<Connection, StoreError> {
+        let connection = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(database_error)?;
+        if let Some(key) = &self.key {
+            connection
+                .pragma_update(None, "key", key.sqlcipher_raw_key().as_str())
+                .map_err(database_error)?;
+        }
+        Ok(connection)
+    }
+}
+
+impl ReadStoredAssets for SqliteAssetReader {
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        // Reads come in turn: one connection is enough for a few images
+        // decoded at once, and opening one costs more than waiting.
+        let mut connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(*connection, ReaderConnection::NotOpened) {
+            *connection = ReaderConnection::Open(self.open()?);
+        }
+        match &*connection {
+            ReaderConnection::Open(connection) => select_asset(connection, asset_id),
+            ReaderConnection::NotOpened | ReaderConnection::Closed => {
+                Err(StoreError::Database("the workspace is closed".to_string()))
+            }
+        }
+    }
+}
+
+impl SqliteAssetReader {
+    /// Closes the connection for good (waiting for a read in progress).
+    fn close(&self) {
+        *self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ReaderConnection::Closed;
+    }
+}
+
+/// The store keeps the reader too, to close it.
+impl ReadStoredAssets for Arc<SqliteAssetReader> {
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.as_ref().load_asset(asset_id)
+    }
+}
+
+/// The `auto_vacuum` mode of a file that gives the space of deleted rows
+/// back to the disk when asked.
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+/// The ids of the stored assets that are not in `kept`.
+fn unused_asset_ids(connection: &Connection, kept: &[AssetId]) -> Result<Vec<Vec<u8>>, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT id FROM assets")
+        .map_err(database_error)?;
+    let stored: Vec<Vec<u8>> = statement
+        .query_map([], |row| row.get(0))
+        .map_err(database_error)?
+        .collect::<Result<_, _>>()
+        .map_err(database_error)?;
+    Ok(stored
+        .into_iter()
+        .filter(|id| {
+            !kept
+                .iter()
+                .any(|asset_id| asset_id.0.as_bytes() == id.as_slice())
+        })
+        .collect())
+}
+
+/// The bytes of an asset, read with `connection`.
+fn select_asset(connection: &Connection, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+    connection
+        .query_row(
+            "SELECT content FROM assets WHERE id = ?1",
+            params![asset_id.0.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)
+}
+
+impl SqlitePageStore {
+    /// Opens the **unencrypted** database at `path`, creating it (and its
+    /// tables) if the file doesn't exist: for tests, and to read databases
+    /// written before encryption. The app opens its workspace with
+    /// `open_workspace_folder` (encrypted, locked).
+    ///
+    /// Fails if the file can't be opened or isn't a database, or if it was
+    /// written by a newer Atelier.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_file(path, None)
+    }
+
+    /// Opens the database at `path`, encrypted with `key`, creating it if
+    /// the file doesn't exist (encrypted from its first byte).
+    ///
+    /// Fails with [`StoreError::CannotDecrypt`] if the key doesn't open the
+    /// file (another key, or not an encrypted database).
+    pub fn open_encrypted(path: &Path, key: &WorkspaceKey) -> Result<Self, StoreError> {
+        Self::open_file(path, Some(key))
+    }
+
+    /// Keeps the folder's lock as long as this store (see `storage::folder`).
+    pub(crate) fn hold_folder_lock(&mut self, lock: File) {
+        self._folder_lock = Some(lock);
+    }
+
+    fn open_file(path: &Path, key: Option<&WorkspaceKey>) -> Result<Self, StoreError> {
+        let connection = Connection::open(path).map_err(database_error)?;
+        if let Some(key) = key {
+            // Must come first: every page of the file is read and written
+            // through this key.
+            connection
+                .pragma_update(None, "key", key.sqlcipher_raw_key().as_str())
+                .map_err(database_error)?;
+        }
+        // Read the file once before anything else: a wrong key, or a file
+        // that isn't a database, must be reported as such.
+        connection
+            .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .map_err(|error| match error.sqlite_error_code() {
+                Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
+                _ => database_error(error),
+            })?;
+        // A new file gives the space of deleted rows back to the disk when
+        // asked (`tidy_up`), instead of keeping it forever. Only takes effect
+        // before the file's first write (reading it above writes nothing), so
+        // before the write-ahead log below (ADR 0022); an older file is
+        // switched by `tidy_up`.
+        connection
+            .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            .map_err(database_error)?;
+        // Write-ahead log: a crash never damages the file, and saving doesn't
+        // wait for the disk twice. NORMAL is safe with it: at worst the last
+        // save before a power cut is lost, never the file.
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .map_err(database_error)?;
+        connection
+            .pragma_update(None, "synchronous", "NORMAL")
+            .map_err(database_error)?;
+        let mut store = Self::with_connection(connection)?;
+        store.asset_reader = Some(Arc::new(SqliteAssetReader {
+            path: path.to_path_buf(),
+            key: key.cloned(),
+            connection: Mutex::new(ReaderConnection::NotOpened),
+        }));
+        Ok(store)
+    }
+
+    /// The file's `auto_vacuum` mode ([`AUTO_VACUUM_INCREMENTAL`] for those
+    /// that give space back).
+    fn auto_vacuum_mode(&self) -> Result<i64, StoreError> {
+        self.connection
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .map_err(database_error)
+    }
+
+    /// Gives the free pages of the file back to the disk, until `deadline`;
+    /// `true` if all went. Each step frees one page (4 KB), and the pages
+    /// freed before stopping stay freed.
+    fn give_free_space_back(&self, deadline: Instant) -> Result<bool, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("PRAGMA incremental_vacuum")
+            .map_err(database_error)?;
+        let mut steps = statement.query([]).map_err(database_error)?;
+        let mut step_count: u32 = 0;
+        while steps.next().map_err(database_error)?.is_some() {
+            step_count += 1;
+            // Checking the time costs more than a step: once every 256.
+            if step_count.is_multiple_of(256) && Instant::now() >= deadline {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A database that lives in memory only, for tests.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::with_connection(Connection::open_in_memory().map_err(database_error)?)
+    }
+
+    /// Creates the tables of a new database, or checks the layout version of
+    /// an existing one.
+    fn with_connection(connection: Connection) -> Result<Self, StoreError> {
+        // The first read: with a wrong key (or a file that isn't ours), SQLite
+        // sees random bytes and says "not a database".
+        let version: u32 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|error| match error.sqlite_error_code() {
+                Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
+                _ => database_error(error),
+            })?;
+        match version {
+            0 => {
+                connection
+                    .execute_batch(&format!(
+                        "BEGIN; {CREATE_TABLES} \
+                         PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                    ))
+                    .map_err(database_error)?;
+            }
+            SCHEMA_VERSION => {}
+            older @ 1..SCHEMA_VERSION => {
+                return Err(StoreError::OlderPrototypeDatabase {
+                    found: older,
+                    supported: SCHEMA_VERSION,
+                });
+            }
+            newer => {
+                return Err(StoreError::NewerDatabase {
+                    found: newer,
+                    supported: SCHEMA_VERSION,
+                });
+            }
+        }
+        Ok(Self {
+            connection,
+            _folder_lock: None,
+            asset_reader: None,
+        })
+    }
+
+    /// Checks the whole database file with SQLite's own check
+    /// (`PRAGMA integrity_check`): every page of the file, every index.
+    /// Reads the whole file, so it takes a while on a big workspace: for
+    /// tests, and later a "Check the workspace" command.
+    ///
+    /// Fails with [`StoreError::DamagedIndex`] listing what SQLite found.
+    pub fn check_integrity(&self) -> Result<(), StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("PRAGMA integrity_check")
+            .map_err(database_error)?;
+        let problems: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .map_err(database_error)?
+            .collect::<Result<_, _>>()
+            .map_err(database_error)?;
+        if problems == ["ok"] {
+            Ok(())
+        } else {
+            Err(StoreError::DamagedIndex(format!(
+                "the database file is damaged: {}",
+                problems.join("; ")
+            )))
+        }
+    }
+
+    /// The id of the workspace this database belongs to, `None` if it was
+    /// never written (a database from before ids were kept).
+    pub fn workspace_id(&self) -> Result<Option<WorkspaceId>, StoreError> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'workspace_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        bytes
+            .map(|bytes| {
+                Uuid::from_slice(&bytes).map(WorkspaceId).map_err(|_| {
+                    StoreError::DamagedIndex("the workspace id has the wrong size".to_string())
+                })
+            })
+            .transpose()
+    }
+
+    /// Writes the id of the workspace this database belongs to.
+    pub fn set_workspace_id(&mut self, workspace_id: WorkspaceId) -> Result<(), StoreError> {
+        self.connection
+            .execute(
+                "INSERT INTO meta (name, value) VALUES ('workspace_id', ?1)
+                 ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![workspace_id.0.as_bytes()],
+            )
+            .map(|_| ())
+            .map_err(database_error)
+    }
+}
+
+impl PageStore for SqlitePageStore {
+    fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets, \
+                 view_blocks, made_in_a_page FROM pages \
+                 ORDER BY parent, position",
+            )
+            .map_err(database_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Vec<u8>>(6)?,
+                    row.get::<_, Option<Vec<u8>>>(7)?,
+                    row.get::<_, Vec<u8>>(8)?,
+                    row.get::<_, Vec<u8>>(9)?,
+                    row.get::<_, bool>(10)?,
+                ))
+            })
+            .map_err(database_error)?;
+        let mut documents = Vec::new();
+        for row in rows {
+            let (
+                id,
+                kind,
+                parent,
+                title,
+                icon,
+                trashed_at,
+                mentions,
+                cover,
+                block_assets,
+                view_blocks,
+                made_in_a_page,
+            ) = row.map_err(database_error)?;
+            let Some(kind) = kind_from_name(&kind) else {
+                return Err(StoreError::DamagedIndex(format!(
+                    "unknown kind of document \"{kind}\""
+                )));
+            };
+            documents.push(StoredDocument {
+                id: document_id_from_bytes(&id)?,
+                kind,
+                parent: parent
+                    .map(|parent| document_id_from_bytes(&parent))
+                    .transpose()?,
+                title,
+                icon: icon
+                    .map(|stored_text| {
+                        PageIcon::from_stored_text(&stored_text).ok_or_else(|| {
+                            StoreError::DamagedIndex(format!("unknown icon \"{stored_text}\""))
+                        })
+                    })
+                    .transpose()?,
+                // A date before 1970 would be damage: read as 1970.
+                trashed_at: trashed_at.map(|seconds| u64::try_from(seconds).unwrap_or(0)),
+                mentions: mentions
+                    .chunks(16)
+                    .map(document_id_from_bytes)
+                    .collect::<Result<_, _>>()?,
+                cover: cover
+                    .map(|bytes| {
+                        Uuid::from_slice(&bytes).map(AssetId).map_err(|_| {
+                            StoreError::DamagedIndex("a cover id has the wrong size".to_string())
+                        })
+                    })
+                    .transpose()?,
+                block_assets: block_assets
+                    .chunks(16)
+                    .map(|bytes| {
+                        Uuid::from_slice(bytes).map(AssetId).map_err(|_| {
+                            StoreError::DamagedIndex("an asset id has the wrong size".to_string())
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
+                view_blocks: postcard::from_bytes(&view_blocks).map_err(|_| {
+                    StoreError::DamagedIndex("the view blocks of a page can't be read".to_string())
+                })?,
+                made_in_a_page,
+            });
+        }
+        Ok(documents)
+    }
+
+    fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError> {
+        let Some(content) = self.load_content(page_id)? else {
+            return Ok(None);
+        };
+        let mut page =
+            decode_page(&content).map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        if let Some((_, values)) = self.load_property_values(&[page_id])?.pop() {
+            page.properties = values;
+        }
+        Ok(Some(page))
+    }
+
+    fn load_whiteboard(&self, whiteboard_id: DocumentId) -> Result<Option<Whiteboard>, StoreError> {
+        let Some(content) = self.load_content(whiteboard_id)? else {
+            return Ok(None);
+        };
+        decode_whiteboard(&content)
+            .map(Some)
+            .map_err(|error| StoreError::DamagedPage(whiteboard_id, error))
+    }
+
+    fn load_property_values(
+        &self,
+        page_ids: &[DocumentId],
+    ) -> Result<Vec<(DocumentId, PagePropertiesValues)>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT property_values FROM page_properties_values WHERE id = ?1")
+            .map_err(database_error)?;
+        let mut found = Vec::new();
+        for &page_id in page_ids {
+            let bytes: Option<Vec<u8>> = statement
+                .query_row(params![page_id.0.as_bytes()], |row| row.get(0))
+                .optional()
+                .map_err(database_error)?;
+            if let Some(bytes) = bytes {
+                let values = decode_property_values(&bytes)
+                    .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+                found.push((page_id, values));
+            }
+        }
+        Ok(found)
+    }
+
+    fn load_settings(&self) -> Result<Option<WorkspaceSettings>, StoreError> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'settings'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        bytes.as_deref().map(settings_from_bytes).transpose()
+    }
+
+    fn load_workspace_name(&self) -> Result<Option<String>, StoreError> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'workspace_name'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        bytes
+            .map(|bytes| {
+                String::from_utf8(bytes).map_err(|_| {
+                    StoreError::DamagedIndex("the workspace's name isn't UTF-8 text".to_string())
+                })
+            })
+            .transpose()
+    }
+
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        select_asset(&self.connection, asset_id)
+    }
+
+    fn asset_reader(&self) -> Option<AssetReader> {
+        self.asset_reader
+            .as_ref()
+            .map(|reader| AssetReader::new(Arc::clone(reader)))
+    }
+
+    fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError> {
+        let unused = unused_asset_ids(&self.connection, kept)?;
+        let transaction = self.connection.transaction().map_err(database_error)?;
+        for id in &unused {
+            transaction
+                .execute("DELETE FROM assets WHERE id = ?1", params![id])
+                .map_err(database_error)?;
+        }
+        transaction.commit().map_err(database_error)?;
+        Ok(unused.len())
+    }
+
+    fn tidy_up(&mut self, kept: &[AssetId], deadline: Instant) -> Result<TidyUp, StoreError> {
+        if self.auto_vacuum_mode()? != AUTO_VACUUM_INCREMENTAL {
+            // A file made before the incremental mode: switched once. VACUUM
+            // rewrites the whole file (about 5 ms per MB) and can't stop
+            // halfway, so it ignores the deadline; the app is hidden by then.
+            self.connection
+                .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .map_err(database_error)?;
+            self.connection
+                .execute_batch("VACUUM")
+                .map_err(database_error)?;
+        }
+        // One deletion at a time (about 30 ms for a photo: its pages are
+        // read to be freed), each saved at once, so stopping at the deadline
+        // keeps what was done.
+        let mut removed_assets = 0;
+        for id in unused_asset_ids(&self.connection, kept)? {
+            if Instant::now() >= deadline {
+                return Ok(TidyUp {
+                    removed_assets,
+                    finished: false,
+                });
+            }
+            self.connection
+                .execute("DELETE FROM assets WHERE id = ?1", params![id])
+                .map_err(database_error)?;
+            removed_assets += 1;
+        }
+        let finished = self.give_free_space_back(deadline)?;
+        // The file only shrinks once the write-ahead log is copied into it.
+        // Closing the store does that too, but the store may live on a
+        // little (the app drops it later): so it is done here, and the log
+        // is emptied.
+        self.connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(database_error)?;
+        Ok(TidyUp {
+            removed_assets,
+            finished,
+        })
+    }
+
+    fn search_content(&self, words: &[String]) -> Result<Vec<DocumentId>, StoreError> {
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The title weighs ten times the body in the ranking. bm25 gives
+        // lower scores to better matches.
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT search_rows.id
+                 FROM (SELECT rowid, bm25(search, 10.0, 1.0) AS score
+                       FROM search WHERE search MATCH ?1) AS found
+                 JOIN search_rows ON search_rows.row = found.rowid
+                 ORDER BY found.score, search_rows.row",
+            )
+            .map_err(database_error)?;
+        let rows = statement
+            .query_map(params![fts5_query(words)], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(database_error)?;
+        rows.map(|bytes| document_id_from_bytes(&bytes.map_err(database_error)?))
+            .collect()
+    }
+
+    fn load_searchable_text(
+        &self,
+        document_id: DocumentId,
+    ) -> Result<Option<SearchableText>, StoreError> {
+        self.connection
+            .prepare_cached(
+                "SELECT title, body FROM search
+                 WHERE rowid = (SELECT row FROM search_rows WHERE id = ?1)",
+            )
+            .map_err(database_error)?
+            .query_row(params![document_id.0.as_bytes()], |row| {
+                Ok(SearchableText {
+                    title: row.get(0)?,
+                    body: row.get(1)?,
+                })
+            })
+            .optional()
+            .map_err(database_error)
+    }
+
+    fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
+        // Everything happens in one transaction: if anything fails, nothing
+        // is written (the transaction is rolled back when dropped).
+        let transaction = self.connection.transaction().map_err(database_error)?;
+        {
+            // An image never changes: one already stored stays as it is.
+            let mut save_asset = transaction
+                .prepare_cached("INSERT OR IGNORE INTO assets (id, content) VALUES (?1, ?2)")
+                .map_err(database_error)?;
+            for (asset_id, bytes) in &changes.saved_assets {
+                save_asset
+                    .execute(params![asset_id.0.as_bytes(), bytes])
+                    .map_err(database_error)?;
+            }
+            if let Some(settings) = changes.settings {
+                transaction
+                    .execute(
+                        "INSERT INTO meta (name, value) VALUES ('settings', ?1)
+                         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                        params![encode_settings(settings)],
+                    )
+                    .map_err(database_error)?;
+            }
+            if let Some(workspace_name) = changes.workspace_name {
+                transaction
+                    .execute(
+                        "INSERT INTO meta (name, value) VALUES ('workspace_name', ?1)
+                         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                        params![workspace_name.as_bytes()],
+                    )
+                    .map_err(database_error)?;
+            }
+            let mut delete_page = transaction
+                .prepare_cached("DELETE FROM pages WHERE id = ?1")
+                .map_err(database_error)?;
+            let mut delete_content = transaction
+                .prepare_cached("DELETE FROM page_content WHERE id = ?1")
+                .map_err(database_error)?;
+            let mut delete_property_values = transaction
+                .prepare_cached("DELETE FROM page_properties_values WHERE id = ?1")
+                .map_err(database_error)?;
+            for removed_id in &changes.removed_documents {
+                let id = removed_id.0.as_bytes();
+                remove_from_search(&transaction, id)?;
+                delete_page.execute(params![id]).map_err(database_error)?;
+                delete_content
+                    .execute(params![id])
+                    .map_err(database_error)?;
+                delete_property_values
+                    .execute(params![id])
+                    .map_err(database_error)?;
+            }
+
+            // A page keeps its position when saved again; new pages get 0
+            // until their parent's order is written below.
+            let mut save_page = transaction
+                .prepare_cached(
+                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT (id) DO UPDATE SET
+                        kind = excluded.kind, parent = excluded.parent,
+                        title = excluded.title, icon = excluded.icon,
+                        trashed_at = excluded.trashed_at, mentions = excluded.mentions,
+                        cover = excluded.cover, block_assets = excluded.block_assets,
+                        view_blocks = excluded.view_blocks, made_in_a_page = excluded.made_in_a_page",
+                )
+                .map_err(database_error)?;
+            let mut save_content = transaction
+                .prepare_cached(
+                    "INSERT INTO page_content (id, content) VALUES (?1, ?2)
+                     ON CONFLICT (id) DO UPDATE SET content = excluded.content",
+                )
+                .map_err(database_error)?;
+            let mut save_property_values = transaction
+                .prepare_cached(
+                    "INSERT INTO page_properties_values (id, property_values) VALUES (?1, ?2)
+                     ON CONFLICT (id) DO UPDATE SET property_values = excluded.property_values",
+                )
+                .map_err(database_error)?;
+            for page in &changes.saved_pages {
+                let id = page.id.0.as_bytes();
+                save_page
+                    .execute(params![
+                        id,
+                        kind_name(DocumentKind::of_page(page)),
+                        page.parent.map(|parent| parent.0.as_bytes().to_vec()),
+                        page.title(),
+                        page.icon.as_ref().map(PageIcon::to_stored_text),
+                        page.trashed_at
+                            .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
+                        page.mentioned_pages()
+                            .iter()
+                            .flat_map(|mentioned| *mentioned.0.as_bytes())
+                            .collect::<Vec<u8>>(),
+                        page.cover
+                            .and_then(PageCover::image)
+                            .map(|image| image.0.as_bytes().to_vec()),
+                        page.block_assets()
+                            .iter()
+                            .flat_map(|asset| *asset.0.as_bytes())
+                            .collect::<Vec<u8>>(),
+                        postcard::to_allocvec(&page.view_blocks())
+                            .expect("view blocks hold only ids and text"),
+                        crate::workspace::made_in_a_page(page),
+                    ])
+                    .map_err(database_error)?;
+                save_content
+                    .execute(params![id, encode_page(page)])
+                    .map_err(database_error)?;
+                index_for_search(&transaction, id, &SearchableText::of_page(page))?;
+                if page.properties.entries().is_empty() {
+                    delete_property_values
+                        .execute(params![id])
+                        .map_err(database_error)?;
+                } else {
+                    save_property_values
+                        .execute(params![id, encode_property_values(&page.properties)])
+                        .map_err(database_error)?;
+                }
+            }
+
+            for whiteboard in &changes.saved_whiteboards {
+                let id = whiteboard.id.0.as_bytes();
+                save_page
+                    .execute(params![
+                        id,
+                        kind_name(DocumentKind::Whiteboard),
+                        whiteboard.parent.map(|parent| parent.0.as_bytes().to_vec()),
+                        whiteboard.title,
+                        whiteboard.icon.as_ref().map(PageIcon::to_stored_text),
+                        whiteboard
+                            .trashed_at
+                            .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
+                        Vec::<u8>::new(),
+                        None::<Vec<u8>>,
+                        Vec::<u8>::new(),
+                        postcard::to_allocvec(&Vec::<crate::page::ViewBlock>::new())
+                            .expect("an empty list can be encoded"),
+                        false,
+                    ])
+                    .map_err(database_error)?;
+                save_content
+                    .execute(params![id, encode_whiteboard(whiteboard)])
+                    .map_err(database_error)?;
+                index_for_search(&transaction, id, &SearchableText::of_whiteboard(whiteboard))?;
+            }
+
+            let mut set_position = transaction
+                .prepare_cached("UPDATE pages SET position = ?1 WHERE id = ?2")
+                .map_err(database_error)?;
+            for (_, ordered_ids) in &changes.orders {
+                for (position, document_id) in ordered_ids.iter().enumerate() {
+                    let position = i64::try_from(position).unwrap_or(i64::MAX);
+                    set_position
+                        .execute(params![position, document_id.0.as_bytes()])
+                        .map_err(database_error)?;
+                }
+            }
+        }
+        transaction.commit().map_err(database_error)
+    }
+}
+
+/// The FTS5 query for `words` (from `search_words`): each word, quoted so
+/// that FTS5 reads no operator in it, as the start of a word (`*`), all of
+/// them required.
+fn fts5_query(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|word| format!("\"{}\"*", word.replace('"', "\"\"")))
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+/// Writes the searchable text of the document `id` (16 bytes) in the
+/// search index, replacing what was there.
+fn index_for_search(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &[u8],
+    text: &SearchableText,
+) -> Result<(), StoreError> {
+    transaction
+        .prepare_cached("INSERT INTO search_rows (id) VALUES (?1) ON CONFLICT (id) DO NOTHING")
+        .map_err(database_error)?
+        .execute(params![id])
+        .map_err(database_error)?;
+    let row: i64 = transaction
+        .prepare_cached("SELECT row FROM search_rows WHERE id = ?1")
+        .map_err(database_error)?
+        .query_row(params![id], |row| row.get(0))
+        .map_err(database_error)?;
+    transaction
+        .prepare_cached("DELETE FROM search WHERE rowid = ?1")
+        .map_err(database_error)?
+        .execute(params![row])
+        .map_err(database_error)?;
+    transaction
+        .prepare_cached("INSERT INTO search (rowid, title, body) VALUES (?1, ?2, ?3)")
+        .map_err(database_error)?
+        .execute(params![row, text.title, text.body])
+        .map_err(database_error)?;
+    Ok(())
+}
+
+/// Removes the document `id` (16 bytes) from the search index, if it is
+/// there.
+fn remove_from_search(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &[u8],
+) -> Result<(), StoreError> {
+    transaction
+        .prepare_cached(
+            "DELETE FROM search WHERE rowid = (SELECT row FROM search_rows WHERE id = ?1)",
+        )
+        .map_err(database_error)?
+        .execute(params![id])
+        .map_err(database_error)?;
+    transaction
+        .prepare_cached("DELETE FROM search_rows WHERE id = ?1")
+        .map_err(database_error)?
+        .execute(params![id])
+        .map_err(database_error)?;
+    Ok(())
+}
+
+/// A file system error on `path`, as a [`StoreError`].
+pub(crate) fn io_error(path: &Path, error: &std::io::Error) -> StoreError {
+    StoreError::Database(format!("{}: {error}", path.display()))
+}
+
+/// Whether the file at `path` is a plain (unencrypted) SQLite database.
+pub(crate) fn is_plain_database(path: &Path) -> Result<bool, StoreError> {
+    use std::io::Read;
+    let mut header = [0u8; 16];
+    let mut file = File::open(path).map_err(|error| io_error(path, &error))?;
+    match file.read_exact(&mut header) {
+        Ok(()) => Ok(header == PLAIN_SQLITE_HEADER),
+        // Shorter than a header: an empty file, never written.
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(io_error(path, &error)),
+    }
+}
+
+/// Encrypts the plain database at `path` with `key`, in place (a workspace
+/// saved before encryption existed).
+///
+/// The encrypted copy is written next to it, checked (same number of
+/// pages), and only then replaces the plain file: if anything fails, the
+/// plain file is left as it was.
+pub(crate) fn encrypt_plain_database(path: &Path, key: &WorkspaceKey) -> Result<(), StoreError> {
+    let encrypted_path = sibling(path, "encrypting");
+    remove_if_present(&encrypted_path)?;
+    let page_count = {
+        let plain = Connection::open(path).map_err(database_error)?;
+        // Everything into the main file first (the write-ahead log too).
+        plain
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(database_error)?;
+        let page_count: i64 = plain
+            .query_row("SELECT count(*) FROM pages", [], |row| row.get(0))
+            .map_err(database_error)?;
+        let version: u32 = plain
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(database_error)?;
+        plain
+            .execute(
+                "ATTACH DATABASE ?1 AS encrypted KEY ?2",
+                params![
+                    encrypted_path.to_string_lossy(),
+                    key.sqlcipher_raw_key().as_str()
+                ],
+            )
+            .map_err(database_error)?;
+        plain
+            .query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))
+            .map_err(database_error)?;
+        plain
+            .execute_batch(&format!(
+                "PRAGMA encrypted.user_version = {version}; DETACH DATABASE encrypted;"
+            ))
+            .map_err(database_error)?;
+        page_count
+    };
+    {
+        let encrypted = SqlitePageStore::open_encrypted(&encrypted_path, key)?;
+        let encrypted_count: i64 = encrypted
+            .connection
+            .query_row("SELECT count(*) FROM pages", [], |row| row.get(0))
+            .map_err(database_error)?;
+        if encrypted_count != page_count {
+            return Err(StoreError::Database(format!(
+                "the encrypted copy has {encrypted_count} pages instead of {page_count}"
+            )));
+        }
+    }
+    std::fs::rename(&encrypted_path, path).map_err(|error| io_error(path, &error))?;
+    // The rename reaches the disk before the stale log goes: after a power
+    // cut, the folder holds the plain file with its log, or the encrypted
+    // one (SQLite synced it when the export was committed).
+    sync_folder_of(path)?;
+    // The plain file's log and shared memory are stale now.
+    remove_if_present(&sibling(path, "wal"))?;
+    remove_if_present(&sibling(path, "shm"))?;
+    Ok(())
+}
+
+/// Forces the folder holding `path` to the disk, so that a file just
+/// renamed or created in it stays after a power cut. On Windows a folder
+/// can't be opened this way, and renames are journaled by NTFS: nothing
+/// to do.
+pub(crate) fn sync_folder_of(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    if let Some(folder) = path.parent() {
+        let folder = if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        };
+        File::open(folder)
+            .and_then(|folder_file| folder_file.sync_all())
+            .map_err(|error| io_error(folder, &error))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// `workspace.db` → `workspace.db-<suffix>` (SQLite's own naming).
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push("-");
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Deletes a file if it exists.
+fn remove_if_present(path: &Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(path, &error)),
+    }
+}
+
+impl SqlitePageStore {
+    /// The saved content of a document (a page or a whiteboard, in its
+    /// saved format), `Ok(None)` if the store doesn't hold it.
+    fn load_content(&self, document_id: DocumentId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT content FROM page_content WHERE id = ?1",
+                params![document_id.0.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)
+    }
+}
+
+/// A SQLite error, as a [`StoreError`].
+fn database_error(error: rusqlite::Error) -> StoreError {
+    StoreError::Database(error.to_string())
+}
+
+/// A document id read from the 16 bytes it is stored as.
+fn document_id_from_bytes(bytes: &[u8]) -> Result<DocumentId, StoreError> {
+    Uuid::from_slice(bytes).map(DocumentId).map_err(|_| {
+        StoreError::DamagedIndex(format!("an id has {} bytes instead of 16", bytes.len()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::{Block, BlockKind};
+
+    fn page_titled(title: &str, parent: Option<DocumentId>) -> Page {
+        let mut page = Page::new(title);
+        page.parent = parent;
+        page
+    }
+
+    fn save(store: &mut SqlitePageStore, pages: &[&Page]) {
+        store
+            .save_changes(&StoreChanges {
+                saved_pages: pages.to_vec(),
+                ..StoreChanges::default()
+            })
+            .unwrap();
+    }
+
+    fn page_saying(title: &str, text: &str) -> Page {
+        let mut page = Page::new(title);
+        page.blocks[1].text = text.to_string();
+        page
+    }
+
+    fn search(store: &SqlitePageStore, query: &str) -> Vec<DocumentId> {
+        store
+            .search_content(&crate::search::search_words(query))
+            .unwrap()
+    }
+
+    #[test]
+    fn saved_pages_are_found_by_the_start_of_their_words_case_and_accents_ignored() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let cafe = page_saying("Breakfast", "Un café crème à Paris");
+        let osaka = page_saying("Trip to Osaka", "Book the ryokan");
+        save(&mut store, &[&cafe, &osaka]);
+        assert_eq!(search(&store, "CAFE creme"), [cafe.id]);
+        assert_eq!(
+            search(&store, "osa ryo"),
+            [osaka.id],
+            "title and body together"
+        );
+        assert_eq!(search(&store, "parí"), [cafe.id]);
+        assert!(
+            search(&store, "saka").is_empty(),
+            "inside a word is not a start"
+        );
+        assert!(
+            search(&store, "café osaka").is_empty(),
+            "every word is needed"
+        );
+        assert!(search(&store, "").is_empty());
+    }
+
+    #[test]
+    fn query_words_are_never_read_as_search_operators() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let page = page_saying("Logic", "this AND that OR NOT near");
+        save(&mut store, &[&page]);
+        for query in [
+            "and", "OR", "not", "near", "\"this", "that*", "(this)", "logic:", "-near",
+        ] {
+            assert_eq!(search(&store, query), [page.id], "{query}");
+        }
+    }
+
+    #[test]
+    fn a_title_match_ranks_before_a_body_match() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let in_body = page_saying("Notes", "kyoto kyoto kyoto");
+        let in_title = page_saying("Kyoto", "Temples");
+        save(&mut store, &[&in_body, &in_title]);
+        assert_eq!(search(&store, "kyoto"), [in_title.id, in_body.id]);
+    }
+
+    #[test]
+    fn the_index_follows_saves_and_removals() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let mut page = page_saying("Notes", "ryokan");
+        let whiteboard = Whiteboard::new("Ryokan map");
+        save(&mut store, &[&page]);
+        store
+            .save_changes(&StoreChanges {
+                saved_whiteboards: vec![&whiteboard],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(search(&store, "ryokan"), [whiteboard.id, page.id]);
+
+        page.blocks[1].text = "hotel".to_string();
+        save(&mut store, &[&page]);
+        assert_eq!(search(&store, "ryokan"), [whiteboard.id]);
+        assert_eq!(search(&store, "hotel"), [page.id]);
+        assert_eq!(
+            store.load_searchable_text(page.id).unwrap(),
+            Some(SearchableText::of_page(&page))
+        );
+
+        store
+            .save_changes(&StoreChanges {
+                removed_documents: vec![page.id, whiteboard.id],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert!(search(&store, "ryokan hotel").is_empty());
+        assert!(search(&store, "hotel").is_empty());
+        assert_eq!(store.load_searchable_text(page.id).unwrap(), None);
+        let rows: i64 = store
+            .connection
+            .query_row("SELECT count(*) FROM search_rows", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "no row is left behind");
+    }
+
+    #[test]
+    fn the_index_is_encrypted_with_the_rest_of_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        {
+            let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+            save(
+                &mut store,
+                &[&page_saying("Secret", "unmistakablesecretword")],
+            );
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let needle = b"unmistakablesecretword";
+        assert!(!bytes.windows(needle.len()).any(|window| window == needle));
+        let store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+        assert_eq!(search(&store, "unmistakable").len(), 1);
+    }
+
+    #[test]
+    fn a_whiteboard_is_saved_with_its_kind_and_loads_back_identical() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let notes = page_titled("Notes", None);
+        let mut board = Whiteboard::new("Trip ideas");
+        board.parent = Some(notes.id);
+        board.place_document_card(DocumentId::new(), crate::CanvasPoint::new(-4.0, 8.5));
+        store
+            .save_changes(&StoreChanges {
+                saved_pages: vec![&notes],
+                saved_whiteboards: vec![&board],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+
+        assert_eq!(store.load_whiteboard(board.id), Ok(Some(board.clone())));
+        let index = store.load_index().unwrap();
+        assert!(index.contains(&StoredDocument::of_whiteboard(&board)));
+        assert!(matches!(
+            store.load_page(board.id),
+            Err(StoreError::DamagedPage(id, _)) if id == board.id
+        ));
+        assert!(store.load_whiteboard(notes.id).is_err());
+    }
+
+    #[test]
+    fn a_new_database_is_empty_and_has_the_current_layout() {
+        let store = SqlitePageStore::open_in_memory().unwrap();
+        assert_eq!(store.load_index(), Ok(vec![]));
+        let version: u32 = store
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_saved_page_comes_back_with_its_content_and_index_entry() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let mut page = page_titled("Kyoto", Some(DocumentId::new()));
+        page.icon = Some(PageIcon::emoji("✈️"));
+        page.blocks
+            .push(Block::new(BlockKind::Todo { checked: true }, "Book"));
+        save(&mut store, &[&page]);
+
+        assert_eq!(store.load_page(page.id), Ok(Some(page.clone())));
+        assert_eq!(store.load_index(), Ok(vec![StoredDocument::of_page(&page)]));
+    }
+
+    #[test]
+    fn the_images_of_a_page_come_back_in_its_index_entry() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let mut page = page_titled("Trip", None);
+        let photos = [AssetId::new(), AssetId::new()];
+        for image in photos {
+            page.blocks.push(Block::new(BlockKind::Image { image }, ""));
+        }
+        save(&mut store, &[&page]);
+        let index = store.load_index().unwrap();
+        assert_eq!(index[0].block_assets, photos);
+        assert_eq!(index, vec![StoredDocument::of_page(&page)]);
+    }
+
+    #[test]
+    fn saving_a_page_again_replaces_it() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let mut page = page_titled("Draft", None);
+        save(&mut store, &[&page]);
+        page.blocks[0].text = "Final".to_string();
+        save(&mut store, &[&page]);
+
+        assert_eq!(store.load_page(page.id), Ok(Some(page.clone())));
+        assert_eq!(store.load_index().unwrap()[0].title, "Final");
+        assert_eq!(store.load_index().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_page_loads_nothing() {
+        let store = SqlitePageStore::open_in_memory().unwrap();
+        assert_eq!(store.load_page(DocumentId::new()), Ok(None));
+    }
+
+    #[test]
+    fn removed_documents_are_gone_with_their_content() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let page = page_titled("Draft", None);
+        save(&mut store, &[&page]);
+        store
+            .save_changes(&StoreChanges {
+                removed_documents: vec![page.id, DocumentId::new()],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(store.load_page(page.id), Ok(None));
+        assert_eq!(store.load_index(), Ok(vec![]));
+    }
+
+    #[test]
+    fn documents_come_back_in_their_saved_order_under_each_parent() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let top = page_titled("Top", None);
+        let [first, second, third] = [
+            page_titled("First", Some(top.id)),
+            page_titled("Second", Some(top.id)),
+            page_titled("Third", Some(top.id)),
+        ];
+        let order = [third.id, first.id, second.id];
+        let roots = [top.id];
+        store
+            .save_changes(&StoreChanges {
+                saved_pages: vec![&top, &first, &second, &third],
+                saved_whiteboards: vec![],
+                removed_documents: vec![],
+                orders: vec![(Some(top.id), &order), (None, &roots)],
+                settings: None,
+                workspace_name: None,
+                saved_assets: Vec::new(),
+            })
+            .unwrap();
+        let children: Vec<DocumentId> = store
+            .load_index()
+            .unwrap()
+            .into_iter()
+            .filter(|document| document.parent == Some(top.id))
+            .map(|document| document.id)
+            .collect();
+        assert_eq!(children, order);
+    }
+
+    #[test]
+    fn a_reopened_file_holds_what_was_saved() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let page = page_titled("Kept", None);
+        {
+            let mut store = SqlitePageStore::open(&path).unwrap();
+            save(&mut store, &[&page]);
+        }
+        let reopened = SqlitePageStore::open(&path).unwrap();
+        assert_eq!(reopened.load_page(page.id), Ok(Some(page.clone())));
+        assert_eq!(reopened.load_index().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_symbol_icon_comes_back_in_the_index() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let mut page = page_titled("Trip", None);
+        page.icon = Some(PageIcon::symbol("airplane"));
+        save(&mut store, &[&page]);
+        assert_eq!(store.load_index().unwrap()[0].icon, page.icon);
+    }
+
+    #[test]
+    fn a_damaged_icon_in_the_index_is_reported() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let page = page_titled("Trip", None);
+        save(&mut store, &[&page]);
+        store
+            .connection
+            .execute("UPDATE pages SET icon = 'not an icon'", [])
+            .unwrap();
+        assert!(matches!(
+            store.load_index(),
+            Err(StoreError::DamagedIndex(_))
+        ));
+    }
+
+    #[test]
+    fn an_image_is_kept_in_the_database() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let asset_id = AssetId::new();
+        assert_eq!(store.load_asset(asset_id), Ok(None));
+        store
+            .save_changes(&StoreChanges {
+                saved_assets: vec![(asset_id, b"image".as_slice())],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(store.load_asset(asset_id), Ok(Some(b"image".to_vec())));
+    }
+
+    #[test]
+    fn images_are_read_on_another_thread_while_the_workspace_saves() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+        let (first, second) = (AssetId::new(), AssetId::new());
+        store
+            .save_changes(&StoreChanges {
+                saved_assets: vec![(first, b"first image".as_slice())],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        let reader = store.asset_reader().expect("a database file has a reader");
+        let read_on_another_thread = |asset_id| {
+            let reader = reader.clone();
+            std::thread::spawn(move || reader.load_asset(asset_id))
+                .join()
+                .unwrap()
+        };
+        assert_eq!(
+            read_on_another_thread(first),
+            Ok(Some(b"first image".to_vec()))
+        );
+        // Saved after the reader opened its connection: still seen.
+        store
+            .save_changes(&StoreChanges {
+                saved_assets: vec![(second, b"second image".as_slice())],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(
+            read_on_another_thread(second),
+            Ok(Some(b"second image".to_vec()))
+        );
+        assert_eq!(read_on_another_thread(AssetId::new()), Ok(None));
+    }
+
+    #[test]
+    fn a_database_in_memory_has_no_reader_for_other_threads() {
+        let store = SqlitePageStore::open_in_memory().unwrap();
+        assert!(store.asset_reader().is_none());
+    }
+
+    #[test]
+    fn a_new_database_file_can_give_space_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let plain = SqlitePageStore::open(&folder.path().join("plain.db")).unwrap();
+        assert_eq!(plain.auto_vacuum_mode(), Ok(AUTO_VACUUM_INCREMENTAL));
+        let key = WorkspaceKey::generate().unwrap();
+        let encrypted =
+            SqlitePageStore::open_encrypted(&folder.path().join("encrypted.db"), &key).unwrap();
+        assert_eq!(encrypted.auto_vacuum_mode(), Ok(AUTO_VACUUM_INCREMENTAL));
+    }
+
+    #[test]
+    fn an_older_file_is_switched_when_tidied_up() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        // A file made before the incremental mode: written once already.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE before (id INTEGER);")
+            .unwrap();
+        let mut store = SqlitePageStore::open(&path).unwrap();
+        assert_eq!(store.auto_vacuum_mode(), Ok(0));
+        let far_away = Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(
+            store.tidy_up(&[], far_away),
+            Ok(TidyUp {
+                removed_assets: 0,
+                finished: true
+            })
+        );
+        assert_eq!(store.auto_vacuum_mode(), Ok(AUTO_VACUUM_INCREMENTAL));
+    }
+
+    #[test]
+    fn unused_images_are_removed_and_used_ones_kept() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let (kept, removed) = (AssetId::new(), AssetId::new());
+        store
+            .save_changes(&StoreChanges {
+                saved_assets: vec![(kept, b"a".as_slice()), (removed, b"b".as_slice())],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(store.remove_assets_except(&[kept]), Ok(1));
+        assert!(store.load_asset(kept).unwrap().is_some());
+        assert_eq!(store.load_asset(removed), Ok(None));
+    }
+
+    #[test]
+    fn settings_are_kept_in_the_database() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        assert_eq!(store.load_settings(), Ok(None), "never saved");
+        let settings = WorkspaceSettings {
+            default_reminder_time: crate::TimeOfDay::new(7, 15).unwrap(),
+        };
+        store
+            .save_changes(&StoreChanges {
+                settings: Some(&settings),
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(store.load_settings(), Ok(Some(settings)));
+    }
+
+    #[test]
+    fn damaged_settings_are_reported() {
+        let store = SqlitePageStore::open_in_memory().unwrap();
+        // Version 1, then 25:00: no time of day.
+        store
+            .connection
+            .execute(
+                "INSERT INTO meta (name, value) VALUES ('settings', x'01001900')",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.load_settings(),
+            Err(StoreError::DamagedIndex(_))
+        ));
+    }
+
+    #[test]
+    fn a_failed_save_writes_nothing() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let kept = page_titled("Kept", None);
+        save(&mut store, &[&kept]);
+        // Make the second half of the next save fail.
+        store
+            .connection
+            .execute_batch("DROP TABLE page_content")
+            .unwrap();
+        let mut renamed = kept.clone();
+        renamed.blocks[0].text = "Renamed".to_string();
+        let result = store.save_changes(&StoreChanges {
+            saved_pages: vec![&renamed],
+            ..StoreChanges::default()
+        });
+
+        assert!(matches!(result, Err(StoreError::Database(_))));
+        assert_eq!(store.load_index().unwrap()[0].title, "Kept", "rolled back");
+    }
+
+    #[test]
+    fn an_encrypted_database_shows_no_text_and_needs_its_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        let page = page_titled("Secret trip to Kyoto", None);
+        {
+            let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+            save(&mut store, &[&page]);
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.starts_with(PLAIN_SQLITE_HEADER));
+        assert!(!bytes.windows(6).any(|window| window == b"Secret"));
+        assert!(!is_plain_database(&path).unwrap());
+
+        let reopened = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+        assert_eq!(reopened.load_page(page.id), Ok(Some(page.clone())));
+        let other_key = WorkspaceKey::generate().unwrap();
+        assert_eq!(
+            SqlitePageStore::open_encrypted(&path, &other_key).err(),
+            Some(StoreError::CannotDecrypt)
+        );
+        assert_eq!(
+            SqlitePageStore::open(&path).err(),
+            Some(StoreError::CannotDecrypt),
+            "without a key"
+        );
+    }
+
+    #[test]
+    fn a_plain_database_is_encrypted_in_place_without_losing_anything() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let parent = page_titled("Plain parent", None);
+        let child = page_titled("Plain child", Some(parent.id));
+        {
+            let mut store = SqlitePageStore::open(&path).unwrap();
+            let children = [child.id];
+            store
+                .save_changes(&StoreChanges {
+                    saved_pages: vec![&parent, &child],
+                    saved_whiteboards: vec![],
+                    removed_documents: vec![],
+                    orders: vec![(Some(parent.id), &children)],
+                    settings: None,
+                    workspace_name: None,
+                    saved_assets: Vec::new(),
+                })
+                .unwrap();
+        }
+        assert!(is_plain_database(&path).unwrap());
+        let index_before = SqlitePageStore::open(&path).unwrap().load_index().unwrap();
+
+        let key = WorkspaceKey::generate().unwrap();
+        encrypt_plain_database(&path, &key).unwrap();
+
+        assert!(!is_plain_database(&path).unwrap());
+        assert!(
+            !std::fs::read(&path)
+                .unwrap()
+                .windows(5)
+                .any(|window| window == b"Plain")
+        );
+        let encrypted = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+        assert_eq!(encrypted.load_index().unwrap(), index_before);
+        assert_eq!(encrypted.load_page(child.id), Ok(Some(child.clone())));
+        assert!(!sibling(&path, "encrypting").exists());
+    }
+
+    #[test]
+    fn the_workspace_id_is_kept_in_the_database() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let workspace_id = WorkspaceId::new();
+        {
+            let mut store = SqlitePageStore::open(&path).unwrap();
+            assert_eq!(store.workspace_id(), Ok(None));
+            store.set_workspace_id(workspace_id).unwrap();
+        }
+        let reopened = SqlitePageStore::open(&path).unwrap();
+        assert_eq!(reopened.workspace_id(), Ok(Some(workspace_id)));
+    }
+
+    #[test]
+    fn a_database_from_a_newer_atelier_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        {
+            let store = SqlitePageStore::open(&path).unwrap();
+            store
+                .connection
+                .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        assert_eq!(
+            SqlitePageStore::open(&path).err(),
+            Some(StoreError::NewerDatabase {
+                found: SCHEMA_VERSION + 1,
+                supported: SCHEMA_VERSION
+            })
+        );
+    }
+
+    #[test]
+    fn a_database_from_an_older_prototype_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        {
+            let store = SqlitePageStore::open(&path).unwrap();
+            store
+                .connection
+                .pragma_update(None, "user_version", 1)
+                .unwrap();
+        }
+        assert_eq!(
+            SqlitePageStore::open(&path).err(),
+            Some(StoreError::OlderPrototypeDatabase {
+                found: 1,
+                supported: SCHEMA_VERSION
+            })
+        );
+    }
+
+    #[test]
+    fn a_database_and_its_row_values_are_saved_and_read_back() {
+        let mut database_page = Page::new_database("Books");
+        let mut row = page_titled("Dune", Some(database_page.id));
+        let database = database_page.database.as_mut().unwrap();
+        database.source_mut().add_row(row.id);
+        let score = database
+            .source_mut()
+            .add_property("Score", crate::PropertyType::Text)
+            .unwrap();
+        database
+            .source()
+            .set_value(
+                &mut row.properties,
+                score,
+                crate::PropertyValue::Text("Great".into()),
+            )
+            .unwrap();
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        save(&mut store, &[&database_page, &row]);
+
+        let index = store.load_index().unwrap();
+        let database_entry = index
+            .iter()
+            .find(|entry| entry.id == database_page.id)
+            .unwrap();
+        assert_eq!(database_entry.kind, DocumentKind::Database);
+        assert_eq!(store.load_page(database_page.id), Ok(Some(database_page)));
+        assert_eq!(store.load_page(row.id), Ok(Some(row.clone())));
+        assert_eq!(
+            store.load_property_values(&[row.id]),
+            Ok(vec![(row.id, row.properties.clone())])
+        );
+
+        // Emptying the values removes them from their table.
+        row.properties = PagePropertiesValues::new();
+        save(&mut store, &[&row]);
+        assert_eq!(store.load_property_values(&[row.id]), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_database_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        std::fs::write(&path, "these are my notes, not a database".repeat(100)).unwrap();
+        // To SQLite, a file that isn't a database looks like an encrypted one
+        // opened without its key.
+        assert_eq!(
+            SqlitePageStore::open(&path).err(),
+            Some(StoreError::CannotDecrypt)
+        );
+        let key = WorkspaceKey::generate().unwrap();
+        assert_eq!(
+            SqlitePageStore::open_encrypted(&path, &key).err(),
+            Some(StoreError::CannotDecrypt)
+        );
+    }
+
+    #[test]
+    fn damaged_page_content_is_reported() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let page = page_titled("Fragile", None);
+        save(&mut store, &[&page]);
+        store
+            .connection
+            .execute(
+                "UPDATE page_content SET content = x'0100ff' WHERE id = ?1",
+                params![page.id.0.as_bytes()],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.load_page(page.id),
+            Err(StoreError::DamagedPage(id, _)) if id == page.id
+        ));
+    }
+
+    #[test]
+    fn a_damaged_index_is_reported() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let page = page_titled("Fragile", None);
+        save(&mut store, &[&page]);
+
+        store
+            .connection
+            .execute("UPDATE pages SET kind = 'spreadsheet'", [])
+            .unwrap();
+        assert!(matches!(
+            store.load_index(),
+            Err(StoreError::DamagedIndex(_))
+        ));
+
+        store
+            .connection
+            .execute("UPDATE pages SET kind = 'page', id = x'0102'", [])
+            .unwrap();
+        assert!(matches!(
+            store.load_index(),
+            Err(StoreError::DamagedIndex(_))
+        ));
+    }
+}
