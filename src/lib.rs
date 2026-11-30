@@ -1,8 +1,9 @@
 //! # atelier-core
 //!
-//! The core of Atelier. It holds everything that is not drawing: today the
-//! workspace, the page model, its editing rules, undo, and saving it all to
-//! an encrypted database on disk; later sync.
+//! The core of Atelier. It holds everything that is not drawing: the
+//! workspace and its documents (pages, databases, whiteboards), their
+//! editing rules, undo, saving it all to an encrypted database on disk,
+//! search, backups, export and import; later sync.
 //!
 //! A **workspace** ([`Workspace`]) holds every document of a user, as a
 //! tree: pages, databases and whiteboards, each able to contain others. It keeps a light index of all pages in memory
@@ -39,6 +40,8 @@
 //! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
 //! | `export` | Exporting documents to Markdown (databases also as CSV) or HTML, images and files decrypted (ADR 0032): [`ExportJob`] |
 //! | `import` | Importing other apps' exports (ADR 0024): [`ExportFiles`] (the archives), [`read_page_export`] (HTML page exports) into an [`ImportedTree`] |
+//! | `search` | Finding documents by title and content (ADR 0027): [`SearchFilter`], [`SearchResult`], [`Excerpt`]; [`Workspace::search`] puts them together |
+//! | `markdown`, `clipboard` | Blocks as Markdown and on the clipboard: [`encode_blocks`], [`decode_blocks`] |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
 //!
 //! ## Text positions
