@@ -343,6 +343,10 @@ impl SqlitePageStore {
                 Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
                 _ => database_error(error),
             })?;
+        // The layout version before anything below: setting a pragma may
+        // rewrite the file's first page (with SQLCipher, always with new
+        // bytes), and a newer workspace must be left untouched (ADR 0037).
+        check_layout_version(layout_version(&connection)?)?;
         // A new file gives the space of deleted rows back to the disk when
         // asked (`tidy_up`), instead of keeping it forever. Only takes effect
         // before the file's first write (reading it above writes nothing), so
@@ -405,36 +409,15 @@ impl SqlitePageStore {
     /// Creates the tables of a new database, or checks the layout version of
     /// an existing one.
     fn with_connection(connection: Connection) -> Result<Self, StoreError> {
-        // The first read: with a wrong key (or a file that isn't ours), SQLite
-        // sees random bytes and says "not a database".
-        let version: u32 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|error| match error.sqlite_error_code() {
-                Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
-                _ => database_error(error),
-            })?;
-        match version {
-            0 => {
-                connection
-                    .execute_batch(&format!(
-                        "BEGIN; {CREATE_TABLES} \
-                         PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-                    ))
-                    .map_err(database_error)?;
-            }
-            SCHEMA_VERSION => {}
-            older @ 1..SCHEMA_VERSION => {
-                return Err(StoreError::OlderPrototypeDatabase {
-                    found: older,
-                    supported: SCHEMA_VERSION,
-                });
-            }
-            newer => {
-                return Err(StoreError::NewerDatabase {
-                    found: newer,
-                    supported: SCHEMA_VERSION,
-                });
-            }
+        let version = layout_version(&connection)?;
+        check_layout_version(version)?;
+        if version == 0 {
+            connection
+                .execute_batch(&format!(
+                    "BEGIN; {CREATE_TABLES} \
+                     PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                ))
+                .map_err(database_error)?;
         }
         Ok(Self {
             connection,
@@ -500,6 +483,38 @@ impl SqlitePageStore {
             )
             .map(|_| ())
             .map_err(database_error)
+    }
+}
+
+/// The layout version of the open database (`PRAGMA user_version`), 0
+/// for a new file. Reads only the file's first page.
+///
+/// It is the first read of a file: with a wrong key (or a file that isn't
+/// ours), SQLite sees random bytes and says "not a database", reported as
+/// [`StoreError::CannotDecrypt`].
+fn layout_version(connection: &Connection) -> Result<u32, StoreError> {
+    connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| match error.sqlite_error_code() {
+            Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
+            _ => database_error(error),
+        })
+}
+
+/// Whether this build can open a database of layout `version`: a new file
+/// (0) or the current layout. An older prototype or a newer Atelier is
+/// refused before anything is written.
+fn check_layout_version(version: u32) -> Result<(), StoreError> {
+    match version {
+        0 | SCHEMA_VERSION => Ok(()),
+        older if older < SCHEMA_VERSION => Err(StoreError::OlderPrototypeDatabase {
+            found: older,
+            supported: SCHEMA_VERSION,
+        }),
+        newer => Err(StoreError::NewerDatabase {
+            found: newer,
+            supported: SCHEMA_VERSION,
+        }),
     }
 }
 
@@ -1731,6 +1746,53 @@ mod tests {
                 supported: SCHEMA_VERSION
             })
         );
+    }
+
+    /// Every file of `folder`, by name, with its bytes.
+    fn files_of(folder: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn a_database_from_a_newer_atelier_is_left_byte_for_byte() {
+        // ADR 0037: an older app refuses a newer workspace and never writes
+        // to it, so the newer app still finds it as it left it.
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let key = WorkspaceKey::from_bytes(&[0x5a; crate::crypto::KEY_LENGTH]).unwrap();
+        {
+            let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+            let page = Page::new("Written by a newer Atelier");
+            store
+                .save_changes(&StoreChanges {
+                    saved_pages: vec![&page],
+                    ..StoreChanges::default()
+                })
+                .unwrap();
+            store
+                .connection
+                .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let files_before = files_of(folder.path());
+
+        assert!(matches!(
+            SqlitePageStore::open_encrypted(&path, &key),
+            Err(StoreError::NewerDatabase { .. })
+        ));
+
+        assert_eq!(files_of(folder.path()), files_before);
     }
 
     #[test]
