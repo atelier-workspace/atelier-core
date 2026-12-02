@@ -16,7 +16,13 @@
 //!   ([`BackupFolder::prune`]: the newest of each of the last 7 days, 4
 //!   weeks and 6 months).
 //! - [`restore_backup`]: puts a backup back in place of the workspace's
-//!   database, after a backup of the current state ("before restore").
+//!   database, after a backup of the current state ("before restore"). A
+//!   backup made by an older release is accepted: the restored workspace
+//!   is upgraded when it opens (ADR 0037).
+//!
+//! Backups made before a restore or before an upgrade
+//! ([`BackupKind::BeforeUpgrade`], named `… before upgrade from layout
+//! 11.atelierbackup`) are never pruned.
 //!
 //! Making a backup reads the database through its own connection, in one
 //! read transaction: it copies one saved state, never half of a save, while
@@ -38,6 +44,7 @@ use jiff::tz::TimeZone;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use uuid::Uuid;
 
+use super::FIRST_RELEASED_SCHEMA_VERSION;
 use super::folder::lock_folder;
 use super::sqlite::{
     SCHEMA_VERSION, database_error, io_error, remove_if_present, sibling, sync_folder_of,
@@ -64,6 +71,9 @@ const NAME_PREFIX: &str = "Atelier ";
 /// What the name of a backup made before a restore ends with (before the
 /// extension).
 const BEFORE_RESTORE_SUFFIX: &str = " before restore";
+/// What the name of a backup made before an upgrade ends with, followed by
+/// the layout version it holds.
+const BEFORE_UPGRADE_SUFFIX: &str = " before upgrade from layout ";
 /// The format of the date and time in a backup's name: no `:`, which the
 /// macOS Finder shows as `/`.
 const NAME_TIME_FORMAT: &str = "%Y-%m-%d %H-%M-%S";
@@ -268,6 +278,13 @@ pub enum BackupKind {
     /// so a restore can be undone. Never deleted by
     /// [`BackupFolder::prune`].
     BeforeRestore,
+    /// The workspace as an older release left it, just before this version
+    /// upgraded it (ADR 0037): the way back if an older Atelier must open
+    /// it again. Never deleted by [`BackupFolder::prune`].
+    BeforeUpgrade {
+        /// The layout version it holds, written in its name.
+        from_layout: u32,
+    },
 }
 
 /// A backup file of a [`BackupFolder`].
@@ -442,7 +459,7 @@ impl BackupFolder {
     /// [`KEPT_WEEKS`] weeks and [`KEPT_MONTHS`] months that have one
     /// (calendar periods, in the computer's time zone, so a holiday away
     /// from the computer doesn't empty the folder). Backups made before a
-    /// restore are never deleted.
+    /// restore or an upgrade are never deleted.
     pub fn prune(&self) -> Result<Vec<BackupFile>, BackupError> {
         let backups = self.list()?;
         let regular: Vec<DateTime> = backups
@@ -532,21 +549,37 @@ pub struct BackupSummary {
     pub workspace_id: Option<WorkspaceId>,
     /// How many documents it holds, the Bin's included.
     pub document_count: u64,
+    /// Its layout version: older than [`SCHEMA_VERSION`] for a backup made
+    /// by an older release, which is upgraded when the restored workspace
+    /// opens (ADR 0037).
+    pub layout_version: u32,
 }
 
 /// Opens the backup at `path` read-only with `key` and checks it: it is a
-/// database this key opens, of this version of Atelier's layout, and
-/// SQLite's integrity check passes. Reads the whole file.
+/// database this key opens, of a layout this version of Atelier reads or
+/// upgrades (from [`FIRST_RELEASED_SCHEMA_VERSION`] to [`SCHEMA_VERSION`]),
+/// and SQLite's integrity check passes. Reads the whole file.
 ///
 /// Fails with [`BackupError::NotABackup`] if the key doesn't open it,
 /// [`BackupError::Damaged`] if the check fails, and
-/// [`BackupError::Store`] with [`StoreError::OlderPrototypeDatabase`] or
-/// [`StoreError::NewerDatabase`] for another layout.
+/// [`BackupError::Store`] with [`StoreError::OlderPrototypeDatabase`] (a
+/// prototype's layout) or [`StoreError::NewerDatabase`] (a newer Atelier's).
 pub fn inspect_backup(path: &Path, key: &WorkspaceKey) -> Result<BackupSummary, BackupError> {
     inspect(path, Some(key))
 }
 
 fn inspect(path: &Path, key: Option<&WorkspaceKey>) -> Result<BackupSummary, BackupError> {
+    inspect_from_layout(path, key, FIRST_RELEASED_SCHEMA_VERSION)
+}
+
+/// [`inspect`], accepting layouts from `oldest_layout` to
+/// [`SCHEMA_VERSION`]. The tests pass an older `oldest_layout` than the
+/// first release's, to check backups of older layouts before one exists.
+fn inspect_from_layout(
+    path: &Path,
+    key: Option<&WorkspaceKey>,
+    oldest_layout: u32,
+) -> Result<BackupSummary, BackupError> {
     if !path.is_file() {
         return Err(BackupError::Store(missing_file(path)));
     }
@@ -563,13 +596,13 @@ fn inspect(path: &Path, key: Option<&WorkspaceKey>) -> Result<BackupSummary, Bac
             _ => BackupError::Store(database_error(error)),
         })?;
     match version {
-        SCHEMA_VERSION => {}
         // An empty database, or something else: not a workspace.
         0 => return Err(BackupError::NotABackup),
-        older if older < SCHEMA_VERSION => {
+        supported if (oldest_layout..=SCHEMA_VERSION).contains(&supported) => {}
+        older if older < oldest_layout => {
             return Err(BackupError::Store(StoreError::OlderPrototypeDatabase {
                 found: older,
-                supported: SCHEMA_VERSION,
+                supported: oldest_layout,
             }));
         }
         newer => {
@@ -608,6 +641,7 @@ fn inspect(path: &Path, key: Option<&WorkspaceKey>) -> Result<BackupSummary, Bac
     Ok(BackupSummary {
         workspace_id,
         document_count,
+        layout_version: version,
     })
 }
 
@@ -731,8 +765,11 @@ fn local_time(now: SystemTime) -> DateTime {
 /// The file name of a backup made at `made_at`.
 fn backup_name(made_at: DateTime, kind: BackupKind) -> String {
     let suffix = match kind {
-        BackupKind::Regular => "",
-        BackupKind::BeforeRestore => BEFORE_RESTORE_SUFFIX,
+        BackupKind::Regular => String::new(),
+        BackupKind::BeforeRestore => BEFORE_RESTORE_SUFFIX.to_string(),
+        BackupKind::BeforeUpgrade { from_layout } => {
+            format!("{BEFORE_UPGRADE_SUFFIX}{from_layout}")
+        }
     };
     format!(
         "{NAME_PREFIX}{}{suffix}.{BACKUP_EXTENSION}",
@@ -747,9 +784,17 @@ fn parse_backup_name(name: &str) -> Option<(DateTime, BackupKind)> {
         .strip_prefix(NAME_PREFIX)?
         .strip_suffix(BACKUP_EXTENSION)?
         .strip_suffix('.')?;
-    let (time_text, kind) = match stem.strip_suffix(BEFORE_RESTORE_SUFFIX) {
-        Some(time_text) => (time_text, BackupKind::BeforeRestore),
-        None => (stem, BackupKind::Regular),
+    let (time_text, kind) = if let Some(time_text) = stem.strip_suffix(BEFORE_RESTORE_SUFFIX) {
+        (time_text, BackupKind::BeforeRestore)
+    } else if let Some((time_text, layout_text)) = stem.rsplit_once(BEFORE_UPGRADE_SUFFIX) {
+        // Digits only: `u32::from_str` would also take a leading `+`.
+        if layout_text.is_empty() || !layout_text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let from_layout = layout_text.parse().ok()?;
+        (time_text, BackupKind::BeforeUpgrade { from_layout })
+    } else {
+        (stem, BackupKind::Regular)
     };
     let made_at = DateTime::strptime(NAME_TIME_FORMAT, time_text).ok()?;
     Some((made_at, kind))
@@ -802,13 +847,21 @@ mod tests {
     #[test]
     fn a_backup_name_reads_back() {
         let made_at = at("2026-11-29T14:30:05");
-        for kind in [BackupKind::Regular, BackupKind::BeforeRestore] {
+        for kind in [
+            BackupKind::Regular,
+            BackupKind::BeforeRestore,
+            BackupKind::BeforeUpgrade { from_layout: 11 },
+        ] {
             let name = backup_name(made_at, kind);
             assert_eq!(parse_backup_name(&name), Some((made_at, kind)));
         }
         assert_eq!(
             backup_name(made_at, BackupKind::Regular),
             "Atelier 2026-11-29 14-30-05.atelierbackup"
+        );
+        assert_eq!(
+            backup_name(made_at, BackupKind::BeforeUpgrade { from_layout: 11 }),
+            "Atelier 2026-11-29 14-30-05 before upgrade from layout 11.atelierbackup"
         );
     }
 
@@ -819,6 +872,9 @@ mod tests {
             "Atelier 2026-11-29.atelierbackup",
             "Atelier 2026-11-29 14-30-05.atelierbackup.partial",
             "Atelier 2026-11-29 14-30-05.db",
+            "Atelier 2026-11-29 14-30-05 before upgrade from layout .atelierbackup",
+            "Atelier 2026-11-29 14-30-05 before upgrade from layout +11.atelierbackup",
+            "Atelier 2026-11-29 14-30-05 before upgrade from layout eleven.atelierbackup",
         ] {
             assert_eq!(parse_backup_name(name), None, "{name}");
         }
@@ -948,6 +1004,37 @@ mod tests {
         assert!(
             !backups.is_backup_due(&source, backup.made_at()).unwrap(),
             "too soon"
+        );
+    }
+
+    #[test]
+    fn a_backup_of_an_older_supported_layout_is_accepted() {
+        // Before the first release, no older layout is supported yet: the
+        // oldest accepted layout is lowered for the test.
+        let folder = tempfile::tempdir().unwrap();
+        let (_workspace, source) = saved_workspace(folder.path(), &["From an older release"]);
+        let backup = BackupFolder::new(folder.path().join("backups"))
+            .back_up(&source, BackupKind::Regular, SystemTime::now())
+            .unwrap();
+        let older = SCHEMA_VERSION - 1;
+        {
+            let connection = Connection::open(backup.path()).unwrap();
+            apply_key(&connection, Some(&test_key())).unwrap();
+            connection
+                .pragma_update(None, "user_version", older)
+                .unwrap();
+        }
+
+        let summary = inspect_from_layout(backup.path(), Some(&test_key()), older).unwrap();
+        assert_eq!(summary.layout_version, older);
+        assert_eq!(summary.document_count, 1);
+
+        assert_eq!(
+            inspect_from_layout(backup.path(), Some(&test_key()), SCHEMA_VERSION),
+            Err(BackupError::Store(StoreError::OlderPrototypeDatabase {
+                found: older,
+                supported: SCHEMA_VERSION
+            }))
         );
     }
 
@@ -1090,6 +1177,8 @@ mod tests {
         backups
             .back_up_at(&source, BackupKind::BeforeRestore, first)
             .unwrap();
+        let before_upgrade = BackupKind::BeforeUpgrade { from_layout: 11 };
+        backups.back_up_at(&source, before_upgrade, first).unwrap();
         let foreign = backups.path().join("my notes.txt");
         std::fs::write(&foreign, b"mine").unwrap();
         let removed = backups.prune().unwrap();
@@ -1103,11 +1192,12 @@ mod tests {
         assert_eq!(removed_days, ["03", "02", "01"]);
         assert!(foreign.exists());
         let left = backups.list().unwrap();
-        assert_eq!(left.len(), 8);
+        assert_eq!(left.len(), 9);
         assert!(
             left.iter()
                 .any(|backup| backup.kind == BackupKind::BeforeRestore)
         );
+        assert!(left.iter().any(|backup| backup.kind == before_upgrade));
     }
 
     proptest! {

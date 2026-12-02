@@ -142,7 +142,7 @@ pub enum StoreError {
     OlderPrototypeDatabase {
         /// The version of the database's layout.
         found: u32,
-        /// The version this build reads.
+        /// The oldest version this build reads.
         supported: u32,
     },
     /// The database was created by a newer version of Atelier.
