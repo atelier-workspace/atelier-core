@@ -70,8 +70,10 @@ use crate::workspace::{
 const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 
 /// The version of the database layout this build writes and reads. Raised
-/// whenever a table changes. Until the first release, older layouts are
-/// refused rather than migrated (ADR 0009).
+/// whenever a table or an encoded shape changes (ADR 0037). Until the
+/// first release, older layouts are refused rather than migrated (ADR
+/// 0009); from then on, each raise comes with a step in
+/// `storage::migrations`.
 ///
 /// - 1: `pages`, `page_content`, `meta`;
 /// - 2: `page_properties_values` added (databases, ADR 0008);
@@ -146,7 +148,7 @@ fn kind_name(kind: DocumentKind) -> &'static str {
 
 /// The document kind named `name` in the `kind` column, `None` for a name
 /// this build doesn't know.
-fn kind_from_name(name: &str) -> Option<DocumentKind> {
+pub(super) fn kind_from_name(name: &str) -> Option<DocumentKind> {
     match name {
         "page" => Some(DocumentKind::Page),
         "database" => Some(DocumentKind::Database),
@@ -492,7 +494,7 @@ impl SqlitePageStore {
 /// It is the first read of a file: with a wrong key (or a file that isn't
 /// ours), SQLite sees random bytes and says "not a database", reported as
 /// [`StoreError::CannotDecrypt`].
-fn layout_version(connection: &Connection) -> Result<u32, StoreError> {
+pub(super) fn layout_version(connection: &Connection) -> Result<u32, StoreError> {
     connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| match error.sqlite_error_code() {
@@ -1177,7 +1179,7 @@ pub(crate) fn database_error(error: rusqlite::Error) -> StoreError {
 }
 
 /// A document id read from the 16 bytes it is stored as.
-fn document_id_from_bytes(bytes: &[u8]) -> Result<DocumentId, StoreError> {
+pub(super) fn document_id_from_bytes(bytes: &[u8]) -> Result<DocumentId, StoreError> {
     Uuid::from_slice(bytes).map(DocumentId).map_err(|_| {
         StoreError::DamagedIndex(format!("an id has {} bytes instead of 16", bytes.len()))
     })

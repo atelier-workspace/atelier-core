@@ -9,11 +9,14 @@
 //! - `backup`: backups of a workspace, and restoring one
 //!   ([`BackupFolder`], [`restore_backup`], ADR 0032);
 //! - `folder`: a workspace on disk, encrypted and locked
-//!   ([`open_workspace_folder`]).
+//!   ([`open_workspace_folder`]);
+//! - `migrations`: upgrading a workspace saved by an older release
+//!   ([`FIRST_RELEASED_SCHEMA_VERSION`], ADR 0037).
 
 mod backup;
 mod folder;
 mod format;
+mod migrations;
 mod sqlite;
 
 pub use backup::{
@@ -32,4 +35,5 @@ pub use format::{
     encode_property_values, encode_whiteboard,
 };
 pub(crate) use format::{decode_settings, encode_settings};
+pub use migrations::FIRST_RELEASED_SCHEMA_VERSION;
 pub use sqlite::{SCHEMA_VERSION, SqlitePageStore};
