@@ -235,6 +235,7 @@ pub struct NewerWorkspace {
     workspace_id: WorkspaceId,
     found_layout: u32,
     written_by: Option<String>,
+    readable_from: Option<u32>,
     plan: UpgradePlan,
     lock: Option<File>,
 }
@@ -258,6 +259,38 @@ impl NewerWorkspace {
     /// The version of Atelier that upgraded it, if the database says.
     pub fn written_by(&self) -> Option<&str> {
         self.written_by.as_deref()
+    }
+
+    /// Whether this version can still read the workspace, read-only
+    /// ([`open_read_only`](Self::open_read_only)): every step the newer
+    /// Atelier took since this version's layout kept older readers, as its
+    /// `meta` row `readable_from_layout` says (ADR 0039). A database
+    /// without the row can't be read.
+    pub fn can_be_read(&self) -> bool {
+        self.readable_from
+            .is_some_and(|readable_from| readable_from <= SCHEMA_VERSION)
+    }
+
+    /// Opens the workspace **read-only** ([`Workspace::is_read_only`]):
+    /// it shows everything, refuses every change, and nothing in its
+    /// folder is ever written. The folder stays locked as long as the
+    /// workspace is open.
+    ///
+    /// Fails with [`StoreError::NewerDatabase`] if this version can't read
+    /// it ([`can_be_read`](Self::can_be_read) is false), like
+    /// [`Workspace::open`] if a document can't be read, and if it was
+    /// already opened.
+    pub fn open_read_only(&mut self) -> Result<Workspace, StoreError> {
+        if !self.can_be_read() {
+            return Err(StoreError::NewerDatabase {
+                found: self.found_layout,
+                supported: SCHEMA_VERSION,
+                written_by: self.written_by.clone(),
+            });
+        }
+        let database_path = self.folder.join(DATABASE_FILE_NAME);
+        let store = SqlitePageStore::open_read_only(&database_path, &self.key)?;
+        finish_opening(store, &mut self.lock)
     }
 
     /// The backups in `backups` made just before a newer Atelier upgraded
@@ -452,6 +485,7 @@ impl LockedFolder {
                     workspace_id,
                     found_layout: peek.layout,
                     written_by: peek.written_by,
+                    readable_from: peek.readable_from,
                     plan: self.plan,
                     lock: self.lock.take(),
                 }))
@@ -666,6 +700,7 @@ pub(crate) fn open_workspace_folder_with(
                         workspace_id: keys_file.workspace_id(),
                         found_layout: peek.layout,
                         written_by: peek.written_by,
+                        readable_from: peek.readable_from,
                         plan,
                         lock: lock.take(),
                     }))
@@ -1114,8 +1149,16 @@ mod tests {
 
     /// The workspace in `folder` (closed), as a newer Atelier leaves it:
     /// first its backup from before the update in `backups`, then a layout
-    /// this version doesn't know, written by "9.0.0".
-    fn updated_by_a_newer_atelier(folder: &Path, phrase: &RecoveryPhrase, backups: &BackupFolder) {
+    /// this version doesn't know, written by "9.0.0", that layouts from
+    /// `readable_from` can still read. When this version can (its own
+    /// layout or older), the update only added a column and a table, as a
+    /// step that keeps older readers does.
+    fn updated_by_a_newer_atelier(
+        folder: &Path,
+        phrase: &RecoveryPhrase,
+        backups: &BackupFolder,
+        readable_from: u32,
+    ) {
         let database_path = folder.join(DATABASE_FILE_NAME);
         let key = phrase.workspace_key().unwrap();
         let workspace_id = peek_database(&database_path, &key)
@@ -1136,11 +1179,20 @@ mod tests {
         connection
             .execute_batch(&format!(
                 "INSERT OR REPLACE INTO meta (name, value)
-                     VALUES ('written_by_version', CAST('9.0.0' AS BLOB));
+                     VALUES ('written_by_version', CAST('9.0.0' AS BLOB)),
+                            ('readable_from_layout', CAST('{readable_from}' AS BLOB));
                  PRAGMA user_version = {};",
                 SCHEMA_VERSION + 1
             ))
             .unwrap();
+        if readable_from <= SCHEMA_VERSION {
+            connection
+                .execute_batch(
+                    "ALTER TABLE pages ADD COLUMN colour TEXT;
+                     CREATE TABLE reminders (id BLOB PRIMARY KEY, due INTEGER);",
+                )
+                .unwrap();
+        }
     }
 
     /// A workspace with one page, in `folder`, closed. Returns its phrase.
@@ -1164,7 +1216,7 @@ mod tests {
         let mut vault = MemoryKeyVault::default();
         let phrase = closed_workspace(&workspace_folder, &mut vault, "Before the update");
         let backups = BackupFolder::new(folder.path().join("backups"));
-        updated_by_a_newer_atelier(&workspace_folder, &phrase, &backups);
+        updated_by_a_newer_atelier(&workspace_folder, &phrase, &backups, SCHEMA_VERSION + 1);
         let database_path = workspace_folder.join(DATABASE_FILE_NAME);
         let database_before = std::fs::read(&database_path).unwrap();
 
@@ -1175,6 +1227,7 @@ mod tests {
         };
         assert_eq!(newer.found_layout(), SCHEMA_VERSION + 1);
         assert_eq!(newer.written_by(), Some("9.0.0"));
+        assert!(!newer.can_be_read(), "its update lost older readers");
         assert_eq!(std::fs::read(&database_path).unwrap(), database_before);
         assert!(
             matches!(
@@ -1187,6 +1240,77 @@ mod tests {
         assert_eq!(offered.len(), 1);
     }
 
+    /// Every file of `folder`, by name, with its bytes.
+    fn files_of(folder: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn a_newer_workspace_that_keeps_older_readers_opens_read_only() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace_folder = folder.path().join("workspace");
+        let mut vault = MemoryKeyVault::default();
+        let phrase = closed_workspace(&workspace_folder, &mut vault, "Before the update");
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        updated_by_a_newer_atelier(&workspace_folder, &phrase, &backups, SCHEMA_VERSION);
+        let files_before = files_of(&workspace_folder);
+
+        let OpenedFolder::Newer(mut newer) =
+            open_workspace_folder(&workspace_folder, &mut vault).unwrap()
+        else {
+            panic!("a newer Atelier's workspace isn't opened as it is");
+        };
+        assert!(newer.can_be_read());
+        let mut workspace = newer.open_read_only().unwrap();
+
+        assert!(workspace.is_read_only());
+        assert_eq!(page_titles(&workspace), ["Before the update"]);
+        assert!(
+            matches!(
+                open_workspace_folder(&workspace_folder, &mut vault),
+                Err(StoreError::AlreadyOpen(_))
+            ),
+            "the folder stays locked while it is read"
+        );
+        workspace.create_page("Never written");
+        workspace.close(std::time::Duration::from_secs(5)).unwrap();
+        drop(newer);
+        assert_eq!(files_of(&workspace_folder), files_before);
+    }
+
+    #[test]
+    fn a_newer_workspace_that_lost_older_readers_is_not_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace_folder = folder.path().join("workspace");
+        let mut vault = MemoryKeyVault::default();
+        let phrase = closed_workspace(&workspace_folder, &mut vault, "Before the update");
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        updated_by_a_newer_atelier(&workspace_folder, &phrase, &backups, SCHEMA_VERSION + 1);
+
+        let OpenedFolder::Newer(mut newer) =
+            open_workspace_folder(&workspace_folder, &mut vault).unwrap()
+        else {
+            panic!("a newer Atelier's workspace isn't opened as it is");
+        };
+
+        assert!(!newer.can_be_read());
+        assert!(matches!(
+            newer.open_read_only(),
+            Err(StoreError::NewerDatabase { written_by: Some(version), .. }) if version == "9.0.0"
+        ));
+    }
+
     #[test]
     fn the_backup_from_before_the_update_is_restored_and_the_newer_one_kept() {
         let folder = tempfile::tempdir().unwrap();
@@ -1194,7 +1318,7 @@ mod tests {
         let mut vault = MemoryKeyVault::default();
         let phrase = closed_workspace(&workspace_folder, &mut vault, "Before the update");
         let backups = BackupFolder::new(folder.path().join("backups"));
-        updated_by_a_newer_atelier(&workspace_folder, &phrase, &backups);
+        updated_by_a_newer_atelier(&workspace_folder, &phrase, &backups, SCHEMA_VERSION + 1);
 
         let OpenedFolder::Newer(mut newer) =
             open_workspace_folder(&workspace_folder, &mut vault).unwrap()
@@ -1229,7 +1353,7 @@ mod tests {
             "Before the update",
         );
         let backups = BackupFolder::new(folder.path().join("backups"));
-        updated_by_a_newer_atelier(&workspace_folder, &phrase, &backups);
+        updated_by_a_newer_atelier(&workspace_folder, &phrase, &backups, SCHEMA_VERSION + 1);
         let mut other_computer = MemoryKeyVault::default();
 
         let OpenedFolder::Locked(mut locked) =

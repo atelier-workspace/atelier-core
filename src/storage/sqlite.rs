@@ -180,6 +180,9 @@ pub struct SqlitePageStore {
     /// Reads the assets from other threads, through its own connection;
     /// `None` for a database in memory, which no other connection sees.
     asset_reader: Option<Arc<SqliteAssetReader>>,
+    /// Opened read-only ([`SqlitePageStore::open_read_only`]): every
+    /// write is refused with [`StoreError::ReadOnly`].
+    read_only: bool,
 }
 
 impl Drop for SqlitePageStore {
@@ -201,6 +204,10 @@ impl Drop for SqlitePageStore {
 struct SqliteAssetReader {
     path: PathBuf,
     key: Option<WorkspaceKey>,
+    /// The `file:` address to open instead of `path`, for a read-only
+    /// store: the same as the store's, so reading an image writes nothing
+    /// either ([`SqlitePageStore::open_read_only`]).
+    read_only_address: Option<String>,
     connection: Mutex<ReaderConnection>,
 }
 
@@ -217,12 +224,20 @@ enum ReaderConnection {
 impl SqliteAssetReader {
     /// Opens the read-only connection, with the workspace's key.
     fn open(&self) -> Result<Connection, StoreError> {
-        let connection = Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )
+        let connection = match &self.read_only_address {
+            Some(address) => Connection::open_with_flags(
+                address,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            ),
+            None => Connection::open_with_flags(
+                &self.path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            ),
+        }
         .map_err(database_error)?;
         if let Some(key) = &self.key {
             connection
@@ -327,6 +342,70 @@ impl SqlitePageStore {
         Self::open_file(path, Some(key))
     }
 
+    /// Opens the database at `path`, encrypted with `key`, **read-only**:
+    /// the database of a newer Atelier that this version can still read
+    /// (ADR 0039). Every write of the store is refused with
+    /// [`StoreError::ReadOnly`], and the connection itself can't write:
+    ///
+    /// - usually the newer Atelier closed the workspace, leaving no
+    ///   write-ahead log: the file is opened as immutable, and nothing in
+    ///   the folder changes, not even SQLite's lock files. The folder lock
+    ///   makes sure no other app writes meanwhile;
+    /// - if it stopped without closing, its last saves are still in the
+    ///   log (`workspace.db-wal`), which an immutable file would ignore:
+    ///   the file is then opened read-only. The database and the log stay
+    ///   as they are; SQLite only rebuilds its index of the log
+    ///   (`workspace.db-shm`), which it rebuilds at any opening anyway.
+    ///
+    /// Sets no pragma but the key. Doesn't check the layout version: the
+    /// caller has checked that this version can read it. Fails with
+    /// [`StoreError::CannotDecrypt`] if the key doesn't open the file.
+    pub(crate) fn open_read_only(path: &Path, key: &WorkspaceKey) -> Result<Self, StoreError> {
+        let log_path = sibling(path, "wal");
+        let has_log = std::fs::metadata(&log_path).is_ok_and(|metadata| metadata.len() > 0);
+        let address = if has_log {
+            file_address(path, "mode=ro")
+        } else {
+            file_address(path, "immutable=1")
+        };
+        let connection = Connection::open_with_flags(
+            address.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(database_error)?;
+        connection
+            .pragma_update(None, "key", key.sqlcipher_raw_key().as_str())
+            .map_err(database_error)?;
+        connection
+            .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .map_err(|error| match error.sqlite_error_code() {
+                Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
+                _ => database_error(error),
+            })?;
+        Ok(Self {
+            connection,
+            _folder_lock: None,
+            asset_reader: Some(Arc::new(SqliteAssetReader {
+                path: path.to_path_buf(),
+                key: Some(key.clone()),
+                read_only_address: Some(address),
+                connection: Mutex::new(ReaderConnection::NotOpened),
+            })),
+            read_only: true,
+        })
+    }
+
+    /// Refuses a write if the store is read-only.
+    fn check_writable(&self) -> Result<(), StoreError> {
+        if self.read_only {
+            Err(StoreError::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Keeps the folder's lock as long as this store (see `storage::folder`).
     pub(crate) fn hold_folder_lock(&mut self, lock: File) {
         self._folder_lock = Some(lock);
@@ -374,6 +453,7 @@ impl SqlitePageStore {
         store.asset_reader = Some(Arc::new(SqliteAssetReader {
             path: path.to_path_buf(),
             key: key.cloned(),
+            read_only_address: None,
             connection: Mutex::new(ReaderConnection::NotOpened),
         }));
         Ok(store)
@@ -435,6 +515,7 @@ impl SqlitePageStore {
             connection,
             _folder_lock: None,
             asset_reader: None,
+            read_only: false,
         })
     }
 
@@ -486,7 +567,10 @@ impl SqlitePageStore {
     }
 
     /// Writes the id of the workspace this database belongs to.
+    ///
+    /// Fails with [`StoreError::ReadOnly`] for a read-only store.
     pub fn set_workspace_id(&mut self, workspace_id: WorkspaceId) -> Result<(), StoreError> {
+        self.check_writable()?;
         self.connection
             .execute(
                 "INSERT INTO meta (name, value) VALUES ('workspace_id', ?1)
@@ -576,6 +660,9 @@ pub(crate) struct DatabasePeek {
     pub(crate) workspace_id: Option<WorkspaceId>,
     /// The version of Atelier that last upgraded it, if it says.
     pub(crate) written_by: Option<String>,
+    /// The oldest layout whose app can still read it (ADR 0039), if it
+    /// says and the row can be read.
+    pub(crate) readable_from: Option<u32>,
 }
 
 /// Reads the layout version and the workspace id of the database at
@@ -597,10 +684,15 @@ pub(crate) fn peek_database(path: &Path, key: &WorkspaceKey) -> Result<DatabaseP
         .ok()
         .flatten();
     let workspace_id = id_bytes.and_then(|bytes| Uuid::from_slice(&bytes).ok().map(WorkspaceId));
+    let readable_from = meta_text_row(&connection, READABLE_FROM_LAYOUT_ROW)
+        .ok()
+        .flatten()
+        .and_then(|text| text.parse().ok());
     Ok(DatabasePeek {
         layout,
         workspace_id,
         written_by: written_by_version(&connection),
+        readable_from,
     })
 }
 
@@ -839,7 +931,16 @@ impl PageStore for SqlitePageStore {
             .map(|reader| AssetReader::new(Arc::clone(reader)))
     }
 
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     fn backup_source(&self) -> Result<Option<BackupSource>, StoreError> {
+        // A read-only workspace never changes: nothing to back up, and its
+        // backups are a newer Atelier's business.
+        if self.read_only {
+            return Ok(None);
+        }
         // Only a database in a file has a reader (one in memory has none).
         let Some(reader) = &self.asset_reader else {
             return Ok(None);
@@ -860,6 +961,7 @@ impl PageStore for SqlitePageStore {
     }
 
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError> {
+        self.check_writable()?;
         let unused = unused_asset_ids(&self.connection, kept)?;
         let transaction = self.connection.transaction().map_err(database_error)?;
         for id in &unused {
@@ -872,6 +974,7 @@ impl PageStore for SqlitePageStore {
     }
 
     fn tidy_up(&mut self, kept: &[AssetId], deadline: Instant) -> Result<TidyUp, StoreError> {
+        self.check_writable()?;
         if self.auto_vacuum_mode()? != AUTO_VACUUM_INCREMENTAL {
             // A file made before the incremental mode: switched once. VACUUM
             // rewrites the whole file (about 5 ms per MB) and can't stop
@@ -957,6 +1060,7 @@ impl PageStore for SqlitePageStore {
     }
 
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
+        self.check_writable()?;
         // Everything happens in one transaction: if anything fails, nothing
         // is written (the transaction is rolled back when dropped).
         let transaction = self.connection.transaction().map_err(database_error)?;
@@ -1283,6 +1387,31 @@ pub(crate) fn sync_folder_of(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The `file:` address of the absolute `path` with `parameters`, as SQLite reads it
+/// (`file:/a%20b/workspace.db?immutable=1`): the characters that mean
+/// something in an address are escaped, so any folder name works.
+fn file_address(path: &Path, parameters: &str) -> String {
+    let mut address = String::from("file:");
+    // A Windows path (`C:\Users\…`) is written `/C:/Users/…`.
+    let path_text = path.to_string_lossy().replace('\\', "/");
+    if !path_text.starts_with('/') {
+        address.push('/');
+    }
+    for character in path_text.chars() {
+        match character {
+            '%' | '?' | '#' | ' ' => {
+                let mut buffer = [0; 4];
+                for byte in character.encode_utf8(&mut buffer).bytes() {
+                    address.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            other => address.push(other),
+        }
+    }
+    address.push('?');
+    address.push_str(parameters);
+    address
+}
 /// `workspace.db` → `workspace.db-<suffix>` (SQLite's own naming).
 pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -1357,6 +1486,158 @@ mod tests {
         store
             .search_content(&crate::search::search_words(query))
             .unwrap()
+    }
+
+    /// An encrypted database at `path` with one page, closed (its
+    /// write-ahead log copied into it), and the page.
+    fn saved_database(path: &Path, key: &WorkspaceKey) -> Page {
+        let mut store = SqlitePageStore::open_encrypted(path, key).unwrap();
+        let page = page_saying("Read me", "kept as it is");
+        store
+            .save_changes(&StoreChanges {
+                saved_pages: vec![&page],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        page
+    }
+
+    #[test]
+    fn a_read_only_store_reads_and_refuses_every_write_leaving_every_byte() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        let page = saved_database(&path, &key);
+        let before = files_of(folder.path());
+
+        {
+            let mut store = SqlitePageStore::open_read_only(&path, &key).unwrap();
+            assert!(store.is_read_only());
+            assert_eq!(store.load_page(page.id), Ok(Some(page.clone())));
+            assert_eq!(search(&store, "kept"), vec![page.id]);
+            let other = Page::new("Never saved");
+            assert_eq!(
+                store.save_changes(&StoreChanges {
+                    saved_pages: vec![&other],
+                    ..StoreChanges::default()
+                }),
+                Err(StoreError::ReadOnly)
+            );
+            assert_eq!(store.remove_assets_except(&[]), Err(StoreError::ReadOnly));
+            assert_eq!(
+                store.tidy_up(&[], Instant::now() + std::time::Duration::from_secs(1)),
+                Err(StoreError::ReadOnly)
+            );
+            assert_eq!(
+                store.set_workspace_id(WorkspaceId::new()),
+                Err(StoreError::ReadOnly)
+            );
+            assert!(
+                matches!(store.backup_source(), Ok(None)),
+                "nothing to back up"
+            );
+        }
+
+        assert_eq!(files_of(folder.path()), before, "not even a lock file");
+    }
+
+    #[test]
+    fn a_read_only_store_reads_images_in_any_folder_without_writing() {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("Application Support #1 %20?");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        let image_id = AssetId::new();
+        {
+            let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+            store
+                .save_changes(&StoreChanges {
+                    saved_assets: vec![(image_id, b"image bytes".as_slice())],
+                    ..StoreChanges::default()
+                })
+                .unwrap();
+        }
+        let before = files_of(&folder);
+
+        {
+            let store = SqlitePageStore::open_read_only(&path, &key).unwrap();
+            let reader = store.asset_reader().expect("a file has a reader");
+            assert_eq!(
+                reader.load_asset(image_id),
+                Ok(Some(b"image bytes".to_vec()))
+            );
+        }
+
+        assert_eq!(files_of(&folder), before);
+    }
+
+    #[test]
+    fn a_read_only_store_refuses_a_wrong_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        saved_database(&path, &WorkspaceKey::generate().unwrap());
+
+        assert!(matches!(
+            SqlitePageStore::open_read_only(&path, &WorkspaceKey::generate().unwrap()),
+            Err(StoreError::CannotDecrypt)
+        ));
+    }
+
+    /// A newer Atelier that stopped without closing leaves its last saves
+    /// in the write-ahead log: a read-only store reads them too, and
+    /// changes neither file.
+    #[test]
+    fn a_read_only_store_reads_what_a_stopped_app_left_in_the_write_ahead_log() {
+        let original = tempfile::tempdir().unwrap();
+        let path = original.path().join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        saved_database(&path, &key);
+        let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+        let late = page_saying("Saved last", "only in the log");
+        store
+            .save_changes(&StoreChanges {
+                saved_pages: vec![&late],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        // The app "stops": its files are copied while it still has them
+        // open, the last save still in the log.
+        let stopped = tempfile::tempdir().unwrap();
+        for name in ["workspace.db", "workspace.db-wal", "workspace.db-shm"] {
+            std::fs::copy(original.path().join(name), stopped.path().join(name)).unwrap();
+        }
+        drop(store);
+        let copied = stopped.path().join("workspace.db");
+        let before = files_of(stopped.path());
+
+        {
+            let store = SqlitePageStore::open_read_only(&copied, &key).unwrap();
+            assert_eq!(store.load_page(late.id), Ok(Some(late.clone())));
+        }
+
+        // The database and the log are left as they were; only SQLite's
+        // index of the log may be rebuilt.
+        let after = files_of(stopped.path());
+        let kept = |files: &[(String, Vec<u8>)]| -> Vec<(String, Vec<u8>)> {
+            files
+                .iter()
+                .filter(|(name, _)| name != "workspace.db-shm")
+                .cloned()
+                .collect()
+        };
+        assert_eq!(kept(&after), kept(&before));
+    }
+
+    #[test]
+    fn a_new_database_says_which_older_layouts_can_read_it() {
+        let store = SqlitePageStore::open_in_memory().unwrap();
+        assert_eq!(
+            meta_text_row(&store.connection, READABLE_FROM_LAYOUT_ROW),
+            Ok(Some(
+                readable_from_layout(STEPS, SCHEMA_VERSION).to_string()
+            ))
+        );
     }
 
     #[test]
