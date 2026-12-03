@@ -36,7 +36,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use super::SqlitePageStore;
 use super::backup::{
@@ -851,7 +851,23 @@ fn finish_opening(
     Workspace::open(store)
 }
 
-/// Locks `workspace.lock`, so no other app opens the workspace.
+/// How long [`lock_folder`] keeps trying before it says the workspace is
+/// open in another app.
+///
+/// The lock belongs to the open lock file, not to the app: a process
+/// starting at that moment (the app converting a cover image, say)
+/// shares every open file until it has started, so a workspace just
+/// closed can stay locked for a few milliseconds. Long enough to outlast
+/// that on a busy computer, short enough that a workspace really open
+/// elsewhere is still reported at once.
+const LOCK_PATIENCE: Duration = Duration::from_millis(500);
+
+/// The pause between two tries of [`lock_folder`].
+const LOCK_RETRY_PAUSE: Duration = Duration::from_millis(5);
+
+/// Locks `workspace.lock`, so no other app opens the workspace. Fails with
+/// [`StoreError::AlreadyOpen`] if the lock is still taken after
+/// [`LOCK_PATIENCE`].
 pub(crate) fn lock_folder(folder: &Path) -> Result<File, StoreError> {
     let lock_path = folder.join(LOCK_FILE_NAME);
     let lock_file = OpenOptions::new()
@@ -860,10 +876,18 @@ pub(crate) fn lock_folder(folder: &Path) -> Result<File, StoreError> {
         .write(true)
         .open(&lock_path)
         .map_err(|error| io_error(&lock_path, &error))?;
-    match lock_file.try_lock() {
-        Ok(()) => Ok(lock_file),
-        Err(TryLockError::WouldBlock) => Err(StoreError::AlreadyOpen(folder.display().to_string())),
-        Err(TryLockError::Error(error)) => Err(io_error(&lock_path, &error)),
+    let give_up_at = Instant::now() + LOCK_PATIENCE;
+    loop {
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(lock_file),
+            Err(TryLockError::WouldBlock) if Instant::now() < give_up_at => {
+                std::thread::sleep(LOCK_RETRY_PAUSE);
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(StoreError::AlreadyOpen(folder.display().to_string()));
+            }
+            Err(TryLockError::Error(error)) => return Err(io_error(&lock_path, &error)),
+        }
     }
 }
 
@@ -1382,6 +1406,55 @@ mod tests {
         assert!(matches!(
             open_workspace_folder_with(&workspace_folder, &mut vault, plan(&[MARK])),
             Err(StoreError::OlderPrototypeDatabase { .. })
+        ));
+    }
+
+    /// A process starting on another thread (the app converting a cover
+    /// image, say) briefly shares every file the app has open, the lock
+    /// included: closing the workspace then doesn't free the folder at
+    /// once. Opening it again right away must still work.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_closed_while_a_process_starts_opens_again_at_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let folder = tempfile::tempdir().unwrap();
+        let reopening_done = Arc::new(AtomicBool::new(false));
+        let process_starters: Vec<_> = (0..4)
+            .map(|_| {
+                let reopening_done = Arc::clone(&reopening_done);
+                std::thread::spawn(move || {
+                    while !reopening_done.load(Ordering::Relaxed) {
+                        std::process::Command::new("true").status().unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        let mut refused_reopenings = 0;
+        for _ in 0..500 {
+            drop(lock_folder(folder.path()).unwrap());
+            match lock_folder(folder.path()) {
+                Ok(lock) => drop(lock),
+                Err(StoreError::AlreadyOpen(_)) => refused_reopenings += 1,
+                Err(error) => panic!("unexpected error: {error}"),
+            }
+        }
+        reopening_done.store(true, Ordering::Relaxed);
+        for starter in process_starters {
+            starter.join().unwrap();
+        }
+        assert_eq!(refused_reopenings, 0, "the folder was closed each time");
+    }
+
+    #[test]
+    fn a_folder_open_in_another_app_stays_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let _held = lock_folder(folder.path()).unwrap();
+        assert!(matches!(
+            lock_folder(folder.path()),
+            Err(StoreError::AlreadyOpen(_))
         ));
     }
 }
