@@ -891,6 +891,7 @@ mod tests {
     /// step ran.
     const MARK: MigrationStep = MigrationStep {
         from: OLDER,
+        keeps_older_readers: false,
         run: |transaction: &Transaction<'_>| {
             transaction
                 .execute(
@@ -905,6 +906,7 @@ mod tests {
     /// A test step from [`OLDER`] that fails, like a full disk.
     const FAIL: MigrationStep = MigrationStep {
         from: OLDER,
+        keeps_older_readers: false,
         run: |_| Err(StoreError::Database("the disk is full".to_string())),
     };
 

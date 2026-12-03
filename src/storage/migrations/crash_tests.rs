@@ -45,6 +45,7 @@ const ROUNDS: u32 = 12;
 /// database. Killed half-way, neither may be left.
 const SLOW_STEP: MigrationStep = MigrationStep {
     from: OLDER,
+    keeps_older_readers: false,
     run: |transaction: &Transaction<'_>| {
         transaction
             .execute_batch(&format!(

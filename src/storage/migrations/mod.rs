@@ -20,6 +20,13 @@
 //! copies of the old types it reads, in its own module here, used nowhere
 //! else.
 //!
+//! Each step also says whether it **keeps older readers** (ADR 0039): a
+//! step that only adds tables, columns or rows does, so an older Atelier
+//! can still read the upgraded workspace, read-only; a step that changes
+//! an encoded shape or removes anything doesn't. The database keeps, in
+//! its `meta` row `readable_from_layout`, the oldest layout whose app can
+//! still read it ([`readable_from_layout`]).
+//!
 //! What upgrading does not do (it belongs to opening a workspace): the
 //! backup made before the upgrade, and showing the progress.
 
@@ -60,6 +67,12 @@ pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) struct MigrationStep {
     /// The layout this step reads.
     pub(crate) from: u32,
+    /// Whether an app of layout `from` can still read what this step
+    /// leaves: true only for a step that adds tables, columns or rows,
+    /// and leaves every table, column and row that existed as it was. A
+    /// test checks it on every golden workspace
+    /// (`every_step_that_keeps_older_readers_leaves_every_row_as_it_was`).
+    pub(crate) keeps_older_readers: bool,
     /// Turns the database into layout `from + 1`. An error cancels the
     /// whole upgrade.
     pub(crate) run: fn(&Transaction<'_>) -> Result<(), StoreError>,
@@ -68,6 +81,31 @@ pub(crate) struct MigrationStep {
 /// Every step, in order: the first reads [`FIRST_RELEASED_SCHEMA_VERSION`],
 /// the last writes [`SCHEMA_VERSION`].
 pub(crate) const STEPS: &[MigrationStep] = &[];
+
+/// The name of the `meta` row that says which layouts can still read the
+/// database (ADR 0039).
+pub(crate) const READABLE_FROM_LAYOUT_ROW: &str = "readable_from_layout";
+
+/// The oldest layout whose app can still read a database of layout
+/// `layout`, read-only: going back from `layout`, as long as the step
+/// that led to it keeps older readers. `layout` itself when its last step
+/// doesn't (or there is none).
+///
+/// It depends on the layout alone, not on the database's history: a
+/// workspace created at a layout and one upgraded to it are the same.
+pub(crate) fn readable_from_layout(steps: &[MigrationStep], layout: u32) -> u32 {
+    let mut readable_from = layout;
+    while let Some(step) = steps
+        .iter()
+        .find(|step| step.from.checked_add(1) == Some(readable_from))
+    {
+        if !step.keeps_older_readers {
+            break;
+        }
+        readable_from = step.from;
+    }
+    readable_from
+}
 
 /// Which layouts opening a workspace upgrades, and with which steps.
 ///
@@ -100,7 +138,8 @@ impl UpgradePlan {
 /// `steps` one after the other in one transaction. Returns the layout it
 /// started from. The same transaction writes which version of Atelier did
 /// it, which one wrote the database before, and when (`now`), for
-/// Settings › About.
+/// Settings › About, and which older layouts can still read it
+/// ([`readable_from_layout`]).
 ///
 /// The app passes [`STEPS`] and [`SCHEMA_VERSION`]; the tests pass steps of
 /// their own. Does nothing if the database is already at `target`.
@@ -155,9 +194,11 @@ pub(crate) fn upgrade(
         None => meta_text_row(&transaction, "created_by_version")?,
     };
     let upgraded_at = time_to_text(now);
+    let readable_from = readable_from_layout(steps, target).to_string();
     let mut rows = vec![
         ("written_by_version", APP_VERSION),
         ("upgraded_at", upgraded_at.as_str()),
+        (READABLE_FROM_LAYOUT_ROW, readable_from.as_str()),
     ];
     match &previous_version {
         Some(version) => rows.push(("upgraded_from_version", version.as_str())),
@@ -297,12 +338,285 @@ mod tests {
 
     const RECORD_ONE_BEFORE: MigrationStep = MigrationStep {
         from: ONE_BEFORE,
+        keeps_older_readers: false,
         run: |transaction| record_step(transaction, ONE_BEFORE),
     };
     const RECORD_TWO_BEFORE: MigrationStep = MigrationStep {
         from: TWO_BEFORE,
+        keeps_older_readers: false,
         run: |transaction| record_step(transaction, TWO_BEFORE),
     };
+
+    /// A step from `from` that keeps older readers (or not), doing nothing.
+    const fn step_from(from: u32, keeps_older_readers: bool) -> MigrationStep {
+        MigrationStep {
+            from,
+            keeps_older_readers,
+            run: |_| Ok(()),
+        }
+    }
+
+    #[test]
+    fn a_layout_is_readable_back_to_the_last_step_that_lost_older_readers() {
+        let steps = [
+            step_from(7, false),
+            step_from(8, true),
+            step_from(9, true),
+            step_from(10, false),
+            step_from(11, true),
+        ];
+        assert_eq!(readable_from_layout(&steps, 12), 11);
+        assert_eq!(readable_from_layout(&steps, 11), 11, "10 → 11 lost them");
+        assert_eq!(readable_from_layout(&steps, 10), 8);
+        assert_eq!(readable_from_layout(&steps, 8), 8, "7 → 8 lost them");
+        assert_eq!(readable_from_layout(&steps, 7), 7, "no step led to 7");
+    }
+
+    #[test]
+    fn an_upgrade_says_which_older_layouts_can_read_the_database() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let keeping = MigrationStep {
+            keeps_older_readers: true,
+            ..RECORD_ONE_BEFORE
+        };
+
+        let mut connection = database_at_layout(&path, ONE_BEFORE);
+        upgrade(
+            &mut connection,
+            &[keeping],
+            SCHEMA_VERSION,
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            meta_text(&connection, READABLE_FROM_LAYOUT_ROW),
+            Some(ONE_BEFORE.to_string())
+        );
+
+        let mut connection = database_at_layout(&path, ONE_BEFORE);
+        upgrade(
+            &mut connection,
+            &[RECORD_ONE_BEFORE],
+            SCHEMA_VERSION,
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            meta_text(&connection, READABLE_FROM_LAYOUT_ROW),
+            Some(SCHEMA_VERSION.to_string())
+        );
+    }
+
+    // --- Steps that keep older readers -------------------------------------
+
+    /// Every table of a database: its columns, and its rows as text (each
+    /// value as `{:?}` prints it), sorted. Includes the tables of the
+    /// search index, which an older app reads too.
+    #[derive(Debug, PartialEq)]
+    struct TableSnapshot {
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    }
+
+    fn snapshot(connection: &Connection) -> std::collections::BTreeMap<String, TableSnapshot> {
+        let mut names = connection
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' \
+                 AND name NOT LIKE 'sqlite_%' AND sql NOT LIKE 'CREATE VIRTUAL%'",
+            )
+            .unwrap();
+        let table_names: Vec<String> = names
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        table_names
+            .into_iter()
+            .map(|table| {
+                let mut statement = connection
+                    .prepare(&format!("SELECT * FROM \"{table}\""))
+                    .unwrap();
+                let columns: Vec<String> = statement.column_names().map(str::to_string).collect();
+                let mut rows: Vec<Vec<String>> = statement
+                    .query_map([], |row| {
+                        (0..columns.len())
+                            .map(|index| {
+                                row.get::<_, rusqlite::types::Value>(index)
+                                    .map(|value| format!("{value:?}"))
+                            })
+                            .collect()
+                    })
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                rows.sort();
+                (table, TableSnapshot { columns, rows })
+            })
+            .collect()
+    }
+
+    /// Checks that `after` keeps everything of `before`: every table, every
+    /// column, and every row with the same values in the old columns. New
+    /// tables, columns and rows are allowed. Says what was lost, if any.
+    fn older_readers_kept(
+        before: &std::collections::BTreeMap<String, TableSnapshot>,
+        after: &std::collections::BTreeMap<String, TableSnapshot>,
+    ) -> Result<(), String> {
+        for (table, old) in before {
+            let Some(new) = after.get(table) else {
+                return Err(format!("the table {table} is gone"));
+            };
+            let mut old_columns_in_new = Vec::new();
+            for column in &old.columns {
+                let Some(index) = new.columns.iter().position(|name| name == column) else {
+                    return Err(format!("the column {table}.{column} is gone"));
+                };
+                old_columns_in_new.push(index);
+            }
+            let mut remaining: Vec<Vec<String>> = new
+                .rows
+                .iter()
+                .map(|row| old_columns_in_new.iter().map(|&i| row[i].clone()).collect())
+                .collect();
+            for row in &old.rows {
+                match remaining.iter().position(|candidate| candidate == row) {
+                    Some(found) => {
+                        remaining.swap_remove(found);
+                    }
+                    None => return Err(format!("a row of {table} changed or is gone: {row:?}")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `step` on `connection` in a transaction and checks, if it
+    /// says it keeps older readers, that it does.
+    fn run_and_check(connection: &mut Connection, step: &MigrationStep) -> Result<(), String> {
+        let before = snapshot(connection);
+        let transaction = connection.transaction().unwrap();
+        (step.run)(&transaction).map_err(|error| error.to_string())?;
+        transaction.commit().unwrap();
+        if step.keeps_older_readers {
+            older_readers_kept(&before, &snapshot(connection))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_that_only_adds_keeps_older_readers() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut connection = database_at_layout(&folder.path().join("workspace.db"), ONE_BEFORE);
+        let adding = MigrationStep {
+            from: ONE_BEFORE,
+            keeps_older_readers: true,
+            run: |transaction| {
+                transaction
+                    .execute_batch(
+                        "ALTER TABLE pages ADD COLUMN colour TEXT; \
+                         CREATE TABLE reminders (id BLOB PRIMARY KEY); \
+                         INSERT INTO meta (name, value) VALUES ('new_row', x'01');",
+                    )
+                    .map_err(database_error)
+            },
+        };
+
+        assert_eq!(run_and_check(&mut connection, &adding), Ok(()));
+    }
+
+    #[test]
+    fn a_step_that_changes_a_row_while_claiming_to_keep_older_readers_is_caught() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut connection = database_at_layout(&folder.path().join("workspace.db"), ONE_BEFORE);
+        let changing = MigrationStep {
+            from: ONE_BEFORE,
+            keeps_older_readers: true,
+            run: |transaction| {
+                transaction
+                    .execute("UPDATE pages SET title = 'Renamed'", [])
+                    .map(|_| ())
+                    .map_err(database_error)
+            },
+        };
+
+        let result = run_and_check(&mut connection, &changing);
+
+        assert!(
+            matches!(&result, Err(reason) if reason.starts_with("a row of pages changed")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_step_that_removes_a_column_while_claiming_to_keep_older_readers_is_caught() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut connection = database_at_layout(&folder.path().join("workspace.db"), ONE_BEFORE);
+        let removing = MigrationStep {
+            from: ONE_BEFORE,
+            keeps_older_readers: true,
+            run: |transaction| {
+                transaction
+                    .execute_batch("ALTER TABLE pages DROP COLUMN made_in_a_page")
+                    .map_err(database_error)
+            },
+        };
+
+        assert_eq!(
+            run_and_check(&mut connection, &removing),
+            Err("the column pages.made_in_a_page is gone".to_string())
+        );
+    }
+
+    /// The golden workspaces (`tests/fixtures/workspaces/`, ADR 0037): one
+    /// per release, with its test recovery phrase.
+    fn golden_workspaces() -> Vec<std::path::PathBuf> {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces");
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return Vec::new();
+        };
+        let mut folders: Vec<_> = entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect();
+        folders.sort();
+        folders
+    }
+
+    /// Every real step that says it keeps older readers is checked on the
+    /// workspace each release left, as it is upgraded step by step. Until
+    /// the first such step, nothing is checked.
+    #[test]
+    fn every_step_that_keeps_older_readers_leaves_every_row_as_it_was() {
+        let temporary = tempfile::tempdir().unwrap();
+        for golden in golden_workspaces() {
+            let copy = temporary
+                .path()
+                .join(golden.file_name().unwrap())
+                .with_extension("db");
+            std::fs::copy(golden.join("workspace.db"), &copy).unwrap();
+            let phrase_text = std::fs::read_to_string(golden.join("phrase.txt")).unwrap();
+            let key = crate::crypto::RecoveryPhrase::parse(phrase_text.trim())
+                .unwrap()
+                .workspace_key()
+                .unwrap();
+            let mut connection = crate::storage::sqlite::connect_with_key(&copy, &key).unwrap();
+            let found = layout_version(&connection).unwrap();
+            for layout in found..SCHEMA_VERSION {
+                let step = STEPS
+                    .iter()
+                    .find(|step| step.from == layout)
+                    .expect("every layout has its step");
+                if let Err(reason) = run_and_check(&mut connection, step) {
+                    panic!(
+                        "{}: the step from layout {layout} says it keeps older readers, \
+                         but {reason}",
+                        golden.display()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_steps_lead_from_the_first_release_to_the_current_layout() {
@@ -414,6 +728,7 @@ mod tests {
         let mut connection = database_at_layout(&folder.path().join("workspace.db"), TWO_BEFORE);
         let failing = MigrationStep {
             from: ONE_BEFORE,
+            keeps_older_readers: false,
             run: |_| Err(StoreError::Database("the disk is full".to_string())),
         };
 
@@ -443,6 +758,7 @@ mod tests {
             .unwrap();
         let damaging = MigrationStep {
             from: ONE_BEFORE,
+            keeps_older_readers: false,
             run: |transaction| {
                 transaction
                     .execute("UPDATE page_content SET content = x'ffff00'", [])

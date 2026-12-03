@@ -55,7 +55,9 @@ use crate::page::{InvariantError, Page, PageCover, PageIcon};
 use crate::search::SearchableText;
 use crate::storage::BackupSource;
 use crate::storage::encode_settings;
-use crate::storage::migrations::APP_VERSION;
+use crate::storage::migrations::{
+    APP_VERSION, READABLE_FROM_LAYOUT_ROW, STEPS, readable_from_layout,
+};
 use crate::storage::{
     decode_page, decode_page_repairing, decode_property_values, decode_whiteboard, encode_page,
     encode_property_values, encode_whiteboard,
@@ -416,11 +418,15 @@ impl SqlitePageStore {
         let version = layout_version(&connection)?;
         check_layout_version(&connection, version)?;
         if version == 0 {
+            // Which older layouts can read it (ADR 0039): an older Atelier
+            // opens a workspace this version created read-only if it can.
+            let readable_from = readable_from_layout(STEPS, SCHEMA_VERSION);
             connection
                 .execute_batch(&format!(
                     "BEGIN; {CREATE_TABLES} \
                      INSERT INTO meta (name, value) \
-                         VALUES ('created_by_version', CAST('{APP_VERSION}' AS BLOB)); \
+                         VALUES ('created_by_version', CAST('{APP_VERSION}' AS BLOB)), \
+                                ('{READABLE_FROM_LAYOUT_ROW}', CAST('{readable_from}' AS BLOB)); \
                      PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
                 ))
                 .map_err(database_error)?;
