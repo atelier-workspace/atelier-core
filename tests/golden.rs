@@ -19,14 +19,17 @@
 //! run `ATELIER_BLESS=1 cargo test --test golden` to write them again, and
 //! commit them with the migration, where the diff shows the change.
 
+#[path = "support/golden_content.rs"]
+mod golden_content;
+
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use atelier_core::{
-    AssetId, BackupFolder, Block, BlockKind, CanvasPoint, DocumentId, DocumentKind, MemoryKeyVault,
-    OpenedFolder, OpenedWorkspace, RecoveryPhrase, Workspace, open_workspace_folder,
+    AssetId, BackupFolder, DocumentId, DocumentKind, MemoryKeyVault, OpenedFolder, OpenedWorkspace,
+    RecoveryPhrase, Workspace, open_workspace_folder,
 };
 
 /// Where the golden workspaces are kept.
@@ -58,6 +61,7 @@ fn transcript(workspace: &mut Workspace) -> String {
     documents.extend(trashed);
 
     let mut text = String::new();
+    writeln!(text, "Name: {:?}", workspace.name()).unwrap();
     writeln!(text, "Settings: {:#?}", workspace.settings()).unwrap();
     writeln!(text, "Created by: {:?}", workspace.versions().created_by).unwrap();
     for document in documents {
@@ -78,7 +82,11 @@ fn transcript(workspace: &mut Workspace) -> String {
                     // Loads the rows' values with it.
                     workspace.open_database(document);
                 }
-                let page = workspace.open_page(document).expect("the page opens");
+                if workspace.open_page(document).is_none() {
+                    let errors = workspace.take_load_errors();
+                    panic!("{:?} does not open: {errors:?}", info.title);
+                }
+                let page = workspace.page(document).expect("just opened");
                 writeln!(text, "{page:#?}").unwrap();
             }
             DocumentKind::Whiteboard => {
@@ -192,30 +200,6 @@ fn every_golden_workspace_opens_with_all_it_held() {
 
 // --- The transcript itself ----------------------------------------------------
 
-/// A little of each kind of document.
-fn fill(workspace: &mut Workspace) {
-    let page = workspace.create_page("Notes");
-    workspace.edit_page(page, |page| {
-        page.blocks
-            .push(Block::new(BlockKind::Heading1, "A heading"));
-        page.blocks
-            .push(Block::new(BlockKind::Paragraph, "Some text."));
-    });
-    workspace.create_sub_page(page, 1, "Inside");
-    let database = workspace.create_database("Tasks");
-    workspace.add_database_row(database, "First task").unwrap();
-    let whiteboard = workspace.create_whiteboard("Ideas");
-    workspace.create_on_whiteboard(
-        whiteboard,
-        DocumentKind::Page,
-        "A card",
-        CanvasPoint::default(),
-    );
-    let old = workspace.create_page("Old notes");
-    workspace.move_to_trash(old);
-    workspace.save_changes().unwrap();
-}
-
 #[test]
 fn a_workspace_reopened_has_the_same_transcript() {
     let folder = tempfile::tempdir().unwrap();
@@ -225,7 +209,7 @@ fn a_workspace_reopened_has_the_same_transcript() {
     else {
         panic!("a new folder creates a workspace");
     };
-    fill(&mut workspace);
+    golden_content::fill_every_kind(&mut workspace);
     let before = transcript(&mut workspace);
     workspace.close(Duration::from_secs(5)).unwrap();
 
@@ -236,13 +220,20 @@ fn a_workspace_reopened_has_the_same_transcript() {
     };
     let after = transcript(&mut workspace);
     assert_eq!(after, before);
-    for kind in ["Page", "Database", "Whiteboard"] {
-        assert!(
-            before.contains(&format!("=== {kind} ")),
-            "a {kind} is written"
-        );
+    for written in [
+        "=== Page ",
+        "=== Database ",
+        "=== Whiteboard ",
+        "\"In the Bin\"",
+        "Equation {",
+        "Mention {",
+        "MultiSelect(",
+        "Board {",
+        "File AssetId(",
+        "minute: 30",
+    ] {
+        assert!(before.contains(written), "the transcript has {written:?}");
     }
-    assert!(before.contains("\"Old notes\""), "the Bin is written");
 }
 
 #[test]
@@ -262,7 +253,7 @@ fn a_golden_folder_opens_with_its_phrase_alone() {
     else {
         panic!("a new folder creates a workspace");
     };
-    fill(&mut workspace);
+    golden_content::fill_every_kind(&mut workspace);
     let made = transcript(&mut workspace);
     workspace.close(Duration::from_secs(5)).unwrap();
     std::fs::write(golden.join("phrase.txt"), phrase.words().join(" ")).unwrap();
