@@ -88,6 +88,9 @@ impl Workspace {
         document_id: DocumentId,
         icon: Option<PageIcon>,
     ) -> Option<()> {
+        if self.is_read_only() {
+            return None;
+        }
         match self.kind_of(document_id)? {
             DocumentKind::Page | DocumentKind::Database => {
                 self.edit_page(document_id, |page| page.icon = icon)
@@ -208,6 +211,9 @@ impl Workspace {
         document: DocumentId,
         position: CanvasPoint,
     ) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
         if !position.is_finite() {
             return false;
         }
@@ -261,6 +267,9 @@ impl Workspace {
         documents: &[DocumentId],
         offset: CanvasOffset,
     ) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
         if documents.is_empty() || !offset.is_finite() {
             return false;
         }

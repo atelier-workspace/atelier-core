@@ -60,6 +60,9 @@ impl Workspace {
         page_id: DocumentId,
         range: Range<usize>,
     ) -> Option<DocumentId> {
+        if self.is_read_only() {
+            return None;
+        }
         if self.kind_of(page_id)? != DocumentKind::Page || self.is_in_trash(page_id) {
             return None;
         }
@@ -136,6 +139,9 @@ impl Workspace {
         whiteboard_id: DocumentId,
         documents: &[DocumentId],
     ) -> Option<DocumentId> {
+        if self.is_read_only() {
+            return None;
+        }
         if self.kind_of(whiteboard_id)? != DocumentKind::Whiteboard
             || self.is_in_trash(whiteboard_id)
             || documents.is_empty()

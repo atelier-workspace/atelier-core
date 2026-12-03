@@ -19,6 +19,12 @@
 //! the index in step with the page (its title, icon and sub-pages), lets the
 //! undo history keep the page as it was, and marks it as unsaved.
 //!
+//! A workspace saved by a newer Atelier that this version can still read
+//! opens **read-only** (ADR 0039, [`Workspace::is_read_only`]): every
+//! method that would change it refuses before changing anything, the way
+//! it refuses an unknown document (`None`, `false`, or an error saying
+//! the workspace is read-only), and nothing is ever written to its store.
+//!
 //! - `databases`: databases and their rows ([`Workspace::open_database`]);
 //! - `whiteboards`: whiteboards and their cards
 //!   ([`Workspace::create_whiteboard`], ADR 0025);
@@ -41,6 +47,8 @@ mod links;
 mod moving;
 mod name;
 mod placing;
+#[cfg(test)]
+mod read_only_tests;
 mod search;
 mod settings;
 mod store;
@@ -438,7 +446,13 @@ impl Workspace {
     ///
     /// If it fails, nothing was saved and the changes are kept: the next
     /// call tries again.
+    ///
+    /// A read-only workspace saves nothing: a page repaired as it opened
+    /// (ADR 0041) stays repaired in memory only.
     pub fn save_changes(&mut self) -> Result<(), StoreError> {
+        if self.is_read_only() {
+            return Ok(());
+        }
         if !self.has_unsaved_changes() {
             return Ok(());
         }
@@ -506,10 +520,43 @@ impl Workspace {
         &self.versions
     }
 
+    /// Whether the workspace is read-only: saved by a newer Atelier that
+    /// this version can read but not write (ADR 0039). Every change is
+    /// then refused, and nothing is written: [`save_changes`] and
+    /// [`close`] save nothing.
+    ///
+    /// [`save_changes`]: Workspace::save_changes
+    /// [`close`]: Workspace::close
+    pub fn is_read_only(&self) -> bool {
+        self.store.is_read_only()
+    }
+
+    /// This workspace, read-only from now on ([`is_read_only`]): its
+    /// unsaved changes are saved first, then nothing more is ever written.
+    /// The undo history is dropped: nothing can be undone any more.
+    ///
+    /// A newer Atelier's workspace opens read-only by itself
+    /// (`NewerWorkspace::open_read_only`); this is for the apps' tests,
+    /// and to try the read-only mode on any workspace.
+    ///
+    /// Fails, giving nothing back, if the unsaved changes can't be saved.
+    ///
+    /// [`is_read_only`]: Workspace::is_read_only
+    pub fn into_read_only(mut self) -> Result<Workspace, StoreError> {
+        self.save_changes()?;
+        let store = std::mem::replace(&mut self.store, Box::new(MemoryPageStore::default()));
+        self.store = Box::new(store::ReadOnlyStore(store));
+        self.history = UndoHistory::default();
+        Ok(self)
+    }
+
     /// Changes the settings. They are saved with the next
     /// [`Workspace::save_changes`], and are not a step of undo. Setting the
     /// same settings again changes nothing.
     pub fn set_settings(&mut self, settings: WorkspaceSettings) {
+        if self.is_read_only() {
+            return;
+        }
         if settings == self.settings {
             return;
         }
@@ -637,9 +684,15 @@ impl Workspace {
 
     /// Creates an empty top-level page, listed last in the sidebar, and
     /// returns its id.
+    ///
+    /// In a read-only workspace nothing is created: the id returned
+    /// belongs to no document, so every later call with it finds nothing.
     pub fn create_page(&mut self, title: impl Into<String>) -> DocumentId {
         let page = Page::new(title);
         let page_id = page.id;
+        if self.is_read_only() {
+            return page_id;
+        }
         self.remember_root_documents_before_change();
         self.remember_before_change(page_id);
         self.root_documents.push(page_id);
@@ -666,6 +719,9 @@ impl Workspace {
         block_index: usize,
         title: impl Into<String>,
     ) -> Option<DocumentId> {
+        if self.is_read_only() {
+            return None;
+        }
         // A database lists its rows and a whiteboard its cards: page
         // blocks only go in pages.
         if self.kind_of(parent_id)? != DocumentKind::Page {
@@ -694,6 +750,9 @@ impl Workspace {
     /// every change, it joins the open undo step: Cmd+Z brings the whole
     /// branch back, until the app quits.
     pub fn delete_page(&mut self, page_id: DocumentId) -> Option<PageDeletion> {
+        if self.is_read_only() {
+            return None;
+        }
         let info = self.info(page_id)?;
         let parent = info.parent;
         let in_the_tree = info.trashed_at.is_none();
@@ -867,6 +926,9 @@ impl Workspace {
         page_id: DocumentId,
         edit: impl FnOnce(&mut Page) -> R,
     ) -> Option<R> {
+        if self.is_read_only() {
+            return None;
+        }
         if !self.load(page_id) {
             return None;
         }

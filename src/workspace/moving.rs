@@ -108,6 +108,9 @@ impl Workspace {
     /// assert_eq!(workspace.root_documents(), [trip]);
     /// ```
     pub fn move_page(&mut self, page_id: DocumentId, place: PagePlace) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
         if !self.can_move_page(page_id, place) {
             return false;
         }
@@ -183,6 +186,9 @@ impl Workspace {
     /// assert_eq!(workspace.info(trip).unwrap().children, [osaka, kyoto]);
     /// ```
     pub fn move_pages(&mut self, pages: &[DocumentId], place: PagePlace) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
         if !self.can_move_pages(pages, place) {
             return false;
         }
@@ -296,6 +302,9 @@ impl Workspace {
     /// assert_eq!(workspace.info(copy).unwrap().title, "Trip (copy)");
     /// ```
     pub fn copy_page(&mut self, page_id: DocumentId, place: PagePlace) -> Option<DocumentId> {
+        if self.is_read_only() {
+            return None;
+        }
         self.copy_branch(page_id, place, RowsOfCopiedDatabases::Copied)
     }
 
@@ -308,6 +317,9 @@ impl Workspace {
         page_id: DocumentId,
         place: PagePlace,
     ) -> Option<DocumentId> {
+        if self.is_read_only() {
+            return None;
+        }
         self.copy_branch(page_id, place, RowsOfCopiedDatabases::Left)
     }
 

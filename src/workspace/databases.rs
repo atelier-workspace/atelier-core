@@ -24,9 +24,15 @@ use crate::page::Page;
 impl Workspace {
     /// Creates an empty top-level database, listed last in the sidebar, and
     /// returns its id. It has a single property, the title ("Name").
+    ///
+    /// In a read-only workspace nothing is created: the id returned
+    /// belongs to no document, so every later call with it finds nothing.
     pub fn create_database(&mut self, title: impl Into<String>) -> DocumentId {
         let database_page = Page::new_database(title);
         let database_id = database_page.id;
+        if self.is_read_only() {
+            return database_id;
+        }
         self.remember_root_documents_before_change();
         self.remember_before_change(database_id);
         self.root_documents.push(database_id);
@@ -54,6 +60,9 @@ impl Workspace {
         block_index: usize,
         title: impl Into<String>,
     ) -> Option<DocumentId> {
+        if self.is_read_only() {
+            return None;
+        }
         // A database lists its rows and a whiteboard its cards: page
         // blocks only go in pages.
         if self.kind_of(parent_id)? != DocumentKind::Page {
@@ -133,6 +142,9 @@ impl Workspace {
         database_id: DocumentId,
         title: impl Into<String>,
     ) -> Result<DocumentId, DatabaseError> {
+        if self.is_read_only() {
+            return Err(DatabaseError::ReadOnlyWorkspace);
+        }
         if self.open_database(database_id).is_none() {
             return Err(DatabaseError::NotADatabase(database_id));
         }
@@ -161,6 +173,9 @@ impl Workspace {
         name: impl Into<String>,
         kind: PropertyType,
     ) -> Result<PropertyId, DatabaseError> {
+        if self.is_read_only() {
+            return Err(DatabaseError::ReadOnlyWorkspace);
+        }
         if self.open_database(database_id).is_none() {
             return Err(DatabaseError::NotADatabase(database_id));
         }
@@ -183,6 +198,9 @@ impl Workspace {
         name: impl Into<String>,
         color: OptionColor,
     ) -> Result<SelectOptionId, DatabaseError> {
+        if self.is_read_only() {
+            return Err(DatabaseError::ReadOnlyWorkspace);
+        }
         let is_status = matches!(
             self.open_database(database_id)
                 .ok_or(DatabaseError::NotADatabase(database_id))?
@@ -237,6 +255,9 @@ impl Workspace {
         database_id: DocumentId,
         change: impl FnOnce(&mut Database, &mut [PagePropertiesValues]) -> Result<R, DatabaseError>,
     ) -> Result<R, DatabaseError> {
+        if self.is_read_only() {
+            return Err(DatabaseError::ReadOnlyWorkspace);
+        }
         let mut database = self
             .open_database(database_id)
             .ok_or(DatabaseError::NotADatabase(database_id))?
@@ -350,6 +371,9 @@ impl Workspace {
         option: Option<SelectOptionId>,
         before: Option<DocumentId>,
     ) -> Result<(), DatabaseError> {
+        if self.is_read_only() {
+            return Err(DatabaseError::ReadOnlyWorkspace);
+        }
         let database_id = owner.database();
         let database = self
             .database(database_id)
@@ -429,6 +453,9 @@ impl Workspace {
         property: PropertyId,
         value: PropertyValue,
     ) -> Result<(), DatabaseError> {
+        if self.is_read_only() {
+            return Err(DatabaseError::ReadOnlyWorkspace);
+        }
         let definition = self
             .database_of_row(row_id)?
             .source()
@@ -450,6 +477,9 @@ impl Workspace {
         row_id: DocumentId,
         property: PropertyId,
     ) -> Result<(), DatabaseError> {
+        if self.is_read_only() {
+            return Err(DatabaseError::ReadOnlyWorkspace);
+        }
         self.database_of_row(row_id)?
             .source()
             .property(property)

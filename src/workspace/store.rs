@@ -164,12 +164,19 @@ pub enum StoreError {
     /// The documents are readable but don't form a valid tree (a missing
     /// parent, a cycle…).
     InconsistentIndex(super::WorkspaceError),
+    /// The workspace is read-only (a newer Atelier's, ADR 0039): nothing
+    /// is ever written to it.
+    ReadOnly,
 }
 
 impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::Database(message) => write!(formatter, "the database failed: {message}"),
+            StoreError::ReadOnly => write!(
+                formatter,
+                "the workspace is read-only: a newer Atelier updated it"
+            ),
             StoreError::CannotDecrypt => {
                 write!(formatter, "the key doesn't open this workspace's database")
             }
@@ -285,6 +292,15 @@ pub trait PageStore {
         None
     }
 
+    /// Whether the store refuses every write (ADR 0039): the workspace
+    /// then refuses every edit too ([`Workspace::is_read_only`]). The
+    /// default store writes.
+    ///
+    /// [`Workspace::is_read_only`]: super::Workspace::is_read_only
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
     /// What a backup of this store copies (its database file and key),
     /// `Ok(None)` for a store that isn't a file (ADR 0032).
     fn backup_source(&self) -> Result<Option<crate::storage::BackupSource>, StoreError> {
@@ -322,6 +338,87 @@ pub trait PageStore {
     /// Saves every change at once, or none of them. The search index
     /// follows: saved documents are indexed again, removed ones leave it.
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError>;
+}
+
+/// A store that reads through another one and refuses every write: what
+/// [`Workspace::into_read_only`] puts in place of a workspace's store.
+///
+/// [`Workspace::into_read_only`]: super::Workspace::into_read_only
+pub(super) struct ReadOnlyStore(pub(super) Box<dyn PageStore>);
+
+impl PageStore for ReadOnlyStore {
+    fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
+        self.0.load_index()
+    }
+
+    fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError> {
+        self.0.load_page(page_id)
+    }
+
+    fn load_page_repairing(
+        &self,
+        page_id: DocumentId,
+    ) -> Result<Option<(Page, Option<InvariantError>)>, StoreError> {
+        self.0.load_page_repairing(page_id)
+    }
+
+    fn load_whiteboard(&self, whiteboard_id: DocumentId) -> Result<Option<Whiteboard>, StoreError> {
+        self.0.load_whiteboard(whiteboard_id)
+    }
+
+    fn load_property_values(
+        &self,
+        page_ids: &[DocumentId],
+    ) -> Result<Vec<(DocumentId, PagePropertiesValues)>, StoreError> {
+        self.0.load_property_values(page_ids)
+    }
+
+    fn load_settings(&self) -> Result<Option<WorkspaceSettings>, StoreError> {
+        self.0.load_settings()
+    }
+
+    fn load_workspace_name(&self) -> Result<Option<String>, StoreError> {
+        self.0.load_workspace_name()
+    }
+
+    fn load_versions(&self) -> Result<WorkspaceVersions, StoreError> {
+        self.0.load_versions()
+    }
+
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.load_asset(asset_id)
+    }
+
+    fn asset_reader(&self) -> Option<AssetReader> {
+        self.0.asset_reader()
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn remove_assets_except(&mut self, _kept: &[AssetId]) -> Result<usize, StoreError> {
+        Err(StoreError::ReadOnly)
+    }
+
+    fn tidy_up(&mut self, _kept: &[AssetId], _deadline: Instant) -> Result<TidyUp, StoreError> {
+        Err(StoreError::ReadOnly)
+    }
+
+    fn search_content(&self, words: &[String]) -> Result<Vec<DocumentId>, StoreError> {
+        self.0.search_content(words)
+    }
+
+    fn load_searchable_text(
+        &self,
+        document_id: DocumentId,
+    ) -> Result<Option<SearchableText>, StoreError> {
+        self.0.load_searchable_text(document_id)
+    }
+
+    fn save_changes(&mut self, _changes: &StoreChanges<'_>) -> Result<(), StoreError> {
+        Err(StoreError::ReadOnly)
+    }
 }
 
 /// What tidying a store up did (see [`PageStore::tidy_up`]).

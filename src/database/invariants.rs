@@ -34,6 +34,9 @@ pub enum DatabaseError {
     /// The property doesn't store values: the title lives in the page, the
     /// times are computed.
     ReadOnlyProperty(PropertyId),
+    /// The whole workspace is read-only (a newer Atelier's, ADR 0039):
+    /// no database can be changed.
+    ReadOnlyWorkspace,
     /// The value doesn't fit the property's type (wrong kind, unknown
     /// option, number that isn't finite…).
     ValueNotAccepted(PropertyId),
@@ -94,6 +97,7 @@ impl fmt::Display for DatabaseError {
             DatabaseError::NotAnOptionProperty(id) => {
                 write!(formatter, "property {:?} has no options", id.0)
             }
+            DatabaseError::ReadOnlyWorkspace => write!(formatter, "the workspace is read-only"),
             DatabaseError::ReadOnlyProperty(id) => {
                 write!(formatter, "property {:?} can't be edited", id.0)
             }

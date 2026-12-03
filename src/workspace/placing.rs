@@ -79,6 +79,9 @@ impl Workspace {
         parent_page: DocumentId,
         place: BlockPlace,
     ) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
         if !self.can_move_page_into_page(document_id, parent_page) || !self.load(parent_page) {
             return false;
         }
@@ -136,6 +139,9 @@ impl Workspace {
         whiteboard_id: DocumentId,
         position: CanvasPoint,
     ) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
         if !position.is_finite() || !self.can_move_page_onto_whiteboard(document_id, whiteboard_id)
         {
             return false;
@@ -186,6 +192,9 @@ impl Workspace {
         page_id: DocumentId,
         database_id: DocumentId,
     ) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
         if !self.can_move_page_into_database(page_id, database_id) {
             return false;
         }
