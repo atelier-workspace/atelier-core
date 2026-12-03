@@ -237,6 +237,9 @@ fn read_every_document(connection: &Connection) -> Result<(), StoreError> {
 }
 
 #[cfg(test)]
+mod crash_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::page::Page;
