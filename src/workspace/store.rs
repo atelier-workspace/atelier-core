@@ -151,6 +151,9 @@ pub enum StoreError {
         found: u32,
         /// The newest version this build knows.
         supported: u32,
+        /// The version of Atelier that last upgraded it (`0.3.0`), if the
+        /// database says (ADR 0037).
+        written_by: Option<String>,
     },
     /// The list of documents is damaged (an id of the wrong size, an
     /// unknown kind of document, a page saved under another id…).
@@ -182,7 +185,19 @@ impl fmt::Display for StoreError {
                 formatter,
                 "the workspace was saved by an older prototype of Atelier (layout {found}, this version only reads {supported}): create a new workspace"
             ),
-            StoreError::NewerDatabase { found, supported } => write!(
+            StoreError::NewerDatabase {
+                found,
+                supported,
+                written_by: Some(version),
+            } => write!(
+                formatter,
+                "the workspace was upgraded by Atelier {version}, a newer version (layout {found}, this version reads up to {supported})"
+            ),
+            StoreError::NewerDatabase {
+                found,
+                supported,
+                written_by: None,
+            } => write!(
                 formatter,
                 "the workspace was saved by a newer version of Atelier (layout {found}, this version reads up to {supported})"
             ),
@@ -622,10 +637,20 @@ mod tests {
         assert_eq!(
             StoreError::NewerDatabase {
                 found: 3,
-                supported: 1
+                supported: 1,
+                written_by: None,
             }
             .to_string(),
             "the workspace was saved by a newer version of Atelier (layout 3, this version reads up to 1)"
+        );
+        assert_eq!(
+            StoreError::NewerDatabase {
+                found: 3,
+                supported: 1,
+                written_by: Some("0.3.0".to_string()),
+            }
+            .to_string(),
+            "the workspace was upgraded by Atelier 0.3.0, a newer version (layout 3, this version reads up to 1)"
         );
         assert_eq!(
             StoreError::OlderPrototypeDatabase {

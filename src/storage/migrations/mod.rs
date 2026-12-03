@@ -96,6 +96,7 @@ pub(crate) fn upgrade(
         return Err(StoreError::NewerDatabase {
             found,
             supported: target,
+            written_by: super::sqlite::written_by_version(connection),
         });
     }
     if found == target {
@@ -386,7 +387,8 @@ mod tests {
             upgrade(&mut connection, STEPS, SCHEMA_VERSION),
             Err(StoreError::NewerDatabase {
                 found: SCHEMA_VERSION + 1,
-                supported: SCHEMA_VERSION
+                supported: SCHEMA_VERSION,
+                written_by: None,
             })
         );
     }

@@ -48,6 +48,7 @@ use super::FIRST_RELEASED_SCHEMA_VERSION;
 use super::folder::lock_folder;
 use super::sqlite::{
     SCHEMA_VERSION, database_error, io_error, remove_if_present, sibling, sync_folder_of,
+    written_by_version,
 };
 use crate::crypto::WorkspaceKey;
 use crate::ids::WorkspaceId;
@@ -609,6 +610,7 @@ fn inspect_from_layout(
             return Err(BackupError::Store(StoreError::NewerDatabase {
                 found: newer,
                 supported: SCHEMA_VERSION,
+                written_by: written_by_version(&connection),
             }));
         }
     }

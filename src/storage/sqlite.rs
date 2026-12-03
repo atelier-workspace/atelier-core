@@ -348,7 +348,7 @@ impl SqlitePageStore {
         // The layout version before anything below: setting a pragma may
         // rewrite the file's first page (with SQLCipher, always with new
         // bytes), and a newer workspace must be left untouched (ADR 0037).
-        check_layout_version(layout_version(&connection)?)?;
+        check_layout_version(&connection, layout_version(&connection)?)?;
         // A new file gives the space of deleted rows back to the disk when
         // asked (`tidy_up`), instead of keeping it forever. Only takes effect
         // before the file's first write (reading it above writes nothing), so
@@ -412,7 +412,7 @@ impl SqlitePageStore {
     /// an existing one.
     fn with_connection(connection: Connection) -> Result<Self, StoreError> {
         let version = layout_version(&connection)?;
-        check_layout_version(version)?;
+        check_layout_version(&connection, version)?;
         if version == 0 {
             connection
                 .execute_batch(&format!(
@@ -503,10 +503,11 @@ pub(super) fn layout_version(connection: &Connection) -> Result<u32, StoreError>
         })
 }
 
-/// Whether this build can open a database of layout `version`: a new file
-/// (0) or the current layout. An older prototype or a newer Atelier is
-/// refused before anything is written.
-fn check_layout_version(version: u32) -> Result<(), StoreError> {
+/// Whether this build can open a database of layout `version` as it is: a
+/// new file (0) or the current layout. An older layout (a prototype's, or
+/// a release's that must be upgraded first, see `storage::migrations`) or
+/// a newer Atelier's is refused before anything is written.
+fn check_layout_version(connection: &Connection, version: u32) -> Result<(), StoreError> {
     match version {
         0 | SCHEMA_VERSION => Ok(()),
         older if older < SCHEMA_VERSION => Err(StoreError::OlderPrototypeDatabase {
@@ -516,8 +517,23 @@ fn check_layout_version(version: u32) -> Result<(), StoreError> {
         newer => Err(StoreError::NewerDatabase {
             found: newer,
             supported: SCHEMA_VERSION,
+            written_by: written_by_version(connection),
         }),
     }
+}
+
+/// The version of Atelier that last upgraded the database (its `meta` row
+/// `written_by_version`, ADR 0037), `None` if it has none or it can't be
+/// read: a newer layout may have changed the table. Only reads.
+pub(super) fn written_by_version(connection: &Connection) -> Option<String> {
+    connection
+        .query_row(
+            "SELECT value FROM meta WHERE name = 'written_by_version'",
+            [],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 impl PageStore for SqlitePageStore {
@@ -1745,7 +1761,8 @@ mod tests {
             SqlitePageStore::open(&path).err(),
             Some(StoreError::NewerDatabase {
                 found: SCHEMA_VERSION + 1,
-                supported: SCHEMA_VERSION
+                supported: SCHEMA_VERSION,
+                written_by: None,
             })
         );
     }
@@ -1795,6 +1812,31 @@ mod tests {
         ));
 
         assert_eq!(files_of(folder.path()), files_before);
+    }
+
+    #[test]
+    fn a_newer_database_says_which_atelier_upgraded_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        {
+            let store = SqlitePageStore::open(&path).unwrap();
+            store
+                .connection
+                .execute_batch(&format!(
+                    "INSERT INTO meta (name, value) VALUES ('written_by_version', CAST('0.9.0' AS BLOB));
+                     PRAGMA user_version = {};",
+                    SCHEMA_VERSION + 1
+                ))
+                .unwrap();
+        }
+        assert_eq!(
+            SqlitePageStore::open(&path).err(),
+            Some(StoreError::NewerDatabase {
+                found: SCHEMA_VERSION + 1,
+                supported: SCHEMA_VERSION,
+                written_by: Some("0.9.0".to_string()),
+            })
+        );
     }
 
     #[test]
