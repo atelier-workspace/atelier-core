@@ -24,6 +24,9 @@ use std::time::Duration;
 
 use atelier_core::{MemoryKeyVault, OpenedFolder, open_workspace_folder};
 
+/// The command that writes the transcripts (`expected.txt`).
+const BLESS_COMMAND: &str = "ATELIER_BLESS=1 cargo test --test golden";
+
 fn main() -> ExitCode {
     let Some(version) = std::env::args().nth(1) else {
         eprintln!("usage: cargo run --example make_golden_workspace -- <version, like 0.1.0-rc.1>");
@@ -35,7 +38,9 @@ fn main() -> ExitCode {
         .join(format!("v{version}"));
     if folder.exists() {
         eprintln!(
-            "{} already exists: a golden workspace is never made again",
+            "{} already exists: a golden workspace is never made again.\n\
+             To write its transcript: {BLESS_COMMAND}\n\
+             To try again, delete the folder first.",
             folder.display()
         );
         return ExitCode::FAILURE;
@@ -64,7 +69,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     println!(
-        "Made {}. Now write its transcript:\n  ATELIER_BLESS=1 cargo test --test golden",
+        "Made {}. Now write its transcript:\n  {BLESS_COMMAND}",
         folder.display()
     );
     ExitCode::SUCCESS
