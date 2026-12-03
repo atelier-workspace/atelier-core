@@ -51,14 +51,14 @@ use crate::crypto::WorkspaceKey;
 use crate::database::PagePropertiesValues;
 use crate::ids::WorkspaceId;
 use crate::ids::{AssetId, DocumentId};
-use crate::page::{Page, PageCover, PageIcon};
+use crate::page::{InvariantError, Page, PageCover, PageIcon};
 use crate::search::SearchableText;
 use crate::storage::BackupSource;
 use crate::storage::encode_settings;
 use crate::storage::migrations::APP_VERSION;
 use crate::storage::{
-    decode_page, decode_property_values, decode_whiteboard, encode_page, encode_property_values,
-    encode_whiteboard,
+    decode_page, decode_page_repairing, decode_property_values, decode_whiteboard, encode_page,
+    encode_property_values, encode_whiteboard,
 };
 use crate::whiteboard::Whiteboard;
 use crate::workspace::{
@@ -613,6 +613,20 @@ pub(crate) fn connect_with_key(path: &Path, key: &WorkspaceKey) -> Result<Connec
     Ok(connection)
 }
 
+impl SqlitePageStore {
+    /// `page` with the property values saved for it.
+    fn with_property_values(
+        &self,
+        page_id: DocumentId,
+        mut page: Page,
+    ) -> Result<Page, StoreError> {
+        if let Some((_, values)) = self.load_property_values(&[page_id])?.pop() {
+            page.properties = values;
+        }
+        Ok(page)
+    }
+}
+
 impl PageStore for SqlitePageStore {
     fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
         let mut statement = self
@@ -708,12 +722,24 @@ impl PageStore for SqlitePageStore {
         let Some(content) = self.load_content(page_id)? else {
             return Ok(None);
         };
-        let mut page =
+        let page =
             decode_page(&content).map_err(|error| StoreError::DamagedPage(page_id, error))?;
-        if let Some((_, values)) = self.load_property_values(&[page_id])?.pop() {
-            page.properties = values;
-        }
-        Ok(Some(page))
+        self.with_property_values(page_id, page).map(Some)
+    }
+
+    fn load_page_repairing(
+        &self,
+        page_id: DocumentId,
+    ) -> Result<Option<(Page, Option<InvariantError>)>, StoreError> {
+        let Some(content) = self.load_content(page_id)? else {
+            return Ok(None);
+        };
+        let (page, broken_rule) = decode_page_repairing(&content)
+            .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        Ok(Some((
+            self.with_property_values(page_id, page)?,
+            broken_rule,
+        )))
     }
 
     fn load_whiteboard(&self, whiteboard_id: DocumentId) -> Result<Option<Whiteboard>, StoreError> {

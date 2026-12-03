@@ -35,6 +35,6 @@ pub use format::{
     WHITEBOARD_FORMAT_VERSION, decode_page, decode_property_values, decode_whiteboard, encode_page,
     encode_property_values, encode_whiteboard,
 };
-pub(crate) use format::{decode_settings, encode_settings};
+pub(crate) use format::{decode_page_repairing, decode_settings, encode_settings};
 pub use migrations::FIRST_RELEASED_SCHEMA_VERSION;
 pub use sqlite::{SCHEMA_VERSION, SqlitePageStore};

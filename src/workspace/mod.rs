@@ -72,7 +72,7 @@ use std::sync::Arc;
 use crate::block::BlockKind;
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
-use crate::page::{Page, PageCover, PageIcon, ViewBlock};
+use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
 use crate::whiteboard::Whiteboard;
 use history::UndoHistory;
 
@@ -276,6 +276,9 @@ pub struct Workspace {
     /// Pages that could not be read from the store, waiting for the app to
     /// show them (see [`Workspace::take_load_errors`]).
     load_errors: Vec<StoreError>,
+    /// Pages that broke a rule when they were read, and were repaired (see
+    /// [`Workspace::take_page_repairs`]).
+    page_repairs: Vec<(DocumentId, InvariantError)>,
     /// Steps that can be undone and redone.
     history: UndoHistory,
     /// Images added and not saved yet. Saved ones are read from the store
@@ -386,6 +389,7 @@ impl Workspace {
             root_order_changed: false,
             revision: 0,
             load_errors: Vec::new(),
+            page_repairs: Vec::new(),
             history: UndoHistory::default(),
             settings: WorkspaceSettings::default(),
             versions: WorkspaceVersions::default(),
@@ -520,6 +524,14 @@ impl Workspace {
     /// page stays in the sidebar but can't be opened.
     pub fn take_load_errors(&mut self) -> Vec<StoreError> {
         std::mem::take(&mut self.load_errors)
+    }
+
+    /// The pages read since the last call that broke a rule and were
+    /// repaired as they opened, with the rule each broke (ADR 0026).
+    /// Nothing was lost; each is saved repaired with the next save. A
+    /// repair means an editing operation has a bug: the apps log it.
+    pub fn take_page_repairs(&mut self) -> Vec<(DocumentId, InvariantError)> {
+        std::mem::take(&mut self.page_repairs)
     }
 
     /// Records that a document was created or changed.
@@ -904,9 +916,9 @@ impl Workspace {
     /// Reads a page from the store into the loaded pages. Returns `false`,
     /// keeping the error, if the store can't give it back.
     fn read_page(&mut self, page_id: DocumentId) -> bool {
-        let page = match self.store.load_page(page_id) {
-            Ok(Some(page)) if page.id == page_id => page,
-            Ok(Some(other_page)) => {
+        let (page, broken_rule) = match self.store.load_page_repairing(page_id) {
+            Ok(Some((page, broken_rule))) if page.id == page_id => (page, broken_rule),
+            Ok(Some((other_page, _))) => {
                 self.load_errors.push(StoreError::DamagedIndex(format!(
                     "page {} was saved under the id of page {}",
                     other_page.id.0, page_id.0
@@ -927,6 +939,11 @@ impl Workspace {
         };
         self.unloaded_property_values.remove(&page_id);
         self.loaded_pages.insert(page_id, page);
+        if let Some(broken_rule) = broken_rule {
+            self.page_repairs.push((page_id, broken_rule));
+            // Saved repaired, so the next opening needs no repair.
+            self.mark_unsaved(page_id);
+        }
         true
     }
 

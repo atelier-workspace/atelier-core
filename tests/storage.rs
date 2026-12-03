@@ -616,3 +616,51 @@ fn closing_when_saving_fails_gives_the_workspace_back_with_its_changes() {
         "Last words"
     );
 }
+
+/// A page saved with a block deeper than the tree allows (a bug of an
+/// editing operation) still opens: its depths are repaired, nothing is
+/// lost, the repair is reported, and the next save writes it repaired
+/// (ADR 0026).
+#[test]
+fn a_page_saved_with_a_misplaced_depth_opens_repaired() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let mut broken = Page::new("Notes");
+    broken
+        .blocks
+        .push(atelier_core::Block::new(BlockKind::Divider, ""));
+    broken
+        .blocks
+        .push(atelier_core::Block::new(BlockKind::Paragraph, "Too deep").at_depth(1));
+    let too_deep = broken.blocks.len() - 1;
+    assert_eq!(
+        broken.validate(),
+        Err(atelier_core::InvariantError::MisplacedDepth(too_deep))
+    );
+    SqlitePageStore::open(&path)
+        .unwrap()
+        .save_changes(&StoreChanges {
+            saved_pages: vec![&broken],
+            ..StoreChanges::default()
+        })
+        .unwrap();
+
+    let mut workspace = open(&path);
+    let page = workspace.open_page(broken.id).expect("the page opens");
+    assert_eq!(page.blocks[too_deep].text, "Too deep", "nothing is lost");
+    assert_eq!(page.blocks[too_deep].depth, 0);
+    assert_eq!(
+        workspace.take_page_repairs(),
+        [(
+            broken.id,
+            atelier_core::InvariantError::MisplacedDepth(too_deep)
+        )]
+    );
+    assert!(workspace.take_load_errors().is_empty());
+    workspace.save_changes().unwrap();
+    drop(workspace);
+
+    let store = SqlitePageStore::open(&path).unwrap();
+    let saved = store.load_page(broken.id).expect("saved repaired").unwrap();
+    assert_eq!(saved.blocks[too_deep].depth, 0);
+}

@@ -20,11 +20,11 @@ use super::assets::{AssetReader, ReadStoredAssets};
 use super::versions::WorkspaceVersions;
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
-use crate::page::{Page, PageCover, PageIcon, ViewBlock};
+use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
 use crate::search::{SearchableText, title_holds_words};
 use crate::storage::{
-    PageFormatError, decode_page, decode_property_values, decode_settings, decode_whiteboard,
-    encode_page, encode_property_values, encode_settings, encode_whiteboard,
+    PageFormatError, decode_page, decode_page_repairing, decode_property_values, decode_settings,
+    decode_whiteboard, encode_page, encode_property_values, encode_settings, encode_whiteboard,
 };
 use crate::whiteboard::Whiteboard;
 use uuid::Uuid;
@@ -237,6 +237,17 @@ pub trait PageStore {
     /// store doesn't hold it.
     fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError>;
 
+    /// [`load_page`](PageStore::load_page), repairing a broken rule that
+    /// can be repaired without losing anything (ADR 0026): the page, and
+    /// the rule it broke if it broke one. What the workspace uses to open a
+    /// page. The default repairs nothing.
+    fn load_page_repairing(
+        &self,
+        page_id: DocumentId,
+    ) -> Result<Option<(Page, Option<InvariantError>)>, StoreError> {
+        Ok(self.load_page(page_id)?.map(|page| (page, None)))
+    }
+
     /// The content of a whiteboard, `Ok(None)` if the store doesn't hold
     /// it. Asking for a page here (or for a whiteboard with
     /// [`load_page`](PageStore::load_page)) reports a damaged document.
@@ -377,6 +388,25 @@ impl ReadStoredAssets for MemoryAssets {
     }
 }
 
+impl MemoryPageStore {
+    /// `page` with the property values saved for it.
+    fn with_property_values(
+        &self,
+        page_id: DocumentId,
+        mut page: Page,
+    ) -> Result<Page, StoreError> {
+        if let Some(bytes) = self
+            .rows
+            .get(&page_id)
+            .and_then(|row| row.property_values.as_ref())
+        {
+            page.properties = decode_property_values(bytes)
+                .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        }
+        Ok(page)
+    }
+}
+
 impl PageStore for MemoryPageStore {
     fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
         let mut rows: Vec<&MemoryRow> = self.rows.values().collect();
@@ -388,13 +418,24 @@ impl PageStore for MemoryPageStore {
         let Some(row) = self.rows.get(&page_id) else {
             return Ok(None);
         };
-        let mut page =
+        let page =
             decode_page(&row.content).map_err(|error| StoreError::DamagedPage(page_id, error))?;
-        if let Some(bytes) = &row.property_values {
-            page.properties = decode_property_values(bytes)
-                .map_err(|error| StoreError::DamagedPage(page_id, error))?;
-        }
-        Ok(Some(page))
+        self.with_property_values(page_id, page).map(Some)
+    }
+
+    fn load_page_repairing(
+        &self,
+        page_id: DocumentId,
+    ) -> Result<Option<(Page, Option<InvariantError>)>, StoreError> {
+        let Some(row) = self.rows.get(&page_id) else {
+            return Ok(None);
+        };
+        let (page, broken_rule) = decode_page_repairing(&row.content)
+            .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        Ok(Some((
+            self.with_property_values(page_id, page)?,
+            broken_rule,
+        )))
     }
 
     fn load_whiteboard(&self, whiteboard_id: DocumentId) -> Result<Option<Whiteboard>, StoreError> {

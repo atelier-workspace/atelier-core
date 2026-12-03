@@ -173,6 +173,36 @@ pub fn encode_page(page: &Page) -> Vec<u8> {
 /// are damaged, or hold an invalid page: a damaged save is reported, never
 /// shown as a broken page.
 pub fn decode_page(bytes: &[u8]) -> Result<Page, PageFormatError> {
+    let page = decode_page_unchecked(bytes)?;
+    page.validate().map_err(PageFormatError::InvalidPage)?;
+    Ok(page)
+}
+
+/// [`decode_page`], repairing a broken rule that can be repaired without
+/// losing anything (ADR 0026), for opening a page in the workspace. Gives
+/// the repaired page and the rule it broke, if it broke one.
+///
+/// A bug of an editing operation may save a page that breaks a rule;
+/// refusing it would make the whole page unreadable. Repaired today:
+/// blocks deeper than the tree allows, which go up until the block above
+/// can be their parent. Every other broken rule still refuses the page.
+pub(crate) fn decode_page_repairing(
+    bytes: &[u8],
+) -> Result<(Page, Option<InvariantError>), PageFormatError> {
+    let mut page = decode_page_unchecked(bytes)?;
+    match page.validate() {
+        Ok(()) => Ok((page, None)),
+        Err(broken_rule @ InvariantError::MisplacedDepth(_)) => {
+            page.normalize_depths();
+            page.validate().map_err(PageFormatError::InvalidPage)?;
+            Ok((page, Some(broken_rule)))
+        }
+        Err(broken_rule) => Err(PageFormatError::InvalidPage(broken_rule)),
+    }
+}
+
+/// The page in `bytes`, without checking its rules.
+fn decode_page_unchecked(bytes: &[u8]) -> Result<Page, PageFormatError> {
     if bytes.len() < VERSION_LENGTH {
         return Err(PageFormatError::TooShort);
     }
@@ -183,7 +213,6 @@ pub fn decode_page(bytes: &[u8]) -> Result<Page, PageFormatError> {
         1..PAGE_FORMAT_VERSION => return Err(PageFormatError::OlderPrototype(version)),
         unknown => return Err(PageFormatError::UnknownVersion(unknown)),
     };
-    page.validate().map_err(PageFormatError::InvalidPage)?;
     Ok(page)
 }
 
@@ -1093,6 +1122,51 @@ mod tests {
                 Err(PageFormatError::InvalidPage(broken_rule))
             );
         }
+    }
+
+    /// A page whose last block is deeper than the tree allows: below a
+    /// divider, which takes no children.
+    fn page_with_a_misplaced_depth() -> Page {
+        Page::from_blocks(vec![
+            Block::new(BlockKind::Title, "Notes"),
+            Block::new(BlockKind::Divider, ""),
+            Block::new(BlockKind::Paragraph, "Too deep").at_depth(1),
+        ])
+    }
+
+    #[test]
+    fn a_misplaced_depth_is_repaired_when_a_page_opens_but_not_by_decode_page() {
+        let bytes = encode_page(&page_with_a_misplaced_depth());
+        assert_eq!(
+            decode_page(&bytes),
+            Err(PageFormatError::InvalidPage(
+                InvariantError::MisplacedDepth(2)
+            ))
+        );
+        let (page, broken_rule) = decode_page_repairing(&bytes).unwrap();
+        assert_eq!(broken_rule, Some(InvariantError::MisplacedDepth(2)));
+        assert_eq!(page.blocks[2].text, "Too deep");
+        assert_eq!(page.blocks[2].depth, 0);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_valid_page_needs_no_repair() {
+        let (page, broken_rule) = decode_page_repairing(&encode_page(&known_page())).unwrap();
+        assert_eq!(broken_rule, None);
+        assert_eq!(page, known_page());
+    }
+
+    #[test]
+    fn other_broken_rules_are_still_refused_when_a_page_opens() {
+        let two_titles = Page::from_blocks(vec![
+            Block::new(BlockKind::Title, "Notes"),
+            Block::new(BlockKind::Title, "Again"),
+        ]);
+        assert_eq!(
+            decode_page_repairing(&encode_page(&two_titles)),
+            Err(PageFormatError::InvalidPage(InvariantError::ExtraTitle(1)))
+        );
     }
 
     #[test]
