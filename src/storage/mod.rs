@@ -25,8 +25,9 @@ pub use backup::{
     restore_backup,
 };
 pub use folder::{
-    DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
-    OpenedFolder, OpenedWorkspace, PendingUpgrade, open_workspace_folder,
+    DATABASE_FILE_NAME, FailedUpgrade, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder,
+    MissingDatabase, OpenedFolder, OpenedWorkspace, PendingUpgrade, UpgradedWorkspace,
+    open_workspace_folder,
 };
 
 pub use format::{

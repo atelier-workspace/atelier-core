@@ -102,8 +102,13 @@ impl OpenedWorkspace {
 
 /// A workspace saved by an older release of Atelier, waiting for its
 /// upgrade (ADR 0037). It stays locked (no other app can open it) until
-/// [`upgrade`](Self::upgrade) succeeds or it is dropped. Nothing in the
-/// folder has changed yet.
+/// it is upgraded or dropped. Nothing in the folder has changed yet.
+///
+/// Opening it takes two calls, so the slow part can run off the
+/// interface's thread: [`upgrade`](Self::upgrade) (the backup and the
+/// transaction, on any thread), then [`UpgradedWorkspace::open`] (quick,
+/// on the thread that keeps the [`Workspace`], which can't move between
+/// threads).
 #[derive(Debug)]
 pub struct PendingUpgrade {
     folder: PathBuf,
@@ -131,20 +136,37 @@ impl PendingUpgrade {
     }
 
     /// Backs the workspace up into `backups` ([`BackupKind::BeforeUpgrade`],
-    /// never pruned), upgrades it to this version's layout in one
-    /// transaction, then opens it. Reads and writes the whole database: run
-    /// it off the interface's thread.
+    /// never pruned), then upgrades it to this version's layout in one
+    /// transaction. Reads and writes the whole database: run it off the
+    /// interface's thread. Then [`UpgradedWorkspace::open`] opens it.
     ///
     /// On failure, the database is as it was (the transaction is rolled
-    /// back) and the folder stays locked: the error can be shown and the
-    /// upgrade tried again. The backup, if made, stays.
+    /// back) and the folder stays locked: [`FailedUpgrade`] gives the
+    /// error and this pending upgrade back, to show the error and try
+    /// again. The backup, if made, stays.
     ///
     /// [`BackupKind::BeforeUpgrade`]: super::BackupKind::BeforeUpgrade
     pub fn upgrade(
-        &mut self,
+        self,
         backups: &BackupFolder,
         now: SystemTime,
-    ) -> Result<Workspace, BackupError> {
+    ) -> Result<UpgradedWorkspace, Box<FailedUpgrade>> {
+        match self.run_upgrade(backups, now) {
+            Ok(()) => Ok(UpgradedWorkspace {
+                folder: self.folder,
+                key: self.key,
+                workspace_id: self.workspace_id,
+                lock: self.lock,
+            }),
+            Err(error) => Err(Box::new(FailedUpgrade {
+                pending: self,
+                error,
+            })),
+        }
+    }
+
+    /// The backup, then the transaction.
+    fn run_upgrade(&self, backups: &BackupFolder, now: SystemTime) -> Result<(), BackupError> {
         let database_path = self.folder.join(DATABASE_FILE_NAME);
         let source = BackupSource::new(
             database_path.clone(),
@@ -152,13 +174,40 @@ impl PendingUpgrade {
             self.workspace_id,
         );
         backups.before_upgrade(&source, self.from_layout, now)?;
-        {
-            let mut connection = connect_with_key(&database_path, &self.key)?;
-            upgrade(&mut connection, self.plan.steps, SCHEMA_VERSION)?;
-        }
+        let mut connection = connect_with_key(&database_path, &self.key)?;
+        upgrade(&mut connection, self.plan.steps, SCHEMA_VERSION)?;
+        Ok(())
+    }
+}
+
+/// An upgrade that failed: nothing changed in the database, and the folder
+/// is still locked by [`pending`](Self::pending), ready to try again.
+#[derive(Debug)]
+pub struct FailedUpgrade {
+    /// The workspace, still waiting for its upgrade.
+    pub pending: PendingUpgrade,
+    /// Why it failed.
+    pub error: BackupError,
+}
+
+/// A workspace just upgraded, still locked, ready to open: see
+/// [`PendingUpgrade::upgrade`].
+#[derive(Debug)]
+pub struct UpgradedWorkspace {
+    folder: PathBuf,
+    key: WorkspaceKey,
+    workspace_id: WorkspaceId,
+    lock: Option<File>,
+}
+
+impl UpgradedWorkspace {
+    /// Opens the upgraded workspace. Quick (the database is already in the
+    /// current layout): call it on the thread that keeps the workspace.
+    pub fn open(mut self) -> Result<Workspace, StoreError> {
+        let database_path = self.folder.join(DATABASE_FILE_NAME);
         let mut store = SqlitePageStore::open_encrypted(&database_path, &self.key)?;
         check_workspace_id(&mut store, self.workspace_id)?;
-        Ok(finish_opening(store, &mut self.lock)?)
+        finish_opening(store, &mut self.lock)
     }
 }
 
@@ -745,7 +794,7 @@ mod tests {
         let database_path = workspace_folder.join(DATABASE_FILE_NAME);
         let database_before = std::fs::read(&database_path).unwrap();
 
-        let OpenedFolder::NeedsUpgrade(mut pending) =
+        let OpenedFolder::NeedsUpgrade(pending) =
             open_workspace_folder_with(&workspace_folder, &mut vault, plan(&[MARK])).unwrap()
         else {
             panic!("an older release's workspace waits for its upgrade");
@@ -758,7 +807,11 @@ mod tests {
         );
 
         let backups = BackupFolder::new(folder.path().join("backups"));
-        let workspace = pending.upgrade(&backups, SystemTime::now()).unwrap();
+        let workspace = pending
+            .upgrade(&backups, SystemTime::now())
+            .unwrap()
+            .open()
+            .unwrap();
 
         assert_eq!(page_titles(&workspace), ["Written by an older release"]);
         let made = backups.list().unwrap();
@@ -777,6 +830,14 @@ mod tests {
     }
 
     #[test]
+    fn the_slow_part_of_an_upgrade_can_run_on_another_thread() {
+        fn can_move_between_threads<T: Send>() {}
+        can_move_between_threads::<PendingUpgrade>();
+        can_move_between_threads::<UpgradedWorkspace>();
+        can_move_between_threads::<FailedUpgrade>();
+    }
+
+    #[test]
     fn a_failed_upgrade_changes_nothing_and_its_backup_is_reused() {
         let folder = tempfile::tempdir().unwrap();
         let workspace_folder = folder.path().join("workspace");
@@ -784,15 +845,17 @@ mod tests {
         let phrase = older_release_workspace(&workspace_folder, &mut vault);
         let backups = BackupFolder::new(folder.path().join("backups"));
 
-        let OpenedFolder::NeedsUpgrade(mut pending) =
+        let OpenedFolder::NeedsUpgrade(pending) =
             open_workspace_folder_with(&workspace_folder, &mut vault, plan(&[FAIL])).unwrap()
         else {
             panic!("an older release's workspace waits for its upgrade");
         };
+        let failed = pending.upgrade(&backups, SystemTime::now()).unwrap_err();
         assert!(matches!(
-            pending.upgrade(&backups, SystemTime::now()),
-            Err(BackupError::Store(StoreError::Database(_)))
+            failed.error,
+            BackupError::Store(StoreError::Database(_))
         ));
+        let pending = failed.pending;
         let database_path = workspace_folder.join(DATABASE_FILE_NAME);
         assert_eq!(layout_of(&database_path, &phrase), OLDER);
         assert!(
@@ -806,7 +869,7 @@ mod tests {
 
         // The next try (a fixed app, say) reuses the backup: the database
         // didn't change since.
-        let OpenedFolder::NeedsUpgrade(mut pending) =
+        let OpenedFolder::NeedsUpgrade(pending) =
             open_workspace_folder_with(&workspace_folder, &mut vault, plan(&[MARK])).unwrap()
         else {
             panic!("still waiting for its upgrade");
@@ -828,13 +891,17 @@ mod tests {
         else {
             panic!("another computer asks for the phrase");
         };
-        let OpenedWorkspace::NeedsUpgrade(mut pending) =
+        let OpenedWorkspace::NeedsUpgrade(pending) =
             locked.unlock(&phrase, &mut other_computer).unwrap()
         else {
             panic!("the phrase opens it, then it waits for its upgrade");
         };
         let backups = BackupFolder::new(folder.path().join("backups"));
-        let workspace = pending.upgrade(&backups, SystemTime::now()).unwrap();
+        let workspace = pending
+            .upgrade(&backups, SystemTime::now())
+            .unwrap()
+            .open()
+            .unwrap();
         assert_eq!(page_titles(&workspace), ["Written by an older release"]);
     }
 
@@ -855,14 +922,18 @@ mod tests {
         else {
             panic!("the pages are missing");
         };
-        let OpenedWorkspace::NeedsUpgrade(mut pending) =
+        let OpenedWorkspace::NeedsUpgrade(pending) =
             missing.restore_backup(&backup, None, &mut vault).unwrap()
         else {
             panic!("the restored backup waits for its upgrade");
         };
         assert_eq!(layout_of(&database_path, &phrase), OLDER);
         let backups = BackupFolder::new(folder.path().join("backups"));
-        let workspace = pending.upgrade(&backups, SystemTime::now()).unwrap();
+        let workspace = pending
+            .upgrade(&backups, SystemTime::now())
+            .unwrap()
+            .open()
+            .unwrap();
         assert_eq!(page_titles(&workspace), ["Written by an older release"]);
     }
 
