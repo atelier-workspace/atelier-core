@@ -175,7 +175,7 @@ impl PendingUpgrade {
         );
         backups.before_upgrade(&source, self.from_layout, now)?;
         let mut connection = connect_with_key(&database_path, &self.key)?;
-        upgrade(&mut connection, self.plan.steps, SCHEMA_VERSION)?;
+        upgrade(&mut connection, self.plan.steps, SCHEMA_VERSION, now)?;
         Ok(())
     }
 }
@@ -814,6 +814,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(page_titles(&workspace), ["Written by an older release"]);
+        let upgrade = workspace.versions().last_upgrade.as_ref();
+        assert_eq!(
+            upgrade.map(|upgrade| upgrade.by.as_str()),
+            Some(env!("CARGO_PKG_VERSION")),
+            "the opened workspace says which version upgraded it"
+        );
         let made = backups.list().unwrap();
         assert_eq!(made.len(), 1);
         assert_eq!(

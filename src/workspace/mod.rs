@@ -45,6 +45,7 @@ mod search;
 mod settings;
 mod store;
 mod trash;
+mod versions;
 mod whiteboards;
 
 pub(crate) use assets::ReadStoredAssets;
@@ -62,6 +63,8 @@ pub use moving::{MANY_ROWS_TO_COPY, PagePlace};
 pub use settings::WorkspaceSettings;
 pub(crate) use store::settings_from_bytes;
 pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocument, TidyUp};
+pub use versions::{WorkspaceUpgrade, WorkspaceVersions};
+pub(crate) use versions::{time_from_text, time_to_text};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -282,6 +285,9 @@ pub struct Workspace {
     unsaved_assets: HashSet<AssetId>,
     /// The settings (see [`Workspace::settings`]).
     settings: WorkspaceSettings,
+    /// Which versions of Atelier made and changed it (see
+    /// [`Workspace::versions`]).
+    versions: WorkspaceVersions,
     /// Whether the settings changed since the last save.
     settings_changed: bool,
     /// The workspace's name (see [`Workspace::name`]).
@@ -313,8 +319,10 @@ impl Workspace {
         let stored_documents = store.load_index()?;
         let settings = store.load_settings()?.unwrap_or_default();
         let name = store.load_workspace_name()?.unwrap_or_default();
+        let versions = store.load_versions()?;
         let mut workspace = Self::empty(store);
         workspace.settings = settings;
+        workspace.versions = versions;
         workspace.name = name;
         let mut children_by_parent: HashMap<DocumentId, Vec<DocumentId>> = HashMap::new();
         for document in &stored_documents {
@@ -380,6 +388,7 @@ impl Workspace {
             load_errors: Vec::new(),
             history: UndoHistory::default(),
             settings: WorkspaceSettings::default(),
+            versions: WorkspaceVersions::default(),
             settings_changed: false,
             name: String::new(),
             name_changed: false,
@@ -485,6 +494,12 @@ impl Workspace {
     /// The workspace's settings: the defaults until the user changes them.
     pub fn settings(&self) -> &WorkspaceSettings {
         &self.settings
+    }
+
+    /// Which versions of Atelier made the workspace and last changed its
+    /// format, read when it opened: what Settings › About shows.
+    pub fn versions(&self) -> &WorkspaceVersions {
+        &self.versions
     }
 
     /// Changes the settings. They are saved with the next

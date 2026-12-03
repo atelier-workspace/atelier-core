@@ -35,7 +35,7 @@
 //! | `dates` | [`CalendarDate`], [`TimeOfDay`]: dates in the text, typed with `@` |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
 //! | `whiteboard` | [`Whiteboard`]: an infinite canvas holding cards ([`WhiteboardCard`]) for its sub-documents (ADR 0025) |
-//! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]); the settings ([`WorkspaceSettings`]) |
+//! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]); the settings ([`WorkspaceSettings`]); the versions behind it ([`WorkspaceVersions`]) |
 //! | `storage` | Saving documents: [`encode_page`], [`decode_page`], [`encode_whiteboard`], [`decode_whiteboard`] (versioned formats), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk), [`BackupFolder`] and [`restore_backup`] (backups, ADR 0032) |
 //! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
 //! | `export` | Exporting documents to Markdown (databases also as CSV) or HTML, images and files decrypted (ADR 0032): [`ExportJob`] |
@@ -123,5 +123,6 @@ pub use workspace::{
     ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes,
     MANY_ROWS_TO_COPY, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion,
     PagePlace, PageStore, PendingAsset, StoreChanges, StoreError, StoredDocument, TidyUp,
-    ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings, image_size,
+    ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings,
+    WorkspaceUpgrade, WorkspaceVersions, image_size,
 };

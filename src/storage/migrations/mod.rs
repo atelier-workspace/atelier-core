@@ -23,13 +23,16 @@
 //! What upgrading does not do (it belongs to opening a workspace): the
 //! backup made before the upgrade, and showing the progress.
 
+use std::time::SystemTime;
+
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::sqlite::{
     SCHEMA_VERSION, database_error, document_id_from_bytes, kind_from_name, layout_version,
+    meta_text_row,
 };
 use super::{decode_page, decode_property_values, decode_whiteboard};
-use crate::workspace::{DocumentKind, StoreError, settings_from_bytes};
+use crate::workspace::{DocumentKind, StoreError, settings_from_bytes, time_to_text};
 
 /// The layout version of the first release of Atelier: the oldest
 /// database this build upgrades. Older ones come from prototypes and are
@@ -39,11 +42,12 @@ use crate::workspace::{DocumentKind, StoreError, settings_from_bytes};
 /// (`v0.1.0-rc.1`) is tagged; never changed after that.
 pub const FIRST_RELEASED_SCHEMA_VERSION: u32 = SCHEMA_VERSION;
 
-/// The version of Atelier written in the `meta` row `written_by_version`
-/// after an upgrade, so an older app can say which version upgraded the
-/// workspace it refuses. The core and the app share their version number
-/// (`scripts/release.sh` checks it).
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version of Atelier written in the `meta` rows `created_by_version`
+/// (a new database) and `written_by_version` (after an upgrade), so an
+/// older app can say which version upgraded the workspace it refuses, and
+/// Settings can say where the workspace comes from. The core and the app
+/// share their version number (`scripts/release.sh` checks it).
+pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// One step of an upgrade: turns a database of layout `from` into one of
 /// layout `from + 1`.
@@ -94,7 +98,9 @@ impl UpgradePlan {
 
 /// Upgrades the database of `connection` to layout `target`, running
 /// `steps` one after the other in one transaction. Returns the layout it
-/// started from.
+/// started from. The same transaction writes which version of Atelier did
+/// it, which one wrote the database before, and when (`now`), for
+/// Settings › About.
 ///
 /// The app passes [`STEPS`] and [`SCHEMA_VERSION`]; the tests pass steps of
 /// their own. Does nothing if the database is already at `target`.
@@ -109,6 +115,7 @@ pub(crate) fn upgrade(
     connection: &mut Connection,
     steps: &[MigrationStep],
     target: u32,
+    now: SystemTime,
 ) -> Result<u32, StoreError> {
     let found = layout_version(connection)?;
     if found > target {
@@ -141,13 +148,34 @@ pub(crate) fn upgrade(
     transaction
         .pragma_update(None, "user_version", target)
         .map_err(database_error)?;
-    transaction
-        .execute(
-            "INSERT INTO meta (name, value) VALUES ('written_by_version', ?1)
-             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-            params![APP_VERSION.as_bytes()],
-        )
-        .map_err(database_error)?;
+    // The version that wrote it before: the last one that upgraded it, or
+    // the one that created it.
+    let previous_version = match meta_text_row(&transaction, "written_by_version")? {
+        Some(version) => Some(version),
+        None => meta_text_row(&transaction, "created_by_version")?,
+    };
+    let upgraded_at = time_to_text(now);
+    let mut rows = vec![
+        ("written_by_version", APP_VERSION),
+        ("upgraded_at", upgraded_at.as_str()),
+    ];
+    match &previous_version {
+        Some(version) => rows.push(("upgraded_from_version", version.as_str())),
+        None => {
+            transaction
+                .execute("DELETE FROM meta WHERE name = 'upgraded_from_version'", [])
+                .map_err(database_error)?;
+        }
+    }
+    for (name, value) in rows {
+        transaction
+            .execute(
+                "INSERT INTO meta (name, value) VALUES (?1, ?2)
+                 ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![name, value.as_bytes()],
+            )
+            .map_err(database_error)?;
+    }
     // Dropping the transaction without this commit rolls everything back.
     transaction.commit().map_err(database_error)?;
     Ok(found)
@@ -285,7 +313,12 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let mut connection = database_at_layout(&folder.path().join("workspace.db"), ONE_BEFORE);
 
-        let found = upgrade(&mut connection, &[RECORD_ONE_BEFORE], SCHEMA_VERSION);
+        let found = upgrade(
+            &mut connection,
+            &[RECORD_ONE_BEFORE],
+            SCHEMA_VERSION,
+            SystemTime::now(),
+        );
 
         assert_eq!(found, Ok(ONE_BEFORE));
         assert_eq!(layout_version(&connection), Ok(SCHEMA_VERSION));
@@ -299,6 +332,59 @@ mod tests {
         );
     }
 
+    /// Sets the `meta` row `name` to `value`.
+    fn set_meta(connection: &Connection, name: &str, value: &str) {
+        connection
+            .execute(
+                "INSERT INTO meta (name, value) VALUES (?1, ?2)
+                 ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![name, value.as_bytes()],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_writes_which_version_did_it_from_which_and_when() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let mut connection = database_at_layout(&path, ONE_BEFORE);
+        set_meta(&connection, "created_by_version", "0.1.0");
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_797_249_600);
+
+        upgrade(&mut connection, &[RECORD_ONE_BEFORE], SCHEMA_VERSION, now).unwrap();
+        drop(connection);
+
+        let store = SqlitePageStore::open(&path).unwrap();
+        let versions = store.load_versions().unwrap();
+        assert_eq!(versions.format, SCHEMA_VERSION);
+        assert_eq!(versions.created_by.as_deref(), Some("0.1.0"));
+        let upgrade = versions.last_upgrade.expect("the upgrade is written down");
+        assert_eq!(upgrade.by, APP_VERSION);
+        assert_eq!(upgrade.from.as_deref(), Some("0.1.0"), "the creator, then");
+        assert_eq!(upgrade.at, Some(now));
+    }
+
+    #[test]
+    fn a_second_upgrade_comes_from_the_version_of_the_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut connection = database_at_layout(&folder.path().join("workspace.db"), ONE_BEFORE);
+        set_meta(&connection, "created_by_version", "0.1.0");
+        set_meta(&connection, "written_by_version", "0.2.0");
+
+        upgrade(
+            &mut connection,
+            &[RECORD_ONE_BEFORE],
+            SCHEMA_VERSION,
+            SystemTime::now(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            meta_text(&connection, "upgraded_from_version").as_deref(),
+            Some("0.2.0")
+        );
+    }
+
     #[test]
     fn steps_are_chained_in_order_whatever_their_order_in_the_list() {
         let folder = tempfile::tempdir().unwrap();
@@ -308,6 +394,7 @@ mod tests {
             &mut connection,
             &[RECORD_ONE_BEFORE, RECORD_TWO_BEFORE],
             SCHEMA_VERSION,
+            SystemTime::now(),
         )
         .unwrap();
 
@@ -331,6 +418,7 @@ mod tests {
             &mut connection,
             &[RECORD_TWO_BEFORE, failing],
             SCHEMA_VERSION,
+            SystemTime::now(),
         );
 
         assert_eq!(
@@ -360,7 +448,12 @@ mod tests {
             },
         };
 
-        let result = upgrade(&mut connection, &[damaging], SCHEMA_VERSION);
+        let result = upgrade(
+            &mut connection,
+            &[damaging],
+            SCHEMA_VERSION,
+            SystemTime::now(),
+        );
 
         assert!(matches!(result, Err(StoreError::DamagedPage(..))));
         let content_after: Vec<u8> = connection
@@ -376,7 +469,12 @@ mod tests {
         let mut connection = database_at_layout(&folder.path().join("workspace.db"), TWO_BEFORE);
 
         // Only the second step: nothing reads TWO_BEFORE.
-        let result = upgrade(&mut connection, &[RECORD_ONE_BEFORE], SCHEMA_VERSION);
+        let result = upgrade(
+            &mut connection,
+            &[RECORD_ONE_BEFORE],
+            SCHEMA_VERSION,
+            SystemTime::now(),
+        );
 
         assert!(matches!(result, Err(StoreError::Database(_))));
         assert_eq!(layout_version(&connection), Ok(TWO_BEFORE));
@@ -390,7 +488,12 @@ mod tests {
             database_at_layout(&folder.path().join("workspace.db"), SCHEMA_VERSION);
 
         assert_eq!(
-            upgrade(&mut connection, &[RECORD_ONE_BEFORE], SCHEMA_VERSION),
+            upgrade(
+                &mut connection,
+                &[RECORD_ONE_BEFORE],
+                SCHEMA_VERSION,
+                SystemTime::now()
+            ),
             Ok(SCHEMA_VERSION)
         );
         assert_eq!(meta_text(&connection, "written_by_version"), None);
@@ -403,7 +506,7 @@ mod tests {
             database_at_layout(&folder.path().join("workspace.db"), SCHEMA_VERSION + 1);
 
         assert_eq!(
-            upgrade(&mut connection, STEPS, SCHEMA_VERSION),
+            upgrade(&mut connection, STEPS, SCHEMA_VERSION, SystemTime::now()),
             Err(StoreError::NewerDatabase {
                 found: SCHEMA_VERSION + 1,
                 supported: SCHEMA_VERSION,

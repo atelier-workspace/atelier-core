@@ -17,6 +17,7 @@ use std::time::Instant;
 use super::DocumentKind;
 use super::WorkspaceSettings;
 use super::assets::{AssetReader, ReadStoredAssets};
+use super::versions::WorkspaceVersions;
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageCover, PageIcon, ViewBlock};
@@ -256,6 +257,12 @@ pub trait PageStore {
 
     /// The workspace's name, `Ok(None)` if it was never named.
     fn load_workspace_name(&self) -> Result<Option<String>, StoreError>;
+
+    /// Which versions of Atelier made and changed the workspace. A store
+    /// that keeps no history (in memory) gives this build's format alone.
+    fn load_versions(&self) -> Result<WorkspaceVersions, StoreError> {
+        Ok(WorkspaceVersions::default())
+    }
 
     /// The bytes of an asset (an image), `Ok(None)` if the store doesn't
     /// hold it.

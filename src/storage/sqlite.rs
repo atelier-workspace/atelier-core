@@ -55,6 +55,7 @@ use crate::page::{Page, PageCover, PageIcon};
 use crate::search::SearchableText;
 use crate::storage::BackupSource;
 use crate::storage::encode_settings;
+use crate::storage::migrations::APP_VERSION;
 use crate::storage::{
     decode_page, decode_property_values, decode_whiteboard, encode_page, encode_property_values,
     encode_whiteboard,
@@ -62,7 +63,8 @@ use crate::storage::{
 use crate::whiteboard::Whiteboard;
 use crate::workspace::{
     AssetReader, DocumentKind, PageStore, ReadStoredAssets, StoreChanges, StoreError,
-    StoredDocument, TidyUp, WorkspaceSettings, settings_from_bytes,
+    StoredDocument, TidyUp, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
+    settings_from_bytes, time_from_text,
 };
 
 /// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
@@ -417,6 +419,8 @@ impl SqlitePageStore {
             connection
                 .execute_batch(&format!(
                     "BEGIN; {CREATE_TABLES} \
+                     INSERT INTO meta (name, value) \
+                         VALUES ('created_by_version', CAST('{APP_VERSION}' AS BLOB)); \
                      PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
                 ))
                 .map_err(database_error)?;
@@ -534,6 +538,27 @@ pub(super) fn written_by_version(connection: &Connection) -> Option<String> {
         )
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+/// The text of the `meta` row `name`, `None` if there is none. Text that
+/// isn't UTF-8 is reported as a damaged index.
+pub(crate) fn meta_text_row(
+    connection: &Connection,
+    name: &str,
+) -> Result<Option<String>, StoreError> {
+    let bytes: Option<Vec<u8>> = connection
+        .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(database_error)?;
+    bytes
+        .map(|bytes| {
+            String::from_utf8(bytes).map_err(|_| {
+                StoreError::DamagedIndex(format!("the meta row {name} isn't UTF-8 text"))
+            })
+        })
+        .transpose()
 }
 
 /// What [`peek_database`] read.
@@ -731,6 +756,23 @@ impl PageStore for SqlitePageStore {
             .optional()
             .map_err(database_error)?;
         bytes.as_deref().map(settings_from_bytes).transpose()
+    }
+
+    fn load_versions(&self) -> Result<WorkspaceVersions, StoreError> {
+        let text = |name: &str| meta_text_row(&self.connection, name);
+        let last_upgrade = text("written_by_version")?.map(|by| WorkspaceUpgrade {
+            by,
+            from: text("upgraded_from_version").ok().flatten(),
+            at: text("upgraded_at")
+                .ok()
+                .flatten()
+                .and_then(|seconds| time_from_text(&seconds)),
+        });
+        Ok(WorkspaceVersions {
+            format: layout_version(&self.connection)?,
+            created_by: text("created_by_version")?,
+            last_upgrade,
+        })
     }
 
     fn load_workspace_name(&self) -> Result<Option<String>, StoreError> {
@@ -1280,6 +1322,15 @@ mod tests {
         store
             .search_content(&crate::search::search_words(query))
             .unwrap()
+    }
+
+    #[test]
+    fn a_new_database_says_which_version_created_it() {
+        let store = SqlitePageStore::open_in_memory().unwrap();
+        let versions = store.load_versions().unwrap();
+        assert_eq!(versions.format, SCHEMA_VERSION);
+        assert_eq!(versions.created_by.as_deref(), Some(APP_VERSION));
+        assert_eq!(versions.last_upgrade, None, "never upgraded");
     }
 
     #[test]
