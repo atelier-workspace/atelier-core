@@ -236,10 +236,22 @@ impl BackupSource {
             connection
                 .execute_batch("BEGIN DEFERRED")
                 .map_err(database_error)?;
-            let document_count = count_documents(&connection)?;
+            connection
+                .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+                .map_err(|error| match error.sqlite_error_code() {
+                    Some(ErrorCode::NotADatabase) => BackupError::NotABackup,
+                    _ => BackupError::Store(database_error(error)),
+                })?;
             let version: u32 = connection
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .map_err(database_error)?;
+            // A newer Atelier's layout (ADR 0039) is copied as it is,
+            // without reading its documents: their tables may have changed.
+            let document_count = if version > SCHEMA_VERSION {
+                None
+            } else {
+                Some(count_documents(&connection)?)
+            };
             connection
                 .query_row("SELECT sqlcipher_export('backup')", [], |_| Ok(()))
                 .map_err(database_error)?;
@@ -250,19 +262,29 @@ impl BackupSource {
                 .map_err(database_error)?;
             (document_count, version)
         };
-        // The copy has the source's layout, which may be an older one (the
-        // backup made before an upgrade).
-        let summary = inspect_from_layout(partial, self.key.as_ref(), layout_version)?;
-        if summary.workspace_id != Some(self.workspace_id) {
-            return Err(BackupError::Damaged(
-                "the copy doesn't carry the workspace's id".to_string(),
-            ));
-        }
-        if summary.document_count != document_count {
-            return Err(BackupError::Damaged(format!(
-                "the copy has {} documents instead of {document_count}",
-                summary.document_count
-            )));
+        match document_count {
+            Some(document_count) => {
+                // The copy has the source's layout, which may be an older
+                // one (the backup made before an upgrade).
+                let summary = inspect_from_layout(partial, self.key.as_ref(), layout_version)?;
+                if summary.workspace_id != Some(self.workspace_id) {
+                    return Err(BackupError::Damaged(
+                        "the copy doesn't carry the workspace's id".to_string(),
+                    ));
+                }
+                if summary.document_count != document_count {
+                    return Err(BackupError::Damaged(format!(
+                        "the copy has {} documents instead of {document_count}",
+                        summary.document_count
+                    )));
+                }
+            }
+            None => check_newer_copy(
+                partial,
+                self.key.as_ref(),
+                layout_version,
+                self.workspace_id,
+            )?,
         }
         File::open(partial)
             .and_then(|file| file.sync_all())
@@ -670,6 +692,59 @@ fn inspect_from_layout(
     })
 }
 
+/// Checks the copy of a workspace of a newer layout than this version's,
+/// without reading its documents: SQLite's quick check passes, and the
+/// copy has the same layout and the workspace's id.
+///
+/// Relies on the one part of the layout every version keeps: the `meta`
+/// table and its `workspace_id` row (ADR 0039).
+fn check_newer_copy(
+    path: &Path,
+    key: Option<&WorkspaceKey>,
+    layout_version: u32,
+    workspace_id: WorkspaceId,
+) -> Result<(), BackupError> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(database_error)?;
+    apply_key(&connection, key)?;
+    let copied_layout: u32 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(database_error)?;
+    if copied_layout != layout_version {
+        return Err(BackupError::Damaged(format!(
+            "the copy has layout {copied_layout} instead of {layout_version}"
+        )));
+    }
+    let mut statement = connection
+        .prepare("PRAGMA quick_check")
+        .map_err(database_error)?;
+    let problems: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .map_err(database_error)?
+        .collect::<Result<_, _>>()
+        .map_err(database_error)?;
+    if problems != ["ok"] {
+        return Err(BackupError::Damaged(problems.join("; ")));
+    }
+    let id_bytes: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM meta WHERE name = 'workspace_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    if id_bytes.as_deref() != Some(workspace_id.0.as_bytes().as_slice()) {
+        return Err(BackupError::Damaged(
+            "the copy doesn't carry the workspace's id".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Puts the backup at `backup` back in place of the database of `source`'s
 /// workspace. **The workspace must be closed**: this takes the folder's
 /// lock, and fails with [`StoreError::AlreadyOpen`] while an app holds it.
@@ -679,6 +754,12 @@ fn inspect_from_layout(
 /// `backups` ([`BackupKind::BeforeRestore`], returned), and only then is
 /// the backup copied in. If the app stops half-way, the folder holds the
 /// old database or the restored one, whole.
+///
+/// The workspace may have a newer layout than this version's (a newer
+/// Atelier upgraded it, ADR 0039): it is then kept as it is in the
+/// [`BackupKind::BeforeRestore`] backup. Moving its write-ahead log into
+/// its main file is the only write this version makes to such a database:
+/// it changes no content.
 pub fn restore_backup(
     source: &BackupSource,
     backup: &Path,
@@ -1101,6 +1182,99 @@ mod tests {
         assert_eq!(titles_in(&database_path), ["Kept"]);
         assert_eq!(titles_in(before.path()), ["Added after the backup", "Kept"]);
         assert!(!sibling(&database_path, "restoring").exists());
+    }
+
+    /// Makes the closed workspace at `database_path` look like one a newer
+    /// Atelier upgraded: a layout this version doesn't know, with its
+    /// documents moved to a table it doesn't know either.
+    fn make_it_newer(database_path: &Path) {
+        let connection = Connection::open(database_path).unwrap();
+        apply_key(&connection, Some(&test_key())).unwrap();
+        connection
+            .execute_batch(&format!(
+                "ALTER TABLE pages RENAME TO documents_of_a_newer_layout;
+                 INSERT OR REPLACE INTO meta (name, value)
+                     VALUES ('written_by_version', CAST('9.0.0' AS BLOB));
+                 PRAGMA user_version = {};",
+                SCHEMA_VERSION + 1
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_workspace_of_a_newer_layout_is_backed_up_as_it_is() {
+        let folder = tempfile::tempdir().unwrap();
+        let database_path = folder.path().join("workspace.db");
+        let (workspace, source) = saved_workspace(folder.path(), &["Written later"]);
+        drop(workspace);
+        make_it_newer(&database_path);
+
+        let backup = BackupFolder::new(folder.path().join("backups"))
+            .back_up(&source, BackupKind::Regular, SystemTime::now())
+            .unwrap();
+
+        let connection = Connection::open(backup.path()).unwrap();
+        apply_key(&connection, Some(&test_key())).unwrap();
+        let layout: u32 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(layout, SCHEMA_VERSION + 1);
+        let documents: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM documents_of_a_newer_layout",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(documents, 1);
+    }
+
+    #[test]
+    fn the_copy_of_a_newer_workspace_must_carry_its_id() {
+        let folder = tempfile::tempdir().unwrap();
+        let (workspace, mut source) = saved_workspace(folder.path(), &["Written later"]);
+        drop(workspace);
+        make_it_newer(&folder.path().join("workspace.db"));
+        source.workspace_id = WorkspaceId(Uuid::from_bytes([5; 16]));
+
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        assert!(matches!(
+            backups.back_up(&source, BackupKind::Regular, SystemTime::now()),
+            Err(BackupError::Damaged(_))
+        ));
+        assert!(backups.list().unwrap().is_empty(), "no backup is left");
+    }
+
+    #[test]
+    fn a_backup_from_before_an_update_is_restored_over_a_newer_workspace() {
+        let folder = tempfile::tempdir().unwrap();
+        let database_path = folder.path().join("workspace.db");
+        let (workspace, source) = saved_workspace(folder.path(), &["Before the update"]);
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        let before_update = backups
+            .back_up(
+                &source,
+                BackupKind::BeforeUpgrade {
+                    from_layout: SCHEMA_VERSION,
+                },
+                SystemTime::now(),
+            )
+            .unwrap();
+        drop(workspace);
+        make_it_newer(&database_path);
+
+        let newer_kept =
+            restore_backup(&source, before_update.path(), &backups, SystemTime::now()).unwrap();
+
+        assert_eq!(titles_in(&database_path), ["Before the update"]);
+        assert_eq!(newer_kept.kind(), BackupKind::BeforeRestore);
+        let connection = Connection::open(newer_kept.path()).unwrap();
+        apply_key(&connection, Some(&test_key())).unwrap();
+        assert_eq!(
+            written_by_version(&connection).as_deref(),
+            Some("9.0.0"),
+            "the newer workspace is kept whole"
+        );
     }
 
     #[test]
