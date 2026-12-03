@@ -208,7 +208,7 @@ impl BackupSource {
 
     /// Writes the copy to `partial`, checks it, and forces it to the disk.
     fn write_checked_copy(&self, partial: &Path) -> Result<(), BackupError> {
-        let document_count = {
+        let (document_count, layout_version) = {
             let connection = self.connect()?;
             let raw_key = self.key.as_ref().map(WorkspaceKey::sqlcipher_raw_key);
             connection
@@ -248,9 +248,11 @@ impl BackupSource {
                     "PRAGMA backup.user_version = {version}; COMMIT; DETACH DATABASE backup;"
                 ))
                 .map_err(database_error)?;
-            document_count
+            (document_count, version)
         };
-        let summary = inspect(partial, self.key.as_ref())?;
+        // The copy has the source's layout, which may be an older one (the
+        // backup made before an upgrade).
+        let summary = inspect_from_layout(partial, self.key.as_ref(), layout_version)?;
         if summary.workspace_id != Some(self.workspace_id) {
             return Err(BackupError::Damaged(
                 "the copy doesn't carry the workspace's id".to_string(),
@@ -428,6 +430,27 @@ impl BackupFolder {
             kind,
             size,
         })
+    }
+
+    /// The backup of `source` made before upgrading it from layout
+    /// `from_layout` (ADR 0037). Reuses the newest such backup if the
+    /// database wasn't written since it was made: after a crash during the
+    /// upgrade, the next try doesn't make a second, identical one.
+    pub(crate) fn before_upgrade(
+        &self,
+        source: &BackupSource,
+        from_layout: u32,
+        now: SystemTime,
+    ) -> Result<BackupFile, BackupError> {
+        let kind = BackupKind::BeforeUpgrade { from_layout };
+        if let Some(newest) = self.list()?.into_iter().find(|backup| backup.kind == kind) {
+            // The file's own time says when the copy was finished.
+            let finished_at = modified_time(newest.path())?.unwrap_or_else(|| newest.made_at());
+            if source.last_written()? <= finished_at {
+                return Ok(newest);
+            }
+        }
+        self.back_up(source, kind, now)
     }
 
     /// Whether the next automatic backup is due: there is no regular
@@ -667,7 +690,12 @@ pub fn restore_backup(
         .parent()
         .ok_or(BackupError::NothingToBackUp)?;
     let _lock = lock_folder(folder)?;
-    check_backup_of(backup, source.key.as_ref(), source.workspace_id)?;
+    check_backup_of(
+        backup,
+        source.key.as_ref(),
+        source.workspace_id,
+        FIRST_RELEASED_SCHEMA_VERSION,
+    )?;
     let before_restore = backups.back_up(source, BackupKind::BeforeRestore, now)?;
     // Everything of the current database into its main file, so its
     // write-ahead log can go: a log left next to the restored file would
@@ -686,13 +714,15 @@ pub fn restore_backup(
     Ok(before_restore)
 }
 
-/// Checks that `backup` is a sound backup of the workspace `workspace_id`.
+/// Checks that `backup` is a sound backup of the workspace `workspace_id`,
+/// of a layout from `oldest_layout` to [`SCHEMA_VERSION`].
 pub(crate) fn check_backup_of(
     backup: &Path,
     key: Option<&WorkspaceKey>,
     workspace_id: WorkspaceId,
+    oldest_layout: u32,
 ) -> Result<(), BackupError> {
-    let summary = inspect(backup, key)?;
+    let summary = inspect_from_layout(backup, key, oldest_layout)?;
     match summary.workspace_id {
         Some(id) if id == workspace_id => Ok(()),
         _ => Err(BackupError::OtherWorkspace),

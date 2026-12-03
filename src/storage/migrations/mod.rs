@@ -23,14 +23,6 @@
 //! What upgrading does not do (it belongs to opening a workspace): the
 //! backup made before the upgrade, and showing the progress.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "opening a workspace calls `upgrade` in the next step (ADR 0037)"
-    )
-)]
-
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::sqlite::{
@@ -72,6 +64,33 @@ pub(crate) struct MigrationStep {
 /// Every step, in order: the first reads [`FIRST_RELEASED_SCHEMA_VERSION`],
 /// the last writes [`SCHEMA_VERSION`].
 pub(crate) const STEPS: &[MigrationStep] = &[];
+
+/// Which layouts opening a workspace upgrades, and with which steps.
+///
+/// The app always uses [`UpgradePlan::RELEASED`]. The tests give an older
+/// first layout and steps of their own, to open a workspace that needs an
+/// upgrade before any release exists.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UpgradePlan {
+    /// The oldest layout upgraded; older ones are refused as prototypes.
+    pub(crate) oldest_layout: u32,
+    /// The steps from `oldest_layout` to [`SCHEMA_VERSION`].
+    pub(crate) steps: &'static [MigrationStep],
+}
+
+impl UpgradePlan {
+    /// The released layouts and their steps.
+    pub(crate) const RELEASED: UpgradePlan = UpgradePlan {
+        oldest_layout: FIRST_RELEASED_SCHEMA_VERSION,
+        steps: STEPS,
+    };
+
+    /// Whether a database of layout `layout` must be upgraded before it
+    /// opens.
+    pub(crate) fn needs_upgrade(&self, layout: u32) -> bool {
+        (self.oldest_layout..SCHEMA_VERSION).contains(&layout)
+    }
+}
 
 /// Upgrades the database of `connection` to layout `target`, running
 /// `steps` one after the other in one transaction. Returns the layout it

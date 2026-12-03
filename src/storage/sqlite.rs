@@ -536,6 +536,55 @@ pub(super) fn written_by_version(connection: &Connection) -> Option<String> {
         .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
+/// What [`peek_database`] read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DatabasePeek {
+    /// Its layout version (0: an empty file).
+    pub(crate) layout: u32,
+    /// The workspace it belongs to, if it says.
+    pub(crate) workspace_id: Option<WorkspaceId>,
+}
+
+/// Reads the layout version and the workspace id of the database at
+/// `path`, opened with `key`, without changing anything: no pragma, no
+/// write. Opening the workspace looks first, to know whether it must be
+/// upgraded.
+///
+/// Fails with [`StoreError::CannotDecrypt`] if the key doesn't open it.
+pub(crate) fn peek_database(path: &Path, key: &WorkspaceKey) -> Result<DatabasePeek, StoreError> {
+    let connection = connect_with_key(path, key)?;
+    let layout = layout_version(&connection)?;
+    let id_bytes: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM meta WHERE name = 'workspace_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let workspace_id = id_bytes.and_then(|bytes| Uuid::from_slice(&bytes).ok().map(WorkspaceId));
+    Ok(DatabasePeek {
+        layout,
+        workspace_id,
+    })
+}
+
+/// A connection to the database at `path`, with its key and no other
+/// setting, for reading it before it is opened ([`peek_database`]) or
+/// upgrading it (`storage::migrations`). Waits for a lock rather than
+/// failing.
+pub(crate) fn connect_with_key(path: &Path, key: &WorkspaceKey) -> Result<Connection, StoreError> {
+    let connection = Connection::open(path).map_err(database_error)?;
+    connection
+        .pragma_update(None, "key", key.sqlcipher_raw_key().as_str())
+        .map_err(database_error)?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(10))
+        .map_err(database_error)?;
+    Ok(connection)
+}
+
 impl PageStore for SqlitePageStore {
     fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
         let mut statement = self

@@ -107,10 +107,11 @@ pub use storage::{
     AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
     BackupSource, BackupSummary, DATABASE_FILE_NAME, FIRST_RELEASED_SCHEMA_VERSION, KEPT_DAYS,
     KEPT_MONTHS, KEPT_WEEKS, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder,
-    MissingDatabase, OpenedFolder, PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION,
-    PageFormatError, SCHEMA_VERSION, SqlitePageStore, WHITEBOARD_FORMAT_VERSION, decode_page,
-    decode_property_values, decode_whiteboard, encode_page, encode_property_values,
-    encode_whiteboard, inspect_backup, open_workspace_folder, restore_backup,
+    MissingDatabase, OpenedFolder, OpenedWorkspace, PAGE_FORMAT_VERSION,
+    PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade, SCHEMA_VERSION,
+    SqlitePageStore, WHITEBOARD_FORMAT_VERSION, decode_page, decode_property_values,
+    decode_whiteboard, encode_page, encode_property_values, encode_whiteboard, inspect_backup,
+    open_workspace_folder, restore_backup,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use whiteboard::{

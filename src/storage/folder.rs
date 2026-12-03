@@ -22,16 +22,27 @@
 //! | a database without keys file | [`OpenedFolder::Locked`]: the phrase reopens it and writes the keys file again |
 //! | keys without database | [`OpenedFolder::DatabaseMissing`]: put it back, or start over (same phrase) |
 //! | another workspace's database | [`StoreError::WrongDatabase`] |
+//! | keys + database of an older release, key on this computer | [`OpenedFolder::NeedsUpgrade`]: back it up, upgrade it, open it (ADR 0037) |
+//!
+//! Opening with the phrase ([`LockedFolder::unlock`]) or from a backup
+//! ([`MissingDatabase::restore_backup`]) may find an older release's
+//! database too: they give an [`OpenedWorkspace`], ready or waiting for its
+//! upgrade ([`PendingUpgrade`]).
 //!
 //! The workspace key is computed from the recovery phrase, so the phrase
 //! alone always reopens the database.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use super::SqlitePageStore;
-use super::backup::{BackupError, check_backup_of, install_file};
-use super::sqlite::{encrypt_plain_database, io_error, is_plain_database, sync_folder_of};
+use super::backup::{BackupError, BackupFolder, BackupSource, check_backup_of, install_file};
+use super::migrations::{UpgradePlan, upgrade};
+use super::sqlite::{
+    SCHEMA_VERSION, connect_with_key, encrypt_plain_database, io_error, is_plain_database,
+    peek_database, sync_folder_of,
+};
 use crate::crypto::{KeyError, KeyVault, KeysFile, RecoveryPhrase, WorkspaceKey};
 use crate::ids::WorkspaceId;
 use crate::workspace::{StoreError, Workspace};
@@ -63,6 +74,92 @@ pub enum OpenedFolder {
     Locked(LockedFolder),
     /// The keys file is here but the database (the pages) is not.
     DatabaseMissing(MissingDatabase),
+    /// The database was saved by an older release: it must be backed up
+    /// and upgraded before it opens ([`PendingUpgrade::upgrade`]).
+    NeedsUpgrade(PendingUpgrade),
+}
+
+/// A workspace opened with its key: ready, or saved by an older release and
+/// waiting for its upgrade.
+#[derive(Debug)]
+pub enum OpenedWorkspace {
+    /// Opened. Boxed: a workspace is much bigger than a pending upgrade,
+    /// and is moved out once.
+    Ready(Box<Workspace>),
+    /// Must be upgraded first ([`PendingUpgrade::upgrade`]).
+    NeedsUpgrade(PendingUpgrade),
+}
+
+impl OpenedWorkspace {
+    /// The workspace if it opened, `None` if it waits for its upgrade.
+    pub fn into_ready(self) -> Option<Workspace> {
+        match self {
+            OpenedWorkspace::Ready(workspace) => Some(*workspace),
+            OpenedWorkspace::NeedsUpgrade(_) => None,
+        }
+    }
+}
+
+/// A workspace saved by an older release of Atelier, waiting for its
+/// upgrade (ADR 0037). It stays locked (no other app can open it) until
+/// [`upgrade`](Self::upgrade) succeeds or it is dropped. Nothing in the
+/// folder has changed yet.
+#[derive(Debug)]
+pub struct PendingUpgrade {
+    folder: PathBuf,
+    key: WorkspaceKey,
+    workspace_id: WorkspaceId,
+    from_layout: u32,
+    plan: UpgradePlan,
+    lock: Option<File>,
+}
+
+impl PendingUpgrade {
+    /// The workspace folder.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// The workspace to upgrade: its backups go in its own folder.
+    pub fn workspace_id(&self) -> WorkspaceId {
+        self.workspace_id
+    }
+
+    /// The layout version the database has now.
+    pub fn from_layout(&self) -> u32 {
+        self.from_layout
+    }
+
+    /// Backs the workspace up into `backups` ([`BackupKind::BeforeUpgrade`],
+    /// never pruned), upgrades it to this version's layout in one
+    /// transaction, then opens it. Reads and writes the whole database: run
+    /// it off the interface's thread.
+    ///
+    /// On failure, the database is as it was (the transaction is rolled
+    /// back) and the folder stays locked: the error can be shown and the
+    /// upgrade tried again. The backup, if made, stays.
+    ///
+    /// [`BackupKind::BeforeUpgrade`]: super::BackupKind::BeforeUpgrade
+    pub fn upgrade(
+        &mut self,
+        backups: &BackupFolder,
+        now: SystemTime,
+    ) -> Result<Workspace, BackupError> {
+        let database_path = self.folder.join(DATABASE_FILE_NAME);
+        let source = BackupSource::new(
+            database_path.clone(),
+            Some(self.key.clone()),
+            self.workspace_id,
+        );
+        backups.before_upgrade(&source, self.from_layout, now)?;
+        {
+            let mut connection = connect_with_key(&database_path, &self.key)?;
+            upgrade(&mut connection, self.plan.steps, SCHEMA_VERSION)?;
+        }
+        let mut store = SqlitePageStore::open_encrypted(&database_path, &self.key)?;
+        check_workspace_id(&mut store, self.workspace_id)?;
+        Ok(finish_opening(store, &mut self.lock)?)
+    }
 }
 
 /// Why a folder needs its recovery phrase.
@@ -87,6 +184,7 @@ pub struct LockedFolder {
     keys_file: Option<KeysFile>,
     lock: Option<File>,
     reason: LockReason,
+    plan: UpgradePlan,
 }
 
 impl LockedFolder {
@@ -102,7 +200,9 @@ impl LockedFolder {
 
     /// Opens the workspace with its recovery phrase, writes its keys file
     /// again if it was missing, and keeps the key in `vault` so the next
-    /// launches don't ask again.
+    /// launches don't ask again. A database saved by an older release is
+    /// not opened yet: it waits for its upgrade
+    /// ([`OpenedWorkspace::NeedsUpgrade`]).
     ///
     /// A wrong phrase gives [`StoreError::Key`]`(`[`KeyError::WrongPhrase`]`)`
     /// and leaves the folder locked: the user can try again.
@@ -110,7 +210,7 @@ impl LockedFolder {
         &mut self,
         phrase: &RecoveryPhrase,
         vault: &mut dyn KeyVault,
-    ) -> Result<Workspace, StoreError> {
+    ) -> Result<OpenedWorkspace, StoreError> {
         let key = phrase.workspace_key().map_err(StoreError::Key)?;
         if let Some(keys_file) = &self.keys_file
             && !keys_file.matches(&key).map_err(StoreError::Key)?
@@ -118,8 +218,8 @@ impl LockedFolder {
             return Err(StoreError::Key(KeyError::WrongPhrase));
         }
         let database_path = self.folder.join(DATABASE_FILE_NAME);
-        let mut store = match open_store(&database_path, &key) {
-            Ok(store) => store,
+        let opening = match open_or_upgrade(&database_path, &key, self.plan) {
+            Ok(opening) => opening,
             // Without a keys file, the database is the only judge.
             Err(StoreError::CannotDecrypt) if self.keys_file.is_none() => {
                 return Err(StoreError::Key(KeyError::WrongPhrase));
@@ -127,21 +227,61 @@ impl LockedFolder {
             Err(StoreError::CannotDecrypt) => return Err(StoreError::WrongDatabase),
             Err(error) => return Err(error),
         };
-        let workspace_id = match &self.keys_file {
-            Some(keys_file) => keys_file.workspace_id(),
-            None => {
-                let workspace_id = store.workspace_id()?.unwrap_or_default();
-                let keys_file = KeysFile::new(workspace_id, &key).map_err(StoreError::Key)?;
-                write_atomically(&self.folder.join(KEYS_FILE_NAME), &keys_file.encode())?;
-                self.keys_file = Some(keys_file);
-                workspace_id
+        match opening {
+            StoreOrUpgrade::Store(mut store) => {
+                let workspace_id = match &self.keys_file {
+                    Some(keys_file) => keys_file.workspace_id(),
+                    None => {
+                        let workspace_id = store.workspace_id()?.unwrap_or_default();
+                        self.write_keys_file(workspace_id, &key)?;
+                        workspace_id
+                    }
+                };
+                check_workspace_id(&mut store, workspace_id)?;
+                // If the keychain refuses, the workspace still opens: the
+                // phrase will be asked again next time.
+                let _ = vault.store(workspace_id, &key);
+                finish_opening(store, &mut self.lock)
+                    .map(|workspace| OpenedWorkspace::Ready(Box::new(workspace)))
             }
-        };
-        check_workspace_id(&mut store, workspace_id)?;
-        // If the keychain refuses, the workspace still opens: the phrase
-        // will be asked again next time.
-        let _ = vault.store(workspace_id, &key);
-        finish_opening(store, &mut self.lock)
+            StoreOrUpgrade::Upgrade {
+                from_layout,
+                workspace_id: found_id,
+            } => {
+                let workspace_id = match &self.keys_file {
+                    Some(keys_file) => {
+                        check_found_id(found_id, keys_file.workspace_id())?;
+                        keys_file.workspace_id()
+                    }
+                    None => {
+                        let workspace_id = found_id.ok_or_else(released_database_without_id)?;
+                        self.write_keys_file(workspace_id, &key)?;
+                        workspace_id
+                    }
+                };
+                let _ = vault.store(workspace_id, &key);
+                Ok(OpenedWorkspace::NeedsUpgrade(PendingUpgrade {
+                    folder: self.folder.clone(),
+                    key,
+                    workspace_id,
+                    from_layout,
+                    plan: self.plan,
+                    lock: self.lock.take(),
+                }))
+            }
+        }
+    }
+
+    /// Writes the keys file of `workspace_id` again (it was missing).
+    fn write_keys_file(
+        &mut self,
+        workspace_id: WorkspaceId,
+        key: &WorkspaceKey,
+    ) -> Result<(), StoreError> {
+        let keys_file = KeysFile::new(workspace_id, key).map_err(StoreError::Key)?;
+        write_atomically(&self.folder.join(KEYS_FILE_NAME), &keys_file.encode())?;
+        self.keys_file = Some(keys_file);
+        Ok(())
     }
 }
 
@@ -154,6 +294,7 @@ pub struct MissingDatabase {
     lock: Option<File>,
     /// The key, if this computer keeps it.
     key: Option<WorkspaceKey>,
+    plan: UpgradePlan,
 }
 
 impl MissingDatabase {
@@ -187,7 +328,9 @@ impl MissingDatabase {
 
     /// Puts a backup of this workspace in place of the missing database,
     /// then opens the workspace (ADR 0032). Needs the phrase if this
-    /// computer doesn't keep the key.
+    /// computer doesn't keep the key. A backup made by an older release
+    /// is put back, then waits for its upgrade
+    /// ([`OpenedWorkspace::NeedsUpgrade`]).
     ///
     /// Fails with [`BackupError::OtherWorkspace`] for another workspace's
     /// backup, and [`BackupError::NotABackup`] for a file the key doesn't
@@ -197,16 +340,32 @@ impl MissingDatabase {
         backup: &Path,
         phrase: Option<&RecoveryPhrase>,
         vault: &mut dyn KeyVault,
-    ) -> Result<Workspace, BackupError> {
+    ) -> Result<OpenedWorkspace, BackupError> {
         let key = self.key_with(phrase)?;
         let workspace_id = self.keys_file.workspace_id();
-        check_backup_of(backup, Some(&key), workspace_id)?;
+        check_backup_of(backup, Some(&key), workspace_id, self.plan.oldest_layout)?;
         let database_path = self.folder.join(DATABASE_FILE_NAME);
         install_file(backup, &database_path)?;
-        let mut store = SqlitePageStore::open_encrypted(&database_path, &key)?;
-        check_workspace_id(&mut store, workspace_id)?;
         let _ = vault.store(workspace_id, &key);
-        Ok(finish_opening(store, &mut self.lock)?)
+        match open_or_upgrade(&database_path, &key, self.plan)? {
+            StoreOrUpgrade::Store(mut store) => {
+                check_workspace_id(&mut store, workspace_id)?;
+                Ok(OpenedWorkspace::Ready(Box::new(finish_opening(
+                    store,
+                    &mut self.lock,
+                )?)))
+            }
+            StoreOrUpgrade::Upgrade { from_layout, .. } => {
+                Ok(OpenedWorkspace::NeedsUpgrade(PendingUpgrade {
+                    folder: self.folder.clone(),
+                    key,
+                    workspace_id,
+                    from_layout,
+                    plan: self.plan,
+                    lock: self.lock.take(),
+                }))
+            }
+        }
     }
 
     /// The workspace's key: the one this computer keeps, or the one
@@ -236,6 +395,16 @@ pub fn open_workspace_folder(
     folder: &Path,
     vault: &mut dyn KeyVault,
 ) -> Result<OpenedFolder, StoreError> {
+    open_workspace_folder_with(folder, vault, UpgradePlan::RELEASED)
+}
+
+/// [`open_workspace_folder`], upgrading the layouts of `plan` (the tests
+/// give one of their own).
+pub(crate) fn open_workspace_folder_with(
+    folder: &Path,
+    vault: &mut dyn KeyVault,
+    plan: UpgradePlan,
+) -> Result<OpenedFolder, StoreError> {
     std::fs::create_dir_all(folder).map_err(|error| io_error(folder, &error))?;
     let mut lock = Some(lock_folder(folder)?);
     let database_path = folder.join(DATABASE_FILE_NAME);
@@ -250,6 +419,7 @@ pub fn open_workspace_folder(
                 keys_file: None,
                 lock,
                 reason: LockReason::KeysFileMissing,
+                plan,
             }));
         }
         // New, or plain: set up encryption.
@@ -270,29 +440,50 @@ pub fn open_workspace_folder(
             keys_file,
             lock,
             key: kept_key.ok().flatten(),
+            plan,
         }));
     }
 
     match kept_key {
         Ok(Some(key)) => {
-            let mut store = match open_store(&database_path, &key) {
+            let opening = match open_or_upgrade(&database_path, &key, plan) {
                 Err(StoreError::CannotDecrypt) => return Err(StoreError::WrongDatabase),
                 result => result?,
             };
-            check_workspace_id(&mut store, keys_file.workspace_id())?;
-            finish_opening(store, &mut lock).map(OpenedFolder::Unlocked)
+            match opening {
+                StoreOrUpgrade::Store(mut store) => {
+                    check_workspace_id(&mut store, keys_file.workspace_id())?;
+                    finish_opening(store, &mut lock).map(OpenedFolder::Unlocked)
+                }
+                StoreOrUpgrade::Upgrade {
+                    from_layout,
+                    workspace_id: found_id,
+                } => {
+                    check_found_id(found_id, keys_file.workspace_id())?;
+                    Ok(OpenedFolder::NeedsUpgrade(PendingUpgrade {
+                        folder: folder.to_path_buf(),
+                        key,
+                        workspace_id: keys_file.workspace_id(),
+                        from_layout,
+                        plan,
+                        lock: lock.take(),
+                    }))
+                }
+            }
         }
         Ok(None) => Ok(OpenedFolder::Locked(LockedFolder {
             folder: folder.to_path_buf(),
             keys_file: Some(keys_file),
             lock,
             reason: LockReason::KeyNotOnThisComputer,
+            plan,
         })),
         Err(error) => Ok(OpenedFolder::Locked(LockedFolder {
             folder: folder.to_path_buf(),
             keys_file: Some(keys_file),
             lock,
             reason: LockReason::KeychainFailed(error),
+            plan,
         })),
     }
 }
@@ -315,6 +506,7 @@ fn create(
     let keys_file = KeysFile::new(workspace_id, &key).map_err(StoreError::Key)?;
     vault.store(workspace_id, &key).map_err(StoreError::Key)?;
     write_atomically(&folder.join(KEYS_FILE_NAME), &keys_file.encode())?;
+    // A plain database predates every release: it is never upgraded.
     let mut store = open_store(&folder.join(DATABASE_FILE_NAME), &key)?;
     store.set_workspace_id(workspace_id)?;
     let workspace = finish_opening(store, lock)?;
@@ -328,6 +520,55 @@ fn open_store(database_path: &Path, key: &WorkspaceKey) -> Result<SqlitePageStor
         encrypt_plain_database(database_path, key)?;
     }
     SqlitePageStore::open_encrypted(database_path, key)
+}
+
+/// The store of a database, or the upgrade it needs before it opens.
+enum StoreOrUpgrade {
+    /// The database opens as it is.
+    Store(SqlitePageStore),
+    /// The database was saved by an older release, at layout
+    /// `from_layout`, for the workspace `workspace_id` (if it says).
+    Upgrade {
+        from_layout: u32,
+        workspace_id: Option<WorkspaceId>,
+    },
+}
+
+/// Opens the database at `database_path` with `key`, unless it was saved by
+/// an older release that `plan` upgrades: then nothing is opened or written
+/// yet, and the upgrade it needs is returned.
+fn open_or_upgrade(
+    database_path: &Path,
+    key: &WorkspaceKey,
+    plan: UpgradePlan,
+) -> Result<StoreOrUpgrade, StoreError> {
+    if has_database(database_path)? && !is_plain_database(database_path)? {
+        let peek = peek_database(database_path, key)?;
+        if plan.needs_upgrade(peek.layout) {
+            return Ok(StoreOrUpgrade::Upgrade {
+                from_layout: peek.layout,
+                workspace_id: peek.workspace_id,
+            });
+        }
+    }
+    open_store(database_path, key).map(StoreOrUpgrade::Store)
+}
+
+/// Checks that a database waiting for its upgrade belongs to
+/// `workspace_id`. Unlike [`check_workspace_id`], never writes: the
+/// database must stay as it is until its backup is made.
+fn check_found_id(found: Option<WorkspaceId>, workspace_id: WorkspaceId) -> Result<(), StoreError> {
+    match found {
+        Some(found) if found == workspace_id => Ok(()),
+        Some(_) => Err(StoreError::WrongDatabase),
+        None => Err(released_database_without_id()),
+    }
+}
+
+/// Every released database carries its workspace's id; one that doesn't
+/// is damaged.
+fn released_database_without_id() -> StoreError {
+    StoreError::DamagedIndex("the database of an older release has no workspace id".to_string())
 }
 
 /// Makes sure the database belongs to `workspace_id`, writing the id if
@@ -415,4 +656,231 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     drop(file);
     std::fs::rename(&temporary, path).map_err(|error| io_error(path, &error))?;
     sync_folder_of(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Transaction;
+
+    use super::*;
+    use crate::crypto::MemoryKeyVault;
+    use crate::storage::BackupKind;
+    use crate::storage::migrations::MigrationStep;
+    use crate::storage::sqlite::{database_error, layout_version};
+
+    /// The layout the tests pretend an older release saved.
+    const OLDER: u32 = SCHEMA_VERSION - 1;
+
+    /// A test step from [`OLDER`]: marks the database, so a test sees the
+    /// step ran.
+    const MARK: MigrationStep = MigrationStep {
+        from: OLDER,
+        run: |transaction: &Transaction<'_>| {
+            transaction
+                .execute(
+                    "INSERT INTO meta (name, value) VALUES ('upgraded', x'01')",
+                    [],
+                )
+                .map(|_| ())
+                .map_err(database_error)
+        },
+    };
+
+    /// A test step from [`OLDER`] that fails, like a full disk.
+    const FAIL: MigrationStep = MigrationStep {
+        from: OLDER,
+        run: |_| Err(StoreError::Database("the disk is full".to_string())),
+    };
+
+    fn plan(steps: &'static [MigrationStep]) -> UpgradePlan {
+        UpgradePlan {
+            oldest_layout: OLDER,
+            steps,
+        }
+    }
+
+    /// A workspace in `folder` with one page, closed, then marked as
+    /// saved by an older release ([`OLDER`]). Returns its phrase.
+    fn older_release_workspace(folder: &Path, vault: &mut MemoryKeyVault) -> RecoveryPhrase {
+        let OpenedFolder::Created {
+            mut workspace,
+            phrase,
+        } = open_workspace_folder(folder, vault).unwrap()
+        else {
+            panic!("a new folder creates a workspace");
+        };
+        workspace.create_page("Written by an older release");
+        workspace.save_changes().unwrap();
+        drop(workspace);
+        set_layout(&folder.join(DATABASE_FILE_NAME), &phrase, OLDER);
+        phrase
+    }
+
+    fn set_layout(path: &Path, phrase: &RecoveryPhrase, layout: u32) {
+        let connection = connect_with_key(path, &phrase.workspace_key().unwrap()).unwrap();
+        connection
+            .pragma_update(None, "user_version", layout)
+            .unwrap();
+    }
+
+    fn layout_of(path: &Path, phrase: &RecoveryPhrase) -> u32 {
+        let connection = connect_with_key(path, &phrase.workspace_key().unwrap()).unwrap();
+        layout_version(&connection).unwrap()
+    }
+
+    fn page_titles(workspace: &Workspace) -> Vec<String> {
+        workspace
+            .root_documents()
+            .iter()
+            .map(|&document| workspace.info(document).unwrap().title.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_workspace_of_an_older_release_is_backed_up_upgraded_and_opened() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace_folder = folder.path().join("workspace");
+        let mut vault = MemoryKeyVault::default();
+        let phrase = older_release_workspace(&workspace_folder, &mut vault);
+        let database_path = workspace_folder.join(DATABASE_FILE_NAME);
+        let database_before = std::fs::read(&database_path).unwrap();
+
+        let OpenedFolder::NeedsUpgrade(mut pending) =
+            open_workspace_folder_with(&workspace_folder, &mut vault, plan(&[MARK])).unwrap()
+        else {
+            panic!("an older release's workspace waits for its upgrade");
+        };
+        assert_eq!(pending.from_layout(), OLDER);
+        assert_eq!(
+            std::fs::read(&database_path).unwrap(),
+            database_before,
+            "nothing is written before the upgrade"
+        );
+
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        let workspace = pending.upgrade(&backups, SystemTime::now()).unwrap();
+
+        assert_eq!(page_titles(&workspace), ["Written by an older release"]);
+        let made = backups.list().unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!(
+            made[0].kind(),
+            BackupKind::BeforeUpgrade { from_layout: OLDER }
+        );
+        assert_eq!(layout_of(made[0].path(), &phrase), OLDER);
+        drop(workspace);
+        assert_eq!(layout_of(&database_path, &phrase), SCHEMA_VERSION);
+        assert!(matches!(
+            open_workspace_folder(&workspace_folder, &mut vault).unwrap(),
+            OpenedFolder::Unlocked(_)
+        ));
+    }
+
+    #[test]
+    fn a_failed_upgrade_changes_nothing_and_its_backup_is_reused() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace_folder = folder.path().join("workspace");
+        let mut vault = MemoryKeyVault::default();
+        let phrase = older_release_workspace(&workspace_folder, &mut vault);
+        let backups = BackupFolder::new(folder.path().join("backups"));
+
+        let OpenedFolder::NeedsUpgrade(mut pending) =
+            open_workspace_folder_with(&workspace_folder, &mut vault, plan(&[FAIL])).unwrap()
+        else {
+            panic!("an older release's workspace waits for its upgrade");
+        };
+        assert!(matches!(
+            pending.upgrade(&backups, SystemTime::now()),
+            Err(BackupError::Store(StoreError::Database(_)))
+        ));
+        let database_path = workspace_folder.join(DATABASE_FILE_NAME);
+        assert_eq!(layout_of(&database_path, &phrase), OLDER);
+        assert!(
+            matches!(
+                open_workspace_folder(&workspace_folder, &mut vault),
+                Err(StoreError::AlreadyOpen(_))
+            ),
+            "the folder stays locked after a failed upgrade"
+        );
+        drop(pending);
+
+        // The next try (a fixed app, say) reuses the backup: the database
+        // didn't change since.
+        let OpenedFolder::NeedsUpgrade(mut pending) =
+            open_workspace_folder_with(&workspace_folder, &mut vault, plan(&[MARK])).unwrap()
+        else {
+            panic!("still waiting for its upgrade");
+        };
+        pending.upgrade(&backups, SystemTime::now()).unwrap();
+        assert_eq!(backups.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn opening_with_the_phrase_finds_the_upgrade_too() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace_folder = folder.path().join("workspace");
+        let phrase = older_release_workspace(&workspace_folder, &mut MemoryKeyVault::default());
+        let mut other_computer = MemoryKeyVault::default();
+
+        let OpenedFolder::Locked(mut locked) =
+            open_workspace_folder_with(&workspace_folder, &mut other_computer, plan(&[MARK]))
+                .unwrap()
+        else {
+            panic!("another computer asks for the phrase");
+        };
+        let OpenedWorkspace::NeedsUpgrade(mut pending) =
+            locked.unlock(&phrase, &mut other_computer).unwrap()
+        else {
+            panic!("the phrase opens it, then it waits for its upgrade");
+        };
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        let workspace = pending.upgrade(&backups, SystemTime::now()).unwrap();
+        assert_eq!(page_titles(&workspace), ["Written by an older release"]);
+    }
+
+    #[test]
+    fn a_backup_of_an_older_release_is_restored_then_upgraded() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace_folder = folder.path().join("workspace");
+        let mut vault = MemoryKeyVault::default();
+        let phrase = older_release_workspace(&workspace_folder, &mut vault);
+        let database_path = workspace_folder.join(DATABASE_FILE_NAME);
+        // A backup made by the older release is a copy of its database.
+        let backup = folder.path().join("older.atelierbackup");
+        std::fs::copy(&database_path, &backup).unwrap();
+        std::fs::remove_file(&database_path).unwrap();
+
+        let OpenedFolder::DatabaseMissing(mut missing) =
+            open_workspace_folder_with(&workspace_folder, &mut vault, plan(&[MARK])).unwrap()
+        else {
+            panic!("the pages are missing");
+        };
+        let OpenedWorkspace::NeedsUpgrade(mut pending) =
+            missing.restore_backup(&backup, None, &mut vault).unwrap()
+        else {
+            panic!("the restored backup waits for its upgrade");
+        };
+        assert_eq!(layout_of(&database_path, &phrase), OLDER);
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        let workspace = pending.upgrade(&backups, SystemTime::now()).unwrap();
+        assert_eq!(page_titles(&workspace), ["Written by an older release"]);
+    }
+
+    #[test]
+    fn a_prototype_older_than_the_plan_is_still_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace_folder = folder.path().join("workspace");
+        let mut vault = MemoryKeyVault::default();
+        let phrase = older_release_workspace(&workspace_folder, &mut vault);
+        set_layout(
+            &workspace_folder.join(DATABASE_FILE_NAME),
+            &phrase,
+            OLDER - 1,
+        );
+
+        assert!(matches!(
+            open_workspace_folder_with(&workspace_folder, &mut vault, plan(&[MARK])),
+            Err(StoreError::OlderPrototypeDatabase { .. })
+        ));
+    }
 }

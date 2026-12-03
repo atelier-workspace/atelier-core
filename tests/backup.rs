@@ -85,7 +85,11 @@ fn a_backup_opens_on_another_computer_with_the_phrase_alone() {
         panic!("the other computer needs the phrase");
     };
     assert_eq!(locked.reason(), &LockReason::KeysFileMissing);
-    let mut opened = locked.unlock(&phrase, &mut other_vault).unwrap();
+    let mut opened = locked
+        .unlock(&phrase, &mut other_vault)
+        .unwrap()
+        .into_ready()
+        .unwrap();
     assert_eq!(
         page_and_image(&mut opened, page_id),
         ("Kyoto, the content".to_string(), true)
@@ -164,6 +168,8 @@ fn a_missing_database_is_restored_from_a_backup() {
     );
     let mut restored = missing
         .restore_backup(backup.path(), Some(&phrase), &mut other_vault)
+        .unwrap()
+        .into_ready()
         .unwrap();
     assert_eq!(
         page_and_image(&mut restored, page_id).0,

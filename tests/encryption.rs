@@ -99,7 +99,11 @@ fn a_copy_on_another_computer_opens_with_the_phrase_only() {
         Some(StoreError::Key(KeyError::WrongPhrase))
     );
     let phrase = RecoveryPhrase::parse(&phrase_text).unwrap();
-    let mut workspace = locked.unlock(&phrase, &mut other_computer).unwrap();
+    let mut workspace = locked
+        .unlock(&phrase, &mut other_computer)
+        .unwrap()
+        .into_ready()
+        .unwrap();
     assert_eq!(
         workspace.open_page(page_id).unwrap().blocks[1].text,
         "Travel, the content"
@@ -180,7 +184,11 @@ fn a_lost_keys_file_is_made_again_from_the_phrase() {
         Some(StoreError::Key(KeyError::WrongPhrase))
     );
     let phrase = RecoveryPhrase::parse(&phrase_text).unwrap();
-    let mut workspace = locked.unlock(&phrase, &mut vault).unwrap();
+    let mut workspace = locked
+        .unlock(&phrase, &mut vault)
+        .unwrap()
+        .into_ready()
+        .unwrap();
     assert_eq!(
         workspace.open_page(page_id).unwrap().blocks[1].text,
         "Precious, the content"
