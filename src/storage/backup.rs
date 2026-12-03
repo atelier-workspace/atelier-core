@@ -771,11 +771,23 @@ pub fn restore_backup(
         .parent()
         .ok_or(BackupError::NothingToBackUp)?;
     let _lock = lock_folder(folder)?;
+    restore_backup_in_locked_folder(source, backup, backups, now, FIRST_RELEASED_SCHEMA_VERSION)
+}
+
+/// [`restore_backup`], once the caller holds the folder's lock, accepting
+/// backups of layouts from `oldest_layout` to [`SCHEMA_VERSION`].
+pub(crate) fn restore_backup_in_locked_folder(
+    source: &BackupSource,
+    backup: &Path,
+    backups: &BackupFolder,
+    now: SystemTime,
+    oldest_layout: u32,
+) -> Result<BackupFile, BackupError> {
     check_backup_of(
         backup,
         source.key.as_ref(),
         source.workspace_id,
-        FIRST_RELEASED_SCHEMA_VERSION,
+        oldest_layout,
     )?;
     let before_restore = backups.back_up(source, BackupKind::BeforeRestore, now)?;
     // Everything of the current database into its main file, so its

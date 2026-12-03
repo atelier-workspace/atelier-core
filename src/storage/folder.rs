@@ -23,11 +23,13 @@
 //! | keys without database | [`OpenedFolder::DatabaseMissing`]: put it back, or start over (same phrase) |
 //! | another workspace's database | [`StoreError::WrongDatabase`] |
 //! | keys + database of an older release, key on this computer | [`OpenedFolder::NeedsUpgrade`]: back it up, upgrade it, open it (ADR 0037) |
+//! | keys + database of a newer Atelier, key on this computer | [`OpenedFolder::Newer`]: update Atelier, or restore the backup from before that update (ADR 0039) |
 //!
 //! Opening with the phrase ([`LockedFolder::unlock`]) or from a backup
 //! ([`MissingDatabase::restore_backup`]) may find an older release's
 //! database too: they give an [`OpenedWorkspace`], ready or waiting for its
-//! upgrade ([`PendingUpgrade`]).
+//! upgrade ([`PendingUpgrade`]). The phrase may also find a newer
+//! Atelier's database ([`NewerWorkspace`]).
 //!
 //! The workspace key is computed from the recovery phrase, so the phrase
 //! alone always reopens the database.
@@ -37,11 +39,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::SqlitePageStore;
-use super::backup::{BackupError, BackupFolder, BackupSource, check_backup_of, install_file};
+use super::backup::{
+    BackupError, BackupFile, BackupFolder, BackupKind, BackupSource, check_backup_of, install_file,
+    restore_backup_in_locked_folder,
+};
 use super::migrations::{UpgradePlan, upgrade};
 use super::sqlite::{
-    SCHEMA_VERSION, connect_with_key, encrypt_plain_database, io_error, is_plain_database,
-    peek_database, sync_folder_of,
+    DatabasePeek, SCHEMA_VERSION, connect_with_key, encrypt_plain_database, io_error,
+    is_plain_database, peek_database, sync_folder_of,
 };
 use crate::crypto::{KeyError, KeyVault, KeysFile, RecoveryPhrase, WorkspaceKey};
 use crate::ids::WorkspaceId;
@@ -77,6 +82,9 @@ pub enum OpenedFolder {
     /// The database was saved by an older release: it must be backed up
     /// and upgraded before it opens ([`PendingUpgrade::upgrade`]).
     NeedsUpgrade(PendingUpgrade),
+    /// The database was upgraded by a newer Atelier: this version can't
+    /// open it (ADR 0039).
+    Newer(NewerWorkspace),
 }
 
 /// A workspace opened with its key: ready, or saved by an older release and
@@ -88,6 +96,8 @@ pub enum OpenedWorkspace {
     Ready(Box<Workspace>),
     /// Must be upgraded first ([`PendingUpgrade::upgrade`]).
     NeedsUpgrade(PendingUpgrade),
+    /// Upgraded by a newer Atelier: this version can't open it.
+    Newer(NewerWorkspace),
 }
 
 impl OpenedWorkspace {
@@ -95,7 +105,7 @@ impl OpenedWorkspace {
     pub fn into_ready(self) -> Option<Workspace> {
         match self {
             OpenedWorkspace::Ready(workspace) => Some(*workspace),
-            OpenedWorkspace::NeedsUpgrade(_) => None,
+            OpenedWorkspace::NeedsUpgrade(_) | OpenedWorkspace::Newer(_) => None,
         }
     }
 }
@@ -211,6 +221,110 @@ impl UpgradedWorkspace {
     }
 }
 
+/// A workspace whose database a newer Atelier upgraded to a layout this
+/// version doesn't know (ADR 0039). It stays locked (no other app can open
+/// it) until it is dropped. Nothing in the folder was changed.
+///
+/// Two ways out: update Atelier, or put back the backup that newer
+/// Atelier made before its upgrade ([`restore_backup`](Self::restore_backup)),
+/// losing what was written since but keeping it in a backup.
+#[derive(Debug)]
+pub struct NewerWorkspace {
+    folder: PathBuf,
+    key: WorkspaceKey,
+    workspace_id: WorkspaceId,
+    found_layout: u32,
+    written_by: Option<String>,
+    plan: UpgradePlan,
+    lock: Option<File>,
+}
+
+impl NewerWorkspace {
+    /// The workspace folder.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// The workspace: its backups go in its own folder.
+    pub fn workspace_id(&self) -> WorkspaceId {
+        self.workspace_id
+    }
+
+    /// The layout version of its database, newer than [`SCHEMA_VERSION`].
+    pub fn found_layout(&self) -> u32 {
+        self.found_layout
+    }
+
+    /// The version of Atelier that upgraded it, if the database says.
+    pub fn written_by(&self) -> Option<&str> {
+        self.written_by.as_deref()
+    }
+
+    /// The backups in `backups` made just before a newer Atelier upgraded
+    /// the workspace, that this version opens: newest first. The first is
+    /// the one to offer.
+    pub fn before_update_backups(
+        &self,
+        backups: &BackupFolder,
+    ) -> Result<Vec<BackupFile>, BackupError> {
+        let readable = self.plan.oldest_layout..=SCHEMA_VERSION;
+        Ok(backups
+            .list()?
+            .into_iter()
+            .filter(|backup| {
+                matches!(backup.kind(), BackupKind::BeforeUpgrade { from_layout }
+                    if readable.contains(&from_layout))
+            })
+            .collect())
+    }
+
+    /// Puts `backup` (one of [`before_update_backups`](Self::before_update_backups))
+    /// in place of the newer database, then opens it: ready, or waiting for
+    /// its upgrade if an older release made it.
+    ///
+    /// The newer database is first kept whole in `backups`
+    /// ([`BackupKind::BeforeRestore`]): nothing written by the newer
+    /// Atelier is lost, a newer Atelier can restore it.
+    ///
+    /// Fails with [`BackupError::OtherWorkspace`] for another workspace's
+    /// backup; the folder is then left as it was and stays locked.
+    pub fn restore_backup(
+        &mut self,
+        backup: &Path,
+        backups: &BackupFolder,
+        now: SystemTime,
+    ) -> Result<OpenedWorkspace, BackupError> {
+        let database_path = self.folder.join(DATABASE_FILE_NAME);
+        let source = BackupSource::new(
+            database_path.clone(),
+            Some(self.key.clone()),
+            self.workspace_id,
+        );
+        restore_backup_in_locked_folder(&source, backup, backups, now, self.plan.oldest_layout)?;
+        match open_or_upgrade(&database_path, &self.key, self.plan)? {
+            StoreOrUpgrade::Store(mut store) => {
+                check_workspace_id(&mut store, self.workspace_id)?;
+                Ok(OpenedWorkspace::Ready(Box::new(finish_opening(
+                    store,
+                    &mut self.lock,
+                )?)))
+            }
+            StoreOrUpgrade::Upgrade { from_layout, .. } => {
+                Ok(OpenedWorkspace::NeedsUpgrade(PendingUpgrade {
+                    folder: self.folder.clone(),
+                    key: self.key.clone(),
+                    workspace_id: self.workspace_id,
+                    from_layout,
+                    plan: self.plan,
+                    lock: self.lock.take(),
+                }))
+            }
+            // The backup was checked: it is of a layout this version reads.
+            StoreOrUpgrade::Newer(peek) => Err(BackupError::Store(newer_database_error(&peek))),
+        }
+    }
+}
+
 /// Why a folder needs its recovery phrase.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LockReason {
@@ -318,6 +432,30 @@ impl LockedFolder {
                     lock: self.lock.take(),
                 }))
             }
+            StoreOrUpgrade::Newer(peek) => {
+                let workspace_id = match &self.keys_file {
+                    Some(keys_file) => {
+                        check_found_id(peek.workspace_id, keys_file.workspace_id())?;
+                        keys_file.workspace_id()
+                    }
+                    None => {
+                        let workspace_id =
+                            peek.workspace_id.ok_or_else(released_database_without_id)?;
+                        self.write_keys_file(workspace_id, &key)?;
+                        workspace_id
+                    }
+                };
+                let _ = vault.store(workspace_id, &key);
+                Ok(OpenedWorkspace::Newer(NewerWorkspace {
+                    folder: self.folder.clone(),
+                    key,
+                    workspace_id,
+                    found_layout: peek.layout,
+                    written_by: peek.written_by,
+                    plan: self.plan,
+                    lock: self.lock.take(),
+                }))
+            }
         }
     }
 
@@ -414,6 +552,8 @@ impl MissingDatabase {
                     lock: self.lock.take(),
                 }))
             }
+            // The backup was checked: it is of a layout this version reads.
+            StoreOrUpgrade::Newer(peek) => Err(BackupError::Store(newer_database_error(&peek))),
         }
     }
 
@@ -518,6 +658,18 @@ pub(crate) fn open_workspace_folder_with(
                         lock: lock.take(),
                     }))
                 }
+                StoreOrUpgrade::Newer(peek) => {
+                    check_found_id(peek.workspace_id, keys_file.workspace_id())?;
+                    Ok(OpenedFolder::Newer(NewerWorkspace {
+                        folder: folder.to_path_buf(),
+                        key,
+                        workspace_id: keys_file.workspace_id(),
+                        found_layout: peek.layout,
+                        written_by: peek.written_by,
+                        plan,
+                        lock: lock.take(),
+                    }))
+                }
             }
         }
         Ok(None) => Ok(OpenedFolder::Locked(LockedFolder {
@@ -581,11 +733,13 @@ enum StoreOrUpgrade {
         from_layout: u32,
         workspace_id: Option<WorkspaceId>,
     },
+    /// The database was upgraded by a newer Atelier: nothing is opened.
+    Newer(DatabasePeek),
 }
 
 /// Opens the database at `database_path` with `key`, unless it was saved by
-/// an older release that `plan` upgrades: then nothing is opened or written
-/// yet, and the upgrade it needs is returned.
+/// an older release that `plan` upgrades, or by a newer Atelier: then
+/// nothing is opened or written yet, and what it needs is returned.
 fn open_or_upgrade(
     database_path: &Path,
     key: &WorkspaceKey,
@@ -593,6 +747,9 @@ fn open_or_upgrade(
 ) -> Result<StoreOrUpgrade, StoreError> {
     if has_database(database_path)? && !is_plain_database(database_path)? {
         let peek = peek_database(database_path, key)?;
+        if peek.layout > SCHEMA_VERSION {
+            return Ok(StoreOrUpgrade::Newer(peek));
+        }
         if plan.needs_upgrade(peek.layout) {
             return Ok(StoreOrUpgrade::Upgrade {
                 from_layout: peek.layout,
@@ -601,6 +758,16 @@ fn open_or_upgrade(
         }
     }
     open_store(database_path, key).map(StoreOrUpgrade::Store)
+}
+
+/// The error a newer Atelier's database gives where it can't be offered
+/// as a [`NewerWorkspace`].
+fn newer_database_error(peek: &DatabasePeek) -> StoreError {
+    StoreError::NewerDatabase {
+        found: peek.layout,
+        supported: SCHEMA_VERSION,
+        written_by: peek.written_by.clone(),
+    }
 }
 
 /// Checks that a database waiting for its upgrade belongs to
@@ -941,6 +1108,137 @@ mod tests {
             .open()
             .unwrap();
         assert_eq!(page_titles(&workspace), ["Written by an older release"]);
+    }
+
+    /// The workspace in `folder` (closed), as a newer Atelier leaves it:
+    /// first its backup from before the update in `backups`, then a layout
+    /// this version doesn't know, written by "9.0.0".
+    fn updated_by_a_newer_atelier(folder: &Path, phrase: &RecoveryPhrase, backups: &BackupFolder) {
+        let database_path = folder.join(DATABASE_FILE_NAME);
+        let key = phrase.workspace_key().unwrap();
+        let workspace_id = peek_database(&database_path, &key)
+            .unwrap()
+            .workspace_id
+            .expect("the workspace has an id");
+        let source = BackupSource::new(database_path.clone(), Some(key.clone()), workspace_id);
+        backups
+            .back_up(
+                &source,
+                BackupKind::BeforeUpgrade {
+                    from_layout: SCHEMA_VERSION,
+                },
+                SystemTime::now(),
+            )
+            .unwrap();
+        let connection = connect_with_key(&database_path, &key).unwrap();
+        connection
+            .execute_batch(&format!(
+                "INSERT OR REPLACE INTO meta (name, value)
+                     VALUES ('written_by_version', CAST('9.0.0' AS BLOB));
+                 PRAGMA user_version = {};",
+                SCHEMA_VERSION + 1
+            ))
+            .unwrap();
+    }
+
+    /// A workspace with one page, in `folder`, closed. Returns its phrase.
+    fn closed_workspace(folder: &Path, vault: &mut MemoryKeyVault, title: &str) -> RecoveryPhrase {
+        let OpenedFolder::Created {
+            mut workspace,
+            phrase,
+        } = open_workspace_folder(folder, vault).unwrap()
+        else {
+            panic!("a new folder creates a workspace");
+        };
+        workspace.create_page(title);
+        workspace.save_changes().unwrap();
+        phrase
+    }
+
+    #[test]
+    fn a_workspace_of_a_newer_atelier_is_left_as_it_is() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace_folder = folder.path().join("workspace");
+        let mut vault = MemoryKeyVault::default();
+        let phrase = closed_workspace(&workspace_folder, &mut vault, "Before the update");
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        updated_by_a_newer_atelier(&workspace_folder, &phrase, &backups);
+        let database_path = workspace_folder.join(DATABASE_FILE_NAME);
+        let database_before = std::fs::read(&database_path).unwrap();
+
+        let OpenedFolder::Newer(newer) =
+            open_workspace_folder(&workspace_folder, &mut vault).unwrap()
+        else {
+            panic!("a newer Atelier's workspace isn't opened");
+        };
+        assert_eq!(newer.found_layout(), SCHEMA_VERSION + 1);
+        assert_eq!(newer.written_by(), Some("9.0.0"));
+        assert_eq!(std::fs::read(&database_path).unwrap(), database_before);
+        assert!(
+            matches!(
+                open_workspace_folder(&workspace_folder, &mut vault),
+                Err(StoreError::AlreadyOpen(_))
+            ),
+            "the folder stays locked while the choice is shown"
+        );
+        let offered = newer.before_update_backups(&backups).unwrap();
+        assert_eq!(offered.len(), 1);
+    }
+
+    #[test]
+    fn the_backup_from_before_the_update_is_restored_and_the_newer_one_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace_folder = folder.path().join("workspace");
+        let mut vault = MemoryKeyVault::default();
+        let phrase = closed_workspace(&workspace_folder, &mut vault, "Before the update");
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        updated_by_a_newer_atelier(&workspace_folder, &phrase, &backups);
+
+        let OpenedFolder::Newer(mut newer) =
+            open_workspace_folder(&workspace_folder, &mut vault).unwrap()
+        else {
+            panic!("a newer Atelier's workspace isn't opened");
+        };
+        let before_update = newer.before_update_backups(&backups).unwrap().remove(0);
+        let OpenedWorkspace::Ready(workspace) = newer
+            .restore_backup(before_update.path(), &backups, SystemTime::now())
+            .unwrap()
+        else {
+            panic!("the backup is of this version's layout");
+        };
+
+        assert_eq!(page_titles(&workspace), ["Before the update"]);
+        let kept = backups
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|backup| backup.kind() == BackupKind::BeforeRestore)
+            .expect("the newer workspace is kept");
+        assert_eq!(layout_of(kept.path(), &phrase), SCHEMA_VERSION + 1);
+    }
+
+    #[test]
+    fn the_phrase_finds_a_newer_atelier_workspace_too() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace_folder = folder.path().join("workspace");
+        let phrase = closed_workspace(
+            &workspace_folder,
+            &mut MemoryKeyVault::default(),
+            "Before the update",
+        );
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        updated_by_a_newer_atelier(&workspace_folder, &phrase, &backups);
+        let mut other_computer = MemoryKeyVault::default();
+
+        let OpenedFolder::Locked(mut locked) =
+            open_workspace_folder(&workspace_folder, &mut other_computer).unwrap()
+        else {
+            panic!("another computer asks for the phrase");
+        };
+        assert!(matches!(
+            locked.unlock(&phrase, &mut other_computer).unwrap(),
+            OpenedWorkspace::Newer(_)
+        ));
     }
 
     #[test]

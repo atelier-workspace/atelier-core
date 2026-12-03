@@ -562,12 +562,14 @@ pub(crate) fn meta_text_row(
 }
 
 /// What [`peek_database`] read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DatabasePeek {
     /// Its layout version (0: an empty file).
     pub(crate) layout: u32,
     /// The workspace it belongs to, if it says.
     pub(crate) workspace_id: Option<WorkspaceId>,
+    /// The version of Atelier that last upgraded it, if it says.
+    pub(crate) written_by: Option<String>,
 }
 
 /// Reads the layout version and the workspace id of the database at
@@ -592,6 +594,7 @@ pub(crate) fn peek_database(path: &Path, key: &WorkspaceKey) -> Result<DatabaseP
     Ok(DatabasePeek {
         layout,
         workspace_id,
+        written_by: written_by_version(&connection),
     })
 }
 

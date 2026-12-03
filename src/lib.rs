@@ -107,7 +107,7 @@ pub use storage::{
     AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
     BackupSource, BackupSummary, DATABASE_FILE_NAME, FIRST_RELEASED_SCHEMA_VERSION, FailedUpgrade,
     KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder,
-    MissingDatabase, OpenedFolder, OpenedWorkspace, PAGE_FORMAT_VERSION,
+    MissingDatabase, NewerWorkspace, OpenedFolder, OpenedWorkspace, PAGE_FORMAT_VERSION,
     PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade, SCHEMA_VERSION,
     SqlitePageStore, UpgradedWorkspace, WHITEBOARD_FORMAT_VERSION, decode_page,
     decode_property_values, decode_whiteboard, encode_page, encode_property_values,
