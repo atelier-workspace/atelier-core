@@ -65,19 +65,109 @@ pub fn blocks_to_markdown_with_titles(
     blocks: &[Block],
     title_of: &dyn Fn(DocumentId) -> String,
 ) -> String {
+    blocks_to_markdown_with(blocks, &ClipboardLinks { title_of })
+}
+
+/// What a block that shows another thing (a sub-page, a database, an
+/// image, a file) becomes in Markdown.
+pub(crate) enum ObjectLine {
+    /// Left out.
+    LeftOut,
+    /// Written like text: its own text, if any, without a marker.
+    AsText,
+    /// This line (without indentation).
+    Line(String),
+}
+
+/// How the Markdown writer writes what points elsewhere: mentions, and the
+/// blocks showing a sub-page, a database, an image or a file. The
+/// clipboard writes titles only; an export writes links to its files.
+pub(crate) trait MarkdownLinks {
+    /// A mention of `page`, in the text.
+    fn mention(&self, page: DocumentId) -> String;
+    /// The line of a block showing something else.
+    fn object_line(&self, block: &Block) -> ObjectLine;
+    /// What a line break inside a block's text (Shift+Enter) becomes.
+    fn line_break(&self) -> &str {
+        "\n"
+    }
+    /// Whether blocks are separated by an empty line (but list items
+    /// following each other), so a Markdown reader shows each paragraph
+    /// on its own instead of joining them.
+    fn separates_blocks(&self) -> bool {
+        false
+    }
+}
+
+/// The clipboard's way: a mention is `@` and a title, a sub-page has one
+/// place (left out), and line breaks stay.
+struct ClipboardLinks<'titles> {
+    title_of: &'titles dyn Fn(DocumentId) -> String,
+}
+
+impl MarkdownLinks for ClipboardLinks<'_> {
+    fn mention(&self, page: DocumentId) -> String {
+        format!("@{}", (self.title_of)(page))
+    }
+
+    fn object_line(&self, block: &Block) -> ObjectLine {
+        if block.kind.linked_page().is_some() {
+            ObjectLine::LeftOut
+        } else {
+            ObjectLine::AsText
+        }
+    }
+
+    fn line_break(&self) -> &str {
+        "\n"
+    }
+}
+
+/// Writes blocks as Markdown, like [`blocks_to_markdown`], with `links`
+/// deciding what mentions and the blocks showing other things become.
+pub(crate) fn blocks_to_markdown_with(blocks: &[Block], links: &dyn MarkdownLinks) -> String {
     let shallowest = blocks.iter().map(|block| block.depth).min().unwrap_or(0);
     // The number of the next numbered item at each depth: a numbered list
     // restarts after anything else at its depth.
     let mut next_numbers: Vec<usize> = Vec::new();
     let mut lines = Vec::with_capacity(blocks.len());
+    // Where each written block's lines start, and whether it is a list
+    // item.
+    let mut block_starts: Vec<(usize, bool)> = Vec::with_capacity(blocks.len());
     for block in blocks {
-        if block.kind.linked_page().is_some() {
-            continue;
-        }
         let depth = block.depth - shallowest;
+        let is_list_item = matches!(
+            block.kind,
+            BlockKind::Bulleted
+                | BlockKind::Numbered
+                | BlockKind::Todo { .. }
+                | BlockKind::Toggle { .. }
+        );
+        let shows_object = matches!(
+            block.kind,
+            BlockKind::Page { .. }
+                | BlockKind::DatabaseView { .. }
+                | BlockKind::Image { .. }
+                | BlockKind::File { .. }
+        );
+        if shows_object {
+            match links.object_line(block) {
+                ObjectLine::LeftOut => continue,
+                ObjectLine::AsText => {}
+                ObjectLine::Line(line) => {
+                    next_numbers.truncate(depth + 1);
+                    next_numbers.resize(depth + 1, 1);
+                    next_numbers[depth] = 1;
+                    block_starts.push((lines.len(), false));
+                    lines.push(format!("{}{line}", "  ".repeat(depth)));
+                    continue;
+                }
+            }
+        }
         next_numbers.truncate(depth + 1);
         next_numbers.resize(depth + 1, 1);
         let indentation = "  ".repeat(depth);
+        block_starts.push((lines.len(), is_list_item));
         if block.kind == BlockKind::Equation {
             next_numbers[depth] = 1;
             lines.push(format!("{indentation}$$"));
@@ -137,14 +227,30 @@ pub fn blocks_to_markdown_with_titles(
         if block.kind != BlockKind::Numbered {
             next_numbers[depth] = 1;
         }
-        let text = with_inline_objects(
-            &styled_text(&block.text, &block.marks),
-            &block.marks,
-            title_of,
-        );
+        let text =
+            with_inline_objects(&styled_text(&block.text, &block.marks), &block.marks, links)
+                .replace('\n', links.line_break());
         lines.push(format!("{indentation}{marker}{text}"));
     }
-    lines.join("\n")
+    if !links.separates_blocks() {
+        return lines.join("\n");
+    }
+    let mut written = String::new();
+    for (position, &(start, is_list_item)) in block_starts.iter().enumerate() {
+        let end = block_starts
+            .get(position + 1)
+            .map_or(lines.len(), |&(next_start, _)| next_start);
+        if position > 0 {
+            let follows_list_item = block_starts[position - 1].1;
+            written.push_str(if follows_list_item && is_list_item {
+                "\n"
+            } else {
+                "\n\n"
+            });
+        }
+        written.push_str(&lines[start..end].join("\n"));
+    }
+    written
 }
 
 /// Reads Markdown (or any text) as blocks, one block per non-empty line,
@@ -244,13 +350,9 @@ fn style_markers(style: &TextStyle) -> Option<(String, String)> {
 /// Replaces each object character of a line, in the order of the block's
 /// objects: a mention by `@` and its page's title, an equation by its
 /// source between dollars (`$x^2$`), a date in ISO form (`2026-12-25`).
-fn with_inline_objects(
-    line: &str,
-    marks: &[TextMark],
-    title_of: &dyn Fn(DocumentId) -> String,
-) -> String {
+fn with_inline_objects(line: &str, marks: &[TextMark], links: &dyn MarkdownLinks) -> String {
     let mut objects = marks.iter().filter_map(|mark| match &mark.style {
-        TextStyle::Mention { page } => Some(format!("@{}", title_of(*page))),
+        TextStyle::Mention { page } => Some(links.mention(*page)),
         TextStyle::Equation { latex } => Some(format!("${latex}$")),
         TextStyle::Date { date } => Some(date.to_string()),
         _ => None,
@@ -326,15 +428,27 @@ fn closing_dollar(after_opening: &str) -> Option<usize> {
 /// cross instead of nesting are closed and opened again around the
 /// crossing, so the markers always nest.
 fn styled_text(text: &str, marks: &[TextMark]) -> String {
+    styled_text_with(text, marks, &style_markers, &|piece| piece.to_string())
+}
+
+/// A block's text with its styles written as the markers `markers` gives
+/// (`None`: a style left out), and each piece of text between markers
+/// passed through `escape`. Marks that cross instead of nesting are closed
+/// and opened again around the crossing, so the markers always nest: what
+/// both Markdown and HTML need.
+pub(crate) fn styled_text_with(
+    text: &str,
+    marks: &[TextMark],
+    markers: &dyn Fn(&TextStyle) -> Option<(String, String)>,
+    escape: &dyn Fn(&str) -> String,
+) -> String {
     // Each written mark with its opening and closing markers.
     let written: Vec<(&TextMark, String, String)> = marks
         .iter()
-        .filter_map(|mark| {
-            style_markers(&mark.style).map(|(opening, closing)| (mark, opening, closing))
-        })
+        .filter_map(|mark| markers(&mark.style).map(|(opening, closing)| (mark, opening, closing)))
         .collect();
     if written.is_empty() {
-        return text.to_string();
+        return escape(text);
     }
     let mut boundaries: Vec<usize> = written
         .iter()
@@ -379,7 +493,7 @@ fn styled_text(text: &str, marks: &[TextMark]) -> String {
             result.push_str(&written[index].1);
             open.push(index);
         }
-        result.push_str(&text[from..to]);
+        result.push_str(&escape(&text[from..to]));
     }
     for index in open.drain(..).rev() {
         result.push_str(&written[index].2);

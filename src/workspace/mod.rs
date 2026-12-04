@@ -19,6 +19,12 @@
 //! the index in step with the page (its title, icon and sub-pages), lets the
 //! undo history keep the page as it was, and marks it as unsaved.
 //!
+//! A workspace saved by a newer Atelier that this version can still read
+//! opens **read-only** (ADR 0039, [`Workspace::is_read_only`]): every
+//! method that would change it refuses before changing anything, the way
+//! it refuses an unknown document (`None`, `false`, or an error saying
+//! the workspace is read-only), and nothing is ever written to its store.
+//!
 //! - `databases`: databases and their rows ([`Workspace::open_database`]);
 //! - `whiteboards`: whiteboards and their cards
 //!   ([`Workspace::create_whiteboard`], ADR 0025);
@@ -40,10 +46,14 @@ mod invariants;
 mod links;
 mod moving;
 mod name;
+mod placing;
+#[cfg(test)]
+mod read_only_tests;
 mod search;
 mod settings;
 mod store;
 mod trash;
+mod versions;
 mod whiteboards;
 
 pub(crate) use assets::ReadStoredAssets;
@@ -61,6 +71,8 @@ pub use moving::{MANY_ROWS_TO_COPY, PagePlace};
 pub use settings::WorkspaceSettings;
 pub(crate) use store::settings_from_bytes;
 pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocument, TidyUp};
+pub use versions::{WorkspaceUpgrade, WorkspaceVersions};
+pub(crate) use versions::{time_from_text, time_to_text};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -68,7 +80,7 @@ use std::sync::Arc;
 use crate::block::BlockKind;
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
-use crate::page::{Page, PageCover, PageIcon, ViewBlock};
+use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
 use crate::whiteboard::Whiteboard;
 use history::UndoHistory;
 
@@ -272,6 +284,9 @@ pub struct Workspace {
     /// Pages that could not be read from the store, waiting for the app to
     /// show them (see [`Workspace::take_load_errors`]).
     load_errors: Vec<StoreError>,
+    /// Pages that broke a rule when they were read, and were repaired (see
+    /// [`Workspace::take_page_repairs`]).
+    page_repairs: Vec<(DocumentId, InvariantError)>,
     /// Steps that can be undone and redone.
     history: UndoHistory,
     /// Images added and not saved yet. Saved ones are read from the store
@@ -281,6 +296,9 @@ pub struct Workspace {
     unsaved_assets: HashSet<AssetId>,
     /// The settings (see [`Workspace::settings`]).
     settings: WorkspaceSettings,
+    /// Which versions of Atelier made and changed it (see
+    /// [`Workspace::versions`]).
+    versions: WorkspaceVersions,
     /// Whether the settings changed since the last save.
     settings_changed: bool,
     /// The workspace's name (see [`Workspace::name`]).
@@ -312,8 +330,10 @@ impl Workspace {
         let stored_documents = store.load_index()?;
         let settings = store.load_settings()?.unwrap_or_default();
         let name = store.load_workspace_name()?.unwrap_or_default();
+        let versions = store.load_versions()?;
         let mut workspace = Self::empty(store);
         workspace.settings = settings;
+        workspace.versions = versions;
         workspace.name = name;
         let mut children_by_parent: HashMap<DocumentId, Vec<DocumentId>> = HashMap::new();
         for document in &stored_documents {
@@ -377,8 +397,10 @@ impl Workspace {
             root_order_changed: false,
             revision: 0,
             load_errors: Vec::new(),
+            page_repairs: Vec::new(),
             history: UndoHistory::default(),
             settings: WorkspaceSettings::default(),
+            versions: WorkspaceVersions::default(),
             settings_changed: false,
             name: String::new(),
             name_changed: false,
@@ -407,6 +429,16 @@ impl Workspace {
             || !self.unsaved_assets.is_empty()
     }
 
+    /// What a backup of this workspace copies: its database file and key
+    /// (ADR 0032). `Ok(None)` for a workspace that lives in memory. A
+    /// backup copies what was **saved**: save the changes first.
+    ///
+    /// Fails if the database can't be read, or has no workspace id (a
+    /// database opened outside a workspace folder, in tests).
+    pub fn backup_source(&self) -> Result<Option<crate::BackupSource>, StoreError> {
+        self.store.backup_source()
+    }
+
     /// Writes every change since the last save to the store, in one
     /// transaction: created and changed pages, deleted documents, the
     /// order of pages that moved, the settings and the name. Does nothing if nothing
@@ -414,7 +446,13 @@ impl Workspace {
     ///
     /// If it fails, nothing was saved and the changes are kept: the next
     /// call tries again.
+    ///
+    /// A read-only workspace saves nothing: a page repaired as it opened
+    /// (ADR 0041) stays repaired in memory only.
     pub fn save_changes(&mut self) -> Result<(), StoreError> {
+        if self.is_read_only() {
+            return Ok(());
+        }
         if !self.has_unsaved_changes() {
             return Ok(());
         }
@@ -476,10 +514,49 @@ impl Workspace {
         &self.settings
     }
 
+    /// Which versions of Atelier made the workspace and last changed its
+    /// format, read when it opened: what Settings › About shows.
+    pub fn versions(&self) -> &WorkspaceVersions {
+        &self.versions
+    }
+
+    /// Whether the workspace is read-only: saved by a newer Atelier that
+    /// this version can read but not write (ADR 0039). Every change is
+    /// then refused, and nothing is written: [`save_changes`] and
+    /// [`close`] save nothing.
+    ///
+    /// [`save_changes`]: Workspace::save_changes
+    /// [`close`]: Workspace::close
+    pub fn is_read_only(&self) -> bool {
+        self.store.is_read_only()
+    }
+
+    /// This workspace, read-only from now on ([`is_read_only`]): its
+    /// unsaved changes are saved first, then nothing more is ever written.
+    /// The undo history is dropped: nothing can be undone any more.
+    ///
+    /// A newer Atelier's workspace opens read-only by itself
+    /// (`NewerWorkspace::open_read_only`); this is for the apps' tests,
+    /// and to try the read-only mode on any workspace.
+    ///
+    /// Fails, giving nothing back, if the unsaved changes can't be saved.
+    ///
+    /// [`is_read_only`]: Workspace::is_read_only
+    pub fn into_read_only(mut self) -> Result<Workspace, StoreError> {
+        self.save_changes()?;
+        let store = std::mem::replace(&mut self.store, Box::new(MemoryPageStore::default()));
+        self.store = Box::new(store::ReadOnlyStore(store));
+        self.history = UndoHistory::default();
+        Ok(self)
+    }
+
     /// Changes the settings. They are saved with the next
     /// [`Workspace::save_changes`], and are not a step of undo. Setting the
     /// same settings again changes nothing.
     pub fn set_settings(&mut self, settings: WorkspaceSettings) {
+        if self.is_read_only() {
+            return;
+        }
         if settings == self.settings {
             return;
         }
@@ -494,6 +571,14 @@ impl Workspace {
     /// page stays in the sidebar but can't be opened.
     pub fn take_load_errors(&mut self) -> Vec<StoreError> {
         std::mem::take(&mut self.load_errors)
+    }
+
+    /// The pages read since the last call that broke a rule and were
+    /// repaired as they opened, with the rule each broke (ADR 0026).
+    /// Nothing was lost; each is saved repaired with the next save. A
+    /// repair means an editing operation has a bug: the apps log it.
+    pub fn take_page_repairs(&mut self) -> Vec<(DocumentId, InvariantError)> {
+        std::mem::take(&mut self.page_repairs)
     }
 
     /// Records that a document was created or changed.
@@ -599,9 +684,15 @@ impl Workspace {
 
     /// Creates an empty top-level page, listed last in the sidebar, and
     /// returns its id.
+    ///
+    /// In a read-only workspace nothing is created: the id returned
+    /// belongs to no document, so every later call with it finds nothing.
     pub fn create_page(&mut self, title: impl Into<String>) -> DocumentId {
         let page = Page::new(title);
         let page_id = page.id;
+        if self.is_read_only() {
+            return page_id;
+        }
         self.remember_root_documents_before_change();
         self.remember_before_change(page_id);
         self.root_documents.push(page_id);
@@ -628,6 +719,9 @@ impl Workspace {
         block_index: usize,
         title: impl Into<String>,
     ) -> Option<DocumentId> {
+        if self.is_read_only() {
+            return None;
+        }
         // A database lists its rows and a whiteboard its cards: page
         // blocks only go in pages.
         if self.kind_of(parent_id)? != DocumentKind::Page {
@@ -656,6 +750,9 @@ impl Workspace {
     /// every change, it joins the open undo step: Cmd+Z brings the whole
     /// branch back, until the app quits.
     pub fn delete_page(&mut self, page_id: DocumentId) -> Option<PageDeletion> {
+        if self.is_read_only() {
+            return None;
+        }
         let info = self.info(page_id)?;
         let parent = info.parent;
         let in_the_tree = info.trashed_at.is_none();
@@ -829,6 +926,9 @@ impl Workspace {
         page_id: DocumentId,
         edit: impl FnOnce(&mut Page) -> R,
     ) -> Option<R> {
+        if self.is_read_only() {
+            return None;
+        }
         if !self.load(page_id) {
             return None;
         }
@@ -878,9 +978,9 @@ impl Workspace {
     /// Reads a page from the store into the loaded pages. Returns `false`,
     /// keeping the error, if the store can't give it back.
     fn read_page(&mut self, page_id: DocumentId) -> bool {
-        let page = match self.store.load_page(page_id) {
-            Ok(Some(page)) if page.id == page_id => page,
-            Ok(Some(other_page)) => {
+        let (page, broken_rule) = match self.store.load_page_repairing(page_id) {
+            Ok(Some((page, broken_rule))) if page.id == page_id => (page, broken_rule),
+            Ok(Some((other_page, _))) => {
                 self.load_errors.push(StoreError::DamagedIndex(format!(
                     "page {} was saved under the id of page {}",
                     other_page.id.0, page_id.0
@@ -901,6 +1001,11 @@ impl Workspace {
         };
         self.unloaded_property_values.remove(&page_id);
         self.loaded_pages.insert(page_id, page);
+        if let Some(broken_rule) = broken_rule {
+            self.page_repairs.push((page_id, broken_rule));
+            // Saved repaired, so the next opening needs no repair.
+            self.mark_unsaved(page_id);
+        }
         true
     }
 

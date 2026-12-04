@@ -1,8 +1,9 @@
 //! # atelier-core
 //!
-//! The core of Atelier. It holds everything that is not drawing: today the
-//! workspace, the page model, its editing rules, undo, and saving it all to
-//! an encrypted database on disk; later sync.
+//! The core of Atelier. It holds everything that is not drawing: the
+//! workspace and its documents (pages, databases, whiteboards), their
+//! editing rules, undo, saving it all to an encrypted database on disk,
+//! search, backups, export and import; later sync.
 //!
 //! A **workspace** ([`Workspace`]) holds every document of a user, as a
 //! tree: pages, databases and whiteboards, each able to contain others. It keeps a light index of all pages in memory
@@ -34,10 +35,13 @@
 //! | `dates` | [`CalendarDate`], [`TimeOfDay`]: dates in the text, typed with `@` |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
 //! | `whiteboard` | [`Whiteboard`]: an infinite canvas holding cards ([`WhiteboardCard`]) for its sub-documents (ADR 0025) |
-//! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]); the settings ([`WorkspaceSettings`]) |
-//! | `storage` | Saving documents: [`encode_page`], [`decode_page`], [`encode_whiteboard`], [`decode_whiteboard`] (versioned formats), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk) |
+//! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]); the settings ([`WorkspaceSettings`]); the versions behind it ([`WorkspaceVersions`]) |
+//! | `storage` | Saving documents: [`encode_page`], [`decode_page`], [`encode_whiteboard`], [`decode_whiteboard`] (versioned formats), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk), [`BackupFolder`] and [`restore_backup`] (backups, ADR 0032) |
 //! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
+//! | `export` | Exporting documents to Markdown (databases also as CSV) or HTML, images and files decrypted (ADR 0032): [`ExportJob`] |
 //! | `import` | Importing other apps' exports (ADR 0024): [`ExportFiles`] (the archives), [`read_page_export`] (HTML page exports) into an [`ImportedTree`] |
+//! | `search` | Finding documents by title and content (ADR 0027): [`SearchFilter`], [`SearchResult`], [`Excerpt`]; [`Workspace::search`] puts them together |
+//! | `markdown`, `clipboard` | Blocks as Markdown and on the clipboard: [`encode_blocks`], [`decode_blocks`] |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
 //!
 //! ## Text positions
@@ -54,6 +58,7 @@ mod clipboard;
 mod crypto;
 mod database;
 mod dates;
+mod export;
 mod ids;
 mod import;
 mod markdown;
@@ -82,6 +87,7 @@ pub use database::{
     ViewLayout, ViewsEditor, can_group_by, comparable_text,
 };
 pub use dates::{CalendarDate, TimeOfDay};
+pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
 pub use import::{
     ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedDatabase, ImportedDocument,
@@ -98,20 +104,25 @@ pub use search::{
     excerpt, first_match, search_words,
 };
 pub use storage::{
-    DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
-    OpenedFolder, PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError,
-    SCHEMA_VERSION, SqlitePageStore, WHITEBOARD_FORMAT_VERSION, decode_page,
+    AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
+    BackupSource, BackupSummary, DATABASE_FILE_NAME, FIRST_RELEASED_SCHEMA_VERSION, FailedUpgrade,
+    KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder,
+    MissingDatabase, NewerWorkspace, OpenedFolder, OpenedWorkspace, PAGE_FORMAT_VERSION,
+    PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade, SCHEMA_VERSION,
+    SqlitePageStore, UpgradedWorkspace, WHITEBOARD_FORMAT_VERSION, decode_page,
     decode_property_values, decode_whiteboard, encode_page, encode_property_values,
-    encode_whiteboard, open_workspace_folder,
+    encode_whiteboard, inspect_backup, open_workspace_folder, restore_backup,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use whiteboard::{
-    CARD_SPACING, CanvasPoint, Whiteboard, WhiteboardCard, WhiteboardCardKind, WhiteboardError,
+    CARD_SPACING, CanvasOffset, CanvasPoint, Whiteboard, WhiteboardCard, WhiteboardCardKind,
+    WhiteboardError,
 };
 pub use workspace::{
     AssetError, AssetReader, CloseError, DataSourceState, DocumentInfo, DocumentKind, EditKind,
     ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes,
     MANY_ROWS_TO_COPY, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion,
     PagePlace, PageStore, PendingAsset, StoreChanges, StoreError, StoredDocument, TidyUp,
-    ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings, image_size,
+    ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings,
+    WorkspaceUpgrade, WorkspaceVersions, image_size,
 };

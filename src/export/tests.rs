@@ -1,0 +1,475 @@
+//! Tests of whole exports, written to a temporary folder and read back.
+
+use std::path::Path;
+
+use super::plan::follow_link;
+use super::*;
+use crate::block::{Block, BlockKind};
+use crate::caret::Caret;
+use crate::database::{NumberFormat, OptionColor, PropertyType, PropertyValue};
+use crate::whiteboard::CanvasPoint;
+use crate::workspace::ViewSource;
+
+/// A small PNG: only its header is read.
+const IMAGE: &[u8] = b"\x89PNG\r\n\x1a\n kyoto pixels";
+const FILE: &[u8] = b"%PDF-1.7 the itinerary";
+
+/// The documents of [`sample_workspace`].
+struct Sample {
+    workspace: Workspace,
+    trip: DocumentId,
+    temples: DocumentId,
+    books: DocumentId,
+    dune: DocumentId,
+    board: DocumentId,
+    binned: DocumentId,
+    outside: DocumentId,
+}
+
+/// A trip page holding a sub-page, a mention, an image, a file, a styled
+/// line and a view of a database made in it; a books database with
+/// properties; a whiteboard; a page in the Bin; a page outside the trip.
+fn sample_workspace() -> Sample {
+    let mut workspace = Workspace::new();
+    let outside = workspace.create_page("Outside");
+    let trip = workspace.create_page("Trip to Kyoto");
+    let temples = workspace.create_sub_page(trip, 1, "Temples").unwrap();
+    let binned = workspace.create_sub_page(trip, 1, "Binned").unwrap();
+    workspace.delete_page(binned);
+    let image = workspace.add_image(IMAGE.to_vec()).unwrap();
+    let file = workspace.add_file(FILE.to_vec()).unwrap();
+    workspace.edit_page(trip, |page| {
+        page.icon = Some(PageIcon::emoji("⛩️"));
+        page.blocks
+            .push(Block::new(BlockKind::Paragraph, "See  and "));
+        let line = page.blocks.len() - 1;
+        page.insert_mention(Caret::new(line, 4), temples);
+        let end = page.blocks[line].text.len();
+        page.insert_mention(Caret::new(line, end), outside);
+        page.blocks
+            .push(Block::new(BlockKind::Bulleted, "first line\nsecond line"));
+        page.blocks.push(Block::new(BlockKind::Image { image }, ""));
+        page.blocks.push(Block::new(
+            BlockKind::File {
+                file,
+                size: FILE.len() as u64,
+            },
+            "itinerary.pdf",
+        ));
+        page.blocks
+            .push(Block::new(BlockKind::Paragraph, "Tom & Jerry <3"));
+    });
+    let block_count = workspace.page(trip).unwrap().blocks.len();
+    workspace
+        .create_database_view(
+            trip,
+            block_count - 1,
+            ViewSource::New {
+                title: "Budget".to_string(),
+            },
+        )
+        .unwrap();
+
+    let books = workspace.create_database("Books");
+    let status = workspace
+        .add_property(
+            books,
+            "Status",
+            PropertyType::Select {
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+    let read = workspace
+        .add_option(books, status, "Read", OptionColor::Green)
+        .unwrap();
+    let price = workspace
+        .add_property(
+            books,
+            "Price",
+            PropertyType::Number {
+                format: NumberFormat::default(),
+            },
+        )
+        .unwrap();
+    let dune = workspace.add_database_row(books, "Dune").unwrap();
+    workspace
+        .set_property_value(dune, status, PropertyValue::Select(read))
+        .unwrap();
+    workspace
+        .set_property_value(dune, price, PropertyValue::Number(9.5))
+        .unwrap();
+    workspace
+        .add_database_row(books, "Hyperion, part 1")
+        .unwrap();
+
+    let board = workspace.create_whiteboard("Ideas");
+    workspace
+        .create_on_whiteboard(
+            board,
+            crate::workspace::DocumentKind::Page,
+            "A card",
+            CanvasPoint::new(100.0, 40.0),
+        )
+        .unwrap();
+    Sample {
+        workspace,
+        trip,
+        temples,
+        books,
+        dune,
+        board,
+        binned,
+        outside,
+    }
+}
+
+/// Runs a whole export into `folder/Export`.
+fn export(
+    workspace: &mut Workspace,
+    roots: &[DocumentId],
+    format: ExportFormat,
+    folder: &Path,
+) -> ExportReport {
+    ExportJob::new(workspace, roots, format, &folder.join("Export"))
+        .unwrap()
+        .run(workspace)
+        .unwrap()
+}
+
+fn read(folder: &Path, path: &str) -> String {
+    std::fs::read_to_string(folder.join("Export").join(path))
+        .unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+/// Every relative link of `text` (in `(…)` for Markdown, `href="…"` and
+/// `src="…"` for HTML) that isn't a web address.
+fn local_links(text: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    for (opening, closing) in [("](", ')'), ("href=\"", '"'), ("src=\"", '"')] {
+        let mut rest = text;
+        while let Some(start) = rest.find(opening) {
+            let after = &rest[start + opening.len()..];
+            let end = after.find(closing).unwrap_or(after.len());
+            let link = &after[..end];
+            if !link.contains("://") && !link.starts_with("mailto:") {
+                links.push(link.replace("&amp;", "&"));
+            }
+            rest = &after[end..];
+        }
+    }
+    links
+}
+
+/// Checks that every link of every file of the export leads to a file.
+fn check_links(folder: &Path) {
+    let root = folder.join("Export");
+    let mut pending = vec![root.clone()];
+    let mut checked = 0;
+    while let Some(current) = pending.pop() {
+        for entry in std::fs::read_dir(&current).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let relative = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            if !(relative.ends_with(".md") || relative.ends_with(".html")) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for link in local_links(&text) {
+                let target = follow_link(&relative, &link);
+                assert!(
+                    root.join(&target).exists(),
+                    "{relative} links to {link}, which isn't there"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0, "some links were checked");
+}
+
+#[test]
+fn a_markdown_export_writes_the_tree_with_working_links() {
+    let mut sample = sample_workspace();
+    let folder = tempfile::tempdir().unwrap();
+    let report = export(
+        &mut sample.workspace,
+        &[sample.trip, sample.books, sample.board],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    // Trip, Temples, Budget; Books, Dune, Hyperion; Ideas, A card.
+    assert_eq!(report.documents, 8);
+    assert_eq!(report.attachments, 2);
+    assert_eq!(report.missing_attachments, 0);
+
+    let trip = read(folder.path(), "Trip to Kyoto.md");
+    assert!(
+        trip.starts_with("---\nicon: \"⛩️\"\n---\n# Trip to Kyoto\n"),
+        "{trip}"
+    );
+    assert!(
+        trip.contains("[Temples](Trip%20to%20Kyoto/Temples.md)"),
+        "{trip}"
+    );
+    assert!(trip.contains("See [Temples](Trip%20to%20Kyoto/Temples.md) and @Outside"));
+    assert!(
+        trip.contains("\n\n- first line<br>second line\n\n"),
+        "{trip}"
+    );
+    assert!(trip.contains("![](attachments/image-"), "{trip}");
+    assert!(trip.contains("[itinerary.pdf](attachments/itinerary.pdf)"));
+    assert!(
+        trip.contains("[Budget](Trip%20to%20Kyoto/Budget.md)"),
+        "{trip}"
+    );
+    assert!(!trip.contains("Binned"));
+    assert_eq!(
+        std::fs::read(folder.path().join("Export/attachments/itinerary.pdf")).unwrap(),
+        FILE
+    );
+
+    let dune = read(folder.path(), "Books/Dune.md");
+    assert!(
+        dune.starts_with("---\nStatus: \"Read\"\nPrice: 9.5\n---\n# Dune\n"),
+        "{dune}"
+    );
+    let books = read(folder.path(), "Books.md");
+    assert!(books.contains("| Name | Status | Price |"), "{books}");
+    assert!(
+        books.contains("| [Dune](Books/Dune.md) | Read | 9.5 |"),
+        "{books}"
+    );
+    assert!(books.contains("[All rows and properties (CSV)](Books.csv)"));
+    assert_eq!(
+        read(folder.path(), "Books.csv"),
+        "\u{feff}Name,Status,Price\r\nDune,Read,9.5\r\n\"Hyperion, part 1\",,\r\n"
+    );
+    let ideas = read(folder.path(), "Ideas.md");
+    assert_eq!(ideas, "# Ideas\n\n- [A card](Ideas/A%20card.md)\n");
+    check_links(folder.path());
+}
+
+#[test]
+fn an_html_export_is_a_site_with_an_index() {
+    let mut sample = sample_workspace();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.trip, sample.books, sample.board],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let trip = read(folder.path(), "Trip to Kyoto.html");
+    assert!(trip.contains("<link rel=\"stylesheet\" href=\"style.css\">"));
+    assert!(trip.contains("<h1 class=\"title\">Trip to Kyoto</h1>"));
+    assert!(trip.contains("Tom &amp; Jerry &lt;3"), "text is escaped");
+    assert!(trip.contains("first line<br>second line"));
+    assert!(
+        trip.contains("<a class=\"mention\" href=\"Trip%20to%20Kyoto/Temples.html\">Temples</a>")
+    );
+    assert!(trip.contains("@Outside"));
+    assert!(!trip.contains("<script"));
+    let temples = read(folder.path(), "Trip to Kyoto/Temples.html");
+    assert!(temples.contains("href=\"../style.css\""));
+    assert!(temples.contains("<a href=\"../Trip%20to%20Kyoto.html\">Trip to Kyoto</a>"));
+    let dune = read(folder.path(), "Books/Dune.html");
+    assert!(
+        dune.contains("<tr><th>Status</th><td>Read</td></tr>"),
+        "{dune}"
+    );
+    let index = read(folder.path(), "index.html");
+    assert!(index.contains("<a href=\"Books/Dune.html\">Dune</a>"));
+    assert!(read(folder.path(), "Ideas.html").contains("class=\"card\""));
+    assert!(read(folder.path(), "style.css").contains("--depth"));
+    check_links(folder.path());
+}
+
+#[test]
+fn a_sub_page_exported_alone_mentions_its_parent_by_title() {
+    let mut sample = sample_workspace();
+    sample.workspace.edit_page(sample.temples, |page| {
+        page.insert_mention(Caret::new(1, 0), sample.trip);
+    });
+    let folder = tempfile::tempdir().unwrap();
+    let report = export(
+        &mut sample.workspace,
+        &[sample.temples],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    assert_eq!(report.documents, 1);
+    assert!(read(folder.path(), "Temples.md").contains("@Trip to Kyoto"));
+}
+
+#[test]
+fn the_bin_and_unknown_documents_are_not_exported() {
+    let mut sample = sample_workspace();
+    let folder = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        ExportJob::new(
+            &sample.workspace,
+            &[sample.binned, DocumentId::new()],
+            ExportFormat::Markdown,
+            &folder.path().join("Export"),
+        ),
+        Err(ExportError::NothingToExport)
+    ));
+    let roots = sample.workspace.root_documents().to_vec();
+    let report = export(
+        &mut sample.workspace,
+        &roots,
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    assert_eq!(report.documents, 9, "every document but the binned page");
+    let _ = (sample.dune, sample.outside);
+}
+
+#[test]
+fn an_export_never_mixes_with_other_files() {
+    let sample = sample_workspace();
+    let folder = tempfile::tempdir().unwrap();
+    let destination = folder.path().join("Export");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(destination.join("notes.txt"), "mine").unwrap();
+    assert!(matches!(
+        ExportJob::new(
+            &sample.workspace,
+            &[sample.trip],
+            ExportFormat::Html,
+            &destination
+        ),
+        Err(ExportError::DestinationNotEmpty(_))
+    ));
+}
+
+#[test]
+fn an_export_is_hidden_until_it_is_whole() {
+    let mut sample = sample_workspace();
+    let folder = tempfile::tempdir().unwrap();
+    let destination = folder.path().join("Export");
+    let mut job = ExportJob::new(
+        &sample.workspace,
+        &[sample.trip],
+        ExportFormat::Markdown,
+        &destination,
+    )
+    .unwrap();
+    // One document per call, with a deadline already past.
+    assert!(!job.work(&mut sample.workspace, Instant::now()).unwrap());
+    assert_eq!(job.progress(), ExportProgress { done: 1, total: 3 });
+    assert!(!destination.exists());
+    job.cancel().unwrap();
+    assert_eq!(
+        std::fs::read_dir(folder.path()).unwrap().count(),
+        0,
+        "nothing left"
+    );
+}
+
+#[test]
+fn an_export_can_go_into_an_empty_folder_but_not_into_the_workspace() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let mut store = crate::storage::SqlitePageStore::open(&path).unwrap();
+    store
+        .set_workspace_id(crate::ids::WorkspaceId::new())
+        .unwrap();
+    let mut workspace = Workspace::open(store).unwrap();
+    let page = workspace.create_page("Page");
+    workspace.save_changes().unwrap();
+    assert_eq!(
+        ExportJob::new(
+            &workspace,
+            &[page],
+            ExportFormat::Markdown,
+            &folder.path().join("exports/../Export"),
+        )
+        .err(),
+        Some(ExportError::InsideWorkspace)
+    );
+    let elsewhere = tempfile::tempdir().unwrap();
+    let report = export(
+        &mut workspace,
+        &[page],
+        ExportFormat::Markdown,
+        elsewhere.path(),
+    );
+    assert_eq!(report.documents, 1);
+}
+
+/// The types of blocks Markdown has.
+fn markdown_kind() -> impl proptest::strategy::Strategy<Value = BlockKind> {
+    use proptest::prelude::*;
+    prop_oneof![
+        Just(BlockKind::Paragraph),
+        Just(BlockKind::Heading1),
+        Just(BlockKind::Heading2),
+        Just(BlockKind::Heading3),
+        Just(BlockKind::Heading4),
+        Just(BlockKind::Bulleted),
+        Just(BlockKind::Numbered),
+        Just(BlockKind::Todo { checked: false }),
+        Just(BlockKind::Todo { checked: true }),
+        Just(BlockKind::Quote),
+        Just(BlockKind::Divider),
+        Just(BlockKind::Code),
+        Just(BlockKind::Equation),
+    ]
+}
+
+proptest::proptest! {
+    /// A page of the types Markdown has, with plain text, exported then
+    /// read back as Markdown gives the same types, texts and nesting: the
+    /// empty lines an export puts between blocks change nothing.
+    #[test]
+    fn a_page_exported_to_markdown_reads_back_the_same(
+        lines in proptest::collection::vec(
+            (markdown_kind(), "[a-zé][a-zé ]{0,10}[a-zé]", 0..4usize),
+            1..12,
+        ),
+    ) {
+        let mut blocks: Vec<Block> = lines
+            .into_iter()
+            .map(|(kind, text, depth)| {
+                let text = if kind == BlockKind::Divider { String::new() } else { text };
+                Block::new(kind, text).at_depth(depth)
+            })
+            .collect();
+        // Depths the tree allows: at most one level under a block that can
+        // have children, and the first block at the top.
+        for index in 0..blocks.len() {
+            let deepest = match index.checked_sub(1).map(|above| &blocks[above]) {
+                None => 0,
+                Some(above) if above.kind.can_have_children() => above.depth + 1,
+                Some(above) => above.depth,
+            };
+            blocks[index].depth = blocks[index].depth.min(deepest);
+        }
+        let mut workspace = Workspace::new();
+        let page = workspace.create_page("Exported");
+        workspace.edit_page(page, |exported| {
+            exported.blocks.truncate(1);
+            exported.blocks.extend(blocks.iter().cloned());
+        });
+        let folder = tempfile::tempdir().unwrap();
+        export(&mut workspace, &[page], ExportFormat::Markdown, folder.path());
+        let read_back = crate::markdown::blocks_from_markdown(&read(folder.path(), "Exported.md"));
+        let shape = |blocks: &[Block]| {
+            blocks
+                .iter()
+                .map(|block| (block.kind, block.text.clone(), block.depth))
+                .collect::<Vec<_>>()
+        };
+        proptest::prop_assert_eq!(read_back[0].text.as_str(), "Exported");
+        proptest::prop_assert_eq!(shape(&read_back[1..]), shape(&blocks));
+    }
+}

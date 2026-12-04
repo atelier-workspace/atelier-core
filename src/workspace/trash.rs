@@ -25,6 +25,9 @@ impl Workspace {
     /// page or an empty group. Like every change, it joins the open undo
     /// step, so one undo brings everything back.
     pub fn delete_blocks(&mut self, page_id: DocumentId, range: Range<usize>) -> Option<Caret> {
+        if self.is_read_only() {
+            return None;
+        }
         let page = self.open_page(page_id)?;
         let group = page.whole_group(&range)?;
         let sub_pages: Vec<DocumentId> = page.blocks[group.clone()]
@@ -59,6 +62,9 @@ impl Workspace {
     ///
     /// Like every change, it joins the open undo step.
     pub fn move_to_trash(&mut self, page_id: DocumentId) -> Option<PageDeletion> {
+        if self.is_read_only() {
+            return None;
+        }
         let info = self.info(page_id)?;
         if info.trashed_at.is_some() {
             return None;
@@ -118,6 +124,9 @@ impl Workspace {
     /// Returns `None` too, and changes nothing, for a page that isn't in the
     /// trash itself: check [`Workspace::trash`] first.
     pub fn restore(&mut self, page_id: DocumentId) -> Option<Option<DocumentId>> {
+        if self.is_read_only() {
+            return None;
+        }
         let info = self.info(page_id)?;
         info.trashed_at?;
         let new_parent = info
@@ -149,6 +158,9 @@ impl Workspace {
     /// Deletes every page of the trash for good, with their sub-pages.
     /// Returns how many pages the trash listed.
     pub fn empty_trash(&mut self) -> usize {
+        if self.is_read_only() {
+            return 0;
+        }
         let trashed = self.trash();
         for &page_id in &trashed {
             self.delete_page(page_id);

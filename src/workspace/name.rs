@@ -26,6 +26,9 @@ impl Workspace {
     /// assert_eq!(workspace.name(), "Home");
     /// ```
     pub fn rename_workspace(&mut self, new_name: &str) {
+        if self.is_read_only() {
+            return;
+        }
         let new_name = new_name.trim();
         if new_name.is_empty() || new_name == self.name {
             return;

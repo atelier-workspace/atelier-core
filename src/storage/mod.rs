@@ -6,16 +6,28 @@
 //!   old saves stay readable; a whiteboard the same way
 //!   ([`encode_whiteboard`], [`decode_whiteboard`]);
 //! - `sqlite`: the database of a workspace ([`SqlitePageStore`]);
+//! - `backup`: backups of a workspace, and restoring one
+//!   ([`BackupFolder`], [`restore_backup`], ADR 0032);
 //! - `folder`: a workspace on disk, encrypted and locked
-//!   ([`open_workspace_folder`]).
+//!   ([`open_workspace_folder`]);
+//! - `migrations`: upgrading a workspace saved by an older release
+//!   ([`FIRST_RELEASED_SCHEMA_VERSION`], ADR 0037).
 
+mod backup;
 mod folder;
 mod format;
+mod migrations;
 mod sqlite;
 
+pub use backup::{
+    AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
+    BackupSource, BackupSummary, KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS, inspect_backup,
+    restore_backup,
+};
 pub use folder::{
-    DATABASE_FILE_NAME, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
-    OpenedFolder, open_workspace_folder,
+    DATABASE_FILE_NAME, FailedUpgrade, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder,
+    MissingDatabase, NewerWorkspace, OpenedFolder, OpenedWorkspace, PendingUpgrade,
+    UpgradedWorkspace, open_workspace_folder,
 };
 
 pub use format::{
@@ -23,5 +35,6 @@ pub use format::{
     WHITEBOARD_FORMAT_VERSION, decode_page, decode_property_values, decode_whiteboard, encode_page,
     encode_property_values, encode_whiteboard,
 };
-pub(crate) use format::{decode_settings, encode_settings};
+pub(crate) use format::{decode_page_repairing, decode_settings, encode_settings};
+pub use migrations::FIRST_RELEASED_SCHEMA_VERSION;
 pub use sqlite::{SCHEMA_VERSION, SqlitePageStore};

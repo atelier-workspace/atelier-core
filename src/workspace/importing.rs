@@ -133,7 +133,12 @@ impl ImportJob {
 
     /// Works until `deadline` (or the end), and returns whether everything
     /// is built: [`ImportJob::finish`] can then be called.
+    ///
+    /// A read-only workspace takes nothing: the job is done at once.
     pub fn work(&mut self, workspace: &mut Workspace, deadline: Instant) -> bool {
+        if workspace.is_read_only() {
+            return true;
+        }
         loop {
             if let Some(database) = self.to_read.pop() {
                 self.writer.read_database(&mut self.export, database);
@@ -197,7 +202,17 @@ impl ImportJob {
     /// first if [`ImportJob::work`] didn't), and returns the report. Like
     /// every change, it joins the open undo step: one undo step brings the
     /// workspace back to before the import.
+    ///
+    /// A read-only workspace takes nothing: the report says so, with
+    /// nothing created.
     pub fn finish(mut self, workspace: &mut Workspace) -> ImportReport {
+        if workspace.is_read_only() {
+            return ImportReport {
+                created: Vec::new(),
+                pages: Vec::new(),
+                notes: vec!["the workspace is read-only: nothing was imported".to_string()],
+            };
+        }
         while !self.work(
             workspace,
             Instant::now() + std::time::Duration::from_secs(3600),
@@ -228,6 +243,9 @@ impl Workspace {
     /// [`ImportJob`], which the apps use to show progress). Refused,
     /// changing nothing, when the export holds nothing to import.
     pub fn import_export(&mut self, export: ExportFiles) -> Result<ImportReport, ImportError> {
+        if self.is_read_only() {
+            return Err(ImportError::ReadOnly);
+        }
         Ok(ImportJob::new(export, ImportDestination::TopLevel)?.finish(self))
     }
 }

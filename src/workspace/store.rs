@@ -17,13 +17,14 @@ use std::time::Instant;
 use super::DocumentKind;
 use super::WorkspaceSettings;
 use super::assets::{AssetReader, ReadStoredAssets};
+use super::versions::WorkspaceVersions;
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
-use crate::page::{Page, PageCover, PageIcon, ViewBlock};
+use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
 use crate::search::{SearchableText, title_holds_words};
 use crate::storage::{
-    PageFormatError, decode_page, decode_property_values, decode_settings, decode_whiteboard,
-    encode_page, encode_property_values, encode_settings, encode_whiteboard,
+    PageFormatError, decode_page, decode_page_repairing, decode_property_values, decode_settings,
+    decode_whiteboard, encode_page, encode_property_values, encode_settings, encode_whiteboard,
 };
 use crate::whiteboard::Whiteboard;
 use uuid::Uuid;
@@ -142,7 +143,7 @@ pub enum StoreError {
     OlderPrototypeDatabase {
         /// The version of the database's layout.
         found: u32,
-        /// The version this build reads.
+        /// The oldest version this build reads.
         supported: u32,
     },
     /// The database was created by a newer version of Atelier.
@@ -151,6 +152,9 @@ pub enum StoreError {
         found: u32,
         /// The newest version this build knows.
         supported: u32,
+        /// The version of Atelier that last upgraded it (`0.3.0`), if the
+        /// database says (ADR 0037).
+        written_by: Option<String>,
     },
     /// The list of documents is damaged (an id of the wrong size, an
     /// unknown kind of document, a page saved under another id…).
@@ -160,12 +164,19 @@ pub enum StoreError {
     /// The documents are readable but don't form a valid tree (a missing
     /// parent, a cycle…).
     InconsistentIndex(super::WorkspaceError),
+    /// The workspace is read-only (a newer Atelier's, ADR 0039): nothing
+    /// is ever written to it.
+    ReadOnly,
 }
 
 impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::Database(message) => write!(formatter, "the database failed: {message}"),
+            StoreError::ReadOnly => write!(
+                formatter,
+                "the workspace is read-only: a newer Atelier updated it"
+            ),
             StoreError::CannotDecrypt => {
                 write!(formatter, "the key doesn't open this workspace's database")
             }
@@ -182,7 +193,19 @@ impl fmt::Display for StoreError {
                 formatter,
                 "the workspace was saved by an older prototype of Atelier (layout {found}, this version only reads {supported}): create a new workspace"
             ),
-            StoreError::NewerDatabase { found, supported } => write!(
+            StoreError::NewerDatabase {
+                found,
+                supported,
+                written_by: Some(version),
+            } => write!(
+                formatter,
+                "the workspace was upgraded by Atelier {version}, a newer version (layout {found}, this version reads up to {supported})"
+            ),
+            StoreError::NewerDatabase {
+                found,
+                supported,
+                written_by: None,
+            } => write!(
                 formatter,
                 "the workspace was saved by a newer version of Atelier (layout {found}, this version reads up to {supported})"
             ),
@@ -221,6 +244,17 @@ pub trait PageStore {
     /// store doesn't hold it.
     fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError>;
 
+    /// [`load_page`](PageStore::load_page), repairing a broken rule that
+    /// can be repaired without losing anything (ADR 0026): the page, and
+    /// the rule it broke if it broke one. What the workspace uses to open a
+    /// page. The default repairs nothing.
+    fn load_page_repairing(
+        &self,
+        page_id: DocumentId,
+    ) -> Result<Option<(Page, Option<InvariantError>)>, StoreError> {
+        Ok(self.load_page(page_id)?.map(|page| (page, None)))
+    }
+
     /// The content of a whiteboard, `Ok(None)` if the store doesn't hold
     /// it. Asking for a page here (or for a whiteboard with
     /// [`load_page`](PageStore::load_page)) reports a damaged document.
@@ -242,6 +276,12 @@ pub trait PageStore {
     /// The workspace's name, `Ok(None)` if it was never named.
     fn load_workspace_name(&self) -> Result<Option<String>, StoreError>;
 
+    /// Which versions of Atelier made and changed the workspace. A store
+    /// that keeps no history (in memory) gives this build's format alone.
+    fn load_versions(&self) -> Result<WorkspaceVersions, StoreError> {
+        Ok(WorkspaceVersions::default())
+    }
+
     /// The bytes of an asset (an image), `Ok(None)` if the store doesn't
     /// hold it.
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError>;
@@ -250,6 +290,21 @@ pub trait PageStore {
     /// store can't offer one (the workspace then reads them itself).
     fn asset_reader(&self) -> Option<AssetReader> {
         None
+    }
+
+    /// Whether the store refuses every write (ADR 0039): the workspace
+    /// then refuses every edit too ([`Workspace::is_read_only`]). The
+    /// default store writes.
+    ///
+    /// [`Workspace::is_read_only`]: super::Workspace::is_read_only
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    /// What a backup of this store copies (its database file and key),
+    /// `Ok(None)` for a store that isn't a file (ADR 0032).
+    fn backup_source(&self) -> Result<Option<crate::storage::BackupSource>, StoreError> {
+        Ok(None)
     }
 
     /// Deletes every asset but `kept`, and returns how many went.
@@ -283,6 +338,87 @@ pub trait PageStore {
     /// Saves every change at once, or none of them. The search index
     /// follows: saved documents are indexed again, removed ones leave it.
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError>;
+}
+
+/// A store that reads through another one and refuses every write: what
+/// [`Workspace::into_read_only`] puts in place of a workspace's store.
+///
+/// [`Workspace::into_read_only`]: super::Workspace::into_read_only
+pub(super) struct ReadOnlyStore(pub(super) Box<dyn PageStore>);
+
+impl PageStore for ReadOnlyStore {
+    fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
+        self.0.load_index()
+    }
+
+    fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError> {
+        self.0.load_page(page_id)
+    }
+
+    fn load_page_repairing(
+        &self,
+        page_id: DocumentId,
+    ) -> Result<Option<(Page, Option<InvariantError>)>, StoreError> {
+        self.0.load_page_repairing(page_id)
+    }
+
+    fn load_whiteboard(&self, whiteboard_id: DocumentId) -> Result<Option<Whiteboard>, StoreError> {
+        self.0.load_whiteboard(whiteboard_id)
+    }
+
+    fn load_property_values(
+        &self,
+        page_ids: &[DocumentId],
+    ) -> Result<Vec<(DocumentId, PagePropertiesValues)>, StoreError> {
+        self.0.load_property_values(page_ids)
+    }
+
+    fn load_settings(&self) -> Result<Option<WorkspaceSettings>, StoreError> {
+        self.0.load_settings()
+    }
+
+    fn load_workspace_name(&self) -> Result<Option<String>, StoreError> {
+        self.0.load_workspace_name()
+    }
+
+    fn load_versions(&self) -> Result<WorkspaceVersions, StoreError> {
+        self.0.load_versions()
+    }
+
+    fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.load_asset(asset_id)
+    }
+
+    fn asset_reader(&self) -> Option<AssetReader> {
+        self.0.asset_reader()
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn remove_assets_except(&mut self, _kept: &[AssetId]) -> Result<usize, StoreError> {
+        Err(StoreError::ReadOnly)
+    }
+
+    fn tidy_up(&mut self, _kept: &[AssetId], _deadline: Instant) -> Result<TidyUp, StoreError> {
+        Err(StoreError::ReadOnly)
+    }
+
+    fn search_content(&self, words: &[String]) -> Result<Vec<DocumentId>, StoreError> {
+        self.0.search_content(words)
+    }
+
+    fn load_searchable_text(
+        &self,
+        document_id: DocumentId,
+    ) -> Result<Option<SearchableText>, StoreError> {
+        self.0.load_searchable_text(document_id)
+    }
+
+    fn save_changes(&mut self, _changes: &StoreChanges<'_>) -> Result<(), StoreError> {
+        Err(StoreError::ReadOnly)
+    }
 }
 
 /// What tidying a store up did (see [`PageStore::tidy_up`]).
@@ -349,6 +485,25 @@ impl ReadStoredAssets for MemoryAssets {
     }
 }
 
+impl MemoryPageStore {
+    /// `page` with the property values saved for it.
+    fn with_property_values(
+        &self,
+        page_id: DocumentId,
+        mut page: Page,
+    ) -> Result<Page, StoreError> {
+        if let Some(bytes) = self
+            .rows
+            .get(&page_id)
+            .and_then(|row| row.property_values.as_ref())
+        {
+            page.properties = decode_property_values(bytes)
+                .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        }
+        Ok(page)
+    }
+}
+
 impl PageStore for MemoryPageStore {
     fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
         let mut rows: Vec<&MemoryRow> = self.rows.values().collect();
@@ -360,13 +515,24 @@ impl PageStore for MemoryPageStore {
         let Some(row) = self.rows.get(&page_id) else {
             return Ok(None);
         };
-        let mut page =
+        let page =
             decode_page(&row.content).map_err(|error| StoreError::DamagedPage(page_id, error))?;
-        if let Some(bytes) = &row.property_values {
-            page.properties = decode_property_values(bytes)
-                .map_err(|error| StoreError::DamagedPage(page_id, error))?;
-        }
-        Ok(Some(page))
+        self.with_property_values(page_id, page).map(Some)
+    }
+
+    fn load_page_repairing(
+        &self,
+        page_id: DocumentId,
+    ) -> Result<Option<(Page, Option<InvariantError>)>, StoreError> {
+        let Some(row) = self.rows.get(&page_id) else {
+            return Ok(None);
+        };
+        let (page, broken_rule) = decode_page_repairing(&row.content)
+            .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        Ok(Some((
+            self.with_property_values(page_id, page)?,
+            broken_rule,
+        )))
     }
 
     fn load_whiteboard(&self, whiteboard_id: DocumentId) -> Result<Option<Whiteboard>, StoreError> {
@@ -616,10 +782,20 @@ mod tests {
         assert_eq!(
             StoreError::NewerDatabase {
                 found: 3,
-                supported: 1
+                supported: 1,
+                written_by: None,
             }
             .to_string(),
             "the workspace was saved by a newer version of Atelier (layout 3, this version reads up to 1)"
+        );
+        assert_eq!(
+            StoreError::NewerDatabase {
+                found: 3,
+                supported: 1,
+                written_by: Some("0.3.0".to_string()),
+            }
+            .to_string(),
+            "the workspace was upgraded by Atelier 0.3.0, a newer version (layout 3, this version reads up to 1)"
         );
         assert_eq!(
             StoreError::OlderPrototypeDatabase {

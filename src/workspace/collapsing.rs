@@ -60,6 +60,9 @@ impl Workspace {
         page_id: DocumentId,
         range: Range<usize>,
     ) -> Option<DocumentId> {
+        if self.is_read_only() {
+            return None;
+        }
         if self.kind_of(page_id)? != DocumentKind::Page || self.is_in_trash(page_id) {
             return None;
         }
@@ -88,6 +91,10 @@ impl Workspace {
             .flatten()?;
         new_page.blocks.truncate(1);
         new_page.blocks.extend(taken);
+        // A group can start deeper than it ends (from a child down to a
+        // top-level block): its first blocks would sit too deep under the
+        // title, so they move up, as pasted blocks do.
+        new_page.normalize_depths();
         self.remember_before_change(new_page_id);
         self.add_loaded_page(new_page);
         for document_id in moved_documents {
@@ -132,6 +139,9 @@ impl Workspace {
         whiteboard_id: DocumentId,
         documents: &[DocumentId],
     ) -> Option<DocumentId> {
+        if self.is_read_only() {
+            return None;
+        }
         if self.kind_of(whiteboard_id)? != DocumentKind::Whiteboard
             || self.is_in_trash(whiteboard_id)
             || documents.is_empty()
@@ -243,6 +253,19 @@ mod tests {
         assert_eq!(page.blocks[1].kind.linked_page(), Some(new_page));
         assert_eq!(workspace.info(new_page).unwrap().title, "");
         assert_eq!(workspace.info(new_page).unwrap().parent, Some(trip));
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_group_starting_deeper_than_it_ends_moves_up_in_the_new_page() {
+        let (mut workspace, trip, _) = trip();
+        // From "temples" (inside Kyoto) down to "Osaka" (top level).
+        let new_page = workspace.collapse_blocks_to_page(trip, 2..5).unwrap();
+        let depths: Vec<usize> = texts(&workspace, new_page)
+            .into_iter()
+            .map(|(_, depth)| depth)
+            .collect();
+        assert!(depths.iter().all(|&depth| depth == 0), "{depths:?}");
         assert_eq!(workspace.validate(), Ok(()));
     }
 

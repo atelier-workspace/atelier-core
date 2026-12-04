@@ -51,17 +51,22 @@ use crate::crypto::WorkspaceKey;
 use crate::database::PagePropertiesValues;
 use crate::ids::WorkspaceId;
 use crate::ids::{AssetId, DocumentId};
-use crate::page::{Page, PageCover, PageIcon};
+use crate::page::{InvariantError, Page, PageCover, PageIcon};
 use crate::search::SearchableText;
+use crate::storage::BackupSource;
 use crate::storage::encode_settings;
+use crate::storage::migrations::{
+    APP_VERSION, READABLE_FROM_LAYOUT_ROW, STEPS, readable_from_layout,
+};
 use crate::storage::{
-    decode_page, decode_property_values, decode_whiteboard, encode_page, encode_property_values,
-    encode_whiteboard,
+    decode_page, decode_page_repairing, decode_property_values, decode_whiteboard, encode_page,
+    encode_property_values, encode_whiteboard,
 };
 use crate::whiteboard::Whiteboard;
 use crate::workspace::{
     AssetReader, DocumentKind, PageStore, ReadStoredAssets, StoreChanges, StoreError,
-    StoredDocument, TidyUp, WorkspaceSettings, settings_from_bytes,
+    StoredDocument, TidyUp, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
+    settings_from_bytes, time_from_text,
 };
 
 /// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
@@ -69,8 +74,10 @@ use crate::workspace::{
 const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 
 /// The version of the database layout this build writes and reads. Raised
-/// whenever a table changes. Until the first release, older layouts are
-/// refused rather than migrated (ADR 0009).
+/// whenever a table or an encoded shape changes (ADR 0037). Until the
+/// first release, older layouts are refused rather than migrated (ADR
+/// 0009); from then on, each raise comes with a step in
+/// `storage::migrations`.
 ///
 /// - 1: `pages`, `page_content`, `meta`;
 /// - 2: `page_properties_values` added (databases, ADR 0008);
@@ -145,7 +152,7 @@ fn kind_name(kind: DocumentKind) -> &'static str {
 
 /// The document kind named `name` in the `kind` column, `None` for a name
 /// this build doesn't know.
-fn kind_from_name(name: &str) -> Option<DocumentKind> {
+pub(super) fn kind_from_name(name: &str) -> Option<DocumentKind> {
     match name {
         "page" => Some(DocumentKind::Page),
         "database" => Some(DocumentKind::Database),
@@ -173,6 +180,9 @@ pub struct SqlitePageStore {
     /// Reads the assets from other threads, through its own connection;
     /// `None` for a database in memory, which no other connection sees.
     asset_reader: Option<Arc<SqliteAssetReader>>,
+    /// Opened read-only ([`SqlitePageStore::open_read_only`]): every
+    /// write is refused with [`StoreError::ReadOnly`].
+    read_only: bool,
 }
 
 impl Drop for SqlitePageStore {
@@ -194,6 +204,10 @@ impl Drop for SqlitePageStore {
 struct SqliteAssetReader {
     path: PathBuf,
     key: Option<WorkspaceKey>,
+    /// The `file:` address to open instead of `path`, for a read-only
+    /// store: the same as the store's, so reading an image writes nothing
+    /// either ([`SqlitePageStore::open_read_only`]).
+    read_only_address: Option<String>,
     connection: Mutex<ReaderConnection>,
 }
 
@@ -210,12 +224,20 @@ enum ReaderConnection {
 impl SqliteAssetReader {
     /// Opens the read-only connection, with the workspace's key.
     fn open(&self) -> Result<Connection, StoreError> {
-        let connection = Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )
+        let connection = match &self.read_only_address {
+            Some(address) => Connection::open_with_flags(
+                address,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            ),
+            None => Connection::open_with_flags(
+                &self.path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            ),
+        }
         .map_err(database_error)?;
         if let Some(key) = &self.key {
             connection
@@ -320,6 +342,70 @@ impl SqlitePageStore {
         Self::open_file(path, Some(key))
     }
 
+    /// Opens the database at `path`, encrypted with `key`, **read-only**:
+    /// the database of a newer Atelier that this version can still read
+    /// (ADR 0039). Every write of the store is refused with
+    /// [`StoreError::ReadOnly`], and the connection itself can't write:
+    ///
+    /// - usually the newer Atelier closed the workspace, leaving no
+    ///   write-ahead log: the file is opened as immutable, and nothing in
+    ///   the folder changes, not even SQLite's lock files. The folder lock
+    ///   makes sure no other app writes meanwhile;
+    /// - if it stopped without closing, its last saves are still in the
+    ///   log (`workspace.db-wal`), which an immutable file would ignore:
+    ///   the file is then opened read-only. The database and the log stay
+    ///   as they are; SQLite only rebuilds its index of the log
+    ///   (`workspace.db-shm`), which it rebuilds at any opening anyway.
+    ///
+    /// Sets no pragma but the key. Doesn't check the layout version: the
+    /// caller has checked that this version can read it. Fails with
+    /// [`StoreError::CannotDecrypt`] if the key doesn't open the file.
+    pub(crate) fn open_read_only(path: &Path, key: &WorkspaceKey) -> Result<Self, StoreError> {
+        let log_path = sibling(path, "wal");
+        let has_log = std::fs::metadata(&log_path).is_ok_and(|metadata| metadata.len() > 0);
+        let address = if has_log {
+            file_address(path, "mode=ro")
+        } else {
+            file_address(path, "immutable=1")
+        };
+        let connection = Connection::open_with_flags(
+            address.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(database_error)?;
+        connection
+            .pragma_update(None, "key", key.sqlcipher_raw_key().as_str())
+            .map_err(database_error)?;
+        connection
+            .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .map_err(|error| match error.sqlite_error_code() {
+                Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
+                _ => database_error(error),
+            })?;
+        Ok(Self {
+            connection,
+            _folder_lock: None,
+            asset_reader: Some(Arc::new(SqliteAssetReader {
+                path: path.to_path_buf(),
+                key: Some(key.clone()),
+                read_only_address: Some(address),
+                connection: Mutex::new(ReaderConnection::NotOpened),
+            })),
+            read_only: true,
+        })
+    }
+
+    /// Refuses a write if the store is read-only.
+    fn check_writable(&self) -> Result<(), StoreError> {
+        if self.read_only {
+            Err(StoreError::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Keeps the folder's lock as long as this store (see `storage::folder`).
     pub(crate) fn hold_folder_lock(&mut self, lock: File) {
         self._folder_lock = Some(lock);
@@ -342,6 +428,10 @@ impl SqlitePageStore {
                 Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
                 _ => database_error(error),
             })?;
+        // The layout version before anything below: setting a pragma may
+        // rewrite the file's first page (with SQLCipher, always with new
+        // bytes), and a newer workspace must be left untouched (ADR 0037).
+        check_layout_version(&connection, layout_version(&connection)?)?;
         // A new file gives the space of deleted rows back to the disk when
         // asked (`tidy_up`), instead of keeping it forever. Only takes effect
         // before the file's first write (reading it above writes nothing), so
@@ -363,6 +453,7 @@ impl SqlitePageStore {
         store.asset_reader = Some(Arc::new(SqliteAssetReader {
             path: path.to_path_buf(),
             key: key.cloned(),
+            read_only_address: None,
             connection: Mutex::new(ReaderConnection::NotOpened),
         }));
         Ok(store)
@@ -404,41 +495,27 @@ impl SqlitePageStore {
     /// Creates the tables of a new database, or checks the layout version of
     /// an existing one.
     fn with_connection(connection: Connection) -> Result<Self, StoreError> {
-        // The first read: with a wrong key (or a file that isn't ours), SQLite
-        // sees random bytes and says "not a database".
-        let version: u32 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|error| match error.sqlite_error_code() {
-                Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
-                _ => database_error(error),
-            })?;
-        match version {
-            0 => {
-                connection
-                    .execute_batch(&format!(
-                        "BEGIN; {CREATE_TABLES} \
-                         PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-                    ))
-                    .map_err(database_error)?;
-            }
-            SCHEMA_VERSION => {}
-            older @ 1..SCHEMA_VERSION => {
-                return Err(StoreError::OlderPrototypeDatabase {
-                    found: older,
-                    supported: SCHEMA_VERSION,
-                });
-            }
-            newer => {
-                return Err(StoreError::NewerDatabase {
-                    found: newer,
-                    supported: SCHEMA_VERSION,
-                });
-            }
+        let version = layout_version(&connection)?;
+        check_layout_version(&connection, version)?;
+        if version == 0 {
+            // Which older layouts can read it (ADR 0039): an older Atelier
+            // opens a workspace this version created read-only if it can.
+            let readable_from = readable_from_layout(STEPS, SCHEMA_VERSION);
+            connection
+                .execute_batch(&format!(
+                    "BEGIN; {CREATE_TABLES} \
+                     INSERT INTO meta (name, value) \
+                         VALUES ('created_by_version', CAST('{APP_VERSION}' AS BLOB)), \
+                                ('{READABLE_FROM_LAYOUT_ROW}', CAST('{readable_from}' AS BLOB)); \
+                     PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                ))
+                .map_err(database_error)?;
         }
         Ok(Self {
             connection,
             _folder_lock: None,
             asset_reader: None,
+            read_only: false,
         })
     }
 
@@ -490,7 +567,10 @@ impl SqlitePageStore {
     }
 
     /// Writes the id of the workspace this database belongs to.
+    ///
+    /// Fails with [`StoreError::ReadOnly`] for a read-only store.
     pub fn set_workspace_id(&mut self, workspace_id: WorkspaceId) -> Result<(), StoreError> {
+        self.check_writable()?;
         self.connection
             .execute(
                 "INSERT INTO meta (name, value) VALUES ('workspace_id', ?1)
@@ -499,6 +579,149 @@ impl SqlitePageStore {
             )
             .map(|_| ())
             .map_err(database_error)
+    }
+}
+
+/// The layout version of the open database (`PRAGMA user_version`), 0
+/// for a new file. Reads only the file's first page.
+///
+/// It is the first read of a file: with a wrong key (or a file that isn't
+/// ours), SQLite sees random bytes and says "not a database", reported as
+/// [`StoreError::CannotDecrypt`].
+pub(super) fn layout_version(connection: &Connection) -> Result<u32, StoreError> {
+    connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| match error.sqlite_error_code() {
+            Some(ErrorCode::NotADatabase) => StoreError::CannotDecrypt,
+            _ => database_error(error),
+        })
+}
+
+/// Whether this build can open a database of layout `version` as it is: a
+/// new file (0) or the current layout. An older layout (a prototype's, or
+/// a release's that must be upgraded first, see `storage::migrations`) or
+/// a newer Atelier's is refused before anything is written.
+fn check_layout_version(connection: &Connection, version: u32) -> Result<(), StoreError> {
+    match version {
+        0 | SCHEMA_VERSION => Ok(()),
+        older if older < SCHEMA_VERSION => Err(StoreError::OlderPrototypeDatabase {
+            found: older,
+            supported: SCHEMA_VERSION,
+        }),
+        newer => Err(StoreError::NewerDatabase {
+            found: newer,
+            supported: SCHEMA_VERSION,
+            written_by: written_by_version(connection),
+        }),
+    }
+}
+
+/// The version of Atelier that last upgraded the database (its `meta` row
+/// `written_by_version`, ADR 0037), `None` if it has none or it can't be
+/// read: a newer layout may have changed the table. Only reads.
+pub(super) fn written_by_version(connection: &Connection) -> Option<String> {
+    connection
+        .query_row(
+            "SELECT value FROM meta WHERE name = 'written_by_version'",
+            [],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+/// The text of the `meta` row `name`, `None` if there is none. Text that
+/// isn't UTF-8 is reported as a damaged index.
+pub(crate) fn meta_text_row(
+    connection: &Connection,
+    name: &str,
+) -> Result<Option<String>, StoreError> {
+    let bytes: Option<Vec<u8>> = connection
+        .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(database_error)?;
+    bytes
+        .map(|bytes| {
+            String::from_utf8(bytes).map_err(|_| {
+                StoreError::DamagedIndex(format!("the meta row {name} isn't UTF-8 text"))
+            })
+        })
+        .transpose()
+}
+
+/// What [`peek_database`] read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DatabasePeek {
+    /// Its layout version (0: an empty file).
+    pub(crate) layout: u32,
+    /// The workspace it belongs to, if it says.
+    pub(crate) workspace_id: Option<WorkspaceId>,
+    /// The version of Atelier that last upgraded it, if it says.
+    pub(crate) written_by: Option<String>,
+    /// The oldest layout whose app can still read it (ADR 0039), if it
+    /// says and the row can be read.
+    pub(crate) readable_from: Option<u32>,
+}
+
+/// Reads the layout version and the workspace id of the database at
+/// `path`, opened with `key`, without changing anything: no pragma, no
+/// write. Opening the workspace looks first, to know whether it must be
+/// upgraded.
+///
+/// Fails with [`StoreError::CannotDecrypt`] if the key doesn't open it.
+pub(crate) fn peek_database(path: &Path, key: &WorkspaceKey) -> Result<DatabasePeek, StoreError> {
+    let connection = connect_with_key(path, key)?;
+    let layout = layout_version(&connection)?;
+    let id_bytes: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM meta WHERE name = 'workspace_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let workspace_id = id_bytes.and_then(|bytes| Uuid::from_slice(&bytes).ok().map(WorkspaceId));
+    let readable_from = meta_text_row(&connection, READABLE_FROM_LAYOUT_ROW)
+        .ok()
+        .flatten()
+        .and_then(|text| text.parse().ok());
+    Ok(DatabasePeek {
+        layout,
+        workspace_id,
+        written_by: written_by_version(&connection),
+        readable_from,
+    })
+}
+
+/// A connection to the database at `path`, with its key and no other
+/// setting, for reading it before it is opened ([`peek_database`]) or
+/// upgrading it (`storage::migrations`). Waits for a lock rather than
+/// failing.
+pub(crate) fn connect_with_key(path: &Path, key: &WorkspaceKey) -> Result<Connection, StoreError> {
+    let connection = Connection::open(path).map_err(database_error)?;
+    connection
+        .pragma_update(None, "key", key.sqlcipher_raw_key().as_str())
+        .map_err(database_error)?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(10))
+        .map_err(database_error)?;
+    Ok(connection)
+}
+
+impl SqlitePageStore {
+    /// `page` with the property values saved for it.
+    fn with_property_values(
+        &self,
+        page_id: DocumentId,
+        mut page: Page,
+    ) -> Result<Page, StoreError> {
+        if let Some((_, values)) = self.load_property_values(&[page_id])?.pop() {
+            page.properties = values;
+        }
+        Ok(page)
     }
 }
 
@@ -597,12 +820,24 @@ impl PageStore for SqlitePageStore {
         let Some(content) = self.load_content(page_id)? else {
             return Ok(None);
         };
-        let mut page =
+        let page =
             decode_page(&content).map_err(|error| StoreError::DamagedPage(page_id, error))?;
-        if let Some((_, values)) = self.load_property_values(&[page_id])?.pop() {
-            page.properties = values;
-        }
-        Ok(Some(page))
+        self.with_property_values(page_id, page).map(Some)
+    }
+
+    fn load_page_repairing(
+        &self,
+        page_id: DocumentId,
+    ) -> Result<Option<(Page, Option<InvariantError>)>, StoreError> {
+        let Some(content) = self.load_content(page_id)? else {
+            return Ok(None);
+        };
+        let (page, broken_rule) = decode_page_repairing(&content)
+            .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        Ok(Some((
+            self.with_property_values(page_id, page)?,
+            broken_rule,
+        )))
     }
 
     fn load_whiteboard(&self, whiteboard_id: DocumentId) -> Result<Option<Whiteboard>, StoreError> {
@@ -650,6 +885,23 @@ impl PageStore for SqlitePageStore {
         bytes.as_deref().map(settings_from_bytes).transpose()
     }
 
+    fn load_versions(&self) -> Result<WorkspaceVersions, StoreError> {
+        let text = |name: &str| meta_text_row(&self.connection, name);
+        let last_upgrade = text("written_by_version")?.map(|by| WorkspaceUpgrade {
+            by,
+            from: text("upgraded_from_version").ok().flatten(),
+            at: text("upgraded_at")
+                .ok()
+                .flatten()
+                .and_then(|seconds| time_from_text(&seconds)),
+        });
+        Ok(WorkspaceVersions {
+            format: layout_version(&self.connection)?,
+            created_by: text("created_by_version")?,
+            last_upgrade,
+        })
+    }
+
     fn load_workspace_name(&self) -> Result<Option<String>, StoreError> {
         let bytes: Option<Vec<u8>> = self
             .connection
@@ -679,7 +931,37 @@ impl PageStore for SqlitePageStore {
             .map(|reader| AssetReader::new(Arc::clone(reader)))
     }
 
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn backup_source(&self) -> Result<Option<BackupSource>, StoreError> {
+        // A read-only workspace never changes: nothing to back up, and its
+        // backups are a newer Atelier's business.
+        if self.read_only {
+            return Ok(None);
+        }
+        // Only a database in a file has a reader (one in memory has none).
+        let Some(reader) = &self.asset_reader else {
+            return Ok(None);
+        };
+        let workspace_id = match self.workspace_id()? {
+            Some(workspace_id) => workspace_id,
+            None => {
+                return Err(StoreError::DamagedIndex(
+                    "the workspace has no id to back up under".to_string(),
+                ));
+            }
+        };
+        Ok(Some(BackupSource::new(
+            reader.path.clone(),
+            reader.key.clone(),
+            workspace_id,
+        )))
+    }
+
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError> {
+        self.check_writable()?;
         let unused = unused_asset_ids(&self.connection, kept)?;
         let transaction = self.connection.transaction().map_err(database_error)?;
         for id in &unused {
@@ -692,6 +974,7 @@ impl PageStore for SqlitePageStore {
     }
 
     fn tidy_up(&mut self, kept: &[AssetId], deadline: Instant) -> Result<TidyUp, StoreError> {
+        self.check_writable()?;
         if self.auto_vacuum_mode()? != AUTO_VACUUM_INCREMENTAL {
             // A file made before the incremental mode: switched once. VACUUM
             // rewrites the whole file (about 5 ms per MB) and can't stop
@@ -777,6 +1060,7 @@ impl PageStore for SqlitePageStore {
     }
 
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
+        self.check_writable()?;
         // Everything happens in one transaction: if anything fails, nothing
         // is written (the transaction is rolled back when dropped).
         let transaction = self.connection.transaction().map_err(database_error)?;
@@ -1103,8 +1387,33 @@ pub(crate) fn sync_folder_of(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The `file:` address of the absolute `path` with `parameters`, as SQLite reads it
+/// (`file:/a%20b/workspace.db?immutable=1`): the characters that mean
+/// something in an address are escaped, so any folder name works.
+fn file_address(path: &Path, parameters: &str) -> String {
+    let mut address = String::from("file:");
+    // A Windows path (`C:\Users\…`) is written `/C:/Users/…`.
+    let path_text = path.to_string_lossy().replace('\\', "/");
+    if !path_text.starts_with('/') {
+        address.push('/');
+    }
+    for character in path_text.chars() {
+        match character {
+            '%' | '?' | '#' | ' ' => {
+                let mut buffer = [0; 4];
+                for byte in character.encode_utf8(&mut buffer).bytes() {
+                    address.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            other => address.push(other),
+        }
+    }
+    address.push('?');
+    address.push_str(parameters);
+    address
+}
 /// `workspace.db` → `workspace.db-<suffix>` (SQLite's own naming).
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push("-");
     name.push(suffix);
@@ -1112,7 +1421,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Deletes a file if it exists.
-fn remove_if_present(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn remove_if_present(path: &Path) -> Result<(), StoreError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1136,12 +1445,12 @@ impl SqlitePageStore {
 }
 
 /// A SQLite error, as a [`StoreError`].
-fn database_error(error: rusqlite::Error) -> StoreError {
+pub(crate) fn database_error(error: rusqlite::Error) -> StoreError {
     StoreError::Database(error.to_string())
 }
 
 /// A document id read from the 16 bytes it is stored as.
-fn document_id_from_bytes(bytes: &[u8]) -> Result<DocumentId, StoreError> {
+pub(super) fn document_id_from_bytes(bytes: &[u8]) -> Result<DocumentId, StoreError> {
     Uuid::from_slice(bytes).map(DocumentId).map_err(|_| {
         StoreError::DamagedIndex(format!("an id has {} bytes instead of 16", bytes.len()))
     })
@@ -1177,6 +1486,167 @@ mod tests {
         store
             .search_content(&crate::search::search_words(query))
             .unwrap()
+    }
+
+    /// An encrypted database at `path` with one page, closed (its
+    /// write-ahead log copied into it), and the page.
+    fn saved_database(path: &Path, key: &WorkspaceKey) -> Page {
+        let mut store = SqlitePageStore::open_encrypted(path, key).unwrap();
+        let page = page_saying("Read me", "kept as it is");
+        store
+            .save_changes(&StoreChanges {
+                saved_pages: vec![&page],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        page
+    }
+
+    #[test]
+    fn a_read_only_store_reads_and_refuses_every_write_leaving_every_byte() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        let page = saved_database(&path, &key);
+        let before = files_of(folder.path());
+
+        {
+            let mut store = SqlitePageStore::open_read_only(&path, &key).unwrap();
+            assert!(store.is_read_only());
+            assert_eq!(store.load_page(page.id), Ok(Some(page.clone())));
+            assert_eq!(search(&store, "kept"), vec![page.id]);
+            let other = Page::new("Never saved");
+            assert_eq!(
+                store.save_changes(&StoreChanges {
+                    saved_pages: vec![&other],
+                    ..StoreChanges::default()
+                }),
+                Err(StoreError::ReadOnly)
+            );
+            assert_eq!(store.remove_assets_except(&[]), Err(StoreError::ReadOnly));
+            assert_eq!(
+                store.tidy_up(&[], Instant::now() + std::time::Duration::from_secs(1)),
+                Err(StoreError::ReadOnly)
+            );
+            assert_eq!(
+                store.set_workspace_id(WorkspaceId::new()),
+                Err(StoreError::ReadOnly)
+            );
+            assert!(
+                matches!(store.backup_source(), Ok(None)),
+                "nothing to back up"
+            );
+        }
+
+        assert_eq!(files_of(folder.path()), before, "not even a lock file");
+    }
+
+    #[test]
+    fn a_read_only_store_reads_images_in_any_folder_without_writing() {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("Application Support #1 %20?");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        let image_id = AssetId::new();
+        {
+            let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+            store
+                .save_changes(&StoreChanges {
+                    saved_assets: vec![(image_id, b"image bytes".as_slice())],
+                    ..StoreChanges::default()
+                })
+                .unwrap();
+        }
+        let before = files_of(&folder);
+
+        {
+            let store = SqlitePageStore::open_read_only(&path, &key).unwrap();
+            let reader = store.asset_reader().expect("a file has a reader");
+            assert_eq!(
+                reader.load_asset(image_id),
+                Ok(Some(b"image bytes".to_vec()))
+            );
+        }
+
+        assert_eq!(files_of(&folder), before);
+    }
+
+    #[test]
+    fn a_read_only_store_refuses_a_wrong_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        saved_database(&path, &WorkspaceKey::generate().unwrap());
+
+        assert!(matches!(
+            SqlitePageStore::open_read_only(&path, &WorkspaceKey::generate().unwrap()),
+            Err(StoreError::CannotDecrypt)
+        ));
+    }
+
+    /// A newer Atelier that stopped without closing leaves its last saves
+    /// in the write-ahead log: a read-only store reads them too, and
+    /// changes neither file.
+    #[test]
+    fn a_read_only_store_reads_what_a_stopped_app_left_in_the_write_ahead_log() {
+        let original = tempfile::tempdir().unwrap();
+        let path = original.path().join("workspace.db");
+        let key = WorkspaceKey::generate().unwrap();
+        saved_database(&path, &key);
+        let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+        let late = page_saying("Saved last", "only in the log");
+        store
+            .save_changes(&StoreChanges {
+                saved_pages: vec![&late],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        // The app "stops": its files are copied while it still has them
+        // open, the last save still in the log.
+        let stopped = tempfile::tempdir().unwrap();
+        for name in ["workspace.db", "workspace.db-wal", "workspace.db-shm"] {
+            std::fs::copy(original.path().join(name), stopped.path().join(name)).unwrap();
+        }
+        drop(store);
+        let copied = stopped.path().join("workspace.db");
+        let before = files_of(stopped.path());
+
+        {
+            let store = SqlitePageStore::open_read_only(&copied, &key).unwrap();
+            assert_eq!(store.load_page(late.id), Ok(Some(late.clone())));
+        }
+
+        // The database and the log are left as they were; only SQLite's
+        // index of the log may be rebuilt.
+        let after = files_of(stopped.path());
+        let kept = |files: &[(String, Vec<u8>)]| -> Vec<(String, Vec<u8>)> {
+            files
+                .iter()
+                .filter(|(name, _)| name != "workspace.db-shm")
+                .cloned()
+                .collect()
+        };
+        assert_eq!(kept(&after), kept(&before));
+    }
+
+    #[test]
+    fn a_new_database_says_which_older_layouts_can_read_it() {
+        let store = SqlitePageStore::open_in_memory().unwrap();
+        assert_eq!(
+            meta_text_row(&store.connection, READABLE_FROM_LAYOUT_ROW),
+            Ok(Some(
+                readable_from_layout(STEPS, SCHEMA_VERSION).to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_new_database_says_which_version_created_it() {
+        let store = SqlitePageStore::open_in_memory().unwrap();
+        let versions = store.load_versions().unwrap();
+        assert_eq!(versions.format, SCHEMA_VERSION);
+        assert_eq!(versions.created_by.as_deref(), Some(APP_VERSION));
+        assert_eq!(versions.last_upgrade, None, "never upgraded");
     }
 
     #[test]
@@ -1707,7 +2177,80 @@ mod tests {
             SqlitePageStore::open(&path).err(),
             Some(StoreError::NewerDatabase {
                 found: SCHEMA_VERSION + 1,
-                supported: SCHEMA_VERSION
+                supported: SCHEMA_VERSION,
+                written_by: None,
+            })
+        );
+    }
+
+    /// Every file of `folder`, by name, with its bytes.
+    fn files_of(folder: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn a_database_from_a_newer_atelier_is_left_byte_for_byte() {
+        // ADR 0037: an older app refuses a newer workspace and never writes
+        // to it, so the newer app still finds it as it left it.
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let key = WorkspaceKey::from_bytes(&[0x5a; crate::crypto::KEY_LENGTH]).unwrap();
+        {
+            let mut store = SqlitePageStore::open_encrypted(&path, &key).unwrap();
+            let page = Page::new("Written by a newer Atelier");
+            store
+                .save_changes(&StoreChanges {
+                    saved_pages: vec![&page],
+                    ..StoreChanges::default()
+                })
+                .unwrap();
+            store
+                .connection
+                .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let files_before = files_of(folder.path());
+
+        assert!(matches!(
+            SqlitePageStore::open_encrypted(&path, &key),
+            Err(StoreError::NewerDatabase { .. })
+        ));
+
+        assert_eq!(files_of(folder.path()), files_before);
+    }
+
+    #[test]
+    fn a_newer_database_says_which_atelier_upgraded_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        {
+            let store = SqlitePageStore::open(&path).unwrap();
+            store
+                .connection
+                .execute_batch(&format!(
+                    "INSERT INTO meta (name, value) VALUES ('written_by_version', CAST('0.9.0' AS BLOB));
+                     PRAGMA user_version = {};",
+                    SCHEMA_VERSION + 1
+                ))
+                .unwrap();
+        }
+        assert_eq!(
+            SqlitePageStore::open(&path).err(),
+            Some(StoreError::NewerDatabase {
+                found: SCHEMA_VERSION + 1,
+                supported: SCHEMA_VERSION,
+                written_by: Some("0.9.0".to_string()),
             })
         );
     }

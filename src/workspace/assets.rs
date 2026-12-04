@@ -273,6 +273,8 @@ pub enum AssetError {
     /// The workspace couldn't write it to the disk (see
     /// [`StoreError`](super::StoreError)), whose message this is.
     NotSaved(String),
+    /// The workspace is read-only ([`Workspace::is_read_only`]).
+    ReadOnly,
 }
 
 impl fmt::Display for AssetError {
@@ -290,6 +292,7 @@ impl fmt::Display for AssetError {
             AssetError::NotSaved(reason) => {
                 write!(formatter, "the workspace couldn't save it: {reason}")
             }
+            AssetError::ReadOnly => write!(formatter, "the workspace is read-only"),
         }
     }
 }
@@ -300,6 +303,9 @@ impl Workspace {
     /// Adds an image to the workspace and returns its id. It is saved with
     /// the next [`Workspace::save_changes`].
     pub fn add_image(&mut self, bytes: Vec<u8>) -> Result<AssetId, AssetError> {
+        if self.is_read_only() {
+            return Err(AssetError::ReadOnly);
+        }
         if bytes.len() > MAX_IMAGE_BYTES {
             return Err(AssetError::TooLarge {
                 size: bytes.len(),
@@ -316,6 +322,9 @@ impl Workspace {
     /// returns its id. It is saved with the next
     /// [`Workspace::save_changes`]. Refused past [`MAX_FILE_BYTES`].
     pub fn add_file(&mut self, bytes: Vec<u8>) -> Result<AssetId, AssetError> {
+        if self.is_read_only() {
+            return Err(AssetError::ReadOnly);
+        }
         if bytes.len() > MAX_FILE_BYTES {
             return Err(AssetError::TooLarge {
                 size: bytes.len(),
@@ -424,6 +433,9 @@ impl Workspace {
     /// back. The apps don't call it: [`Workspace::close`] does this work
     /// when the app quits.
     pub fn remove_unused_images(&mut self) -> Result<usize, StoreError> {
+        if self.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
         if self.history.can_undo() || self.history.can_redo() || self.has_unsaved_changes() {
             return Ok(0);
         }
@@ -445,7 +457,16 @@ impl Workspace {
     /// app can try again or tell the user. If saving works but tidying up
     /// fails, nothing is lost either ([`CloseError::NotTidiedUp`]): what
     /// was done stays done, the rest waits for the next closing.
+    ///
+    /// A read-only workspace has nothing to save and is not tidied up:
+    /// nothing is written.
     pub fn close(mut self, time_limit: Duration) -> Result<TidyUp, CloseError> {
+        if self.is_read_only() {
+            return Ok(TidyUp {
+                removed_assets: 0,
+                finished: true,
+            });
+        }
         let deadline = Instant::now() + time_limit;
         if let Err(error) = self.save_changes() {
             return Err(CloseError::NotSaved {

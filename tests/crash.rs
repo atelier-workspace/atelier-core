@@ -1,5 +1,6 @@
 //! Crash tests: the app's process is killed (SIGKILL on macOS and Linux)
-//! while it saves, writes files, tidies up when quitting or imports, then
+//! while it saves, writes files, tidies up when quitting, imports, makes a
+//! backup or restores one (ADR 0032), then
 //! the workspace is opened again. Whatever the moment, it must open, be
 //! valid, and hold exactly what one of its saves held: nothing half
 //! written, nothing saved lost.
@@ -16,9 +17,10 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use atelier_core::{
-    AssetId, Block, BlockKind, DocumentId, ExportFiles, ImportDestination, ImportJob,
-    InsecureFileKeyVault, OpenedFolder, SearchFilter, SqlitePageStore, StoreError, Workspace,
-    WorkspaceKey, open_workspace_folder,
+    AssetId, BackupFolder, BackupKind, BackupSource, Block, BlockKind, DocumentId, ExportFiles,
+    ImportDestination, ImportJob, InsecureFileKeyVault, OpenedFolder, SearchFilter,
+    SqlitePageStore, StoreError, Workspace, WorkspaceId, WorkspaceKey, inspect_backup,
+    open_workspace_folder, restore_backup,
 };
 
 /// Tells the child process which scenario to play.
@@ -48,6 +50,8 @@ fn child_process() {
         "closing" => close_after_deleting_files(&folder),
         "importing" => import_then_save(&folder),
         "holding" => hold_the_folder(&folder),
+        "backing up" => keep_backing_up(&folder),
+        "restoring" => keep_restoring(&folder),
         other => panic!("unknown crash scenario {other}"),
     }
 }
@@ -67,8 +71,18 @@ fn test_key() -> WorkspaceKey {
 
 /// Opens the encrypted workspace saved in `folder`.
 fn open_encrypted(folder: &Path) -> Workspace {
-    let store = SqlitePageStore::open_encrypted(&folder.join("workspace.db"), &test_key()).unwrap();
+    let mut store =
+        SqlitePageStore::open_encrypted(&folder.join("workspace.db"), &test_key()).unwrap();
+    // The id a backup is made under (a workspace folder writes its own).
+    if store.workspace_id().unwrap().is_none() {
+        store.set_workspace_id(WorkspaceId::new()).unwrap();
+    }
     Workspace::open(store).unwrap()
+}
+
+/// Where the backups of the workspace in `folder` go.
+fn backups_of(folder: &Path) -> BackupFolder {
+    BackupFolder::new(folder.join("backups"))
 }
 
 /// The text of line `number` of the diary, long enough that a save writes
@@ -129,6 +143,65 @@ fn keep_typing(folder: &Path) {
         report(&format!("saving {number}"));
         workspace.save_changes().unwrap();
         report(&format!("saved {number}"));
+    }
+}
+
+/// Save after save, adds a line to the diary (and a file now and then),
+/// then makes a backup and prunes the old ones, until the parent kills
+/// the process.
+fn keep_backing_up(folder: &Path) {
+    let mut workspace = open_encrypted(folder);
+    let page = diary(&mut workspace);
+    let source = workspace.backup_source().unwrap().unwrap();
+    let backups = backups_of(folder);
+    let mut number = line_count(&mut workspace, page);
+    loop {
+        number += 1;
+        let file = number.is_multiple_of(SAVES_PER_FILE).then(|| {
+            let bytes = file_bytes(number);
+            let size = bytes.len() as u64;
+            (workspace.add_file(bytes).unwrap(), size)
+        });
+        workspace.edit_page(page, |page| {
+            page.blocks
+                .push(Block::new(BlockKind::Paragraph, line_text(number)));
+            if let Some((file, size)) = file {
+                page.blocks.push(Block::new(
+                    BlockKind::File { file, size },
+                    format!("file {number}"),
+                ));
+            }
+        });
+        workspace.save_changes().unwrap();
+        report(&format!("backing up {number}"));
+        backups
+            .back_up(&source, BackupKind::Regular, std::time::SystemTime::now())
+            .unwrap();
+        backups.prune().unwrap();
+        report(&format!("backed up {number}"));
+    }
+}
+
+/// Restores the backups of the folder one after the other, again and
+/// again, until the parent kills the process. The workspace isn't open.
+fn keep_restoring(folder: &Path) {
+    // The app keeps the source it took while the workspace was open.
+    let source: BackupSource = open_encrypted(folder).backup_source().unwrap().unwrap();
+    let backups = backups_of(folder);
+    let regular: Vec<PathBuf> = backups
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|backup| backup.kind() == BackupKind::Regular)
+        .map(|backup| backup.path().to_path_buf())
+        .collect();
+    let mut round = 0usize;
+    loop {
+        let backup = &regular[round % regular.len()];
+        report(&format!("restoring {round}"));
+        restore_backup(&source, backup, &backups, std::time::SystemTime::now()).unwrap();
+        report(&format!("restored {round}"));
+        round += 1;
     }
 }
 
@@ -442,10 +515,16 @@ fn a_process_killed_while_closing_loses_nothing() {
 #[test]
 fn a_process_killed_while_importing_leaves_all_of_it_or_nothing() {
     // A full import first, to know what it brings and how long it takes.
+    // The time runs from "importing" to "saved", the window the kills below
+    // aim at: counting the start of the process too (opening the encrypted
+    // workspace) made most kills land after the save on a slow machine.
     let folder = tempfile::tempdir().unwrap();
+    let mut child = ChildProcess::start("importing", folder.path());
+    child.wait_for(|step| step == "importing");
     let started = Instant::now();
-    ChildProcess::start("importing", folder.path()).wait_for_success();
+    child.wait_for(|step| step == "saved");
     let import_time = started.elapsed();
+    child.wait_for_success();
     let imported = reopen_and_check(folder.path()).document_count();
     assert!(imported > 5);
 
@@ -477,6 +556,100 @@ fn a_process_killed_while_importing_leaves_all_of_it_or_nothing() {
         );
     }
     assert!(outcomes[0] > 0, "some imports were stopped: {outcomes:?}");
+}
+
+/// How many lines the diary of the database at `path` holds.
+fn diary_lines_in(path: &Path) -> u32 {
+    let store = SqlitePageStore::open_encrypted(path, &test_key()).unwrap();
+    let mut workspace = Workspace::open(store).unwrap();
+    let page = workspace.root_documents()[0];
+    line_count(&mut workspace, page)
+}
+
+/// Killed while it makes backups (and prunes them): the workspace keeps
+/// its last save, every backup with its final name is whole and opens
+/// with the key, and what a killed backup left goes with the next one.
+#[test]
+fn a_process_killed_while_backing_up_leaves_whole_backups() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut random = Random(0x5EED_0004);
+    let mut last_reported = 0;
+    for _ in 0..8 {
+        let mut child = ChildProcess::start("backing up", folder.path());
+        let step = child
+            .wait_for(|step| step.starts_with("backing up") && number_in(step) > last_reported);
+        std::thread::sleep(Duration::from_micros(random.below(20_000)));
+        child.kill();
+        let mut workspace = reopen_and_check(folder.path());
+        last_reported = check_diary(&mut workspace, number_in(&step), true);
+        drop(workspace);
+        for backup in backups_of(folder.path()).list().unwrap() {
+            let summary = inspect_backup(backup.path(), &test_key())
+                .unwrap_or_else(|error| panic!("{}: {error}", backup.path().display()));
+            assert_eq!(summary.document_count, 1);
+            let lines = diary_lines_in(backup.path());
+            assert!(lines >= 1 && lines <= last_reported, "{lines} lines");
+        }
+    }
+    let leftovers = std::fs::read_dir(folder.path().join("backups"))
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".partial")
+        })
+        .count();
+    assert!(leftovers <= 1, "only the last killed backup may be left");
+}
+
+/// Killed while it restores backups: the workspace is always one of the
+/// backups, whole, never a mix, and never lost.
+#[test]
+fn a_process_killed_while_restoring_leaves_one_whole_version() {
+    let folder = tempfile::tempdir().unwrap();
+    // Three backups of three different diaries, a second apart.
+    let mut expected_lines = Vec::new();
+    {
+        let mut workspace = open_encrypted(folder.path());
+        let page = diary(&mut workspace);
+        let source = workspace.backup_source().unwrap().unwrap();
+        for number in 1..=3u32 {
+            workspace.edit_page(page, |page| {
+                page.blocks
+                    .push(Block::new(BlockKind::Paragraph, line_text(number)));
+            });
+            workspace.save_changes().unwrap();
+            backups_of(folder.path())
+                .back_up(
+                    &source,
+                    BackupKind::Regular,
+                    std::time::SystemTime::now() + Duration::from_secs(u64::from(number)),
+                )
+                .unwrap();
+            expected_lines.push(number);
+        }
+        workspace.close(Duration::from_secs(5)).unwrap();
+    }
+    let mut random = Random(0x5EED_0005);
+    let mut outcomes = Vec::new();
+    for _ in 0..8 {
+        let mut child = ChildProcess::start("restoring", folder.path());
+        let target = random.below(5) as u32;
+        child.wait_for(|step| step.starts_with("restored") && number_in(step) >= target);
+        std::thread::sleep(Duration::from_micros(random.below(30_000)));
+        child.kill();
+        let mut workspace = reopen_and_check(folder.path());
+        let page = workspace.root_documents()[0];
+        let lines = line_count(&mut workspace, page);
+        assert!(expected_lines.contains(&lines), "{lines} lines");
+        if !outcomes.contains(&lines) {
+            outcomes.push(lines);
+        }
+    }
+    assert!(outcomes.len() > 1, "the kills fell at different moments");
 }
 
 // --- Several apps on one workspace ------------------------------------------

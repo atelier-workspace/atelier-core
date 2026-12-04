@@ -9,6 +9,7 @@
 //! links to any document and strokes drawn with a stylus come later; the
 //! strokes will be saved in tiles, apart from the cards.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,11 @@ use crate::page::PageIcon;
 /// or restored from the Bin): each new card goes this far to the right of
 /// the frontmost one.
 pub const CARD_SPACING: f32 = 280.0;
+
+/// Size, in canvas units, of the patches a whiteboard is cut into to find
+/// its centre (see [`Whiteboard::centre`]): four of them, two by two, make
+/// about a window at 100 %.
+pub const CENTRE_PATCH_SIZE: CanvasOffset = CanvasOffset { x: 600.0, y: 400.0 };
 
 /// A point on a whiteboard's canvas, in canvas units: the board's own
 /// coordinates, whatever the zoom. `x` grows to the right, `y` downwards.
@@ -40,6 +46,46 @@ impl CanvasPoint {
 
     /// Whether both coordinates are ordinary numbers (neither infinite nor
     /// "not a number"): a card can only be drawn at such a point.
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+
+    /// This point moved by `offset`: where a card goes when the selected
+    /// cards are dragged together.
+    ///
+    /// ```
+    /// use atelier_core::{CanvasOffset, CanvasPoint};
+    ///
+    /// let corner = CanvasPoint::new(10.0, 20.0);
+    /// assert_eq!(
+    ///     corner.moved_by(CanvasOffset::new(5.0, -20.0)),
+    ///     CanvasPoint::new(15.0, 0.0)
+    /// );
+    /// ```
+    pub fn moved_by(self, offset: CanvasOffset) -> Self {
+        Self::new(self.x + offset.x, self.y + offset.y)
+    }
+}
+
+/// A distance on a whiteboard's canvas, in canvas units: how far cards move
+/// when they are dragged. Apart from [`CanvasPoint`], since a distance is
+/// not a place: it can't be drawn, only added to a place.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CanvasOffset {
+    /// Distance to the right (to the left when negative).
+    pub x: f32,
+    /// Distance downwards (upwards when negative).
+    pub y: f32,
+}
+
+impl CanvasOffset {
+    /// The distance of `x` to the right and `y` downwards.
+    pub fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    /// Whether both distances are ordinary numbers (neither infinite nor
+    /// "not a number").
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite()
     }
@@ -161,6 +207,78 @@ impl Whiteboard {
         }
     }
 
+    /// The board's centre: the middle of the part of the canvas holding the
+    /// most cards, where the apps bring the view back so nobody gets lost.
+    /// Cards are `card_size` (it depends on how the app draws them); their
+    /// middles count.
+    ///
+    /// The canvas is cut into patches of [`CENTRE_PATCH_SIZE`]; the square
+    /// of two by two patches holding the most cards wins (on a tie, the one
+    /// found first, going through the cards back to front), and its centre
+    /// is the average of the middles of its cards. A few cards far away
+    /// don't pull it into the void, unlike an average of every card. An
+    /// empty board's centre is the canvas's origin. Each card is looked at
+    /// a few times only, so a busy board costs little.
+    pub fn centre(&self, card_size: CanvasOffset) -> CanvasPoint {
+        let middles: Vec<CanvasPoint> = self
+            .cards
+            .iter()
+            .map(|card| {
+                card.position
+                    .moved_by(CanvasOffset::new(card_size.x / 2.0, card_size.y / 2.0))
+            })
+            .filter(|middle| middle.is_finite())
+            .collect();
+        let patch_of = |middle: CanvasPoint| {
+            (
+                (middle.x / CENTRE_PATCH_SIZE.x).floor() as i64,
+                (middle.y / CENTRE_PATCH_SIZE.y).floor() as i64,
+            )
+        };
+        let mut cards_per_patch: HashMap<(i64, i64), usize> = HashMap::new();
+        for middle in &middles {
+            *cards_per_patch.entry(patch_of(*middle)).or_insert(0) += 1;
+        }
+        let cards_in_square = |(left, top): (i64, i64)| -> usize {
+            [(0, 0), (1, 0), (0, 1), (1, 1)]
+                .iter()
+                .map(|(right, down)| cards_per_patch.get(&(left + right, top + down)))
+                .map(|count| count.copied().unwrap_or(0))
+                .sum()
+        };
+        // The squares worth trying are the four that hold each card.
+        let mut busiest: Option<((i64, i64), usize)> = None;
+        for middle in &middles {
+            let (column, row) = patch_of(*middle);
+            for square in [
+                (column - 1, row - 1),
+                (column, row - 1),
+                (column - 1, row),
+                (column, row),
+            ] {
+                let count = cards_in_square(square);
+                if busiest.is_none_or(|(_, best_count)| count > best_count) {
+                    busiest = Some((square, count));
+                }
+            }
+        }
+        let Some(((left, top), _)) = busiest else {
+            return CanvasPoint::default();
+        };
+        let in_square: Vec<&CanvasPoint> = middles
+            .iter()
+            .filter(|middle| {
+                let (column, row) = patch_of(**middle);
+                (left..=left + 1).contains(&column) && (top..=top + 1).contains(&row)
+            })
+            .collect();
+        let count = in_square.len() as f32;
+        CanvasPoint::new(
+            in_square.iter().map(|middle| middle.x).sum::<f32>() / count,
+            in_square.iter().map(|middle| middle.y).sum::<f32>() / count,
+        )
+    }
+
     /// Puts a card for `document` next to the card of `neighbor` in the
     /// order of the cards (the id, and whether it goes after it, in front
     /// of it), or in front of every card without a neighbor (or with a
@@ -273,6 +391,74 @@ mod tests {
         assert!(board.cards.is_empty());
         assert!(board.sub_documents().is_empty());
         assert_eq!(board.validate(), Ok(()));
+    }
+
+    /// A board with a card for a new document at each of `positions`.
+    fn board_with_cards_at(positions: &[(f32, f32)]) -> Whiteboard {
+        let mut board = Whiteboard::new("Moodboard");
+        for (x, y) in positions {
+            board.place_document_card(DocumentId::new(), CanvasPoint::new(*x, *y));
+        }
+        board
+    }
+
+    const CARD: CanvasOffset = CanvasOffset { x: 240.0, y: 56.0 };
+
+    #[test]
+    fn an_empty_board_is_centred_on_the_origin() {
+        assert_eq!(
+            Whiteboard::new("Empty").centre(CARD),
+            CanvasPoint::default()
+        );
+    }
+
+    #[test]
+    fn a_single_card_is_the_centre() {
+        let board = board_with_cards_at(&[(1000.0, -500.0)]);
+        assert_eq!(board.centre(CARD), CanvasPoint::new(1120.0, -472.0));
+    }
+
+    #[test]
+    fn a_group_of_cards_is_centred_on_its_middle() {
+        let board = board_with_cards_at(&[(0.0, 0.0), (300.0, 0.0), (0.0, 100.0), (300.0, 100.0)]);
+        assert_eq!(board.centre(CARD), CanvasPoint::new(270.0, 78.0));
+    }
+
+    #[test]
+    fn a_far_away_card_does_not_pull_the_centre_into_the_void() {
+        let board = board_with_cards_at(&[
+            (0.0, 0.0),
+            (300.0, 0.0),
+            (0.0, 100.0),
+            (300.0, 100.0),
+            (50_000.0, 30_000.0),
+        ]);
+        assert_eq!(board.centre(CARD), CanvasPoint::new(270.0, 78.0));
+    }
+
+    #[test]
+    fn the_busier_of_two_groups_holds_the_centre() {
+        let board = board_with_cards_at(&[
+            // Two cards on the left...
+            (-5000.0, 0.0),
+            (-4700.0, 0.0),
+            // ...three on the right.
+            (5000.0, 0.0),
+            (5300.0, 0.0),
+            (5000.0, 100.0),
+        ]);
+        let centre = board.centre(CARD);
+        assert!(centre.x > 5000.0, "{centre:?}");
+    }
+
+    #[test]
+    fn a_group_split_across_patches_still_counts_as_one() {
+        // Cards on both sides of a patch's edge, on negative coordinates.
+        let board = board_with_cards_at(&[(-150.0, -30.0), (40.0, -30.0), (-150.0, 30.0)]);
+        let centre = board.centre(CARD);
+        // Middles at (-30, -2), (160, -2) and (-30, 58).
+        assert!((centre.x - 100.0 / 3.0).abs() < 0.01, "{centre:?}");
+        assert!((centre.y - 18.0).abs() < 0.01, "{centre:?}");
     }
 
     #[test]

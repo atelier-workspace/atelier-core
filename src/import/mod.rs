@@ -111,6 +111,11 @@ pub enum ImportError {
     },
     /// The export holds no page this reader understands.
     NothingToImport,
+    /// The workspace is read-only ([`Workspace::is_read_only`]): nothing
+    /// can be imported into it.
+    ///
+    /// [`Workspace::is_read_only`]: crate::Workspace::is_read_only
+    ReadOnly,
 }
 
 impl fmt::Display for ImportError {
@@ -127,6 +132,12 @@ impl fmt::Display for ImportError {
             }
             ImportError::NothingToImport => {
                 write!(formatter, "the export holds no page to import")
+            }
+            ImportError::ReadOnly => {
+                write!(
+                    formatter,
+                    "the workspace is read-only: nothing can be imported"
+                )
             }
         }
     }

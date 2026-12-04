@@ -117,6 +117,9 @@ impl Workspace {
         block_index: usize,
         source: ViewSource,
     ) -> Result<(DocumentId, BlockId), DatabaseError> {
+        if self.is_read_only() {
+            return Err(DatabaseError::ReadOnlyWorkspace);
+        }
         if self.page(page_id).is_none() {
             return Err(DatabaseError::NotADatabase(page_id));
         }
@@ -192,6 +195,9 @@ impl Workspace {
         owner: ViewsOwner,
         change: impl FnOnce(&mut ViewsEditor) -> Result<R, DatabaseError>,
     ) -> Result<R, DatabaseError> {
+        if self.is_read_only() {
+            return Err(DatabaseError::ReadOnlyWorkspace);
+        }
         let database_id = owner.database();
         let source = self
             .open_database(database_id)
@@ -246,6 +252,9 @@ impl Workspace {
         owner: ViewsOwner,
         view_id: ViewId,
     ) -> Result<ViewId, DatabaseError> {
+        if self.is_read_only() {
+            return Err(DatabaseError::ReadOnlyWorkspace);
+        }
         let ViewsOwner::Block { block, .. } = owner else {
             return Err(DatabaseError::UnknownView(view_id));
         };

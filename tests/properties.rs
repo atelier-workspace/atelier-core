@@ -9,12 +9,13 @@
 //! For a deeper search: `PROPTEST_CASES=10000 cargo test --release --test properties`.
 
 use atelier_core::{
-    AssetId, Block, BlockFont, BlockKind, BlockPlace, CONTENT_SEARCH_MIN_CHARACTERS, CalendarDate,
-    CanvasPoint, Caret, DocumentId, DocumentInfo, DocumentKind, EditKind, INLINE_OBJECT_CHARACTER,
-    Page, PageCaret, PageIcon, PagePlace, SearchFilter, SqlitePageStore, TextStyle, TimeOfDay,
-    Whiteboard, Workspace, blocks_from_markdown, blocks_to_markdown, decode_blocks, decode_page,
-    decode_whiteboard, encode_blocks, encode_page, encode_whiteboard, next_boundary, next_word_end,
-    previous_boundary, previous_word_start, search_words,
+    AssetId, BackupFolder, BackupKind, Block, BlockFont, BlockKind, BlockPlace,
+    CONTENT_SEARCH_MIN_CHARACTERS, CalendarDate, CanvasOffset, CanvasPoint, Caret, DocumentId,
+    DocumentInfo, DocumentKind, EditKind, ExportFormat, ExportJob, INLINE_OBJECT_CHARACTER, Page,
+    PageCaret, PageIcon, PagePlace, SearchFilter, SqlitePageStore, TextStyle, TimeOfDay,
+    Whiteboard, Workspace, WorkspaceId, blocks_from_markdown, blocks_to_markdown, decode_blocks,
+    decode_page, decode_whiteboard, encode_blocks, encode_page, encode_whiteboard, next_boundary,
+    next_word_end, previous_boundary, previous_word_start, restore_backup, search_words,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -301,6 +302,21 @@ enum WorkspaceOperation {
     /// "Collapse to page" on cards of a whiteboard: a run of cards, from
     /// one card, taking every card of a given step.
     CollapseCards(Index, Index, u8),
+    /// Drop a document from the tree in a page, above one of its blocks,
+    /// at a depth (ADR 0029).
+    PlaceInPage(Index, Index, Index, u8),
+    /// Drop a document from the tree on a whiteboard, at a place.
+    PlaceOnWhiteboard(Index, Index, i16, i16),
+    /// Drop a page from the tree on a database: it becomes a row.
+    PlaceInDatabase(Index, Index),
+    /// Drag the selected cards of a whiteboard together: a run of cards,
+    /// from one card, taking every card of a given step, moved by an
+    /// offset.
+    MoveCards(Index, Index, u8, i16, i16),
+    /// "Move to" on several documents: a run of documents, from one,
+    /// taking every one of a given step, moved before, after or inside a
+    /// target.
+    MovePages(Index, u8, Index, u8),
 }
 
 fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
@@ -359,6 +375,29 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
             .prop_map(|(page, start, end)| WorkspaceOperation::CollapseBlocks(page, start, end)),
         (any::<Index>(), any::<Index>(), 1..4u8)
             .prop_map(|(board, first, step)| WorkspaceOperation::CollapseCards(board, first, step)),
+        (any::<Index>(), any::<Index>(), any::<Index>(), 0..4u8).prop_map(
+            |(document, page, before, depth)| {
+                WorkspaceOperation::PlaceInPage(document, page, before, depth)
+            }
+        ),
+        (any::<Index>(), any::<Index>(), any::<i16>(), any::<i16>()).prop_map(
+            |(document, board, x, y)| WorkspaceOperation::PlaceOnWhiteboard(document, board, x, y)
+        ),
+        (any::<Index>(), any::<Index>())
+            .prop_map(|(page, database)| WorkspaceOperation::PlaceInDatabase(page, database)),
+        (
+            any::<Index>(),
+            any::<Index>(),
+            1..4u8,
+            any::<i16>(),
+            any::<i16>()
+        )
+            .prop_map(|(board, first, step, x, y)| {
+                WorkspaceOperation::MoveCards(board, first, step, x, y)
+            }),
+        (any::<Index>(), 1..4u8, any::<Index>(), 0..3u8).prop_map(|(first, step, target, side)| {
+            WorkspaceOperation::MovePages(first, step, target, side)
+        }),
     ]
 }
 
@@ -368,6 +407,16 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
 enum Content {
     Page(Page),
     Whiteboard(Whiteboard),
+}
+
+/// From `first`, every `step`-th item of `items`: a selection of several
+/// cards or documents. `items` must not be empty.
+fn every_step(items: &[DocumentId], first: Index, step: u8) -> Vec<DocumentId> {
+    items[first.index(items.len())..]
+        .iter()
+        .step_by(usize::from(step))
+        .copied()
+        .collect()
 }
 
 /// Whether a document is a whiteboard.
@@ -448,6 +497,103 @@ fn missing_images(workspace: &mut Workspace) -> Vec<AssetId> {
         }
     }
     missing
+}
+
+/// The bytes of every image and file the documents use, by id.
+fn assets_of(workspace: &mut Workspace) -> Vec<(AssetId, Option<Vec<u8>>)> {
+    let mut assets = Vec::new();
+    for (_, content) in workspace_contents(workspace) {
+        let Content::Page(page) = content else {
+            continue;
+        };
+        for block in &page.blocks {
+            let asset = match block.kind {
+                BlockKind::Image { image } => image,
+                BlockKind::File { file, .. } => file,
+                _ => continue,
+            };
+            assets.push((asset, workspace.asset(asset).map(|bytes| bytes.to_vec())));
+        }
+    }
+    assets
+}
+
+/// Every file under `root`, by its path from `root` (with `/`), with its
+/// bytes.
+fn files_in(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                files.push((relative, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    files
+}
+
+/// The relative links of an exported file: `(…)` after `]` in Markdown,
+/// `href` and `src` in HTML, web addresses left out.
+fn local_links(text: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    for (opening, closing) in [("](", ')'), ("href=\"", '"'), ("src=\"", '"')] {
+        let mut rest = text;
+        while let Some(start) = rest.find(opening) {
+            let after = &rest[start + opening.len()..];
+            let end = after.find(closing).unwrap_or(after.len());
+            let link = &after[..end];
+            if !link.contains("://") && !link.starts_with("mailto:") {
+                links.push(link.replace("&amp;", "&"));
+            }
+            rest = &after[end..];
+        }
+    }
+    links
+}
+
+/// Where the relative `link` of the file at `from` leads, from the
+/// export's root: `..` climbs, `%XX` is decoded.
+fn follow_link(from: &str, link: &str) -> String {
+    let mut parts: Vec<String> = from.split('/').map(str::to_string).collect();
+    parts.pop();
+    for part in link.split('/') {
+        if part == ".." {
+            parts.pop();
+            continue;
+        }
+        let bytes = part.as_bytes();
+        let mut decoded = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            let hex = part.get(index + 1..index + 3);
+            match (
+                bytes[index],
+                hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()),
+            ) {
+                (b'%', Some(byte)) => {
+                    decoded.push(byte);
+                    index += 3;
+                }
+                (byte, _) => {
+                    decoded.push(byte);
+                    index += 1;
+                }
+            }
+        }
+        parts.push(String::from_utf8(decoded).unwrap());
+    }
+    parts.join("/")
 }
 
 /// Runs one operation the way the app does: an undo step first, then the
@@ -599,6 +745,29 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
                 assert!(workspace.move_whiteboard_card(board_id, *card.get(&cards), position));
             }
         }
+        WorkspaceOperation::MoveCards(board, first, step, x, y) if !whiteboards.is_empty() => {
+            let board_id = *board.get(&whiteboards);
+            let cards = workspace.info(board_id).unwrap().children.clone();
+            if !cards.is_empty() {
+                let selected = every_step(&cards, *first, *step);
+                let offset = CanvasOffset::new(f32::from(*x), f32::from(*y));
+                workspace.start_undo_step(caret_in(board_id), EditKind::Other);
+                assert!(workspace.move_whiteboard_cards(board_id, &selected, offset));
+            }
+        }
+        WorkspaceOperation::MovePages(first, step, target, side) if !all.is_empty() => {
+            let moved = every_step(&all, *first, *step);
+            let target_id = *target.get(&all);
+            let place = match side {
+                0 => PagePlace::Before(target_id),
+                1 => PagePlace::After(target_id),
+                _ => PagePlace::Inside(target_id),
+            };
+            workspace.start_undo_step(caret_in(target_id), EditKind::Other);
+            // Often refused (a page inside another, a database row…):
+            // whatever happens, the workspace must stay valid.
+            workspace.move_pages(&moved, place);
+        }
         WorkspaceOperation::CopyPasteBlocks(from, start, end, to, at) if !documents.is_empty() => {
             let from_id = *from.get(&documents);
             let blocks = workspace.open_page(from_id).unwrap().blocks.clone();
@@ -661,6 +830,34 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
                 // Refused on a board in the Bin: nothing to check.
                 workspace.collapse_cards_to_page(board_id, &selected);
             }
+        }
+        // The three placings are refused for the wrong kinds of documents,
+        // in the Bin, inside themselves: any pair is tried.
+        WorkspaceOperation::PlaceInPage(document, page, before, depth) if !all.is_empty() => {
+            let document_id = *document.get(&all);
+            let page_id = *page.get(&all);
+            let block_count = workspace
+                .open_page(page_id)
+                .map_or(1, |page| page.blocks.len());
+            let place = BlockPlace {
+                before: before.index(block_count + 1),
+                depth: usize::from(*depth),
+            };
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            workspace.move_page_into_page(document_id, page_id, place);
+        }
+        WorkspaceOperation::PlaceOnWhiteboard(document, board, x, y) if !all.is_empty() => {
+            let document_id = *document.get(&all);
+            let board_id = *board.get(&all);
+            let position = CanvasPoint::new(f32::from(*x), f32::from(*y));
+            workspace.start_undo_step(caret_in(board_id), EditKind::Other);
+            workspace.move_page_onto_whiteboard(document_id, board_id, position);
+        }
+        WorkspaceOperation::PlaceInDatabase(page, database) if !all.is_empty() => {
+            let page_id = *page.get(&all);
+            let database_id = *database.get(&all);
+            workspace.start_undo_step(caret_in(page_id), EditKind::Other);
+            workspace.move_page_into_database(page_id, database_id);
         }
         _ => {}
     }
@@ -972,6 +1169,121 @@ proptest! {
         prop_assert_eq!(workspace_contents(&mut reopened), last_save.0);
         prop_assert!(reopened.take_load_errors().is_empty());
         prop_assert_eq!(missing_images(&mut reopened), Vec::<AssetId>::new());
+    }
+
+    /// Never lose anything (ADR 0032): any workspace backed up, then
+    /// changed, then restored from the backup is exactly the workspace
+    /// that was backed up, images and files included.
+    #[test]
+    fn any_workspace_backed_up_then_restored_is_identical(
+        operations in prop::collection::vec(workspace_operation(), 1..40),
+        later_operations in prop::collection::vec(workspace_operation(), 1..10),
+    ) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let mut store = SqlitePageStore::open(&path).unwrap();
+        store.set_workspace_id(WorkspaceId::new()).unwrap();
+        let mut workspace = Workspace::open(store).unwrap();
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        workspace.save_changes().unwrap();
+        let backed_up = (
+            workspace_contents(&mut workspace),
+            workspace.root_documents().to_vec(),
+            assets_of(&mut workspace),
+        );
+        let source = workspace.backup_source().unwrap().unwrap();
+        let backups = BackupFolder::new(folder.path().join("backups"));
+        let backup = backups
+            .back_up(&source, BackupKind::Regular, std::time::SystemTime::now())
+            .unwrap();
+        for operation in &later_operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        workspace.save_changes().unwrap();
+        drop(workspace);
+
+        restore_backup(&source, backup.path(), &backups, std::time::SystemTime::now()).unwrap();
+        let mut restored = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
+        prop_assert_eq!(restored.validate(), Ok(()));
+        prop_assert_eq!(restored.root_documents(), backed_up.1.as_slice());
+        prop_assert_eq!(workspace_contents(&mut restored), backed_up.0);
+        prop_assert_eq!(assets_of(&mut restored), backed_up.2);
+        prop_assert!(restored.take_load_errors().is_empty());
+    }
+
+    /// Never lose anything (ADR 0032): any workspace exported, to
+    /// Markdown or HTML, writes every document outside the Bin, every image
+    /// and file byte for byte, and no link that leads nowhere.
+    #[test]
+    fn any_workspace_exported_keeps_every_document_and_link(
+        operations in prop::collection::vec(workspace_operation(), 1..40),
+        html in any::<bool>(),
+    ) {
+        let mut workspace = Workspace::new();
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        let roots = workspace.root_documents().to_vec();
+        let outside_bin: Vec<DocumentId> = all_documents(&workspace)
+            .into_iter()
+            .filter(|&document| !workspace.is_in_trash(document))
+            .collect();
+        // Each image or file once, even if several blocks show it.
+        let mut used_assets: Vec<AssetId> = Vec::new();
+        for &document in &outside_bin {
+            let Some(page) = workspace.open_page(document).cloned() else {
+                continue;
+            };
+            for block in &page.blocks {
+                if let BlockKind::Image { image: asset } | BlockKind::File { file: asset, .. } = block.kind
+                    && !used_assets.contains(&asset)
+                {
+                    used_assets.push(asset);
+                }
+            }
+        }
+        let mut expected_assets: Vec<Vec<u8>> = used_assets
+            .iter()
+            .map(|&asset| workspace.asset(asset).unwrap().to_vec())
+            .collect();
+        let format = if html { ExportFormat::Html } else { ExportFormat::Markdown };
+        let folder = tempfile::tempdir().unwrap();
+        let destination = folder.path().join("Export");
+        match ExportJob::new(&workspace, &roots, format, &destination) {
+            Ok(job) => {
+                let report = job.run(&mut workspace).unwrap();
+                prop_assert_eq!(report.documents, outside_bin.len());
+                prop_assert_eq!(report.missing_attachments, 0);
+            }
+            Err(error) => {
+                prop_assert!(outside_bin.is_empty(), "{}", error);
+                return Ok(());
+            }
+        }
+        let files = files_in(&destination);
+        let mut written_assets: Vec<Vec<u8>> = files
+            .iter()
+            .filter(|(path, _)| path.starts_with("attachments/"))
+            .map(|(_, bytes)| bytes.clone())
+            .collect();
+        written_assets.sort();
+        expected_assets.sort();
+        prop_assert_eq!(written_assets, expected_assets);
+        for (path, bytes) in &files {
+            if !(path.ends_with(".md") || path.ends_with(".html")) {
+                continue;
+            }
+            let text = String::from_utf8(bytes.clone()).unwrap();
+            for link in local_links(&text) {
+                let target = follow_link(path, &link);
+                prop_assert!(
+                    files.iter().any(|(other, _)| *other == target),
+                    "{} links to {}, which isn't there", path, link
+                );
+            }
+        }
     }
 
     /// Undoing every step gives back the workspace as it was before the
@@ -1410,6 +1722,97 @@ proptest! {
             None => workspace.root_documents().last().copied(),
         };
         prop_assert_eq!(listed_last, Some(page_id));
+    }
+
+    /// Cards dragged together by an offset, then back by the opposite
+    /// offset, are where they were; the other cards never move, and the
+    /// order of the cards (the sidebar's order) never changes.
+    #[test]
+    fn cards_dragged_together_and_back_return_to_their_places(
+        operations in prop::collection::vec(workspace_operation(), 1..30),
+        board in any::<Index>(),
+        first in any::<Index>(),
+        step in 1..4u8,
+        x in any::<i16>(),
+        y in any::<i16>(),
+    ) {
+        let mut workspace = Workspace::new();
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        let whiteboards = whiteboards_among(&workspace, &all_documents(&workspace));
+        if whiteboards.is_empty() {
+            return Ok(());
+        }
+        let board_id = *board.get(&whiteboards);
+        let children = workspace.info(board_id).unwrap().children.clone();
+        if children.is_empty() {
+            return Ok(());
+        }
+        let selected = every_step(&children, first, step);
+        let cards_before = workspace.whiteboard(board_id).unwrap().cards.clone();
+        let offset = CanvasOffset::new(f32::from(x), f32::from(y));
+
+        prop_assert!(workspace.move_whiteboard_cards(board_id, &selected, offset));
+        let cards_moved = workspace.whiteboard(board_id).unwrap().cards.clone();
+        prop_assert_eq!(cards_moved.len(), cards_before.len());
+        for (before, moved) in cards_before.iter().zip(&cards_moved) {
+            prop_assert_eq!(before.document(), moved.document());
+            let is_selected = before.document().is_some_and(|document| selected.contains(&document));
+            let expected = if is_selected { before.position.moved_by(offset) } else { before.position };
+            prop_assert_eq!(moved.position, expected);
+        }
+        prop_assert_eq!(&workspace.info(board_id).unwrap().children, &children);
+
+        let back = CanvasOffset::new(-offset.x, -offset.y);
+        prop_assert!(workspace.move_whiteboard_cards(board_id, &selected, back));
+        prop_assert_eq!(&workspace.whiteboard(board_id).unwrap().cards, &cards_before);
+        prop_assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    /// "Move to" on several documents is all or nothing: refused, nothing
+    /// changed; accepted, the documents sit side by side under their new
+    /// parent, in the order they were given.
+    #[test]
+    fn several_documents_move_all_together_or_not_at_all(
+        operations in prop::collection::vec(workspace_operation(), 1..30),
+        first in any::<Index>(),
+        step in 1..4u8,
+        target in any::<Index>(),
+        side in 0..3u8,
+    ) {
+        let mut workspace = Workspace::new();
+        for operation in &operations {
+            run_workspace_operation(&mut workspace, operation);
+        }
+        let all = all_documents(&workspace);
+        if all.is_empty() {
+            return Ok(());
+        }
+        let moved = every_step(&all, first, step);
+        let target_id = *target.get(&all);
+        let place = match side {
+            0 => PagePlace::Before(target_id),
+            1 => PagePlace::After(target_id),
+            _ => PagePlace::Inside(target_id),
+        };
+        let tree_before: Vec<_> = all.iter().map(|&document| workspace.info(document).cloned()).collect();
+        let roots_before = workspace.root_documents().to_vec();
+
+        if workspace.move_pages(&moved, place) {
+            let new_parent = workspace.info(moved[0]).unwrap().parent;
+            let siblings = match new_parent {
+                Some(parent_id) => workspace.info(parent_id).unwrap().children.clone(),
+                None => workspace.root_documents().to_vec(),
+            };
+            let start = siblings.iter().position(|&sibling| sibling == moved[0]).unwrap();
+            prop_assert_eq!(&siblings[start..start + moved.len()], moved.as_slice());
+        } else {
+            let tree_after: Vec<_> = all.iter().map(|&document| workspace.info(document).cloned()).collect();
+            prop_assert_eq!(tree_after, tree_before);
+            prop_assert_eq!(workspace.root_documents(), roots_before.as_slice());
+        }
+        prop_assert_eq!(workspace.validate(), Ok(()));
     }
 
     /// Blocks copied in Atelier come back identical from the clipboard.

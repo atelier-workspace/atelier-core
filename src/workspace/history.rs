@@ -153,6 +153,9 @@ impl Workspace {
     /// if there is nothing to undo. `current_caret` is where the cursor is
     /// now: redo brings it back there.
     pub fn undo(&mut self, current_caret: PageCaret) -> Option<PageCaret> {
+        if self.is_read_only() {
+            return None;
+        }
         self.close_undo_step();
         let step = self.history.undo_steps.pop()?;
         let caret_to_restore = step.caret_to_restore;
@@ -165,6 +168,9 @@ impl Workspace {
     /// `None` if there is nothing to redo. Any new change since the undo
     /// makes redo impossible, as in every editor.
     pub fn redo(&mut self, current_caret: PageCaret) -> Option<PageCaret> {
+        if self.is_read_only() {
+            return None;
+        }
         self.close_undo_step();
         let step = self.history.redo_steps.pop()?;
         let caret_to_restore = step.caret_to_restore;
