@@ -515,10 +515,16 @@ fn a_process_killed_while_closing_loses_nothing() {
 #[test]
 fn a_process_killed_while_importing_leaves_all_of_it_or_nothing() {
     // A full import first, to know what it brings and how long it takes.
+    // The time runs from "importing" to "saved", the window the kills below
+    // aim at: counting the start of the process too (opening the encrypted
+    // workspace) made most kills land after the save on a slow machine.
     let folder = tempfile::tempdir().unwrap();
+    let mut child = ChildProcess::start("importing", folder.path());
+    child.wait_for(|step| step == "importing");
     let started = Instant::now();
-    ChildProcess::start("importing", folder.path()).wait_for_success();
+    child.wait_for(|step| step == "saved");
     let import_time = started.elapsed();
+    child.wait_for_success();
     let imported = reopen_and_check(folder.path()).document_count();
     assert!(imported > 5);
 
