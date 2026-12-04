@@ -1,7 +1,7 @@
 [package]
 name = "atelier-core"
 description = "The core of Atelier: data model and editing rules, with no user interface."
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 # Never published on crates.io: the apps use it from git (see ADR 0002).
