@@ -37,6 +37,29 @@ impl Workspace {
         rows: &[DocumentId],
         after: DocumentId,
     ) -> Result<Vec<DocumentId>, DatabaseError> {
+        self.copy_rows_with(rows, after, RowsOfCopiedDatabases::Copied)
+    }
+
+    /// Like [`Workspace::copy_rows`], but the databases inside the copied
+    /// rows (or their sub-pages) are copied without their own rows: their
+    /// properties and views only. The apps offer it when the copies would
+    /// hold many rows ([`crate::MANY_ROWS_TO_COPY`], counted with
+    /// [`Workspace::rows_copied_with`]).
+    pub fn copy_rows_without_inner_rows(
+        &mut self,
+        rows: &[DocumentId],
+        after: DocumentId,
+    ) -> Result<Vec<DocumentId>, DatabaseError> {
+        self.copy_rows_with(rows, after, RowsOfCopiedDatabases::Left)
+    }
+
+    /// [`Workspace::copy_rows`], the inner databases' rows copied or left.
+    fn copy_rows_with(
+        &mut self,
+        rows: &[DocumentId],
+        after: DocumentId,
+        inner_rows: RowsOfCopiedDatabases,
+    ) -> Result<Vec<DocumentId>, DatabaseError> {
         if self.is_read_only() {
             return Err(DatabaseError::ReadOnlyWorkspace);
         }
@@ -62,12 +85,7 @@ impl Workspace {
             let mut place = PagePlace::After(after);
             for &row in rows {
                 let copy = workspace
-                    .copy_branch_unchecked(
-                        row,
-                        Some(database_id),
-                        place,
-                        RowsOfCopiedDatabases::Copied,
-                    )
+                    .copy_branch_unchecked(row, Some(database_id), place, inner_rows)
                     .ok_or(DatabaseError::NotARow(row))?;
                 place = PagePlace::After(copy);
                 copies.push(copy);
@@ -220,5 +238,43 @@ mod tests {
             Err(DatabaseError::NotARow(emma))
         );
         assert_eq!(order(&workspace, books).len(), 2);
+    }
+
+    #[test]
+    fn a_rows_inner_database_can_be_copied_without_its_rows() {
+        let (mut workspace, _, [dune, ..]) = books();
+        // A database under the row (one shown in its content would live at
+        // the top level, and not be copied with it: ADR 0023).
+        let characters = workspace
+            .create_sub_database(dune, 1, "Characters")
+            .unwrap();
+        for name in ["Paul", "Jessica"] {
+            workspace.add_database_row(characters, name).unwrap();
+        }
+        assert_eq!(workspace.rows_copied_with(dune), 2);
+
+        let copy = workspace
+            .copy_rows_without_inner_rows(&[dune], dune)
+            .unwrap()[0];
+        let copied_database = workspace.info(copy).unwrap().children[0];
+        assert_ne!(copied_database, characters);
+        assert!(
+            workspace
+                .database(copied_database)
+                .unwrap()
+                .source()
+                .rows()
+                .is_empty()
+        );
+        assert_eq!(
+            workspace
+                .database(characters)
+                .unwrap()
+                .source()
+                .rows()
+                .len(),
+            2
+        );
+        assert_eq!(workspace.validate(), Ok(()));
     }
 }
