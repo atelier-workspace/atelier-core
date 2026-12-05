@@ -329,6 +329,27 @@ impl ViewsEditor<'_> {
         Ok(())
     }
 
+    /// Shows or hides the database's name above a view block's tabs.
+    pub fn set_shows_database_name(
+        &mut self,
+        view: ViewId,
+        shows_database_name: bool,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.shows_database_name = shows_database_name;
+        Ok(())
+    }
+
+    /// Gives a board's columns their option's colour, or a plain one. A
+    /// view that isn't a board keeps it for when it becomes one.
+    pub fn set_colours_board_columns(
+        &mut self,
+        view: ViewId,
+        colours_board_columns: bool,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.colours_board_columns = colours_board_columns;
+        Ok(())
+    }
+
     /// Changes how big a gallery's cards are. A view that isn't a
     /// gallery keeps it for when it becomes one.
     pub fn set_card_size(
@@ -560,6 +581,17 @@ mod tests {
         block_views[0].property_order = vec![PropertyId::new(), author];
         block_views[0].tidy_for(database.source());
         assert_eq!(block_views[0].property_order, [author]);
+    }
+
+    #[test]
+    fn the_database_name_and_the_board_colours_can_be_turned_off() {
+        let (database, _, view) = books();
+        let mut views = database.views().to_vec();
+        let mut editor = ViewsEditor::new(database.source(), &mut views);
+        editor.set_shows_database_name(view, false).unwrap();
+        editor.set_colours_board_columns(view, false).unwrap();
+        assert!(!views[0].shows_database_name);
+        assert!(!views[0].colours_board_columns);
     }
 
     #[test]
