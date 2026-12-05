@@ -49,6 +49,7 @@ mod name;
 mod placing;
 #[cfg(test)]
 mod read_only_tests;
+mod row_copies;
 mod search;
 mod settings;
 mod store;

@@ -512,7 +512,10 @@ impl Workspace {
     }
 
     /// The id of the database a page is a row of (its parent).
-    fn database_id_of_row(&self, row_id: DocumentId) -> Result<DocumentId, DatabaseError> {
+    pub(super) fn database_id_of_row(
+        &self,
+        row_id: DocumentId,
+    ) -> Result<DocumentId, DatabaseError> {
         self.info(row_id)
             .and_then(|info| info.parent)
             .ok_or(DatabaseError::NotARow(row_id))

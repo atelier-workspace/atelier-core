@@ -350,6 +350,21 @@ impl Workspace {
             PagePlace::Inside(target) => Some(target),
             PagePlace::Before(target) | PagePlace::After(target) => self.info(target)?.parent,
         };
+        self.copy_branch_unchecked(page_id, new_parent, place, rows)
+    }
+
+    /// Copies `page_id`'s branch under `new_parent`, at `place`, without
+    /// checking that the copy is allowed there: the callers do
+    /// ([`Workspace::copy_page`], and `row_copies`, which also puts the
+    /// copy among its database's rows). `None`, with nothing changed, when
+    /// a page of the branch can't be read.
+    pub(super) fn copy_branch_unchecked(
+        &mut self,
+        page_id: DocumentId,
+        new_parent: Option<DocumentId>,
+        place: PagePlace,
+        rows: RowsOfCopiedDatabases,
+    ) -> Option<DocumentId> {
         // Read everything first: a page that can't be read must fail before
         // anything changed.
         if new_parent.is_some_and(|parent_id| !self.load(parent_id)) {
@@ -424,7 +439,7 @@ pub const MANY_ROWS_TO_COPY: usize = 100;
 
 /// Whether a copied branch takes the rows of its databases along.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RowsOfCopiedDatabases {
+pub(super) enum RowsOfCopiedDatabases {
     /// The rows are copied, with their sub-pages.
     Copied,
     /// The databases are copied empty: properties and views only.
