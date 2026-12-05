@@ -92,6 +92,13 @@ impl ViewsEditor<'_> {
             .retain(|sort| sort.property != property);
         Ok(())
     }
+
+    /// Stops sorting a view at all: it shows the rows in their manual
+    /// order again. Refused for an unknown view.
+    pub fn remove_all_sorts(&mut self, view: ViewId) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.sorts.clear();
+        Ok(())
+    }
 }
 
 impl DataSource {
@@ -459,6 +466,25 @@ mod tests {
             Err(DatabaseError::UnknownView(unknown_view))
         );
         assert!(database.view(view).unwrap().sorts.is_empty());
+    }
+
+    #[test]
+    fn removing_all_sorts_gives_the_manual_order_back() {
+        let (mut database, _, cell, view) = database_with(PropertyType::Text, vec![]);
+        let title = database.source().title_property().id;
+        for property in [title, cell] {
+            database
+                .views_mut()
+                .set_sort(view, property, SortDirection::Ascending)
+                .unwrap();
+        }
+        database.views_mut().remove_all_sorts(view).unwrap();
+        assert!(database.view(view).unwrap().sorts.is_empty());
+        let unknown_view = ViewId::new();
+        assert_eq!(
+            database.views_mut().remove_all_sorts(unknown_view),
+            Err(DatabaseError::UnknownView(unknown_view))
+        );
     }
 
     #[test]

@@ -1,5 +1,9 @@
 //! The manual order of a database's rows: moving some of them elsewhere in
-//! the list (the table's drag handle), together.
+//! the list (the table's drag handle), together, and taking the order a
+//! sorted view shows (a row moved by hand in a sorted view: the sort gives
+//! way to the manual order, which first takes the order the view showed).
+
+use std::collections::HashSet;
 
 use super::{DataSource, DatabaseError};
 use crate::ids::DocumentId;
@@ -37,6 +41,47 @@ impl DataSource {
         let mut new_order = staying;
         new_order.splice(insertion..insertion, moving);
         self.rows = new_order;
+        Ok(())
+    }
+
+    /// Puts the rows of `shown` in that order, in the places they hold in
+    /// the manual order: the other rows (those a filter hides) keep their
+    /// places. Used when a sorted view stops being sorted because a row is
+    /// moved by hand: the rows stay where the user saw them. Refused,
+    /// changing nothing, if one of `shown` is not a row of the database
+    /// or appears twice.
+    ///
+    /// ```
+    /// use atelier_core::Workspace;
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let books = workspace.create_database("Books");
+    /// let [dune, emma, sapiens] =
+    ///     ["Dune", "Emma", "Sapiens"].map(|title| workspace.add_database_row(books, title).unwrap());
+    /// // A view shows Sapiens then Dune; Emma is filtered out.
+    /// workspace.edit_database(books, |database, _| {
+    ///     database.source_mut().take_shown_order(&[sapiens, dune])
+    /// })?;
+    /// assert_eq!(workspace.database(books).unwrap().source().rows(), [sapiens, emma, dune]);
+    /// # Ok::<(), atelier_core::DatabaseError>(())
+    /// ```
+    pub fn take_shown_order(&mut self, shown: &[DocumentId]) -> Result<(), DatabaseError> {
+        if let Some(&stranger) = shown.iter().find(|row| !self.rows.contains(row)) {
+            return Err(DatabaseError::NotARow(stranger));
+        }
+        let mut seen = HashSet::new();
+        if let Some(&twice) = shown.iter().find(|&&row| !seen.insert(row)) {
+            return Err(DatabaseError::DuplicateRow(twice));
+        }
+        let mut shown_in_order = shown.iter().copied();
+        for place in &mut self.rows {
+            if seen.contains(place) {
+                // As many places as shown rows: the iterator never runs out.
+                if let Some(row) = shown_in_order.next() {
+                    *place = row;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -93,7 +138,61 @@ mod tests {
         assert_eq!(source.rows(), rows);
     }
 
+    #[test]
+    fn the_shown_order_fills_the_shown_rows_places() {
+        let (mut source, rows) = source_with_rows(5);
+        // Rows 1 and 3 are hidden by a filter; the view shows 4, 0, 2.
+        source
+            .take_shown_order(&[rows[4], rows[0], rows[2]])
+            .unwrap();
+        assert_eq!(source.rows(), [rows[4], rows[1], rows[0], rows[3], rows[2]]);
+    }
+
+    #[test]
+    fn a_shown_order_with_a_stranger_or_a_row_twice_is_refused() {
+        let (mut source, rows) = source_with_rows(3);
+        let stranger = DocumentId::new();
+        assert_eq!(
+            source.take_shown_order(&[rows[2], stranger]),
+            Err(DatabaseError::NotARow(stranger))
+        );
+        assert_eq!(
+            source.take_shown_order(&[rows[2], rows[2]]),
+            Err(DatabaseError::DuplicateRow(rows[2]))
+        );
+        assert_eq!(source.rows(), rows);
+    }
+
     proptest! {
+        /// Whatever a view shows, the rows stay the same set, the shown ones
+        /// come in the shown order, and the hidden ones keep their places.
+        #[test]
+        fn taking_a_shown_order_keeps_the_hidden_rows_in_place(
+            row_count in 0usize..12,
+            shown_picks in prop::collection::vec(any::<Index>(), 0..12),
+        ) {
+            let (mut source, rows) = source_with_rows(row_count);
+            let mut shown: Vec<DocumentId> = Vec::new();
+            if !rows.is_empty() {
+                for pick in &shown_picks {
+                    let row = *pick.get(&rows);
+                    if !shown.contains(&row) {
+                        shown.push(row);
+                    }
+                }
+            }
+            source.take_shown_order(&shown).unwrap();
+            prop_assert_eq!(source.validate(), Ok(()));
+            let shown_after: Vec<DocumentId> =
+                source.rows().iter().copied().filter(|row| shown.contains(row)).collect();
+            prop_assert_eq!(shown_after, shown.clone());
+            for (place, row) in rows.iter().enumerate() {
+                if !shown.contains(row) {
+                    prop_assert_eq!(source.rows()[place], *row);
+                }
+            }
+        }
+
         /// Whatever moves where, the rows stay the same set, the moved ones
         /// end up together in their order, and the others keep theirs.
         #[test]
