@@ -288,6 +288,77 @@ impl Workspace {
         Ok(pushed_id)
     }
 
+    /// "Change source": plugs a view block into another database. The
+    /// block keeps its place and its id, and its views give way to one
+    /// view, as when a block is made from an existing database: a copy of
+    /// one of the new database's views, or a new table (`start`). Its old
+    /// sorts, filters and columns name properties the new database doesn't
+    /// have. One undo step, which gives back the old database and the old
+    /// views. Choosing the database already shown changes nothing.
+    ///
+    /// Refused if `new_database` isn't a database out of the Bin, or the
+    /// block isn't a view block of the page.
+    ///
+    /// ```
+    /// use atelier_core::{ViewSource, ViewStart, ViewsOwner, Workspace};
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let films = workspace.create_database("Films");
+    /// let notes = workspace.create_page("Notes");
+    /// let (_, block) = workspace
+    ///     .create_database_view(notes, 1, ViewSource::New { title: "Books".into() })?;
+    /// workspace.change_view_block_source(notes, block, films, ViewStart::NewView)?;
+    /// let owner = ViewsOwner::Block { page: notes, block, database: films };
+    /// assert_eq!(workspace.views(owner).unwrap().len(), 1);
+    /// # Ok::<(), atelier_core::DatabaseError>(())
+    /// ```
+    pub fn change_view_block_source(
+        &mut self,
+        page_id: DocumentId,
+        block_id: BlockId,
+        new_database: DocumentId,
+        start: ViewStart,
+    ) -> Result<(), DatabaseError> {
+        if self.is_read_only() {
+            return Err(DatabaseError::ReadOnlyWorkspace);
+        }
+        if self.data_source_state(new_database) != DataSourceState::Present {
+            return Err(DatabaseError::NotADatabase(new_database));
+        }
+        let shown = self
+            .open_page(page_id)
+            .and_then(|page| view_block(page, block_id))
+            .map(|block| block.kind)
+            .ok_or(DatabaseError::NotAViewBlock(block_id))?;
+        if shown
+            == (BlockKind::DatabaseView {
+                database: new_database,
+            })
+        {
+            return Ok(());
+        }
+        let shown = self
+            .open_database(new_database)
+            .ok_or(DatabaseError::NotADatabase(new_database))?;
+        let view = match start {
+            ViewStart::CopyOf(view_id) => shown
+                .view(view_id)
+                .ok_or(DatabaseError::UnknownView(view_id))?
+                .copy_with_new_id(),
+            ViewStart::NewView => View::new("Table", ViewLayout::Table),
+        };
+        let views = vec![view];
+        self.edit_page(page_id, |page| {
+            if let Some(block) = page.blocks.iter_mut().find(|block| block.id == block_id) {
+                block.kind = BlockKind::DatabaseView {
+                    database: new_database,
+                };
+                block.views = views;
+            }
+        });
+        Ok(())
+    }
+
     /// Whether the database a view block shows can still be shown: present,
     /// in the trash, or deleted for good.
     pub fn data_source_state(&self, database_id: DocumentId) -> DataSourceState {
@@ -396,6 +467,72 @@ mod tests {
             block,
             database: books,
         }
+    }
+
+    #[test]
+    fn changing_the_source_copies_the_chosen_view_and_undo_gives_the_old_ones_back() {
+        let (mut workspace, notes, books, block) = notes_showing_books();
+        let films = workspace.create_database("Films");
+        let posters = workspace
+            .edit_views(ViewsOwner::Database(films), |views| {
+                Ok(views.add_view("Posters", ViewLayout::Gallery))
+            })
+            .unwrap();
+        let old_views = workspace
+            .views(block_owner(notes, block, books))
+            .unwrap()
+            .to_vec();
+        let caret = PageCaret {
+            page: notes,
+            caret: Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, EditKind::Other);
+        workspace
+            .change_view_block_source(notes, block, films, ViewStart::CopyOf(posters))
+            .unwrap();
+        let block_views = workspace.views(block_owner(notes, block, films)).unwrap();
+        assert_eq!(block_views.len(), 1, "only the chosen view");
+        assert_eq!(block_views[0].name, "Posters");
+        assert_eq!(block_views[0].layout, ViewLayout::Gallery);
+        assert_ne!(block_views[0].id, posters, "a copy, with its own id");
+        assert_eq!(workspace.pages_showing(films), [notes]);
+        assert!(workspace.pages_showing(books).is_empty());
+        assert_eq!(workspace.validate(), Ok(()));
+
+        workspace.undo(caret);
+        assert_eq!(
+            workspace.views(block_owner(notes, block, books)).unwrap(),
+            old_views.as_slice()
+        );
+        assert_eq!(workspace.pages_showing(books), [notes]);
+    }
+
+    #[test]
+    fn changing_the_source_to_the_same_database_or_a_binned_one_changes_nothing() {
+        let (mut workspace, notes, books, block) = notes_showing_books();
+        let views_before = workspace
+            .views(block_owner(notes, block, books))
+            .unwrap()
+            .to_vec();
+        workspace
+            .change_view_block_source(notes, block, books, ViewStart::NewView)
+            .unwrap();
+        assert_eq!(
+            workspace.views(block_owner(notes, block, books)).unwrap(),
+            views_before.as_slice(),
+            "the same views, ids included"
+        );
+        let films = workspace.create_database("Films");
+        workspace.move_to_trash(films).unwrap();
+        assert_eq!(
+            workspace.change_view_block_source(notes, block, films, ViewStart::NewView),
+            Err(DatabaseError::NotADatabase(films))
+        );
+        let paragraph = workspace.page(notes).unwrap().blocks[0].id;
+        assert_eq!(
+            workspace.change_view_block_source(notes, paragraph, books, ViewStart::NewView),
+            Err(DatabaseError::NotAViewBlock(paragraph))
+        );
     }
 
     #[test]
