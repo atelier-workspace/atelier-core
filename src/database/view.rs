@@ -74,7 +74,7 @@ pub enum PageOpening {
 /// How big a gallery's cards are (ADR 0051).
 ///
 /// A new value goes **last**: the saved format stores it by its position.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CardSize {
     /// Smaller cards, more of them in a row.
     Small,
@@ -329,6 +329,17 @@ impl ViewsEditor<'_> {
         Ok(())
     }
 
+    /// Changes how big a gallery's cards are. A view that isn't a
+    /// gallery keeps it for when it becomes one.
+    pub fn set_card_size(
+        &mut self,
+        view: ViewId,
+        card_size: CardSize,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.card_size = card_size;
+        Ok(())
+    }
+
     /// Changes how many rows a view block shows at a time.
     pub fn set_row_limit(
         &mut self,
@@ -549,6 +560,22 @@ mod tests {
         block_views[0].property_order = vec![PropertyId::new(), author];
         block_views[0].tidy_for(database.source());
         assert_eq!(block_views[0].property_order, [author]);
+    }
+
+    #[test]
+    fn the_card_size_changes() {
+        let (database, _, view) = books();
+        let mut views = database.views().to_vec();
+        ViewsEditor::new(database.source(), &mut views)
+            .set_card_size(view, CardSize::Large)
+            .unwrap();
+        assert_eq!(views[0].card_size, CardSize::Large);
+        assert!(
+            ViewsEditor::new(database.source(), &mut views)
+                .set_card_size(ViewId::new(), CardSize::Small)
+                .is_err(),
+            "a view that doesn't exist is refused"
+        );
     }
 
     /// A database with an "Author" property, and the id of its first view.
