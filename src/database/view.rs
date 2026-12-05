@@ -24,6 +24,67 @@ pub const MIN_COLUMN_WIDTH: f32 = 80.;
 /// The widest a table column can be, in pixels.
 pub const MAX_COLUMN_WIDTH: f32 = 800.;
 
+/// How many rows a view block shows at first, then adds each time its
+/// last row comes into view (ADR 0051). A database opened in full page
+/// shows every row.
+///
+/// A new value goes **last**: the saved format stores it by its position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RowLimit {
+    /// 10 rows at a time.
+    Ten,
+    /// 25 rows at a time: the default.
+    #[default]
+    TwentyFive,
+    /// 50 rows at a time.
+    Fifty,
+    /// 100 rows at a time.
+    Hundred,
+}
+
+impl RowLimit {
+    /// Every value, smallest first, as the view's settings offer them.
+    pub const ALL: [RowLimit; 4] = [Self::Ten, Self::TwentyFive, Self::Fifty, Self::Hundred];
+
+    /// The number of rows.
+    pub fn rows(self) -> usize {
+        match self {
+            Self::Ten => 10,
+            Self::TwentyFive => 25,
+            Self::Fifty => 50,
+            Self::Hundred => 100,
+        }
+    }
+}
+
+/// Where a view opens the page of one of its rows (ADR 0048, ADR 0051).
+///
+/// A new value goes **last**: the saved format stores it by its position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PageOpening {
+    /// In the side panel, on the right: the default.
+    #[default]
+    SidePanel,
+    /// Over the view, in the centre of the window.
+    Centre,
+    /// In full page, instead of the view.
+    FullPage,
+}
+
+/// How big a gallery's cards are (ADR 0051).
+///
+/// A new value goes **last**: the saved format stores it by its position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CardSize {
+    /// Smaller cards, more of them in a row.
+    Small,
+    /// The default.
+    #[default]
+    Medium,
+    /// Larger cards, fewer of them in a row.
+    Large,
+}
+
 /// The width a view gives one property's column, chosen by resizing it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColumnWidth {
@@ -63,6 +124,22 @@ pub struct View {
     /// Which rows the view shows: only those passing every filter. A
     /// property can be filtered more than once. Empty: every row.
     pub filters: Vec<Filter>,
+    /// How many rows a view block shows at a time (format 15, ADR 0051).
+    pub row_limit: RowLimit,
+    /// The order of this view's columns, each property listed once; the
+    /// properties left out follow, in the database's order. Empty: the
+    /// database's order (format 15, ADR 0051).
+    pub property_order: Vec<PropertyId>,
+    /// Where a row's page opens (format 15, ADR 0051).
+    pub page_opening: PageOpening,
+    /// Whether a view block shows its database's name above its tabs
+    /// (format 15, ADR 0051).
+    pub shows_database_name: bool,
+    /// Whether a board's columns take their option's colour (format 15,
+    /// ADR 0051).
+    pub colours_board_columns: bool,
+    /// How big a gallery's cards are (format 15, ADR 0051).
+    pub card_size: CardSize,
 }
 
 impl View {
@@ -77,6 +154,12 @@ impl View {
             column_widths: Vec::new(),
             sorts: Vec::new(),
             filters: Vec::new(),
+            row_limit: RowLimit::default(),
+            property_order: Vec::new(),
+            page_opening: PageOpening::default(),
+            shows_database_name: true,
+            colours_board_columns: true,
+            card_size: CardSize::default(),
         }
     }
 
@@ -112,6 +195,7 @@ impl View {
         let exists = |property: PropertyId| source.property(property).is_some();
         self.hidden_properties.retain(|&property| exists(property));
         self.column_widths.retain(|column| exists(column.property));
+        self.property_order.retain(|&property| exists(property));
         self.sorts.retain(|sort| exists(sort.property));
         self.filters
             .retain(|filter| source.check_filter(filter).is_ok());
@@ -242,6 +326,16 @@ impl ViewsEditor<'_> {
         new_name: impl Into<String>,
     ) -> Result<(), DatabaseError> {
         self.view_mut(view)?.name = new_name.into();
+        Ok(())
+    }
+
+    /// Changes how many rows a view block shows at a time.
+    pub fn set_row_limit(
+        &mut self,
+        view: ViewId,
+        row_limit: RowLimit,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.row_limit = row_limit;
         Ok(())
     }
 
@@ -430,6 +524,31 @@ mod tests {
         );
         assert_eq!(block_views[0].sorts.len(), 1);
         assert!(database.views()[0].sorts.is_empty());
+    }
+
+    #[test]
+    fn a_new_view_has_the_default_settings_of_format_15() {
+        let view = View::new("Table", ViewLayout::Table);
+        assert_eq!(view.row_limit, RowLimit::TwentyFive);
+        assert_eq!(view.row_limit.rows(), 25);
+        assert!(view.property_order.is_empty());
+        assert_eq!(view.page_opening, PageOpening::SidePanel);
+        assert!(view.shows_database_name);
+        assert!(view.colours_board_columns);
+        assert_eq!(view.card_size, CardSize::Medium);
+    }
+
+    #[test]
+    fn the_row_limit_changes_and_a_gone_property_leaves_the_column_order() {
+        let (database, author, view) = books();
+        let mut block_views = database.views().to_vec();
+        ViewsEditor::new(database.source(), &mut block_views)
+            .set_row_limit(view, RowLimit::Ten)
+            .unwrap();
+        assert_eq!(block_views[0].row_limit.rows(), 10);
+        block_views[0].property_order = vec![PropertyId::new(), author];
+        block_views[0].tidy_for(database.source());
+        assert_eq!(block_views[0].property_order, [author]);
     }
 
     /// A database with an "Author" property, and the id of its first view.

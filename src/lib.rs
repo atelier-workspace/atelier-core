@@ -80,11 +80,11 @@ pub use crypto::{
     MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
 };
 pub use database::{
-    BoardColumn, ColumnWidth, Currency, DataSource, Database, DatabaseError, DateTarget,
+    BoardColumn, CardSize, ColumnWidth, Currency, DataSource, Database, DatabaseError, DateTarget,
     FIRST_VIEW_NAME, Filter, FilterCondition, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, NumberFormat,
-    NumberStyle, OptionColor, PagePropertiesValues, PageProperty, Property, PropertyType,
-    PropertyValue, RowContent, SelectOption, Sort, SortDirection, StatusGroup, StatusOption, View,
-    ViewLayout, ViewsEditor, can_group_by, comparable_text,
+    NumberStyle, OptionColor, PageOpening, PagePropertiesValues, PageProperty, Property,
+    PropertyType, PropertyValue, RowContent, RowLimit, SelectOption, Sort, SortDirection,
+    StatusGroup, StatusOption, View, ViewLayout, ViewsEditor, can_group_by, comparable_text,
 };
 pub use dates::{CalendarDate, TimeOfDay};
 pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport};
