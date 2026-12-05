@@ -329,6 +329,16 @@ impl ViewsEditor<'_> {
         Ok(())
     }
 
+    /// Changes where the view opens the page of one of its rows.
+    pub fn set_page_opening(
+        &mut self,
+        view: ViewId,
+        page_opening: PageOpening,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.page_opening = page_opening;
+        Ok(())
+    }
+
     /// Shows or hides the database's name above a view block's tabs.
     pub fn set_shows_database_name(
         &mut self,
@@ -592,6 +602,16 @@ mod tests {
         editor.set_colours_board_columns(view, false).unwrap();
         assert!(!views[0].shows_database_name);
         assert!(!views[0].colours_board_columns);
+    }
+
+    #[test]
+    fn the_page_opening_changes() {
+        let (database, _, view) = books();
+        let mut views = database.views().to_vec();
+        ViewsEditor::new(database.source(), &mut views)
+            .set_page_opening(view, PageOpening::FullPage)
+            .unwrap();
+        assert_eq!(views[0].page_opening, PageOpening::FullPage);
     }
 
     #[test]
