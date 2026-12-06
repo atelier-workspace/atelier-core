@@ -70,6 +70,10 @@ tempfile = "3.27"
 name = "search"
 harness = false
 
+[[bench]]
+name = "row_copies"
+harness = false
+
 # Dependencies are optimized even in test builds: the key hardening
 # (Argon2id) is deliberately slow, and would be very slow unoptimized.
 [profile.dev.package."*"]
