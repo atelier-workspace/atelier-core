@@ -119,6 +119,12 @@ impl Database {
         self.locked
     }
 
+    /// Locks or unlocks the database. Only the workspace calls this, as it
+    /// also makes the undo step.
+    pub(crate) fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
+    }
+
     /// Whether it was made by a view block in a page, and is listed in the
     /// sidebar only through the pages that show it (ADR 0023).
     pub fn is_made_in_a_page(&self) -> bool {

@@ -176,6 +176,7 @@ impl Workspace {
         if self.is_read_only() {
             return Err(DatabaseError::ReadOnlyWorkspace);
         }
+        self.refuse_if_locked(database_id)?;
         if self.open_database(database_id).is_none() {
             return Err(DatabaseError::NotADatabase(database_id));
         }
@@ -201,6 +202,7 @@ impl Workspace {
         if self.is_read_only() {
             return Err(DatabaseError::ReadOnlyWorkspace);
         }
+        self.refuse_if_locked(database_id)?;
         let is_status = matches!(
             self.open_database(database_id)
                 .ok_or(DatabaseError::NotADatabase(database_id))?
@@ -258,6 +260,7 @@ impl Workspace {
         if self.is_read_only() {
             return Err(DatabaseError::ReadOnlyWorkspace);
         }
+        self.refuse_if_locked(database_id)?;
         let mut database = self
             .open_database(database_id)
             .ok_or(DatabaseError::NotADatabase(database_id))?
@@ -374,6 +377,7 @@ impl Workspace {
         if self.is_read_only() {
             return Err(DatabaseError::ReadOnlyWorkspace);
         }
+        self.refuse_if_locked(owner.database())?;
         let database_id = owner.database();
         let database = self
             .database(database_id)

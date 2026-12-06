@@ -198,6 +198,7 @@ impl Workspace {
         if self.is_read_only() {
             return Err(DatabaseError::ReadOnlyWorkspace);
         }
+        self.refuse_if_locked(owner.database())?;
         let database_id = owner.database();
         let source = self
             .open_database(database_id)
@@ -255,6 +256,7 @@ impl Workspace {
         if self.is_read_only() {
             return Err(DatabaseError::ReadOnlyWorkspace);
         }
+        self.refuse_if_locked(owner.database())?;
         let ViewsOwner::Block { block, .. } = owner else {
             return Err(DatabaseError::UnknownView(view_id));
         };

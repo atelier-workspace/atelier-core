@@ -38,6 +38,7 @@
 
 mod assets;
 mod collapsing;
+mod database_lock;
 mod database_views;
 mod databases;
 mod history;

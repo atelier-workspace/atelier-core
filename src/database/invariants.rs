@@ -34,6 +34,9 @@ pub enum DatabaseError {
     /// The property doesn't store values: the title lives in the page, the
     /// times are computed.
     ReadOnlyProperty(PropertyId),
+    /// The database is locked: its properties and views can't be changed
+    /// until it is unlocked (ADR 0052).
+    DatabaseLocked(DocumentId),
     /// The whole workspace is read-only (a newer Atelier's, ADR 0039):
     /// no database can be changed.
     ReadOnlyWorkspace,
@@ -99,6 +102,9 @@ impl fmt::Display for DatabaseError {
             }
             DatabaseError::NotAnOptionProperty(id) => {
                 write!(formatter, "property {:?} has no options", id.0)
+            }
+            DatabaseError::DatabaseLocked(id) => {
+                write!(formatter, "database {:?} is locked", id.0)
             }
             DatabaseError::ReadOnlyWorkspace => write!(formatter, "the workspace is read-only"),
             DatabaseError::ReadOnlyProperty(id) => {

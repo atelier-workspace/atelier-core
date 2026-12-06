@@ -235,6 +235,7 @@ fn a_read_only_workspace_refuses_every_change_and_writes_nothing() {
         refused
     );
     assert_eq!(workspace.edit_database(database, |_, _| Ok(())), refused);
+    assert_eq!(workspace.set_database_locked(database, true), refused);
     assert_eq!(
         workspace.set_property_value(row, PropertyId::new(), PropertyValue::Text("x".into())),
         refused
