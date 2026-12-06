@@ -345,18 +345,18 @@ impl Workspace {
                 place = PagePlace::After(copy);
                 copies.push(copy);
             }
-            workspace.edit_database(database_id, |database, _| {
-                let source = database.source_mut();
-                for &copy in &copies {
-                    source.add_row(copy);
-                }
-                let after_index = source
-                    .rows()
-                    .iter()
-                    .position(|&row| row == after)
-                    .map_or(source.rows().len(), |index| index + 1);
-                source.move_rows(&copies, after_index)
-            })?;
+            // Not `edit_database`: copying rows is allowed in a locked
+            // database (ADR 0052), and it changes no property or view.
+            workspace
+                .edit_page(database_id, |database_page| {
+                    if let Some(database) = &mut database_page.database {
+                        for &copy in &copies {
+                            database.source_mut().add_row(copy);
+                        }
+                    }
+                })
+                .ok_or(DatabaseError::NotADatabase(database_id))?;
+            workspace.put_rows_after(database_id, &copies, Some(after))?;
             Ok(copies)
         })
     }
@@ -890,5 +890,20 @@ mod tests {
             .unwrap();
         let pasted = workspace.copy_rows_into(&[dune], films, None).unwrap();
         assert_eq!(pasted.unmatched_properties, Vec::<String>::new());
+    }
+
+    #[test]
+    fn rows_can_be_copied_inside_a_locked_database() {
+        let (mut workspace, books, [dune, emma, sapiens]) = books();
+        workspace.set_database_locked(books, true).unwrap();
+        let copies = workspace.copy_rows(&[dune], emma).unwrap();
+        assert_eq!(order(&workspace, books), [dune, emma, copies[0], sapiens]);
+        let more = workspace
+            .copy_rows_without_inner_rows(&[sapiens], sapiens)
+            .unwrap();
+        assert_eq!(order(&workspace, books).len(), 5);
+        assert!(workspace.database(books).unwrap().is_locked());
+        assert_eq!(more.len(), 1);
+        assert_eq!(workspace.validate(), Ok(()));
     }
 }
