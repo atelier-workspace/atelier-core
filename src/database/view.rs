@@ -491,6 +491,41 @@ impl ViewsEditor<'_> {
         Ok(())
     }
 
+    /// Moves a property's column in a view: just before `before`, or last
+    /// when `before` is `None`. The view then keeps the full order, hidden
+    /// properties included, so showing one again puts it back in its place.
+    /// Refused for the title, which stays first, and for a place before it.
+    pub fn move_property(
+        &mut self,
+        view: ViewId,
+        property: PropertyId,
+        before: Option<PropertyId>,
+    ) -> Result<(), DatabaseError> {
+        let title = self.source.title_property().id;
+        self.source.property_index(property)?;
+        if let Some(before) = before {
+            self.source.property_index(before)?;
+        }
+        if property == title || before == Some(title) {
+            return Err(DatabaseError::CannotMoveTitle);
+        }
+        let mut order: Vec<PropertyId> = {
+            let index = self.view_index(view)?;
+            self.source
+                .ordered_properties(&self.views[index])
+                .skip(1)
+                .map(|property| property.id)
+                .collect()
+        };
+        order.retain(|&candidate| candidate != property);
+        let position = before
+            .and_then(|before| order.iter().position(|&candidate| candidate == before))
+            .unwrap_or(order.len());
+        order.insert(position, property);
+        self.view_mut(view)?.property_order = order;
+        Ok(())
+    }
+
     /// Forgets a removed property in every view.
     pub(super) fn forget_property(&mut self, property: PropertyId) {
         for view in self.views.iter_mut() {
@@ -498,6 +533,8 @@ impl ViewsEditor<'_> {
                 .retain(|&candidate| candidate != property);
             view.column_widths
                 .retain(|column| column.property != property);
+            view.property_order
+                .retain(|&candidate| candidate != property);
             view.sorts.retain(|sort| sort.property != property);
             view.filters.retain(|filter| filter.property != property);
             if let ViewLayout::Board { group_by } = &mut view.layout
@@ -524,14 +561,37 @@ impl ViewsEditor<'_> {
 }
 
 impl DataSource {
+    /// Every property, in the order a view lays them out: the title first,
+    /// then the properties of the view's `property_order`, then those it
+    /// leaves out (a property added since), in the database's order.
+    pub fn ordered_properties<'source>(
+        &'source self,
+        view: &'source View,
+    ) -> impl Iterator<Item = &'source Property> {
+        let ordered = view
+            .property_order
+            .iter()
+            .filter_map(|&property| self.property(property))
+            .filter(|property| property.id != self.properties[0].id);
+        let left_out = self
+            .properties
+            .iter()
+            .skip(1)
+            .filter(|property| !view.property_order.contains(&property.id));
+        self.properties
+            .iter()
+            .take(1)
+            .chain(ordered)
+            .chain(left_out)
+    }
+
     /// The properties a view shows, in column order. The title is always
-    /// among them.
+    /// first.
     pub fn shown_properties<'source>(
         &'source self,
         view: &'source View,
     ) -> impl Iterator<Item = &'source Property> {
-        self.properties
-            .iter()
+        self.ordered_properties(view)
             .filter(|property| view.shows(property.id))
     }
 }
@@ -628,6 +688,199 @@ mod tests {
                 .is_err(),
             "a view that doesn't exist is refused"
         );
+    }
+
+    /// A database titled, then "Author", "Year" and "Genre", with its first
+    /// view.
+    fn library() -> (Database, [PropertyId; 4], ViewId) {
+        let mut database = Database::new();
+        let title = database.source().title_property().id;
+        let mut add = |name: &str| {
+            database
+                .source_mut()
+                .add_property(name, PropertyType::Text)
+                .unwrap()
+        };
+        let (author, year, genre) = (add("Author"), add("Year"), add("Genre"));
+        let first_view = database.views()[0].id;
+        (database, [title, author, year, genre], first_view)
+    }
+
+    fn shown_ids(database: &Database, view: ViewId) -> Vec<PropertyId> {
+        let view = database.view(view).unwrap();
+        database
+            .source()
+            .shown_properties(view)
+            .map(|property| property.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_view_without_a_column_order_shows_the_databases_order() {
+        let (database, [title, author, year, genre], view) = library();
+        assert_eq!(shown_ids(&database, view), [title, author, year, genre]);
+    }
+
+    #[test]
+    fn moving_a_property_before_another_reorders_the_columns() {
+        let (mut database, [title, author, year, genre], view) = library();
+        database
+            .views_mut()
+            .move_property(view, genre, Some(author))
+            .unwrap();
+        assert_eq!(shown_ids(&database, view), [title, genre, author, year]);
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn moving_a_property_before_nothing_sends_it_last() {
+        let (mut database, [title, author, year, genre], view) = library();
+        database
+            .views_mut()
+            .move_property(view, author, None)
+            .unwrap();
+        assert_eq!(shown_ids(&database, view), [title, year, genre, author]);
+    }
+
+    #[test]
+    fn the_column_order_belongs_to_its_view() {
+        let (mut database, [title, author, year, genre], first) = library();
+        let second = database.views_mut().add_view("Other", ViewLayout::Table);
+        database
+            .views_mut()
+            .move_property(first, genre, Some(author))
+            .unwrap();
+        assert_eq!(shown_ids(&database, second), [title, author, year, genre]);
+    }
+
+    #[test]
+    fn hidden_properties_keep_their_place_in_the_order() {
+        let (mut database, [title, author, year, genre], view) = library();
+        database
+            .views_mut()
+            .move_property(view, genre, Some(author))
+            .unwrap();
+        database
+            .views_mut()
+            .set_property_hidden(view, genre, true)
+            .unwrap();
+        assert_eq!(shown_ids(&database, view), [title, author, year]);
+        database
+            .views_mut()
+            .set_property_hidden(view, genre, false)
+            .unwrap();
+        assert_eq!(shown_ids(&database, view), [title, genre, author, year]);
+    }
+
+    #[test]
+    fn a_property_added_later_comes_last() {
+        let (mut database, [title, author, year, genre], view) = library();
+        database
+            .views_mut()
+            .move_property(view, genre, Some(author))
+            .unwrap();
+        let rating = database
+            .source_mut()
+            .add_property("Rating", PropertyType::Text)
+            .unwrap();
+        assert_eq!(
+            shown_ids(&database, view),
+            [title, genre, author, year, rating]
+        );
+    }
+
+    #[test]
+    fn the_title_stays_first_and_cannot_be_moved() {
+        let (mut database, [title, author, ..], view) = library();
+        assert_eq!(
+            database.views_mut().move_property(view, title, None),
+            Err(DatabaseError::CannotMoveTitle)
+        );
+        assert_eq!(
+            database
+                .views_mut()
+                .move_property(view, author, Some(title)),
+            Err(DatabaseError::CannotMoveTitle)
+        );
+    }
+
+    #[test]
+    fn moving_an_unknown_property_or_in_an_unknown_view_is_refused() {
+        let (mut database, [_, author, ..], view) = library();
+        let stranger = PropertyId::new();
+        assert_eq!(
+            database.views_mut().move_property(view, stranger, None),
+            Err(DatabaseError::UnknownProperty(stranger))
+        );
+        assert_eq!(
+            database
+                .views_mut()
+                .move_property(view, author, Some(stranger)),
+            Err(DatabaseError::UnknownProperty(stranger))
+        );
+        let unknown_view = ViewId::new();
+        assert_eq!(
+            database
+                .views_mut()
+                .move_property(unknown_view, author, None),
+            Err(DatabaseError::UnknownView(unknown_view))
+        );
+    }
+
+    #[test]
+    fn removing_a_property_forgets_it_in_every_column_order() {
+        let (mut database, [_, author, _, genre], view) = library();
+        database
+            .views_mut()
+            .move_property(view, genre, Some(author))
+            .unwrap();
+        database
+            .remove_property(genre, [&mut PagePropertiesValues::new()])
+            .unwrap();
+        assert!(!database.view(view).unwrap().property_order.contains(&genre));
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_refuses_a_broken_column_order() {
+        let (mut database, [title, author, ..], view) = library();
+        let broken = |database: &mut Database, order: Vec<PropertyId>| {
+            database.views_mut().view_mut(view).unwrap().property_order = order;
+            database.validate()
+        };
+        let stranger = PropertyId::new();
+        assert_eq!(
+            broken(&mut database, vec![stranger]),
+            Err(DatabaseError::UnknownProperty(stranger))
+        );
+        assert_eq!(
+            broken(&mut database, vec![author, author]),
+            Err(DatabaseError::DuplicateProperty(author))
+        );
+        assert_eq!(
+            broken(&mut database, vec![title]),
+            Err(DatabaseError::CannotMoveTitle)
+        );
+    }
+
+    proptest::proptest! {
+        /// Whatever the moves, a view shows every property once, title first.
+        #[test]
+        fn any_sequence_of_moves_keeps_every_property_once(
+            moves in proptest::collection::vec((1usize..4, 0usize..5), 0..20),
+        ) {
+            let (mut database, ids, view) = library();
+            for (moved, before) in moves {
+                // `before` 4 means "last"; 0 (the title) is refused, which is fine.
+                let before = ids.get(before).copied();
+                let _ = database.views_mut().move_property(view, ids[moved], before);
+            }
+            let mut shown = shown_ids(&database, view);
+            proptest::prop_assert_eq!(shown[0], ids[0]);
+            shown.sort_by_key(|id| ids.iter().position(|known| known == id));
+            proptest::prop_assert_eq!(shown, ids.to_vec());
+            proptest::prop_assert_eq!(database.validate(), Ok(()));
+        }
     }
 
     /// A database with an "Author" property, and the id of its first view.

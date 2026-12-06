@@ -62,6 +62,9 @@ pub enum DatabaseError {
     CannotRemoveLastView,
     /// The title can't be hidden: every view shows it.
     CannotHideTitle,
+    /// The title is always the first column: it can't be moved, and nothing
+    /// goes before it.
+    CannotMoveTitle,
     /// An icon is a blank emoji or a malformed symbol name.
     InvalidIcon,
     /// A column's width isn't a number between the minimum and the
@@ -130,6 +133,9 @@ impl fmt::Display for DatabaseError {
                 write!(formatter, "the last view can't be removed")
             }
             DatabaseError::CannotHideTitle => write!(formatter, "the title can't be hidden"),
+            DatabaseError::CannotMoveTitle => {
+                write!(formatter, "the title is always the first column")
+            }
             DatabaseError::InvalidIcon => write!(formatter, "the icon is not valid"),
             DatabaseError::InvalidColumnWidth(id) => {
                 write!(formatter, "column {:?} has a wrong width", id.0)
@@ -195,6 +201,18 @@ impl Database {
                     .ok_or(DatabaseError::UnknownProperty(hidden))?;
                 if !seen_hidden.insert(hidden) {
                     return Err(DatabaseError::DuplicateProperty(hidden));
+                }
+            }
+            let mut seen_order = HashSet::new();
+            for &property in &view.property_order {
+                if property == title {
+                    return Err(DatabaseError::CannotMoveTitle);
+                }
+                self.source
+                    .property(property)
+                    .ok_or(DatabaseError::UnknownProperty(property))?;
+                if !seen_order.insert(property) {
+                    return Err(DatabaseError::DuplicateProperty(property));
                 }
             }
             let mut seen_widths = HashSet::new();
