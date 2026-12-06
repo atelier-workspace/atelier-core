@@ -70,6 +70,7 @@ pub use importing::{
 };
 pub use invariants::WorkspaceError;
 pub use moving::{MANY_ROWS_TO_COPY, PagePlace};
+pub use row_copies::PastedRows;
 pub use settings::WorkspaceSettings;
 pub(crate) use store::settings_from_bytes;
 pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocument, TidyUp};

@@ -26,6 +26,16 @@ use crate::whiteboard::{Whiteboard, WhiteboardCardKind};
 /// Added to the title of a copied page, to tell it from the original.
 const COPY_TITLE_SUFFIX: &str = " (copy)";
 
+/// What the title of a copied page becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TitleOfCopy {
+    /// " (copy)" is added, to tell the copy from the original.
+    WithCopySuffix,
+    /// The title stays as it is: the copy is not a double of anything
+    /// nearby (a row pasted into another database).
+    Unchanged,
+}
+
 /// Where a page goes in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PagePlace {
@@ -350,7 +360,13 @@ impl Workspace {
             PagePlace::Inside(target) => Some(target),
             PagePlace::Before(target) | PagePlace::After(target) => self.info(target)?.parent,
         };
-        self.copy_branch_unchecked(page_id, new_parent, place, rows)
+        self.copy_branch_unchecked(
+            page_id,
+            new_parent,
+            place,
+            rows,
+            TitleOfCopy::WithCopySuffix,
+        )
     }
 
     /// Copies `page_id`'s branch under `new_parent`, at `place`, without
@@ -364,6 +380,7 @@ impl Workspace {
         new_parent: Option<DocumentId>,
         place: PagePlace,
         rows: RowsOfCopiedDatabases,
+        title: TitleOfCopy,
     ) -> Option<DocumentId> {
         // Read everything first: a page that can't be read must fail before
         // anything changed.
@@ -406,7 +423,7 @@ impl Workspace {
                     }
                     if original.id == page_id {
                         copy.parent = new_parent;
-                        if !copy.blocks[0].text.is_empty() {
+                        if title == TitleOfCopy::WithCopySuffix && !copy.blocks[0].text.is_empty() {
                             copy.blocks[0].text.push_str(COPY_TITLE_SUFFIX);
                         }
                     }
@@ -417,7 +434,7 @@ impl Workspace {
                     let mut copy = copied_whiteboard(original, &new_ids);
                     if original.id == page_id {
                         copy.parent = new_parent;
-                        if !copy.title.is_empty() {
+                        if title == TitleOfCopy::WithCopySuffix && !copy.title.is_empty() {
                             copy.title.push_str(COPY_TITLE_SUFFIX);
                         }
                     }
