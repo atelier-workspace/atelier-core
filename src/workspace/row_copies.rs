@@ -215,8 +215,15 @@ impl Workspace {
                 target.add_row(copy);
                 for entry in values.entries() {
                     let name = &entry.property.name;
+                    // A value matched to a property of the target left its
+                    // original in the copy, hidden: the adapted value says
+                    // where it went (`copied_from`).
+                    let matched = values.entries().iter().any(|adapted| {
+                        adapted.copied_from == Some(entry.property.id) && target.is_visible(adapted)
+                    });
                     if origin.is_visible(entry)
                         && !target.is_visible(entry)
+                        && !matched
                         && !unmatched_properties.contains(name)
                     {
                         unmatched_properties.push(name.clone());
@@ -851,5 +858,37 @@ mod tests {
         assert_ne!(copied_inner, characters);
         assert_eq!(order(&workspace, copied_inner).len(), 1);
         assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_matched_property_is_not_reported_as_unmatched() {
+        let (mut workspace, books, [dune, _], films, _) = books_and_films();
+        let author = workspace
+            .add_property(books, "Author", PropertyType::Text)
+            .unwrap();
+        let pages = workspace
+            .add_property(
+                books,
+                "Pages",
+                PropertyType::Number {
+                    format: Default::default(),
+                },
+            )
+            .unwrap();
+        workspace
+            .set_property_value(dune, author, PropertyValue::Text("Herbert".into()))
+            .unwrap();
+        workspace
+            .set_property_value(dune, pages, PropertyValue::Number(412.0))
+            .unwrap();
+        // Matched by name (other case), and by name with a conversion.
+        workspace
+            .add_property(films, "author", PropertyType::Text)
+            .unwrap();
+        workspace
+            .add_property(films, "Pages", PropertyType::Text)
+            .unwrap();
+        let pasted = workspace.copy_rows_into(&[dune], films, None).unwrap();
+        assert_eq!(pasted.unmatched_properties, Vec::<String>::new());
     }
 }
