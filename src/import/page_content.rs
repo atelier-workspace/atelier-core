@@ -74,6 +74,9 @@ pub enum ImportedBlock {
     },
 }
 
+/// The report's note for a page with comments.
+pub(crate) const COMMENTS_NOTE: &str = "comments were not imported";
+
 /// Reads the content of `tree.documents[document]` from its HTML.
 ///
 /// Refused when its HTML can't be read. A document without HTML (a
@@ -150,7 +153,7 @@ impl PageReader<'_> {
             } else if has_class(element, "page-body") {
                 self.read_blocks(element, 0);
             } else if tag == "summary" && text_of(element).trim() == "Inline comments" {
-                self.note("comments were not imported");
+                self.note(COMMENTS_NOTE);
             }
         }
     }

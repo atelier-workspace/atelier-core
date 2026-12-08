@@ -27,8 +27,8 @@ use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyl
 use crate::database::{Database, View};
 use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
-    ExportFiles, ImportError, ImportedBlock, ImportedColumn, ImportedDatabase, ImportedIcon,
-    ImportedKind, ImportedPage, ImportedTree, closest_symbol, read_database_content,
+    COMMENTS_NOTE, ExportFiles, ImportError, ImportedBlock, ImportedColumn, ImportedDatabase,
+    ImportedIcon, ImportedKind, ImportedPage, ImportedTree, closest_symbol, read_database_content,
     read_page_content, read_page_export,
 };
 use crate::page::{Page, PageCover, PageIcon};
@@ -366,6 +366,10 @@ impl ImportWriter {
         if let Ok(content) = &content {
             database.icon = page_icon(content, &mut notes);
             database.cover = page_cover(workspace, export, content, &mut notes);
+            // Its other notes are about blocks, which a database has none of.
+            if content.notes.iter().any(|kept| kept == COMMENTS_NOTE) {
+                note(&mut notes, COMMENTS_NOTE);
+            }
         }
         if let (Some(imported), Some(built)) = (self.databases.get(&index), &mut database.database)
         {
@@ -1090,5 +1094,62 @@ mod tests {
                 "the export doesn't describe databases' views or hidden columns: each database got one table view showing every property"
             ]
         );
+    }
+
+    #[test]
+    fn a_database_without_its_page_takes_order_and_widths_from_a_page_showing_it() {
+        let notes = format!("Notes {NOTES}.html");
+        let table = format!("Notes/Books {BOOKS}.csv");
+        let dune = format!("Notes/Books/Dune {DUNE}.html");
+        let notes_html = format!(
+            r#"<article><h1 class="page-title">Notes</h1><div class="page-body"><div class="collection-content"><table class="collection-content"><colgroup><col style="width:30%"/><col style="width:10%"/><col style="width:10%"/><col style="width:15%"/></colgroup><thead><tr><th>Name</th><th>Pages</th><th>Author</th><th>Genre</th></tr></thead><tbody><tr><td><a data-notion-page-id="{DUNE}">Dune</a></td></tr></tbody></table></div></div></article>"#
+        );
+        let dune_html = row_page(
+            "Dune",
+            &[("text", "Genre", "SF"), ("text", "Author", "Herbert")],
+        );
+        let mut export = ExportFiles::new();
+        export
+            .add_zip_bytes(
+                zip_of(&[
+                    (notes.as_str(), notes_html.as_bytes()),
+                    (
+                        table.as_str(),
+                        b"Name,Author,Genre,Hidden,Pages\nDune,,,,\n",
+                    ),
+                    (dune.as_str(), dune_html.as_bytes()),
+                ]),
+                "export.zip",
+            )
+            .unwrap();
+        let mut workspace = Workspace::new();
+        let report = workspace.import_export(export).unwrap();
+        assert_eq!(workspace.validate(), Ok(()));
+        let books = report
+            .created
+            .iter()
+            .copied()
+            .find(|&document| workspace.info(document).unwrap().title == "Books")
+            .unwrap();
+        assert_eq!(
+            property_names(&mut workspace, books),
+            ["Name", "Pages", "Author", "Genre", "Hidden"]
+        );
+        let name = property_named(&mut workspace, books, "Name");
+        let genre = property_named(&mut workspace, books, "Genre");
+        let view = workspace.open_database(books).unwrap().views()[0].clone();
+        assert_eq!(view.column_width(name), Some(600.));
+        assert_eq!(view.column_width(genre), Some(300.));
+    }
+
+    #[test]
+    fn comments_on_a_database_page_are_reported() {
+        let (_, report, books) = import_books(
+            "",
+            "<details><summary>Inline comments</summary></details>",
+            "Name\nDune\n",
+            &[],
+        );
+        assert!(page_notes(&report, books).contains(&"comments were not imported".to_string()));
     }
 }

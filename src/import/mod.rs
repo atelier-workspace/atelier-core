@@ -34,6 +34,7 @@ pub use database_content::{
     ImportedColumn, ImportedDatabase, ImportedProperty, ImportedRow, read_database_content,
 };
 pub use icons::{IMPORT_SYMBOLS, closest_symbol};
+pub(crate) use page_content::COMMENTS_NOTE;
 pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
 pub use page_export::read_page_export;
 

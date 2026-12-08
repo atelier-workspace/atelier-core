@@ -16,6 +16,10 @@
 //!   whole-workspace export writes on the database's page;
 //! - **the columns' widths**: the table of the database's page.
 //!
+//! A database exported without its page takes its columns' order and widths
+//! from the table of a page showing it. That table may be a filtered view:
+//! the rows still come from the CSV.
+//!
 //! A CSV lists the columns alphabetically: the rows' tables of properties
 //! then give their order. The export describes neither the views (names,
 //! layouts) nor the hidden columns.
@@ -225,11 +229,23 @@ pub fn read_database_content(
         row_htmls.push((row, folder, html));
     }
 
+    // Without its own page, a table of it shown elsewhere.
+    let showing_page = match page {
+        Some(_) => None,
+        None => page_showing(export, tree, database),
+    };
+    let table = match &showing_page {
+        Some(showing) => table_showing(showing, tree, database),
+        None => page.as_ref().and_then(rows_table),
+    };
     if from_csv {
         order_as_rows_show(
             &mut columns,
             row_htmls.iter().filter_map(|row| row.2.as_ref()),
         );
+        if let Some(table) = table {
+            order_as_listed(&mut columns, &column_names(table));
+        }
     }
 
     // The properties: the columns' order, each type from the first row
@@ -365,13 +381,12 @@ pub fn read_database_content(
         let index = builders.iter().position(|builder| builder.name == name)?;
         property_of[index].map(ImportedColumn::Property)
     };
-    let (sorts, column_widths) = match &page {
-        Some(page) => (
-            listed_sorts(page, column_named, &mut notes),
-            resized_widths(page, column_named, &mut notes),
-        ),
-        None => (Vec::new(), Vec::new()),
-    };
+    let sorts = page.as_ref().map_or_else(Vec::new, |page| {
+        listed_sorts(page, column_named, &mut notes)
+    });
+    let column_widths = table.map_or_else(Vec::new, |table| {
+        resized_widths(table, column_named, &mut notes)
+    });
     ImportedDatabase {
         title_name,
         properties,
@@ -410,6 +425,55 @@ fn rows_table(page: &Html) -> Option<ElementRef<'_>> {
         .find(|table| table.value().name() == "table" && has_class(*table, "collection-content"))
 }
 
+/// The names of a table's columns.
+fn column_names(table: ElementRef) -> Vec<String> {
+    descendants(table)
+        .filter(|cell| cell.value().name() == "th")
+        .map(|cell| text_of(cell).trim().to_string())
+        .collect()
+}
+
+/// The table of a page holding some of this database's rows.
+fn table_showing<'html>(
+    page: &'html Html,
+    tree: &ImportedTree,
+    database: usize,
+) -> Option<ElementRef<'html>> {
+    let is_row = |id: &str| {
+        let id = id.replace('-', "");
+        tree.documents[database]
+            .children
+            .iter()
+            .any(|&child| tree.documents[child].source_id == id)
+    };
+    descendants(page.root_element())
+        .filter(|table| table.value().name() == "table" && has_class(*table, "collection-content"))
+        .find(|table| {
+            descendants(*table)
+                .filter_map(|link| link.value().attr("data-notion-page-id"))
+                .any(is_row)
+        })
+}
+
+/// The first page of the export showing this database's rows in a table.
+fn page_showing(export: &mut ExportFiles, tree: &ImportedTree, database: usize) -> Option<Html> {
+    tree.documents
+        .iter()
+        .filter(|document| !document.content_path.is_empty())
+        .find_map(|document| {
+            let bytes = export.read(&document.content_path).ok()?;
+            let text = String::from_utf8_lossy(&bytes);
+            // Parsing is the costly part: only pages with a table.
+            if !text.contains("collection-content") {
+                return None;
+            }
+            let page = Html::parse_document(&text);
+            table_showing(&page, tree, database)
+                .is_some()
+                .then_some(page)
+        })
+}
+
 /// What the database lists: from its page's table, or else its CSV.
 fn listed_content(
     export: &mut ExportFiles,
@@ -419,10 +483,7 @@ fn listed_content(
 ) -> ListedContent {
     let document = &tree.documents[database];
     if let Some(table) = page.and_then(rows_table) {
-        let columns = descendants(table)
-            .filter(|cell| cell.value().name() == "th")
-            .map(|cell| text_of(cell).trim().to_string())
-            .collect();
+        let columns = column_names(table);
         let rows = descendants(table)
             .filter(|row| row.value().name() == "tr")
             .filter_map(|row| {
@@ -511,6 +572,12 @@ fn order_as_rows_show<'html>(columns: &mut [String], rows: impl Iterator<Item = 
             }
         }
     }
+    order_as_listed(columns, &order);
+}
+
+/// Reorders `columns` as `order` lists them, the title staying first. Those
+/// `order` doesn't list keep their order, after the others.
+fn order_as_listed(columns: &mut [String], order: &[String]) {
     if let Some((_, others)) = columns.split_first_mut() {
         others.sort_by_key(|name| {
             order
@@ -575,23 +642,17 @@ fn listed_sorts(
     sorts
 }
 
-/// The widths of the resized columns of the page's table. The export gives
+/// The widths of the resized columns of a table of the database. The export gives
 /// each column's share of the table, not pixels: the most frequent share
 /// (the title aside, which is wider by default) stands for the default
 /// width, and the others are scaled from it. When no share repeats, there
 /// is nothing to scale from.
 fn resized_widths(
-    page: &Html,
+    table: ElementRef,
     column_named: impl Fn(&str) -> Option<ImportedColumn>,
     notes: &mut Vec<String>,
 ) -> Vec<(ImportedColumn, f32)> {
-    let Some(table) = rows_table(page) else {
-        return Vec::new();
-    };
-    let names: Vec<String> = descendants(table)
-        .filter(|cell| cell.value().name() == "th")
-        .map(|cell| text_of(cell).trim().to_string())
-        .collect();
+    let names = column_names(table);
     let shares: Vec<Option<f32>> = descendants(table)
         .filter(|column| column.value().name() == "col")
         .map(|column| column.value().attr("style").and_then(share_of))
