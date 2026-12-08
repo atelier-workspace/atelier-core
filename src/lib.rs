@@ -86,7 +86,9 @@ pub use database::{
     PropertyType, PropertyValue, RowContent, RowLimit, SelectOption, Sort, SortDirection,
     StatusGroup, StatusOption, View, ViewLayout, ViewsEditor, can_group_by, comparable_text,
 };
-pub use dates::{CalendarDate, CalendarMonth, CalendarWeek, TimeOfDay, WEEKS_SHOWN};
+pub use dates::{
+    CalendarDate, CalendarMonth, CalendarWeek, Reminder, TextDate, TimeOfDay, WEEKS_SHOWN,
+};
 pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
 pub use import::{
@@ -123,6 +125,6 @@ pub use workspace::{
     ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes,
     MANY_ROWS_TO_COPY, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion,
     PagePlace, PageStore, PastedRows, PendingAsset, StoreChanges, StoreError, StoredDocument,
-    TidyUp, ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings,
-    WorkspaceUpgrade, WorkspaceVersions, image_size,
+    TidyUp, UpcomingReminder, ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError,
+    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
 };

@@ -1043,8 +1043,18 @@ mod tests {
             format!("from {INLINE_OBJECT_CHARACTER} to {INLINE_OBJECT_CHARACTER}"),
         )
         .with_marks(vec![
-            TextMark::new(5..8, TextStyle::Date { date: christmas }),
-            TextMark::new(12..15, TextStyle::Date { date: evening }),
+            TextMark::new(
+                5..8,
+                TextStyle::Date {
+                    date: christmas.into(),
+                },
+            ),
+            TextMark::new(
+                12..15,
+                TextStyle::Date {
+                    date: evening.into(),
+                },
+            ),
         ]);
         assert_eq!(
             blocks_to_markdown(&[block]),

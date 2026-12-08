@@ -519,7 +519,7 @@ impl PageReader<'_> {
         if value.name() == "time"
             && let Some(date) = value.attr("datetime").and_then(date_of)
         {
-            return push_object(text, marks, TextStyle::Date { date });
+            return push_object(text, marks, TextStyle::Date { date: date.into() });
         }
         if value.name() == "br" {
             text.push(if kind.holds_line_breaks() { '\n' } else { ' ' });
@@ -904,7 +904,7 @@ mod tests {
                 &TextStyle::Link {
                     url: "https://example.com".into()
                 },
-                &TextStyle::Date { date },
+                &TextStyle::Date { date: date.into() },
                 &TextStyle::Mention { page: kyoto },
                 &TextStyle::Equation {
                     latex: "x^2".into()

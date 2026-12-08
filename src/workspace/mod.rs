@@ -50,6 +50,7 @@ mod name;
 mod placing;
 #[cfg(test)]
 mod read_only_tests;
+mod reminders;
 mod row_copies;
 mod search;
 mod settings;
@@ -70,6 +71,7 @@ pub use importing::{
 };
 pub use invariants::WorkspaceError;
 pub use moving::{MANY_ROWS_TO_COPY, PagePlace};
+pub use reminders::UpcomingReminder;
 pub use row_copies::PastedRows;
 pub use settings::WorkspaceSettings;
 pub(crate) use store::settings_from_bytes;
@@ -82,6 +84,7 @@ use std::sync::Arc;
 
 use crate::block::BlockKind;
 use crate::database::PagePropertiesValues;
+use crate::dates::TextDate;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
 use crate::whiteboard::Whiteboard;
@@ -145,6 +148,8 @@ pub struct DocumentInfo {
     /// The pages it mentions (`@Page`), once each, in reading order: what
     /// [`Workspace::backlinks`] reads, without loading any page.
     pub mentions: Vec<DocumentId>,
+    /// Its dates with a reminder, for [`Workspace::upcoming_reminders`].
+    pub reminders: Vec<TextDate>,
     /// The image of its cover, if it has one: which images are still used
     /// is known without loading any page.
     pub cover: Option<AssetId>,
@@ -172,6 +177,7 @@ impl DocumentInfo {
             children: sub_pages_of(page),
             trashed_at: page.trashed_at,
             mentions: page.mentioned_pages(),
+            reminders: page.reminders(),
             cover: page.cover.and_then(PageCover::image),
             block_assets: page.block_assets(),
             view_blocks: page.view_blocks(),
@@ -191,6 +197,7 @@ impl DocumentInfo {
             children: whiteboard.sub_documents(),
             trashed_at: whiteboard.trashed_at,
             mentions: Vec::new(),
+            reminders: Vec::new(),
             cover: None,
             block_assets: Vec::new(),
             view_blocks: Vec::new(),
@@ -364,6 +371,7 @@ impl Workspace {
                 children,
                 trashed_at: document.trashed_at,
                 mentions: document.mentions,
+                reminders: document.reminders,
                 cover: document.cover,
                 block_assets: document.block_assets,
                 view_blocks: document.view_blocks,
@@ -948,6 +956,7 @@ impl Workspace {
             info.parent = page.parent;
             info.trashed_at = page.trashed_at;
             info.mentions = page.mentioned_pages();
+            info.reminders = page.reminders();
             info.cover = page.cover.and_then(PageCover::image);
             info.block_assets = page.block_assets();
             info.view_blocks = page.view_blocks();

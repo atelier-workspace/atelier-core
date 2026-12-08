@@ -45,6 +45,8 @@
 //!   limit, its own column order, where its pages open, whether a view
 //!   block shows its database's name, whether a board's columns are
 //!   coloured and its cards' size; a database gains `locked` (last).
+//! - version 16 (periods and reminders, ADR 0054): a date in the text
+//!   gains its end and its reminder.
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -76,7 +78,7 @@ use crate::workspace::WorkspaceSettings;
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 15;
+pub const PAGE_FORMAT_VERSION: u16 = 16;
 
 /// The version written in front of every saved whiteboard. Raised
 /// whenever the saved shape of a whiteboard changes.
@@ -565,7 +567,7 @@ mod tests {
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "0f00",                                 // format version 15
+        "1000",                                 // format version 16
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
         "010006e29c88efb88f",                   // icon: Some, emoji, "✈️" (6 bytes)
