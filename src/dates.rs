@@ -17,10 +17,14 @@
 //! `5:30 pm`, `17:45`, `noon`, `midnight`). [`CalendarDate::label`] writes
 //! it back for the page: `Today`, `Tomorrow at 5:00 PM`, `Dec 25`.
 
+mod month;
+
 use std::fmt;
 
 use jiff::civil::{Date, Weekday};
 use serde::{Deserialize, Serialize};
+
+pub use month::{CalendarMonth, CalendarWeek, WEEKS_SHOWN};
 
 /// The years a date can have: four digits, so it is always written the
 /// same way (`0001-01-01` to `9999-12-31`).

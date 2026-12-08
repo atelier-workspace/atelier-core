@@ -86,7 +86,7 @@ pub use database::{
     PropertyType, PropertyValue, RowContent, RowLimit, SelectOption, Sort, SortDirection,
     StatusGroup, StatusOption, View, ViewLayout, ViewsEditor, can_group_by, comparable_text,
 };
-pub use dates::{CalendarDate, TimeOfDay};
+pub use dates::{CalendarDate, CalendarMonth, CalendarWeek, TimeOfDay, WEEKS_SHOWN};
 pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
 pub use import::{
