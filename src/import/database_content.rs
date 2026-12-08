@@ -11,7 +11,14 @@
 //! - **each property's type**: the table of properties at the top of each
 //!   row's page, where every line is marked with its type
 //!   (`property-row-number`…);
-//! - **the values and the options' colours**: the same tables.
+//! - **the values and the options' colours**: the same tables;
+//! - **the table view's sorts**: the list of filters and sorts a
+//!   whole-workspace export writes on the database's page;
+//! - **the columns' widths**: the table of the database's page.
+//!
+//! A CSV lists the columns alphabetically: the rows' tables of properties
+//! then give their order. The export describes neither the views (names,
+//! layouts) nor the hidden columns.
 //!
 //! Types Atelier doesn't have are converted the way ADR 0024 decided, each
 //! with a note for the report.
@@ -24,9 +31,22 @@ use super::page_content::{date_of, id_in_file_name, percent_decode, resolve};
 use super::{ExportFiles, ImportedTree};
 use crate::database::{
     Currency, NumberFormat, NumberStyle, OptionColor, PropertyType, PropertyValue, SelectOption,
-    StatusGroup, StatusOption,
+    SortDirection, StatusGroup, StatusOption,
 };
 use crate::ids::SelectOptionId;
+
+/// The width, in pixels, given to an exported table's most frequent column
+/// width: the one the apps give a column nobody resized.
+const DEFAULT_COLUMN_WIDTH: f32 = 200.;
+
+/// A column of an imported database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportedColumn {
+    /// The title.
+    Title,
+    /// A property, by index in [`ImportedDatabase::properties`].
+    Property(usize),
+}
 
 /// A database of an export, read: what the writer needs to fill it.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +57,11 @@ pub struct ImportedDatabase {
     pub properties: Vec<ImportedProperty>,
     /// Its rows, in order.
     pub rows: Vec<ImportedRow>,
+    /// The sorts of its table view, most important first.
+    pub sorts: Vec<(ImportedColumn, SortDirection)>,
+    /// The widths of its table view's resized columns, in pixels. They may
+    /// be outside the bounds a view accepts.
+    pub column_widths: Vec<(ImportedColumn, f32)>,
     /// What was converted or left out, each once.
     pub notes: Vec<String>,
 }
@@ -156,7 +181,18 @@ pub fn read_database_content(
     database: usize,
 ) -> ImportedDatabase {
     let mut notes = Vec::new();
-    let (columns, row_ids) = columns_and_rows(export, tree, database);
+    let page = database_page(export, tree, database);
+    let ListedContent {
+        mut columns,
+        row_ids,
+        from_csv,
+    } = listed_content(export, tree, database, page.as_ref());
+    if page.as_ref().is_some_and(has_description) {
+        add_note(
+            &mut notes,
+            "its description was left out: databases don't have one",
+        );
+    }
     let children = &tree.documents[database].children;
     let rows: Vec<usize> = match row_ids {
         Some(ids) => ids
@@ -187,6 +223,13 @@ pub fn read_database_content(
             .map_or("", |(folder, _)| folder)
             .to_string();
         row_htmls.push((row, folder, html));
+    }
+
+    if from_csv {
+        order_as_rows_show(
+            &mut columns,
+            row_htmls.iter().filter_map(|row| row.2.as_ref()),
+        );
     }
 
     // The properties: the columns' order, each type from the first row
@@ -314,44 +357,85 @@ pub fn read_database_content(
         }
         imported_rows.push(imported);
     }
+    // A column by its name, `None` for one left out.
+    let column_named = |name: &str| {
+        if name == title_name {
+            return Some(ImportedColumn::Title);
+        }
+        let index = builders.iter().position(|builder| builder.name == name)?;
+        property_of[index].map(ImportedColumn::Property)
+    };
+    let (sorts, column_widths) = match &page {
+        Some(page) => (
+            listed_sorts(page, column_named, &mut notes),
+            resized_widths(page, column_named, &mut notes),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
     ImportedDatabase {
         title_name,
         properties,
         rows: imported_rows,
+        sorts,
+        column_widths,
         notes,
     }
 }
 
-/// The columns of a database (its title first) and the ids of its rows in
-/// order, from its page's table or else its CSV. `None` for the rows when
-/// neither lists them.
-fn columns_and_rows(
+/// The columns and rows a database's export lists.
+#[derive(Default)]
+struct ListedContent {
+    /// The columns' names, the title first.
+    columns: Vec<String>,
+    /// The ids of the rows in order, `None` when nothing lists them.
+    row_ids: Option<Vec<String>>,
+    /// Whether they come from the CSV, whose columns are in alphabetical
+    /// order.
+    from_csv: bool,
+}
+
+/// The database's own page, when the export has it.
+fn database_page(export: &mut ExportFiles, tree: &ImportedTree, database: usize) -> Option<Html> {
+    let path = &tree.documents[database].content_path;
+    if path.is_empty() {
+        return None;
+    }
+    let bytes = export.read(path).ok()?;
+    Some(Html::parse_document(&String::from_utf8_lossy(&bytes)))
+}
+
+/// The table of the database's rows on its page.
+fn rows_table(page: &Html) -> Option<ElementRef<'_>> {
+    descendants(page.root_element())
+        .find(|table| table.value().name() == "table" && has_class(*table, "collection-content"))
+}
+
+/// What the database lists: from its page's table, or else its CSV.
+fn listed_content(
     export: &mut ExportFiles,
     tree: &ImportedTree,
     database: usize,
-) -> (Vec<String>, Option<Vec<String>>) {
+    page: Option<&Html>,
+) -> ListedContent {
     let document = &tree.documents[database];
-    if !document.content_path.is_empty()
-        && let Ok(bytes) = export.read(&document.content_path)
-    {
-        let html = Html::parse_document(&String::from_utf8_lossy(&bytes));
-        if let Some(table) = descendants(html.root_element()).find(|table| {
-            table.value().name() == "table" && has_class(*table, "collection-content")
-        }) {
-            let columns = descendants(table)
-                .filter(|cell| cell.value().name() == "th")
-                .map(|cell| text_of(cell).trim().to_string())
-                .collect();
-            let rows = descendants(table)
-                .filter(|row| row.value().name() == "tr")
-                .filter_map(|row| {
-                    descendants(row)
-                        .find_map(|link| link.value().attr("data-notion-page-id"))
-                        .map(|id| id.replace('-', ""))
-                })
-                .collect();
-            return (columns, Some(rows));
-        }
+    if let Some(table) = page.and_then(rows_table) {
+        let columns = descendants(table)
+            .filter(|cell| cell.value().name() == "th")
+            .map(|cell| text_of(cell).trim().to_string())
+            .collect();
+        let rows = descendants(table)
+            .filter(|row| row.value().name() == "tr")
+            .filter_map(|row| {
+                descendants(row)
+                    .find_map(|link| link.value().attr("data-notion-page-id"))
+                    .map(|id| id.replace('-', ""))
+            })
+            .collect();
+        return ListedContent {
+            columns,
+            row_ids: Some(rows),
+            from_csv: false,
+        };
     }
     // The CSV: the one with every column first.
     let table_path = export
@@ -362,14 +446,14 @@ fn columns_and_rows(
         .max_by_key(|path| path.ends_with("_all.csv"))
         .cloned();
     let Some(table_path) = table_path else {
-        return (Vec::new(), None);
+        return ListedContent::default();
     };
     let Ok(bytes) = export.read(&table_path) else {
-        return (Vec::new(), None);
+        return ListedContent::default();
     };
     let mut lines = parse_csv(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}'));
     if lines.is_empty() {
-        return (Vec::new(), None);
+        return ListedContent::default();
     }
     let columns = lines.remove(0);
     // Rows are matched to the database's pages by title, in order.
@@ -385,7 +469,179 @@ fn columns_and_rows(
             rows.push(tree.documents[unmatched.remove(position)].source_id.clone());
         }
     }
-    (columns, Some(rows))
+    ListedContent {
+        columns,
+        row_ids: Some(rows),
+        from_csv: true,
+    }
+}
+
+/// Whether the database's page shows a description.
+fn has_description(page: &Html) -> bool {
+    descendants(page.root_element()).any(|element| {
+        has_class(element, "page-description") && !text_of(element).trim().is_empty()
+    })
+}
+
+/// Reorders `columns` (but the title, which stays first) as the rows' tables
+/// of properties list them. The fullest table sets the order; a property it
+/// lacks goes after the one preceding it in another row. Columns no row
+/// shows stay last.
+fn order_as_rows_show<'html>(columns: &mut [String], rows: impl Iterator<Item = &'html Html>) {
+    let mut shown: Vec<Vec<String>> = rows
+        .map(|row| {
+            property_lines(row)
+                .into_iter()
+                .map(|line| line.name)
+                .collect()
+        })
+        .collect();
+    // A stable sort: among equally full rows, the first one wins.
+    shown.sort_by_key(|names| std::cmp::Reverse(names.len()));
+    let mut order: Vec<String> = Vec::new();
+    for names in shown {
+        let mut after_previous = 0;
+        for name in names {
+            match order.iter().position(|placed| *placed == name) {
+                Some(position) => after_previous = position + 1,
+                None => {
+                    order.insert(after_previous, name);
+                    after_previous += 1;
+                }
+            }
+        }
+    }
+    if let Some((_, others)) = columns.split_first_mut() {
+        others.sort_by_key(|name| {
+            order
+                .iter()
+                .position(|placed| placed == name)
+                .unwrap_or(order.len())
+        });
+    }
+}
+
+/// The sorts the database's page lists (a table headed “Property name”,
+/// “Type”, “Condition”). Its filters come without their values: each is
+/// only reported.
+fn listed_sorts(
+    page: &Html,
+    column_named: impl Fn(&str) -> Option<ImportedColumn>,
+    notes: &mut Vec<String>,
+) -> Vec<(ImportedColumn, SortDirection)> {
+    let cells = |line: ElementRef| -> Vec<String> {
+        descendants(line)
+            .filter(|cell| matches!(cell.value().name(), "th" | "td"))
+            .map(|cell| text_of(cell).trim().to_string())
+            .collect()
+    };
+    let lines = descendants(page.root_element())
+        .filter(|table| table.value().name() == "table")
+        .map(|table| {
+            descendants(table)
+                .filter(|line| line.value().name() == "tr")
+                .map(cells)
+                .collect::<Vec<_>>()
+        })
+        .find(|lines| {
+            lines
+                .first()
+                .is_some_and(|header| *header == ["Property name", "Type", "Condition"])
+        });
+    let mut sorts = Vec::new();
+    for line in lines.iter().flatten().skip(1) {
+        let [name, kind, condition] = line.as_slice() else {
+            continue;
+        };
+        match kind.as_str() {
+            "Filter" => add_note(
+                notes,
+                &format!("the filter on “{name}” was left out: the export doesn't give its value"),
+            ),
+            "Sort" => {
+                let direction = if condition == "Descending" {
+                    SortDirection::Descending
+                } else {
+                    SortDirection::Ascending
+                };
+                match column_named(name) {
+                    Some(column) => sorts.push((column, direction)),
+                    None => add_note(notes, "a sort on a property left out was dropped"),
+                }
+            }
+            _ => {}
+        }
+    }
+    sorts
+}
+
+/// The widths of the resized columns of the page's table. The export gives
+/// each column's share of the table, not pixels: the most frequent share
+/// (the title aside, which is wider by default) stands for the default
+/// width, and the others are scaled from it. When no share repeats, there
+/// is nothing to scale from.
+fn resized_widths(
+    page: &Html,
+    column_named: impl Fn(&str) -> Option<ImportedColumn>,
+    notes: &mut Vec<String>,
+) -> Vec<(ImportedColumn, f32)> {
+    let Some(table) = rows_table(page) else {
+        return Vec::new();
+    };
+    let names: Vec<String> = descendants(table)
+        .filter(|cell| cell.value().name() == "th")
+        .map(|cell| text_of(cell).trim().to_string())
+        .collect();
+    let shares: Vec<Option<f32>> = descendants(table)
+        .filter(|column| column.value().name() == "col")
+        .map(|column| column.value().attr("style").and_then(share_of))
+        .collect();
+    if shares.len() != names.len() {
+        return Vec::new();
+    }
+    let same = |first: f32, second: f32| (first - second).abs() <= first * 0.001;
+    // The most frequent share and how often it appears; the first one met
+    // wins a tie.
+    let mut default_share: Option<(f32, usize)> = None;
+    for &share in shares.iter().skip(1).flatten() {
+        let count = shares
+            .iter()
+            .skip(1)
+            .flatten()
+            .filter(|&&other| same(share, other))
+            .count();
+        if default_share.is_none_or(|(_, most)| count > most) {
+            default_share = Some((share, count));
+        }
+    }
+    let Some((default_share, 2..)) = default_share else {
+        return Vec::new();
+    };
+    let widths: Vec<(ImportedColumn, f32)> = names
+        .iter()
+        .zip(shares)
+        .filter_map(|(name, share)| {
+            let share = share.filter(|&share| !same(default_share, share))?;
+            let width = (share / default_share * DEFAULT_COLUMN_WIDTH).round();
+            Some((column_named(name)?, width))
+        })
+        .collect();
+    if !widths.is_empty() {
+        add_note(notes, "its column widths are approximate");
+    }
+    widths
+}
+
+/// A column's share of its table, from its style (`width:12.5%`).
+fn share_of(style: &str) -> Option<f32> {
+    let share: f32 = style
+        .split(';')
+        .find_map(|rule| rule.trim().strip_prefix("width:"))?
+        .trim()
+        .strip_suffix('%')?
+        .parse()
+        .ok()?;
+    (share.is_finite() && share > 0.).then_some(share)
 }
 
 /// The lines of a row page's table of properties.

@@ -16,19 +16,20 @@
 //! Databases are read first ([`read_database_content`]): their rows are the
 //! pages they list (not their templates), and the pages that show them copy
 //! their views. A database gets its properties and rows; each row page gets
-//! its values, and the files of its file properties at its top.
+//! its values, and the files of its file properties at its top. Its table
+//! view gets the sorts and column widths the export gives.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
-use crate::database::View;
+use crate::database::{Database, View};
 use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
-    ExportFiles, ImportError, ImportedBlock, ImportedDatabase, ImportedIcon, ImportedKind,
-    ImportedPage, ImportedTree, closest_symbol, read_database_content, read_page_content,
-    read_page_export,
+    ExportFiles, ImportError, ImportedBlock, ImportedColumn, ImportedDatabase, ImportedIcon,
+    ImportedKind, ImportedPage, ImportedTree, closest_symbol, read_database_content,
+    read_page_content, read_page_export,
 };
 use crate::page::{Page, PageCover, PageIcon};
 
@@ -387,11 +388,12 @@ impl ImportWriter {
                     }
                     added.ok()
                 })
-                .collect();
-            self.property_ids.insert(index, ids);
+                .collect::<Vec<_>>();
             for row in &imported.rows {
                 source.add_row(self.id_of(row.document));
             }
+            set_up_view(built, title_property, &ids, imported);
+            self.property_ids.insert(index, ids);
         }
         self.built.insert(index, database);
         self.keep_notes(index, title, notes);
@@ -629,6 +631,11 @@ impl ImportWriter {
                 }
             });
         }
+        if !self.databases.is_empty() {
+            self.report.notes.push(
+                "the export doesn't describe databases' views or hidden columns: each database got one table view showing every property".to_string(),
+            );
+        }
         self.report.pages.sort_by_key(|notes| {
             self.report
                 .created
@@ -636,6 +643,36 @@ impl ImportWriter {
                 .position(|&created| created == notes.page)
         });
         self.report
+    }
+}
+
+/// Gives a new database's table view the sorts and column widths read from
+/// the export. `ids` are the properties added for the imported ones.
+fn set_up_view(
+    database: &mut Database,
+    title: PropertyId,
+    ids: &[Option<PropertyId>],
+    imported: &ImportedDatabase,
+) {
+    let Some(view) = database.views().first().map(|view| view.id) else {
+        return;
+    };
+    let property_of = |column: ImportedColumn| match column {
+        ImportedColumn::Title => Some(title),
+        ImportedColumn::Property(index) => ids.get(index).copied().flatten(),
+    };
+    let mut views = database.views_mut();
+    // Both only fail for an unknown view or property, or a width that
+    // isn't a number: none can happen here.
+    for &(column, direction) in &imported.sorts {
+        if let Some(property) = property_of(column) {
+            let _ = views.set_sort(view, property, direction);
+        }
+    }
+    for &(column, width) in &imported.column_widths {
+        if let Some(property) = property_of(column) {
+            let _ = views.set_column_width(view, property, width);
+        }
     }
 }
 
@@ -749,6 +786,7 @@ fn note(notes: &mut Vec<String>, note: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::{MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, Sort, SortDirection};
     use crate::test_support::zip_of;
 
     const NOTES: &str = "0123456789abcdef0123456789abcdef";
@@ -853,6 +891,204 @@ mod tests {
         assert_eq!(
             report.pages[0].notes,
             ["a link to a page placed elsewhere became a mention"]
+        );
+    }
+
+    /// A row page holding these properties, in this order.
+    fn row_page(title: &str, properties: &[(&str, &str, &str)]) -> String {
+        let lines: String = properties
+            .iter()
+            .map(|(kind, name, value)| {
+                format!(
+                    r#"<tr class="property-row property-row-{kind}"><th>{name}</th><td>{value}</td></tr>"#
+                )
+            })
+            .collect();
+        format!(
+            r#"<article><h1 class="page-title">{title}</h1><table class="properties"><tbody>{lines}</tbody></table><div class="page-body"></div></article>"#
+        )
+    }
+
+    /// Imports the database "Books": its page (`description` and `body`),
+    /// its CSV and the page of its row "Dune".
+    fn import_books(
+        description: &str,
+        body: &str,
+        csv: &str,
+        row: &[(&str, &str, &str)],
+    ) -> (Workspace, ImportReport, DocumentId) {
+        let books = format!("Books {BOOKS}.html");
+        let table = format!("Books {BOOKS}_all.csv");
+        let dune = format!("Books/Dune {DUNE}.html");
+        let books_html = format!(
+            r#"<article><header><h1 class="page-title">Books</h1><p class="page-description">{description}</p></header><div class="page-body">{body}</div></article>"#
+        );
+        let dune_html = row_page("Dune", row);
+        let mut export = ExportFiles::new();
+        export
+            .add_zip_bytes(
+                zip_of(&[
+                    (books.as_str(), books_html.as_bytes()),
+                    (table.as_str(), csv.as_bytes()),
+                    (dune.as_str(), dune_html.as_bytes()),
+                ]),
+                "export.zip",
+            )
+            .unwrap();
+        let mut workspace = Workspace::new();
+        let report = workspace.import_export(export).unwrap();
+        assert_eq!(workspace.validate(), Ok(()));
+        let books_id = report.created[0];
+        (workspace, report, books_id)
+    }
+
+    fn property_named(workspace: &mut Workspace, database: DocumentId, name: &str) -> PropertyId {
+        let database = workspace.open_database(database).unwrap();
+        database
+            .source()
+            .properties()
+            .iter()
+            .find(|property| property.name == name)
+            .unwrap()
+            .id
+    }
+
+    fn property_names(workspace: &mut Workspace, database: DocumentId) -> Vec<String> {
+        let database = workspace.open_database(database).unwrap();
+        database
+            .source()
+            .properties()
+            .iter()
+            .map(|property| property.name.clone())
+            .collect()
+    }
+
+    fn page_notes(report: &ImportReport, page: DocumentId) -> Vec<String> {
+        report
+            .pages
+            .iter()
+            .filter(|notes| notes.page == page)
+            .flat_map(|notes| notes.notes.clone())
+            .collect()
+    }
+
+    #[test]
+    fn listed_sorts_are_applied_to_the_view_and_listed_filters_reported() {
+        let body = "<b>Metadata: Filters &amp; Sorts</b><table><tbody>\
+            <tr><th>Property name</th><th>Type</th><th>Condition</th></tr>\
+            <tr><td>Genre</td><td>Filter</td><td></td></tr>\
+            <tr><td>Pages</td><td>Sort</td><td>Descending</td></tr>\
+            <tr><td>Name</td><td>Sort</td><td>Ascending</td></tr>\
+            <tr><td>Gone</td><td>Sort</td><td>Ascending</td></tr>\
+            </tbody></table>";
+        let (mut workspace, report, books) = import_books(
+            "",
+            body,
+            "Name,Genre,Pages\nDune,SF,412\n",
+            &[("select", "Genre", ""), ("number", "Pages", "412")],
+        );
+        let pages = property_named(&mut workspace, books, "Pages");
+        let title = property_named(&mut workspace, books, "Name");
+        let database = workspace.open_database(books).unwrap();
+        assert_eq!(
+            database.views()[0].sorts,
+            [
+                Sort {
+                    property: pages,
+                    direction: SortDirection::Descending
+                },
+                Sort {
+                    property: title,
+                    direction: SortDirection::Ascending
+                },
+            ]
+        );
+        assert!(database.views()[0].filters.is_empty());
+        let notes = page_notes(&report, books);
+        assert!(notes.contains(
+            &"the filter on “Genre” was left out: the export doesn't give its value".to_string()
+        ));
+        assert!(notes.contains(&"a sort on a property left out was dropped".to_string()));
+    }
+
+    #[test]
+    fn columns_listed_by_a_csv_take_the_order_of_the_rows_pages() {
+        let (mut workspace, _, books) = import_books(
+            "",
+            "",
+            "Name,Author,Genre,Pages,Unseen\nDune,Herbert,SF,412,\n",
+            &[
+                ("number", "Pages", "412"),
+                ("text", "Author", "Herbert"),
+                ("select", "Genre", ""),
+            ],
+        );
+        assert_eq!(
+            property_names(&mut workspace, books),
+            ["Name", "Pages", "Author", "Genre", "Unseen"]
+        );
+    }
+
+    #[test]
+    fn a_database_tables_column_order_is_kept() {
+        let body = r#"<table class="collection-content"><thead><tr><th>Name</th><th>Author</th><th>Pages</th></tr></thead></table>"#;
+        let (mut workspace, _, books) = import_books(
+            "",
+            body,
+            "",
+            &[("number", "Pages", "412"), ("text", "Author", "Herbert")],
+        );
+        assert_eq!(
+            property_names(&mut workspace, books),
+            ["Name", "Author", "Pages"]
+        );
+    }
+
+    #[test]
+    fn a_database_description_is_reported_as_left_out() {
+        let (_, report, books) = import_books("What I read.", "", "Name\nDune\n", &[]);
+        let note = "its description was left out: databases don't have one".to_string();
+        assert!(page_notes(&report, books).contains(&note));
+        let (_, report, books) = import_books("", "", "Name\nDune\n", &[]);
+        assert!(!page_notes(&report, books).contains(&note));
+    }
+
+    #[test]
+    fn column_widths_in_proportions_become_pixels_around_the_default() {
+        // "Pages" and "Author" have the most frequent width: the default.
+        let body = r#"<table class="collection-content"><colgroup>
+            <col style="width:35%"/><col style="width:10%"/><col style="width:10%"/>
+            <col style="width:15%"/><col style="width:1%"/><col style="width:60%"/>
+            </colgroup><thead><tr><th>Name</th><th>Pages</th><th>Author</th><th>Genre</th>
+            <th>Tiny</th><th>Huge</th></tr></thead></table>"#;
+        let (mut workspace, report, books) = import_books("", body, "", &[]);
+        let names = ["Name", "Pages", "Author", "Genre", "Tiny", "Huge"];
+        let ids = names.map(|name| property_named(&mut workspace, books, name));
+        let view = workspace.open_database(books).unwrap().views()[0].clone();
+        assert_eq!(
+            ids.map(|property| view.column_width(property)),
+            [
+                Some(700.),
+                None,
+                None,
+                Some(300.),
+                Some(MIN_COLUMN_WIDTH),
+                Some(MAX_COLUMN_WIDTH),
+            ]
+        );
+        assert!(
+            page_notes(&report, books).contains(&"its column widths are approximate".to_string())
+        );
+    }
+
+    #[test]
+    fn the_report_says_the_export_has_no_views_nor_hidden_columns() {
+        let (_, report, _) = import_books("", "", "Name\nDune\n", &[]);
+        assert_eq!(
+            report.notes,
+            [
+                "the export doesn't describe databases' views or hidden columns: each database got one table view showing every property"
+            ]
         );
     }
 }
