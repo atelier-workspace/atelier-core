@@ -74,6 +74,9 @@ pub enum ImportedBlock {
     },
 }
 
+/// The report's note for a page with comments.
+pub(crate) const COMMENTS_NOTE: &str = "comments were not imported";
+
 /// Reads the content of `tree.documents[document]` from its HTML.
 ///
 /// Refused when its HTML can't be read. A document without HTML (a
@@ -150,7 +153,7 @@ impl PageReader<'_> {
             } else if has_class(element, "page-body") {
                 self.read_blocks(element, 0);
             } else if tag == "summary" && text_of(element).trim() == "Inline comments" {
-                self.note("comments were not imported");
+                self.note(COMMENTS_NOTE);
             }
         }
     }
@@ -519,7 +522,7 @@ impl PageReader<'_> {
         if value.name() == "time"
             && let Some(date) = value.attr("datetime").and_then(date_of)
         {
-            return push_object(text, marks, TextStyle::Date { date });
+            return push_object(text, marks, TextStyle::Date { date: date.into() });
         }
         if value.name() == "br" {
             text.push(if kind.holds_line_breaks() { '\n' } else { ' ' });
@@ -904,7 +907,7 @@ mod tests {
                 &TextStyle::Link {
                     url: "https://example.com".into()
                 },
-                &TextStyle::Date { date },
+                &TextStyle::Date { date: date.into() },
                 &TextStyle::Mention { page: kyoto },
                 &TextStyle::Equation {
                     latex: "x^2".into()

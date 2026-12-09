@@ -24,6 +24,67 @@ pub const MIN_COLUMN_WIDTH: f32 = 80.;
 /// The widest a table column can be, in pixels.
 pub const MAX_COLUMN_WIDTH: f32 = 800.;
 
+/// How many rows a view block shows at first, then adds each time its
+/// last row comes into view (ADR 0051). A database opened in full page
+/// shows every row.
+///
+/// A new value goes **last**: the saved format stores it by its position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RowLimit {
+    /// 10 rows at a time.
+    Ten,
+    /// 25 rows at a time: the default.
+    #[default]
+    TwentyFive,
+    /// 50 rows at a time.
+    Fifty,
+    /// 100 rows at a time.
+    Hundred,
+}
+
+impl RowLimit {
+    /// Every value, smallest first, as the view's settings offer them.
+    pub const ALL: [RowLimit; 4] = [Self::Ten, Self::TwentyFive, Self::Fifty, Self::Hundred];
+
+    /// The number of rows.
+    pub fn rows(self) -> usize {
+        match self {
+            Self::Ten => 10,
+            Self::TwentyFive => 25,
+            Self::Fifty => 50,
+            Self::Hundred => 100,
+        }
+    }
+}
+
+/// Where a view opens the page of one of its rows (ADR 0048, ADR 0051).
+///
+/// A new value goes **last**: the saved format stores it by its position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PageOpening {
+    /// In the side panel, on the right: the default.
+    #[default]
+    SidePanel,
+    /// Over the view, in the centre of the window.
+    Centre,
+    /// In full page, instead of the view.
+    FullPage,
+}
+
+/// How big a gallery's cards are (ADR 0051).
+///
+/// A new value goes **last**: the saved format stores it by its position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CardSize {
+    /// Smaller cards, more of them in a row.
+    Small,
+    /// The default.
+    #[default]
+    Medium,
+    /// Larger cards, fewer of them in a row.
+    Large,
+}
+
 /// The width a view gives one property's column, chosen by resizing it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColumnWidth {
@@ -63,6 +124,22 @@ pub struct View {
     /// Which rows the view shows: only those passing every filter. A
     /// property can be filtered more than once. Empty: every row.
     pub filters: Vec<Filter>,
+    /// How many rows a view block shows at a time (format 15, ADR 0051).
+    pub row_limit: RowLimit,
+    /// The order of this view's columns, each property listed once; the
+    /// properties left out follow, in the database's order. Empty: the
+    /// database's order (format 15, ADR 0051).
+    pub property_order: Vec<PropertyId>,
+    /// Where a row's page opens (format 15, ADR 0051).
+    pub page_opening: PageOpening,
+    /// Whether a view block shows its database's name above its tabs
+    /// (format 15, ADR 0051).
+    pub shows_database_name: bool,
+    /// Whether a board's columns take their option's colour (format 15,
+    /// ADR 0051).
+    pub colours_board_columns: bool,
+    /// How big a gallery's cards are (format 15, ADR 0051).
+    pub card_size: CardSize,
 }
 
 impl View {
@@ -77,6 +154,12 @@ impl View {
             column_widths: Vec::new(),
             sorts: Vec::new(),
             filters: Vec::new(),
+            row_limit: RowLimit::default(),
+            property_order: Vec::new(),
+            page_opening: PageOpening::default(),
+            shows_database_name: true,
+            colours_board_columns: true,
+            card_size: CardSize::default(),
         }
     }
 
@@ -112,6 +195,7 @@ impl View {
         let exists = |property: PropertyId| source.property(property).is_some();
         self.hidden_properties.retain(|&property| exists(property));
         self.column_widths.retain(|column| exists(column.property));
+        self.property_order.retain(|&property| exists(property));
         self.sorts.retain(|sort| exists(sort.property));
         self.filters
             .retain(|filter| source.check_filter(filter).is_ok());
@@ -245,6 +329,58 @@ impl ViewsEditor<'_> {
         Ok(())
     }
 
+    /// Changes where the view opens the page of one of its rows.
+    pub fn set_page_opening(
+        &mut self,
+        view: ViewId,
+        page_opening: PageOpening,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.page_opening = page_opening;
+        Ok(())
+    }
+
+    /// Shows or hides the database's name above a view block's tabs.
+    pub fn set_shows_database_name(
+        &mut self,
+        view: ViewId,
+        shows_database_name: bool,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.shows_database_name = shows_database_name;
+        Ok(())
+    }
+
+    /// Gives a board's columns their option's colour, or a plain one. A
+    /// view that isn't a board keeps it for when it becomes one.
+    pub fn set_colours_board_columns(
+        &mut self,
+        view: ViewId,
+        colours_board_columns: bool,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.colours_board_columns = colours_board_columns;
+        Ok(())
+    }
+
+    /// Changes how big a gallery's cards are. A view that isn't a
+    /// gallery keeps it for when it becomes one.
+    pub fn set_card_size(
+        &mut self,
+        view: ViewId,
+        card_size: CardSize,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.card_size = card_size;
+        Ok(())
+    }
+
+    /// Changes how many rows a view block shows at a time.
+    pub fn set_row_limit(
+        &mut self,
+        view: ViewId,
+        row_limit: RowLimit,
+    ) -> Result<(), DatabaseError> {
+        self.view_mut(view)?.row_limit = row_limit;
+        Ok(())
+    }
+
     /// Changes how a view lays out the rows. Its other settings stay. A
     /// board that groups by nothing groups by the database's first status
     /// or select property ([`DataSource::default_group_by`]). Refused for a
@@ -355,6 +491,41 @@ impl ViewsEditor<'_> {
         Ok(())
     }
 
+    /// Moves a property's column in a view: just before `before`, or last
+    /// when `before` is `None`. The view then keeps the full order, hidden
+    /// properties included, so showing one again puts it back in its place.
+    /// Refused for the title, which stays first, and for a place before it.
+    pub fn move_property(
+        &mut self,
+        view: ViewId,
+        property: PropertyId,
+        before: Option<PropertyId>,
+    ) -> Result<(), DatabaseError> {
+        let title = self.source.title_property().id;
+        self.source.property_index(property)?;
+        if let Some(before) = before {
+            self.source.property_index(before)?;
+        }
+        if property == title || before == Some(title) {
+            return Err(DatabaseError::CannotMoveTitle);
+        }
+        let mut order: Vec<PropertyId> = {
+            let index = self.view_index(view)?;
+            self.source
+                .ordered_properties(&self.views[index])
+                .skip(1)
+                .map(|property| property.id)
+                .collect()
+        };
+        order.retain(|&candidate| candidate != property);
+        let position = before
+            .and_then(|before| order.iter().position(|&candidate| candidate == before))
+            .unwrap_or(order.len());
+        order.insert(position, property);
+        self.view_mut(view)?.property_order = order;
+        Ok(())
+    }
+
     /// Forgets a removed property in every view.
     pub(super) fn forget_property(&mut self, property: PropertyId) {
         for view in self.views.iter_mut() {
@@ -362,6 +533,8 @@ impl ViewsEditor<'_> {
                 .retain(|&candidate| candidate != property);
             view.column_widths
                 .retain(|column| column.property != property);
+            view.property_order
+                .retain(|&candidate| candidate != property);
             view.sorts.retain(|sort| sort.property != property);
             view.filters.retain(|filter| filter.property != property);
             if let ViewLayout::Board { group_by } = &mut view.layout
@@ -388,14 +561,37 @@ impl ViewsEditor<'_> {
 }
 
 impl DataSource {
+    /// Every property, in the order a view lays them out: the title first,
+    /// then the properties of the view's `property_order`, then those it
+    /// leaves out (a property added since), in the database's order.
+    pub fn ordered_properties<'source>(
+        &'source self,
+        view: &'source View,
+    ) -> impl Iterator<Item = &'source Property> {
+        let ordered = view
+            .property_order
+            .iter()
+            .filter_map(|&property| self.property(property))
+            .filter(|property| property.id != self.properties[0].id);
+        let left_out = self
+            .properties
+            .iter()
+            .skip(1)
+            .filter(|property| !view.property_order.contains(&property.id));
+        self.properties
+            .iter()
+            .take(1)
+            .chain(ordered)
+            .chain(left_out)
+    }
+
     /// The properties a view shows, in column order. The title is always
-    /// among them.
+    /// first.
     pub fn shown_properties<'source>(
         &'source self,
         view: &'source View,
     ) -> impl Iterator<Item = &'source Property> {
-        self.properties
-            .iter()
+        self.ordered_properties(view)
             .filter(|property| view.shows(property.id))
     }
 }
@@ -430,6 +626,261 @@ mod tests {
         );
         assert_eq!(block_views[0].sorts.len(), 1);
         assert!(database.views()[0].sorts.is_empty());
+    }
+
+    #[test]
+    fn a_new_view_has_the_default_settings_of_format_15() {
+        let view = View::new("Table", ViewLayout::Table);
+        assert_eq!(view.row_limit, RowLimit::TwentyFive);
+        assert_eq!(view.row_limit.rows(), 25);
+        assert!(view.property_order.is_empty());
+        assert_eq!(view.page_opening, PageOpening::SidePanel);
+        assert!(view.shows_database_name);
+        assert!(view.colours_board_columns);
+        assert_eq!(view.card_size, CardSize::Medium);
+    }
+
+    #[test]
+    fn the_row_limit_changes_and_a_gone_property_leaves_the_column_order() {
+        let (database, author, view) = books();
+        let mut block_views = database.views().to_vec();
+        ViewsEditor::new(database.source(), &mut block_views)
+            .set_row_limit(view, RowLimit::Ten)
+            .unwrap();
+        assert_eq!(block_views[0].row_limit.rows(), 10);
+        block_views[0].property_order = vec![PropertyId::new(), author];
+        block_views[0].tidy_for(database.source());
+        assert_eq!(block_views[0].property_order, [author]);
+    }
+
+    #[test]
+    fn the_database_name_and_the_board_colours_can_be_turned_off() {
+        let (database, _, view) = books();
+        let mut views = database.views().to_vec();
+        let mut editor = ViewsEditor::new(database.source(), &mut views);
+        editor.set_shows_database_name(view, false).unwrap();
+        editor.set_colours_board_columns(view, false).unwrap();
+        assert!(!views[0].shows_database_name);
+        assert!(!views[0].colours_board_columns);
+    }
+
+    #[test]
+    fn the_page_opening_changes() {
+        let (database, _, view) = books();
+        let mut views = database.views().to_vec();
+        ViewsEditor::new(database.source(), &mut views)
+            .set_page_opening(view, PageOpening::FullPage)
+            .unwrap();
+        assert_eq!(views[0].page_opening, PageOpening::FullPage);
+    }
+
+    #[test]
+    fn the_card_size_changes() {
+        let (database, _, view) = books();
+        let mut views = database.views().to_vec();
+        ViewsEditor::new(database.source(), &mut views)
+            .set_card_size(view, CardSize::Large)
+            .unwrap();
+        assert_eq!(views[0].card_size, CardSize::Large);
+        assert!(
+            ViewsEditor::new(database.source(), &mut views)
+                .set_card_size(ViewId::new(), CardSize::Small)
+                .is_err(),
+            "a view that doesn't exist is refused"
+        );
+    }
+
+    /// A database titled, then "Author", "Year" and "Genre", with its first
+    /// view.
+    fn library() -> (Database, [PropertyId; 4], ViewId) {
+        let mut database = Database::new();
+        let title = database.source().title_property().id;
+        let mut add = |name: &str| {
+            database
+                .source_mut()
+                .add_property(name, PropertyType::Text)
+                .unwrap()
+        };
+        let (author, year, genre) = (add("Author"), add("Year"), add("Genre"));
+        let first_view = database.views()[0].id;
+        (database, [title, author, year, genre], first_view)
+    }
+
+    fn shown_ids(database: &Database, view: ViewId) -> Vec<PropertyId> {
+        let view = database.view(view).unwrap();
+        database
+            .source()
+            .shown_properties(view)
+            .map(|property| property.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_view_without_a_column_order_shows_the_databases_order() {
+        let (database, [title, author, year, genre], view) = library();
+        assert_eq!(shown_ids(&database, view), [title, author, year, genre]);
+    }
+
+    #[test]
+    fn moving_a_property_before_another_reorders_the_columns() {
+        let (mut database, [title, author, year, genre], view) = library();
+        database
+            .views_mut()
+            .move_property(view, genre, Some(author))
+            .unwrap();
+        assert_eq!(shown_ids(&database, view), [title, genre, author, year]);
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn moving_a_property_before_nothing_sends_it_last() {
+        let (mut database, [title, author, year, genre], view) = library();
+        database
+            .views_mut()
+            .move_property(view, author, None)
+            .unwrap();
+        assert_eq!(shown_ids(&database, view), [title, year, genre, author]);
+    }
+
+    #[test]
+    fn the_column_order_belongs_to_its_view() {
+        let (mut database, [title, author, year, genre], first) = library();
+        let second = database.views_mut().add_view("Other", ViewLayout::Table);
+        database
+            .views_mut()
+            .move_property(first, genre, Some(author))
+            .unwrap();
+        assert_eq!(shown_ids(&database, second), [title, author, year, genre]);
+    }
+
+    #[test]
+    fn hidden_properties_keep_their_place_in_the_order() {
+        let (mut database, [title, author, year, genre], view) = library();
+        database
+            .views_mut()
+            .move_property(view, genre, Some(author))
+            .unwrap();
+        database
+            .views_mut()
+            .set_property_hidden(view, genre, true)
+            .unwrap();
+        assert_eq!(shown_ids(&database, view), [title, author, year]);
+        database
+            .views_mut()
+            .set_property_hidden(view, genre, false)
+            .unwrap();
+        assert_eq!(shown_ids(&database, view), [title, genre, author, year]);
+    }
+
+    #[test]
+    fn a_property_added_later_comes_last() {
+        let (mut database, [title, author, year, genre], view) = library();
+        database
+            .views_mut()
+            .move_property(view, genre, Some(author))
+            .unwrap();
+        let rating = database
+            .source_mut()
+            .add_property("Rating", PropertyType::Text)
+            .unwrap();
+        assert_eq!(
+            shown_ids(&database, view),
+            [title, genre, author, year, rating]
+        );
+    }
+
+    #[test]
+    fn the_title_stays_first_and_cannot_be_moved() {
+        let (mut database, [title, author, ..], view) = library();
+        assert_eq!(
+            database.views_mut().move_property(view, title, None),
+            Err(DatabaseError::CannotMoveTitle)
+        );
+        assert_eq!(
+            database
+                .views_mut()
+                .move_property(view, author, Some(title)),
+            Err(DatabaseError::CannotMoveTitle)
+        );
+    }
+
+    #[test]
+    fn moving_an_unknown_property_or_in_an_unknown_view_is_refused() {
+        let (mut database, [_, author, ..], view) = library();
+        let stranger = PropertyId::new();
+        assert_eq!(
+            database.views_mut().move_property(view, stranger, None),
+            Err(DatabaseError::UnknownProperty(stranger))
+        );
+        assert_eq!(
+            database
+                .views_mut()
+                .move_property(view, author, Some(stranger)),
+            Err(DatabaseError::UnknownProperty(stranger))
+        );
+        let unknown_view = ViewId::new();
+        assert_eq!(
+            database
+                .views_mut()
+                .move_property(unknown_view, author, None),
+            Err(DatabaseError::UnknownView(unknown_view))
+        );
+    }
+
+    #[test]
+    fn removing_a_property_forgets_it_in_every_column_order() {
+        let (mut database, [_, author, _, genre], view) = library();
+        database
+            .views_mut()
+            .move_property(view, genre, Some(author))
+            .unwrap();
+        database
+            .remove_property(genre, [&mut PagePropertiesValues::new()])
+            .unwrap();
+        assert!(!database.view(view).unwrap().property_order.contains(&genre));
+        assert_eq!(database.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_refuses_a_broken_column_order() {
+        let (mut database, [title, author, ..], view) = library();
+        let broken = |database: &mut Database, order: Vec<PropertyId>| {
+            database.views_mut().view_mut(view).unwrap().property_order = order;
+            database.validate()
+        };
+        let stranger = PropertyId::new();
+        assert_eq!(
+            broken(&mut database, vec![stranger]),
+            Err(DatabaseError::UnknownProperty(stranger))
+        );
+        assert_eq!(
+            broken(&mut database, vec![author, author]),
+            Err(DatabaseError::DuplicateProperty(author))
+        );
+        assert_eq!(
+            broken(&mut database, vec![title]),
+            Err(DatabaseError::CannotMoveTitle)
+        );
+    }
+
+    proptest::proptest! {
+        /// Whatever the moves, a view shows every property once, title first.
+        #[test]
+        fn any_sequence_of_moves_keeps_every_property_once(
+            moves in proptest::collection::vec((1usize..4, 0usize..5), 0..20),
+        ) {
+            let (mut database, ids, view) = library();
+            for (moved, before) in moves {
+                // `before` 4 means "last"; 0 (the title) is refused, which is fine.
+                let before = ids.get(before).copied();
+                let _ = database.views_mut().move_property(view, ids[moved], before);
+            }
+            let mut shown = shown_ids(&database, view);
+            proptest::prop_assert_eq!(shown[0], ids[0]);
+            shown.sort_by_key(|id| ids.iter().position(|known| known == id));
+            proptest::prop_assert_eq!(shown, ids.to_vec());
+            proptest::prop_assert_eq!(database.validate(), Ok(()));
+        }
     }
 
     /// A database with an "Author" property, and the id of its first view.

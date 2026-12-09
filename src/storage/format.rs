@@ -41,6 +41,12 @@
 //!   (last), the inline database block becomes a view block that is no
 //!   longer its database's link, and a database gains `made_in_a_page`
 //!   (last).
+//! - version 15 (view settings, ADR 0051): each view gains, last, its row
+//!   limit, its own column order, where its pages open, whether a view
+//!   block shows its database's name, whether a board's columns are
+//!   coloured and its cards' size; a database gains `locked` (last).
+//! - version 16 (periods and reminders, ADR 0054): a date in the text
+//!   gains its end and its reminder.
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -72,7 +78,7 @@ use crate::workspace::WorkspaceSettings;
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 14;
+pub const PAGE_FORMAT_VERSION: u16 = 16;
 
 /// The version written in front of every saved whiteboard. Raised
 /// whenever the saved shape of a whiteboard changes.
@@ -395,8 +401,9 @@ mod tests {
     #[test]
     fn a_database_is_saved_as_its_fields_in_a_row() {
         // The saved shape of a database: its properties, the order of its
-        // rows, its views, then whether it was made in a page, one after
-        // the other, however the code groups these fields (ADR 0023).
+        // rows, its views, whether it was made in a page, then whether it
+        // is locked, one after the other, however the code groups these
+        // fields (ADR 0023, ADR 0051).
         let page = reading_list_page();
         let database = page.database.as_ref().unwrap();
         let fields_in_a_row = (
@@ -404,6 +411,7 @@ mod tests {
             database.source().rows(),
             database.views(),
             database.is_made_in_a_page(),
+            database.is_locked(),
         );
         assert_eq!(
             postcard::to_allocvec(database).unwrap(),
@@ -444,6 +452,10 @@ mod tests {
             database
                 .views_mut()
                 .set_sort(view, score, crate::SortDirection::Descending)
+                .unwrap();
+            database
+                .views_mut()
+                .set_row_limit(view, crate::RowLimit::Hundred)
                 .unwrap();
             database
                 .views_mut()
@@ -555,7 +567,7 @@ mod tests {
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "0e00",                                 // format version 14
+        "1000",                                 // format version 16
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
         "010006e29c88efb88f",                   // icon: Some, emoji, "✈️" (6 bytes)

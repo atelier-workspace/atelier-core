@@ -10,55 +10,10 @@
 
 use super::PropertyValue;
 use crate::dates::CalendarDate;
-
-/// What separates the two ends of a period, as the app writes it.
-const PERIOD_ARROW: &str = "→";
-
-/// Whether a period's end is not before its start. The days are compared;
-/// on the same day, the times too when both ends have one (a day without a
-/// time covers the whole day).
-pub(super) fn period_is_ordered(start: CalendarDate, end: CalendarDate) -> bool {
-    let (start_day, end_day) = (start.with_time(None), end.with_time(None));
-    if start_day != end_day {
-        return end_day > start_day;
-    }
-    match (start.time(), end.time()) {
-        (Some(start_time), Some(end_time)) => end_time >= start_time,
-        _ => true,
-    }
-}
-
-/// The text a date cell starts with when edited: its dates written out
-/// (`2026-12-25`, `2026-12-25 17:00`, `2026-12-24 → 2026-12-28`).
-pub(super) fn date_editing_text(start: CalendarDate, end: Option<CalendarDate>) -> String {
-    match end {
-        Some(end) => format!("{start} {PERIOD_ARROW} {end}"),
-        None => start.to_string(),
-    }
-}
-
-/// Reads a typed date or period, seen from `today` (for `tomorrow`,
-/// `friday`…). `None` when one of its ends isn't a date, or the period
-/// ends before it starts.
-pub(super) fn parse_typed_period(
-    typed: &str,
-    today: CalendarDate,
-) -> Option<(CalendarDate, Option<CalendarDate>)> {
-    // `CalendarDate::parse` ignores case, so the halves can be cut from the
-    // lowercase text.
-    let lowercase = typed.to_lowercase();
-    let halves = lowercase
-        .split_once(PERIOD_ARROW)
-        .or_else(|| lowercase.split_once(" to "));
-    match halves {
-        None => Some((CalendarDate::parse(&lowercase, today)?, None)),
-        Some((start_text, end_text)) => {
-            let start = CalendarDate::parse(start_text, today)?;
-            let end = CalendarDate::parse(end_text, today)?;
-            period_is_ordered(start, end).then_some((start, Some(end)))
-        }
-    }
-}
+use crate::dates::text_date::period_label;
+pub(super) use crate::dates::text_date::{
+    parse_typed_period, period_is_ordered, period_text as date_editing_text,
+};
 
 impl PropertyValue {
     /// What a date cell shows, seen from `today`: `Today`, `Dec 25 at 5:00
@@ -78,10 +33,7 @@ impl PropertyValue {
         let PropertyValue::Date { start, end } = self else {
             return None;
         };
-        Some(match end {
-            Some(end) => format!("{} {PERIOD_ARROW} {}", start.label(today), end.label(today)),
-            None => start.label(today),
-        })
+        Some(period_label(*start, *end, today))
     }
 }
 

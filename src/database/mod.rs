@@ -63,7 +63,8 @@ pub use property::{
 pub use sort::{RowContent, Sort, SortDirection};
 pub use value::PropertyValue;
 pub use view::{
-    ColumnWidth, FIRST_VIEW_NAME, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, View, ViewLayout, ViewsEditor,
+    CardSize, ColumnWidth, FIRST_VIEW_NAME, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, PageOpening,
+    RowLimit, View, ViewLayout, ViewsEditor,
 };
 
 use serde::{Deserialize, Serialize};
@@ -82,8 +83,8 @@ use serde::{Deserialize, Serialize};
 /// Methods that change a property also update the values of the pages in
 /// the database, which the caller passes in.
 ///
-/// Saved, a database is its properties, its rows, its views, then whether
-/// it was made in a page, one after the other.
+/// Saved, a database is its properties, its rows, its views, whether it
+/// was made in a page, then whether it is locked, one after the other.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Database {
     /// The properties and rows.
@@ -94,6 +95,10 @@ pub struct Database {
     /// ADR 0023): it then sits at the top level, but the sidebar lists it
     /// only through the pages that show it, as long as one does.
     made_in_a_page: bool,
+    /// Whether its views, properties and values are locked in the views
+    /// (format 15, ADR 0051): pages can still be added and removed, and
+    /// edited in themselves.
+    locked: bool,
 }
 
 impl Database {
@@ -104,7 +109,20 @@ impl Database {
             source: DataSource::new(),
             views: vec![View::new(FIRST_VIEW_NAME, ViewLayout::Table)],
             made_in_a_page: false,
+            locked: false,
         }
+    }
+
+    /// Whether its views, properties and values are locked in the views
+    /// (ADR 0051).
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    /// Locks or unlocks the database. Only the workspace calls this, as it
+    /// also makes the undo step.
+    pub(crate) fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
     }
 
     /// Whether it was made by a view block in a page, and is listed in the

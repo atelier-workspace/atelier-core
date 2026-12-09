@@ -9,6 +9,7 @@
 //!
 //! [`Workspace`]: crate::Workspace
 
+use crate::dates::TextDate;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -48,6 +49,8 @@ pub struct StoredDocument {
     pub trashed_at: Option<u64>,
     /// The pages it mentions (see [`Page::mentioned_pages`]).
     pub mentions: Vec<DocumentId>,
+    /// Its dates with a reminder (see [`Page::reminders`]).
+    pub reminders: Vec<TextDate>,
     /// The image of its cover, if it has one.
     pub cover: Option<AssetId>,
     /// The assets its blocks use (see [`Page::block_assets`]).
@@ -69,6 +72,7 @@ impl StoredDocument {
             icon: page.icon.clone(),
             trashed_at: page.trashed_at,
             mentions: page.mentioned_pages(),
+            reminders: page.reminders(),
             cover: page.cover.and_then(PageCover::image),
             block_assets: page.block_assets(),
             view_blocks: page.view_blocks(),
@@ -87,6 +91,7 @@ impl StoredDocument {
             icon: whiteboard.icon.clone(),
             trashed_at: whiteboard.trashed_at,
             mentions: Vec::new(),
+            reminders: Vec::new(),
             cover: None,
             block_assets: Vec::new(),
             view_blocks: Vec::new(),

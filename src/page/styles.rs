@@ -360,7 +360,7 @@ mod tests {
         let left: Vec<&TextStyle> = marks_of(&page, 1).iter().map(|mark| &mark.style).collect();
         assert_eq!(
             left,
-            [&TextStyle::Date { date: today }],
+            [&TextStyle::Date { date: today.into() }],
             "only the date stays"
         );
     }

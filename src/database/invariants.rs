@@ -34,6 +34,9 @@ pub enum DatabaseError {
     /// The property doesn't store values: the title lives in the page, the
     /// times are computed.
     ReadOnlyProperty(PropertyId),
+    /// The database is locked: its properties and views can't be changed
+    /// until it is unlocked (ADR 0052).
+    DatabaseLocked(DocumentId),
     /// The whole workspace is read-only (a newer Atelier's, ADR 0039):
     /// no database can be changed.
     ReadOnlyWorkspace,
@@ -62,6 +65,9 @@ pub enum DatabaseError {
     CannotRemoveLastView,
     /// The title can't be hidden: every view shows it.
     CannotHideTitle,
+    /// The title is always the first column: it can't be moved, and nothing
+    /// goes before it.
+    CannotMoveTitle,
     /// An icon is a blank emoji or a malformed symbol name.
     InvalidIcon,
     /// A column's width isn't a number between the minimum and the
@@ -97,6 +103,9 @@ impl fmt::Display for DatabaseError {
             DatabaseError::NotAnOptionProperty(id) => {
                 write!(formatter, "property {:?} has no options", id.0)
             }
+            DatabaseError::DatabaseLocked(id) => {
+                write!(formatter, "database {:?} is locked", id.0)
+            }
             DatabaseError::ReadOnlyWorkspace => write!(formatter, "the workspace is read-only"),
             DatabaseError::ReadOnlyProperty(id) => {
                 write!(formatter, "property {:?} can't be edited", id.0)
@@ -130,6 +139,9 @@ impl fmt::Display for DatabaseError {
                 write!(formatter, "the last view can't be removed")
             }
             DatabaseError::CannotHideTitle => write!(formatter, "the title can't be hidden"),
+            DatabaseError::CannotMoveTitle => {
+                write!(formatter, "the title is always the first column")
+            }
             DatabaseError::InvalidIcon => write!(formatter, "the icon is not valid"),
             DatabaseError::InvalidColumnWidth(id) => {
                 write!(formatter, "column {:?} has a wrong width", id.0)
@@ -195,6 +207,18 @@ impl Database {
                     .ok_or(DatabaseError::UnknownProperty(hidden))?;
                 if !seen_hidden.insert(hidden) {
                     return Err(DatabaseError::DuplicateProperty(hidden));
+                }
+            }
+            let mut seen_order = HashSet::new();
+            for &property in &view.property_order {
+                if property == title {
+                    return Err(DatabaseError::CannotMoveTitle);
+                }
+                self.source
+                    .property(property)
+                    .ok_or(DatabaseError::UnknownProperty(property))?;
+                if !seen_order.insert(property) {
+                    return Err(DatabaseError::DuplicateProperty(property));
                 }
             }
             let mut seen_widths = HashSet::new();

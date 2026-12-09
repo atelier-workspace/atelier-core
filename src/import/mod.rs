@@ -14,7 +14,7 @@
 //! - `archive`: [`ExportFiles`], the files of one or several `.zip`
 //!   exports, read on demand;
 //! - `database_content`: [`read_database_content`], the properties and
-//!   rows of one exported database;
+//!   rows of one exported database, and what it keeps of its view;
 //! - `icons`: [`closest_symbol`], another app's symbols matched to
 //!   Atelier's;
 //! - `page_content`: [`read_page_content`], the content of one exported
@@ -31,9 +31,10 @@ mod page_export;
 
 pub use archive::ExportFiles;
 pub use database_content::{
-    ImportedDatabase, ImportedProperty, ImportedRow, read_database_content,
+    ImportedColumn, ImportedDatabase, ImportedProperty, ImportedRow, read_database_content,
 };
 pub use icons::{IMPORT_SYMBOLS, closest_symbol};
+pub(crate) use page_content::COMMENTS_NOTE;
 pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
 pub use page_export::read_page_export;
 

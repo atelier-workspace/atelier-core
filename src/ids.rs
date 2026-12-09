@@ -123,6 +123,15 @@ impl DocumentId {
     }
 }
 
+impl std::str::FromStr for DocumentId {
+    type Err = uuid::Error;
+
+    /// Reads back an id written as its UUID (`id.0.to_string()`).
+    fn from_str(written: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(written).map(Self)
+    }
+}
+
 impl Default for DocumentId {
     /// Same as [`DocumentId::new`]: a default id is a fresh, unique one.
     fn default() -> Self {

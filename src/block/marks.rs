@@ -22,7 +22,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dates::CalendarDate;
+use crate::dates::TextDate;
 use crate::ids::DocumentId;
 
 /// The character that stands for an inline object in a block's text: a
@@ -69,8 +69,8 @@ pub enum TextStyle {
     /// A date (`@tomorrow`, ADR 0014), on exactly one
     /// [`INLINE_OBJECT_CHARACTER`]. Two dates side by side stay two marks.
     Date {
-        /// The day, with a time or not; always a valid date.
-        date: CalendarDate,
+        /// The day or period, with its reminder; always valid.
+        date: TextDate,
     },
 }
 
@@ -113,7 +113,7 @@ impl TextStyle {
     }
 
     /// The date of a date object, `None` for other styles.
-    pub fn date(&self) -> Option<CalendarDate> {
+    pub fn date(&self) -> Option<TextDate> {
         match self {
             TextStyle::Date { date } => Some(*date),
             _ => None,
@@ -230,7 +230,7 @@ pub(crate) fn are_valid(marks: &[TextMark], text: &str) -> bool {
     let dates_are_valid = marks
         .iter()
         .filter_map(|mark| mark.style.date())
-        .all(CalendarDate::is_valid);
+        .all(TextDate::is_valid);
     fits && normalized == marks
         && objects_fit
         && every_character_an_object

@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use atelier_core::{
-    AssetId, AssetReader, BlockKind, Caret, CloseError, CoverPattern, DocumentId, EditKind, Page,
-    PageCaret, PageCover, PageIcon, PagePropertiesValues, PageStore, SearchableText,
-    SqlitePageStore, StoreChanges, StoreError, StoredDocument, TidyUp, TimeOfDay, Whiteboard,
-    Workspace, WorkspaceError, WorkspaceKey, WorkspaceSettings,
+    AssetId, AssetReader, BlockKind, CalendarDate, Caret, CloseError, CoverPattern, DocumentId,
+    EditKind, Page, PageCaret, PageCover, PageIcon, PagePropertiesValues, PageStore, Reminder,
+    SearchableText, SqlitePageStore, StoreChanges, StoreError, StoredDocument, TextDate, TidyUp,
+    TimeOfDay, Whiteboard, Workspace, WorkspaceError, WorkspaceKey, WorkspaceSettings,
 };
 
 /// Opens (or creates) the workspace saved in `path`.
@@ -314,8 +314,8 @@ fn a_workspace_whose_pages_dont_form_a_tree_is_not_opened() {
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute(
-            "INSERT INTO pages (id, kind, parent, position, title, mentions, block_assets, view_blocks, made_in_a_page) \
-             VALUES (?1, 'page', ?2, 0, 'Orphan', x'', x'', x'00', 0)",
+            "INSERT INTO pages (id, kind, parent, position, title, mentions, block_assets, view_blocks, made_in_a_page, reminders) \
+             VALUES (?1, 'page', ?2, 0, 'Orphan', x'', x'', x'00', 0, x'00')",
             [
                 DocumentId::new().0.as_bytes().as_slice(),
                 DocumentId::new().0.as_bytes().as_slice(),
@@ -663,4 +663,27 @@ fn a_page_saved_with_a_misplaced_depth_opens_repaired() {
     let store = SqlitePageStore::open(&path).unwrap();
     let saved = store.load_page(broken.id).expect("saved repaired").unwrap();
     assert_eq!(saved.blocks[too_deep].depth, 0);
+}
+
+#[test]
+fn reminders_are_found_from_the_index_after_reopening() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let christmas = CalendarDate::new(2026, 12, 25).unwrap();
+    let travel = {
+        let mut workspace = open(&path);
+        let travel = workspace.create_page("Travel");
+        let date = TextDate {
+            reminder: Some(Reminder::AtTime),
+            ..christmas.into()
+        };
+        workspace.edit_page(travel, |page| page.insert_date(Caret::new(1, 0), date));
+        workspace.save_changes().unwrap();
+        travel
+    };
+    let workspace = open(&path);
+    let upcoming = workspace.upcoming_reminders(CalendarDate::new(2026, 12, 1).unwrap());
+    assert_eq!(upcoming.len(), 1);
+    assert_eq!(upcoming[0].page, travel);
+    assert!(workspace.page(travel).is_none(), "read from the index only");
 }

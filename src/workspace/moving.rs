@@ -26,6 +26,16 @@ use crate::whiteboard::{Whiteboard, WhiteboardCardKind};
 /// Added to the title of a copied page, to tell it from the original.
 const COPY_TITLE_SUFFIX: &str = " (copy)";
 
+/// What the title of a copied page becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TitleOfCopy {
+    /// " (copy)" is added, to tell the copy from the original.
+    WithCopySuffix,
+    /// The title stays as it is: the copy is not a double of anything
+    /// nearby (a row pasted into another database).
+    Unchanged,
+}
+
 /// Where a page goes in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PagePlace {
@@ -350,6 +360,28 @@ impl Workspace {
             PagePlace::Inside(target) => Some(target),
             PagePlace::Before(target) | PagePlace::After(target) => self.info(target)?.parent,
         };
+        self.copy_branch_unchecked(
+            page_id,
+            new_parent,
+            place,
+            rows,
+            TitleOfCopy::WithCopySuffix,
+        )
+    }
+
+    /// Copies `page_id`'s branch under `new_parent`, at `place`, without
+    /// checking that the copy is allowed there: the callers do
+    /// ([`Workspace::copy_page`], and `row_copies`, which also puts the
+    /// copy among its database's rows). `None`, with nothing changed, when
+    /// a page of the branch can't be read.
+    pub(super) fn copy_branch_unchecked(
+        &mut self,
+        page_id: DocumentId,
+        new_parent: Option<DocumentId>,
+        place: PagePlace,
+        rows: RowsOfCopiedDatabases,
+        title: TitleOfCopy,
+    ) -> Option<DocumentId> {
         // Read everything first: a page that can't be read must fail before
         // anything changed.
         if new_parent.is_some_and(|parent_id| !self.load(parent_id)) {
@@ -391,7 +423,7 @@ impl Workspace {
                     }
                     if original.id == page_id {
                         copy.parent = new_parent;
-                        if !copy.blocks[0].text.is_empty() {
+                        if title == TitleOfCopy::WithCopySuffix && !copy.blocks[0].text.is_empty() {
                             copy.blocks[0].text.push_str(COPY_TITLE_SUFFIX);
                         }
                     }
@@ -402,7 +434,7 @@ impl Workspace {
                     let mut copy = copied_whiteboard(original, &new_ids);
                     if original.id == page_id {
                         copy.parent = new_parent;
-                        if !copy.title.is_empty() {
+                        if title == TitleOfCopy::WithCopySuffix && !copy.title.is_empty() {
                             copy.title.push_str(COPY_TITLE_SUFFIX);
                         }
                     }
@@ -424,7 +456,7 @@ pub const MANY_ROWS_TO_COPY: usize = 100;
 
 /// Whether a copied branch takes the rows of its databases along.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RowsOfCopiedDatabases {
+pub(super) enum RowsOfCopiedDatabases {
     /// The rows are copied, with their sub-pages.
     Copied,
     /// The databases are copied empty: properties and views only.

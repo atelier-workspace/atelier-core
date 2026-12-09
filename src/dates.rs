@@ -17,10 +17,16 @@
 //! `5:30 pm`, `17:45`, `noon`, `midnight`). [`CalendarDate::label`] writes
 //! it back for the page: `Today`, `Tomorrow at 5:00 PM`, `Dec 25`.
 
+mod month;
+pub(crate) mod text_date;
+
 use std::fmt;
 
 use jiff::civil::{Date, Weekday};
 use serde::{Deserialize, Serialize};
+
+pub use month::{CalendarMonth, CalendarWeek, WEEKS_SHOWN};
+pub use text_date::{Reminder, TextDate};
 
 /// The years a date can have: four digits, so it is always written the
 /// same way (`0001-01-01` to `9999-12-31`).
@@ -140,6 +146,27 @@ impl CalendarDate {
         let today = jiff::ZonedDateTime::now().date();
         // The computer's clock is between years 1 and 9999.
         Self::from_civil(today).expect("today is a four-digit year")
+    }
+
+    /// Now, in the time zone of the computer, to the minute.
+    pub fn now() -> Self {
+        let now = jiff::ZonedDateTime::now();
+        Self::today().with_time(TimeOfDay::new(
+            now.hour().unsigned_abs(),
+            now.minute().unsigned_abs(),
+        ))
+    }
+
+    /// This date and time, `minutes` earlier (midnight for a date without a
+    /// time); `None` before the first year.
+    pub(crate) fn minus_minutes(self, minutes: u32) -> Option<Self> {
+        let time = self.time.unwrap_or(TimeOfDay { hour: 0, minute: 0 });
+        let minutes_of_day = i64::from(time.hour) * 60 + i64::from(time.minute);
+        let earlier = minutes_of_day - i64::from(minutes);
+        let day = self.add_days(earlier.div_euclid(24 * 60))?;
+        let left = earlier.rem_euclid(24 * 60);
+        // Below 24 hours: both fit.
+        Some(day.with_time(TimeOfDay::new((left / 60) as u8, (left % 60) as u8)))
     }
 
     /// The year, 1 to 9999.

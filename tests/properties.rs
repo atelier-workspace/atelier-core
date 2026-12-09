@@ -996,7 +996,7 @@ fn apply(page: &mut Page, step: &Step) -> Option<Caret> {
         }
         Op::SetEquation(latex) => page.set_equation(caret.block, caret.offset, latex),
         Op::Date(date) => page.insert_date(caret, *date),
-        Op::SetDate(date) => page.set_date(caret.block, caret.offset, *date),
+        Op::SetDate(date) => page.set_date(caret.block, caret.offset, date.map(Into::into)),
     }
 }
 

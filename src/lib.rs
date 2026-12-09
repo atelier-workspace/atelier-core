@@ -80,19 +80,21 @@ pub use crypto::{
     MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
 };
 pub use database::{
-    BoardColumn, ColumnWidth, Currency, DataSource, Database, DatabaseError, DateTarget,
+    BoardColumn, CardSize, ColumnWidth, Currency, DataSource, Database, DatabaseError, DateTarget,
     FIRST_VIEW_NAME, Filter, FilterCondition, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, NumberFormat,
-    NumberStyle, OptionColor, PagePropertiesValues, PageProperty, Property, PropertyType,
-    PropertyValue, RowContent, SelectOption, Sort, SortDirection, StatusGroup, StatusOption, View,
-    ViewLayout, ViewsEditor, can_group_by, comparable_text,
+    NumberStyle, OptionColor, PageOpening, PagePropertiesValues, PageProperty, Property,
+    PropertyType, PropertyValue, RowContent, RowLimit, SelectOption, Sort, SortDirection,
+    StatusGroup, StatusOption, View, ViewLayout, ViewsEditor, can_group_by, comparable_text,
 };
-pub use dates::{CalendarDate, TimeOfDay};
+pub use dates::{
+    CalendarDate, CalendarMonth, CalendarWeek, Reminder, TextDate, TimeOfDay, WEEKS_SHOWN,
+};
 pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport};
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
 pub use import::{
-    ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedDatabase, ImportedDocument,
-    ImportedIcon, ImportedKind, ImportedPage, ImportedProperty, ImportedRow, ImportedTree,
-    closest_symbol, read_database_content, read_page_content, read_page_export,
+    ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedColumn, ImportedDatabase,
+    ImportedDocument, ImportedIcon, ImportedKind, ImportedPage, ImportedProperty, ImportedRow,
+    ImportedTree, closest_symbol, read_database_content, read_page_content, read_page_export,
 };
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{
@@ -122,7 +124,7 @@ pub use workspace::{
     AssetError, AssetReader, CloseError, DataSourceState, DocumentInfo, DocumentKind, EditKind,
     ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes,
     MANY_ROWS_TO_COPY, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion,
-    PagePlace, PageStore, PendingAsset, StoreChanges, StoreError, StoredDocument, TidyUp,
-    ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings,
-    WorkspaceUpgrade, WorkspaceVersions, image_size,
+    PagePlace, PageStore, PastedRows, PendingAsset, StoreChanges, StoreError, StoredDocument,
+    TidyUp, UpcomingReminder, ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError,
+    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
 };

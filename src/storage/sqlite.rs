@@ -3,7 +3,7 @@
 //! One file per workspace, with these tables:
 //!
 //! ```sql
-//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page)  -- the index, read at startup
+//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders)  -- the index, read at startup
 //! page_content           (id, content)          -- a page's blocks or a whiteboard's cards, read when opened
 //! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
 //! assets                 (id, content)          -- binary files, such as cover images
@@ -39,6 +39,7 @@
 //! SQLCipher then encrypts every page of the file as SQLite writes it. The
 //! folder around it (lock, keys file) is handled by `storage::folder`.
 
+use crate::dates::TextDate;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -94,8 +95,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 ///   blocks;
 /// - 9: `pages.view_blocks` (the database view blocks of a page, with
 ///   postcard) and `pages.made_in_a_page` (0 or 1) added (ADR 0023);
-/// - 10: `search` (an FTS5 index) and `search_rows` added (ADR 0027).
-pub const SCHEMA_VERSION: u32 = 10;
+/// - 10: `search` (an FTS5 index) and `search_rows` added (ADR 0027);
+/// - 11: `pages.reminders` (the dates with a reminder) and page format 16
+///   (ADR 0054).
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// The tables of the current layout.
 const CREATE_TABLES: &str = "
@@ -111,7 +114,8 @@ const CREATE_TABLES: &str = "
         cover BLOB,
         block_assets BLOB NOT NULL,
         view_blocks BLOB NOT NULL,
-        made_in_a_page INTEGER NOT NULL
+        made_in_a_page INTEGER NOT NULL,
+        reminders BLOB NOT NULL
     ) WITHOUT ROWID;
     CREATE INDEX pages_by_parent ON pages (parent, position);
     CREATE TABLE page_content (
@@ -731,7 +735,7 @@ impl PageStore for SqlitePageStore {
             .connection
             .prepare(
                 "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets, \
-                 view_blocks, made_in_a_page FROM pages \
+                 view_blocks, made_in_a_page, reminders FROM pages \
                  ORDER BY parent, position",
             )
             .map_err(database_error)?;
@@ -749,6 +753,7 @@ impl PageStore for SqlitePageStore {
                     row.get::<_, Vec<u8>>(8)?,
                     row.get::<_, Vec<u8>>(9)?,
                     row.get::<_, bool>(10)?,
+                    row.get::<_, Vec<u8>>(11)?,
                 ))
             })
             .map_err(database_error)?;
@@ -766,6 +771,7 @@ impl PageStore for SqlitePageStore {
                 block_assets,
                 view_blocks,
                 made_in_a_page,
+                reminders,
             ) = row.map_err(database_error)?;
             let Some(kind) = kind_from_name(&kind) else {
                 return Err(StoreError::DamagedIndex(format!(
@@ -811,6 +817,9 @@ impl PageStore for SqlitePageStore {
                     StoreError::DamagedIndex("the view blocks of a page can't be read".to_string())
                 })?,
                 made_in_a_page,
+                reminders: postcard::from_bytes(&reminders).map_err(|error| {
+                    StoreError::DamagedIndex(format!("unreadable reminders: {error}"))
+                })?,
             });
         }
         Ok(documents)
@@ -1117,14 +1126,15 @@ impl PageStore for SqlitePageStore {
             // until their parent's order is written below.
             let mut save_page = transaction
                 .prepare_cached(
-                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page)
-                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      ON CONFLICT (id) DO UPDATE SET
                         kind = excluded.kind, parent = excluded.parent,
                         title = excluded.title, icon = excluded.icon,
                         trashed_at = excluded.trashed_at, mentions = excluded.mentions,
                         cover = excluded.cover, block_assets = excluded.block_assets,
-                        view_blocks = excluded.view_blocks, made_in_a_page = excluded.made_in_a_page",
+                        view_blocks = excluded.view_blocks, made_in_a_page = excluded.made_in_a_page,
+                        reminders = excluded.reminders",
                 )
                 .map_err(database_error)?;
             let mut save_content = transaction
@@ -1164,6 +1174,7 @@ impl PageStore for SqlitePageStore {
                         postcard::to_allocvec(&page.view_blocks())
                             .expect("view blocks hold only ids and text"),
                         crate::workspace::made_in_a_page(page),
+                        postcard::to_allocvec(&page.reminders()).expect("dates hold only numbers"),
                     ])
                     .map_err(database_error)?;
                 save_content
@@ -1199,6 +1210,8 @@ impl PageStore for SqlitePageStore {
                         postcard::to_allocvec(&Vec::<crate::page::ViewBlock>::new())
                             .expect("an empty list can be encoded"),
                         false,
+                        postcard::to_allocvec(&Vec::<TextDate>::new())
+                            .expect("an empty list can be encoded"),
                     ])
                     .map_err(database_error)?;
                 save_content

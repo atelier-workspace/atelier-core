@@ -408,7 +408,7 @@ fn inline_text(block: &Block, links: &FileLinks) -> String {
         }
         TextStyle::Date { date } => Some(format!(
             "<time datetime=\"{}\">{}</time>",
-            date.to_string().replace(' ', "T"),
+            date.start.to_string().replace(' ', "T"),
             escape(&date.to_string())
         )),
         _ => None,
