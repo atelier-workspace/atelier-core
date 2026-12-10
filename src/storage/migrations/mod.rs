@@ -30,6 +30,7 @@
 //! backup made before the upgrade, and showing the progress.
 
 mod layout_12;
+mod layout_13;
 
 use std::time::SystemTime;
 
@@ -81,11 +82,18 @@ pub(crate) struct MigrationStep {
 
 /// Every step, in order: the first reads [`FIRST_RELEASED_SCHEMA_VERSION`],
 /// the last writes [`SCHEMA_VERSION`].
-pub(crate) const STEPS: &[MigrationStep] = &[MigrationStep {
-    from: 11,
-    keeps_older_readers: false,
-    run: layout_12::run,
-}];
+pub(crate) const STEPS: &[MigrationStep] = &[
+    MigrationStep {
+        from: 11,
+        keeps_older_readers: false,
+        run: layout_12::run,
+    },
+    MigrationStep {
+        from: 12,
+        keeps_older_readers: true,
+        run: layout_13::run,
+    },
+];
 
 /// The name of the `meta` row that says which layouts can still read the
 /// database (ADR 0039).
