@@ -66,6 +66,10 @@ pub struct ImportedDatabase {
     /// The widths of its table view's resized columns, in pixels. They may
     /// be outside the bounds a view accepts.
     pub column_widths: Vec<(ImportedColumn, f32)>,
+    /// The property whose options make the columns of a board, when the
+    /// database is shown as one instead of a table (an index in
+    /// `properties`).
+    pub board_column: Option<usize>,
     /// What was converted or left out, each once.
     pub notes: Vec<String>,
 }
@@ -393,6 +397,7 @@ pub fn read_database_content(
         rows: imported_rows,
         sorts,
         column_widths,
+        board_column: None,
         notes,
     }
 }
