@@ -146,7 +146,7 @@ impl PropertyType {
             | (PropertyType::Email, PropertyValue::Email(_))
             | (PropertyType::Phone, PropertyValue::Phone(_)) => true,
             (PropertyType::Number { .. }, PropertyValue::Number(number)) => number.is_finite(),
-            (PropertyType::Date, PropertyValue::Date { start, end }) => {
+            (PropertyType::Date, PropertyValue::Date { start, end, .. }) => {
                 start.is_valid()
                     && end.is_none_or(|end| {
                         end.is_valid() && super::date_value::period_is_ordered(*start, end)

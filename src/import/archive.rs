@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
 
@@ -25,14 +25,24 @@ trait ArchiveSource: Read + Seek {}
 
 impl<Source: Read + Seek> ArchiveSource for Source {}
 
-/// The files of one or several `.zip` exports, by path.
+/// Where a file of the export is.
+enum Place {
+    /// In `archives[archive]`, at `entry`.
+    Archive { archive: usize, entry: usize },
+    /// On the disk, in a folder given to [`ExportFiles::add_folder`].
+    Disk(PathBuf),
+}
+
+/// The files of one or several `.zip` exports, or of a folder, by path.
 pub struct ExportFiles {
     /// The open archives.
     archives: Vec<ZipArchive<Box<dyn ArchiveSource>>>,
-    /// Where each file is: its archive (in `archives`) and its place in it.
-    places: HashMap<String, (usize, usize)>,
+    /// Where each file is.
+    places: HashMap<String, Place>,
     /// The paths, in the order they were found.
     paths: Vec<String>,
+    /// Whether an archive found inside an archive stays a file.
+    keeps_inner_archives: bool,
 }
 
 impl ExportFiles {
@@ -42,7 +52,50 @@ impl ExportFiles {
             archives: Vec::new(),
             places: HashMap::new(),
             paths: Vec::new(),
+            keeps_inner_archives: false,
         }
+    }
+
+    /// No file yet, for notes that are plain files: a `.zip` among them is
+    /// an attachment and is not opened.
+    pub fn keeping_inner_archives() -> Self {
+        Self {
+            keeps_inner_archives: true,
+            ..Self::new()
+        }
+    }
+
+    /// Adds every file of the folder at `path`, under paths relative to it.
+    /// Hidden files and folders (settings, caches) and symbolic links are
+    /// left out. A file's content is read only when it is asked for.
+    pub fn add_folder(&mut self, path: &Path) -> Result<(), ImportError> {
+        let unreadable = |path: &Path| ImportError::UnreadableFile {
+            path: path.display().to_string(),
+        };
+        let mut folders = vec![(path.to_path_buf(), String::new())];
+        while let Some((folder, prefix)) = folders.pop() {
+            let mut entries = std::fs::read_dir(&folder)
+                .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+                .map_err(|_| unreadable(&folder))?;
+            entries.sort_by_key(std::fs::DirEntry::file_name);
+            for entry in entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                // The type of the entry itself: a link is not followed.
+                let kind = entry.file_type().map_err(|_| unreadable(&entry.path()))?;
+                let relative = format!("{prefix}{name}");
+                if kind.is_dir() {
+                    folders.push((entry.path(), format!("{relative}/")));
+                } else if kind.is_file() && !self.places.contains_key(&relative) {
+                    self.places
+                        .insert(relative.clone(), Place::Disk(entry.path()));
+                    self.paths.push(relative);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Adds the `.zip` file at `path`.
@@ -78,7 +131,10 @@ impl ExportFiles {
         let unreadable = || ImportError::UnreadableFile {
             path: path.to_string(),
         };
-        let &(archive_index, entry_index) = self.places.get(path).ok_or_else(unreadable)?;
+        let (archive_index, entry_index) = match self.places.get(path).ok_or_else(unreadable)? {
+            Place::Disk(file) => return std::fs::read(file).map_err(|_| unreadable()),
+            &Place::Archive { archive, entry } => (archive, entry),
+        };
         let mut entry = self.archives[archive_index]
             .by_index(entry_index)
             .map_err(|_| unreadable())?;
@@ -114,13 +170,16 @@ impl ExportFiles {
                 continue;
             };
             let path = path.to_string_lossy().replace('\\', "/");
-            if path.ends_with(".zip") {
+            if path.ends_with(".zip") && !self.keeps_inner_archives {
                 inner_archives.push((entry_index, path));
                 continue;
             }
             if !self.places.contains_key(&path) {
-                self.places
-                    .insert(path.clone(), (archive_index, entry_index));
+                let place = Place::Archive {
+                    archive: archive_index,
+                    entry: entry_index,
+                };
+                self.places.insert(path.clone(), place);
                 self.paths.push(path);
             }
         }
@@ -148,6 +207,7 @@ impl Default for ExportFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DocumentId;
     use crate::test_support::zip_of;
 
     #[test]
@@ -218,5 +278,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(export.paths(), ["Notes 1.html"]);
+    }
+
+    #[test]
+    fn a_folder_is_read_without_its_hidden_files() {
+        let folder = std::env::temp_dir().join(format!("atelier-import-{:?}", DocumentId::new()));
+        std::fs::create_dir_all(folder.join("Sub")).unwrap();
+        std::fs::create_dir_all(folder.join(".hidden")).unwrap();
+        std::fs::write(folder.join("Sub/a.md"), "A").unwrap();
+        std::fs::write(folder.join(".hidden/b.md"), "B").unwrap();
+        let mut export = ExportFiles::new();
+        let added = export.add_folder(&folder);
+        let read = export.read("Sub/a.md");
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(added, Ok(()));
+        assert_eq!(export.paths(), ["Sub/a.md"]);
+        assert_eq!(read, Ok(b"A".to_vec()));
+    }
+
+    #[test]
+    fn an_inner_archive_can_stay_a_file() {
+        let part = zip_of(&[("a.md", b"")]);
+        let mut export = ExportFiles::keeping_inner_archives();
+        export
+            .add_zip_bytes(zip_of(&[("files.zip", &part)]), "notes.zip")
+            .unwrap();
+        assert_eq!(export.paths(), ["files.zip"]);
     }
 }

@@ -234,7 +234,7 @@ fn sort_key(kind: &PropertyType, value: &PropertyValue) -> Option<SortKey> {
         (PropertyType::Checkbox, PropertyValue::Checkbox(ticked)) => {
             Some(SortKey::Checkbox(*ticked))
         }
-        (PropertyType::Date, PropertyValue::Date { start, end }) => Some(SortKey::Date {
+        (PropertyType::Date, PropertyValue::Date { start, end, .. }) => Some(SortKey::Date {
             start: *start,
             end: *end,
         }),
@@ -808,7 +808,13 @@ mod tests {
     #[test]
     fn dates_sort_by_start_then_end_and_untimed_days_first() {
         let day = |month, day| CalendarDate::new(2026, month, day).unwrap();
-        let date = |start, end| Some(PropertyValue::Date { start, end });
+        let date = |start, end| {
+            Some(PropertyValue::Date {
+                start,
+                end,
+                reminder: None,
+            })
+        };
         let (mut database, rows, cell, view) = database_with(
             PropertyType::Date,
             vec![

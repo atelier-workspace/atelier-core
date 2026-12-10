@@ -1,7 +1,7 @@
 [package]
 name = "atelier-core"
 description = "The core of Atelier: data model and editing rules, with no user interface."
-version = "0.0.6"
+version = "0.0.7"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 # Never published on crates.io: the apps use it from git (see ADR 0002).
@@ -52,6 +52,9 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 # copyleft: only changes to their own files would have to be shared; we use
 # them unchanged). No default feature: they add a command-line tool.
 scraper = { version = "0.29.0", default-features = false }
+# Reads the JSON of canvas files, for the import (ADR 0024). MIT OR
+# Apache-2.0.
+serde_json = "1.0"
 
 # Dev-dependencies are only compiled for tests, examples and benchmarks:
 # they never end up in the apps.

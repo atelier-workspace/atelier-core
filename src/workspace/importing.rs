@@ -13,7 +13,10 @@
 //! block) moves to the top level, marked as made in a page, as one made in
 //! Atelier would be (ADR 0023).
 //!
-//! Databases are read first ([`read_database_content`]): their rows are the
+//! The export is read through an `ImportReader`, one per format: nothing
+//! here depends on a format.
+//!
+//! Databases are read first: their rows are the
 //! pages they list (not their templates), and the pages that show them copy
 //! their views. A database gets its properties and rows; each row page gets
 //! its values, and the files of its file properties at its top. Its table
@@ -24,14 +27,15 @@ use std::time::Instant;
 
 use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
-use crate::database::{Database, View};
+use crate::database::{Database, View, ViewLayout};
 use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
-    COMMENTS_NOTE, ExportFiles, ImportError, ImportedBlock, ImportedColumn, ImportedDatabase,
-    ImportedIcon, ImportedKind, ImportedPage, ImportedTree, closest_symbol, read_database_content,
-    read_page_content, read_page_export,
+    COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
+    ImportedColumn, ImportedDatabase, ImportedIcon, ImportedKind, ImportedPage, ImportedTree,
+    MarkdownFolderReader, closest_symbol,
 };
 use crate::page::{Page, PageCover, PageIcon};
+use crate::whiteboard::Whiteboard;
 
 /// What an import did: the documents it created, and every conversion it
 /// made, page by page.
@@ -105,11 +109,30 @@ pub struct ImportJob {
 }
 
 impl ImportJob {
-    /// Reads the export's documents ([`read_page_export`]) and gets ready
-    /// to import them at `destination`. Refused when the export holds
-    /// nothing to import.
+    /// Reads the documents of an HTML export and gets ready to import them
+    /// at `destination`. Refused when the export holds nothing to import.
     pub fn new(export: ExportFiles, destination: ImportDestination) -> Result<Self, ImportError> {
-        let tree = read_page_export(&export)?;
+        Self::with_reader(export, Box::new(HtmlExportReader), destination)
+    }
+
+    /// Reads a folder of Markdown notes linked to each other (or a `.zip`
+    /// of one) and gets ready to import it at `destination`. Fill `export`
+    /// from [`ExportFiles::keeping_inner_archives`], so that archives among
+    /// the notes stay attachments. Refused when it holds no note.
+    pub fn markdown_folder(
+        export: ExportFiles,
+        destination: ImportDestination,
+    ) -> Result<Self, ImportError> {
+        Self::with_reader(export, Box::<MarkdownFolderReader>::default(), destination)
+    }
+
+    /// The same, for the format `reader` reads.
+    fn with_reader(
+        mut export: ExportFiles,
+        mut reader: Box<dyn ImportReader>,
+        destination: ImportDestination,
+    ) -> Result<Self, ImportError> {
+        let tree = reader.read_tree(&mut export)?;
         let to_read: Vec<usize> = (0..tree.documents.len())
             .rev()
             .filter(|&index| tree.documents[index].kind == ImportedKind::Database)
@@ -119,7 +142,7 @@ impl ImportJob {
         let total = to_read.len() + tree.documents.len();
         Ok(Self {
             export,
-            writer: ImportWriter::new(tree),
+            writer: ImportWriter::new(reader, tree),
             destination,
             to_read,
             to_build: Vec::new(),
@@ -147,11 +170,15 @@ impl ImportJob {
                 self.plan_building();
                 continue;
             } else if let Some(index) = self.to_build.pop() {
-                if self.writer.tree.documents[index].kind == ImportedKind::Database {
-                    self.writer
-                        .build_database(workspace, &mut self.export, index);
-                } else {
-                    self.writer.build_page(workspace, &mut self.export, index);
+                match self.writer.tree.documents[index].kind {
+                    ImportedKind::Database => {
+                        self.writer
+                            .build_database(workspace, &mut self.export, index);
+                    }
+                    ImportedKind::Page => {
+                        self.writer.build_page(workspace, &mut self.export, index);
+                    }
+                    ImportedKind::Whiteboard => self.writer.build_whiteboard(index),
                 }
             } else {
                 return true;
@@ -253,12 +280,16 @@ impl Workspace {
 
 /// The import being built.
 struct ImportWriter {
+    /// What reads the export's format.
+    reader: Box<dyn ImportReader>,
     tree: ImportedTree,
     /// Whether `order` and `parent_of` are computed (after the databases
     /// are read).
     planned: bool,
     /// The documents imported, parents before children.
     order: Vec<usize>,
+    /// The whiteboards built, by index in the tree.
+    whiteboards: HashMap<usize, Whiteboard>,
     /// The databases read, by index in the tree.
     databases: HashMap<usize, ImportedDatabase>,
     /// The properties each built database gave its imported properties, in
@@ -276,12 +307,14 @@ struct ImportWriter {
 }
 
 impl ImportWriter {
-    fn new(tree: ImportedTree) -> Self {
+    fn new(reader: Box<dyn ImportReader>, tree: ImportedTree) -> Self {
         Self {
+            reader,
             tree,
             planned: false,
             order: Vec::new(),
             databases: HashMap::new(),
+            whiteboards: HashMap::new(),
             property_ids: HashMap::new(),
             parent_of: HashMap::new(),
             built: HashMap::new(),
@@ -291,7 +324,7 @@ impl ImportWriter {
     }
 
     fn read_database(&mut self, export: &mut ExportFiles, index: usize) {
-        let database = read_database_content(export, &self.tree, index);
+        let database = self.reader.read_database(export, &self.tree, index);
         self.databases.insert(index, database);
     }
 
@@ -356,7 +389,7 @@ impl ImportWriter {
         index: usize,
     ) {
         let document = &self.tree.documents[index];
-        let content = read_page_content(export, &self.tree, index);
+        let content = self.reader.read_page(export, &self.tree, index);
         let mut notes = Vec::new();
         let title = content
             .as_ref()
@@ -406,7 +439,8 @@ impl ImportWriter {
     fn build_page(&mut self, workspace: &mut Workspace, export: &mut ExportFiles, index: usize) {
         let document = &self.tree.documents[index];
         let mut notes = Vec::new();
-        let content = read_page_content(export, &self.tree, index).unwrap_or_else(|error| {
+        let content = self.reader.read_page(export, &self.tree, index);
+        let content = content.unwrap_or_else(|error| {
             notes.push(format!("its content couldn't be read: {error}"));
             ImportedPage {
                 title: document.title.clone(),
@@ -551,6 +585,21 @@ impl ImportWriter {
         self.keep_notes(index, content.title, notes);
     }
 
+    fn build_whiteboard(&mut self, index: usize) {
+        let read = self.reader.read_whiteboard(&self.tree, index);
+        let document = &self.tree.documents[index];
+        let mut board = Whiteboard::new(document.title.clone());
+        board.id = document.id;
+        for (card, position) in read.cards {
+            if self.parent_of.get(&card) == Some(&Some(index)) && position.is_finite() {
+                board.place_document_card(self.id_of(card), position);
+            }
+        }
+        let title = board.title.clone();
+        self.whiteboards.insert(index, board);
+        self.keep_notes(index, title, read.notes);
+    }
+
     /// Gives a row page its values in its database's properties.
     fn set_values(
         &self,
@@ -602,6 +651,24 @@ impl ImportWriter {
         workspace.remember_root_documents_before_change();
         let mut under_destination = Vec::new();
         for &index in &self.order {
+            if let Some(mut board) = self.whiteboards.remove(&index) {
+                let parent = self.parent_of[&index];
+                board.parent = match parent {
+                    Some(parent) => Some(self.tree.documents[parent].id),
+                    None => destination,
+                };
+                let board_id = board.id;
+                workspace.remember_before_change(board_id);
+                if board.parent.is_none() {
+                    workspace.root_documents.push(board_id);
+                    workspace.root_order_changed = true;
+                } else if parent.is_none() {
+                    under_destination.push(board_id);
+                }
+                workspace.add_loaded_whiteboard(board);
+                self.report.created.push(board_id);
+                continue;
+            }
             let Some(mut page) = self.built.remove(&index) else {
                 continue;
             };
@@ -635,11 +702,9 @@ impl ImportWriter {
                 }
             });
         }
-        if !self.databases.is_empty() {
-            self.report.notes.push(
-                "the export doesn't describe databases' views or hidden columns: each database got one table view showing every property".to_string(),
-            );
-        }
+        self.report
+            .notes
+            .extend(self.reader.closing_notes(&self.tree));
         self.report.pages.sort_by_key(|notes| {
             self.report
                 .created
@@ -661,6 +726,20 @@ fn set_up_view(
     let Some(view) = database.views().first().map(|view| view.id) else {
         return;
     };
+    if let Some(column) = imported.board_column
+        && let Some(property) = ids.get(column).copied().flatten()
+    {
+        let mut views = database.views_mut();
+        views.add_view(
+            "Board",
+            ViewLayout::Board {
+                group_by: Some(property),
+            },
+        );
+        // Removing only fails for an unknown or last view.
+        let _ = views.remove_view(view);
+        return;
+    }
     let property_of = |column: ImportedColumn| match column {
         ImportedColumn::Title => Some(title),
         ImportedColumn::Property(index) => ids.get(index).copied().flatten(),
@@ -791,11 +870,74 @@ fn note(notes: &mut Vec<String>, note: &str) {
 mod tests {
     use super::*;
     use crate::database::{MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, Sort, SortDirection};
+    use crate::import::ImportedDocument;
     use crate::test_support::zip_of;
 
     const NOTES: &str = "0123456789abcdef0123456789abcdef";
     const BOOKS: &str = "22222222222222222222222222222222";
     const DUNE: &str = "33333333333333333333333333333333";
+
+    /// A made-up format: one page, whatever the export holds.
+    struct OnePageReader;
+
+    impl ImportReader for OnePageReader {
+        fn read_tree(&mut self, _export: &mut ExportFiles) -> Result<ImportedTree, ImportError> {
+            Ok(ImportedTree {
+                documents: vec![ImportedDocument {
+                    id: DocumentId::new(),
+                    source_id: "only".into(),
+                    kind: ImportedKind::Page,
+                    title: "Only".into(),
+                    children: Vec::new(),
+                    content_path: String::new(),
+                }],
+                top_level: vec![0],
+            })
+        }
+
+        fn read_database(
+            &mut self,
+            _export: &mut ExportFiles,
+            _tree: &ImportedTree,
+            _database: usize,
+        ) -> ImportedDatabase {
+            unreachable!("this format has no database")
+        }
+
+        fn read_page(
+            &mut self,
+            _export: &mut ExportFiles,
+            tree: &ImportedTree,
+            document: usize,
+        ) -> Result<ImportedPage, ImportError> {
+            Ok(ImportedPage {
+                title: tree.documents[document].title.clone(),
+                icon: None,
+                cover: None,
+                blocks: vec![ImportedBlock::Ready(Block::new(
+                    BlockKind::Paragraph,
+                    "Hello",
+                ))],
+                notes: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn the_writer_imports_what_any_reader_gives_it() {
+        let mut workspace = Workspace::new();
+        let report = ImportJob::with_reader(
+            ExportFiles::new(),
+            Box::new(OnePageReader),
+            ImportDestination::TopLevel,
+        )
+        .unwrap()
+        .finish(&mut workspace);
+        assert_eq!(workspace.validate(), Ok(()));
+        assert_eq!(report.notes, Vec::<String>::new());
+        let page = workspace.page(report.created[0]).unwrap();
+        assert_eq!(page.blocks[1].text, "Hello");
+    }
 
     #[test]
     fn a_database_shown_in_its_page_moves_to_the_top_level_as_made_in_a_page() {

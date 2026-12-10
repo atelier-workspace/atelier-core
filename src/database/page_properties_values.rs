@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{DatabaseError, Property, PropertyType, PropertyValue};
+use crate::dates::TextDate;
 use crate::ids::{PropertyId, SelectOptionId};
 
 /// One property of a page, with its value.
@@ -43,6 +44,23 @@ impl PagePropertiesValues {
     /// database.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Values read from an older saved format, as they were.
+    pub(crate) fn from_saved_parts(entries: Vec<PageProperty>, next_edit_order: u64) -> Self {
+        Self {
+            entries,
+            next_edit_order,
+        }
+    }
+
+    /// The date values with a reminder, in the order of the entries.
+    pub(crate) fn reminders(&self) -> impl Iterator<Item = TextDate> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.property.kind == PropertyType::Date)
+            .filter_map(|entry| entry.value.date())
+            .filter(|date| date.reminder.is_some())
     }
 
     /// Every value of the page, visible or hidden.

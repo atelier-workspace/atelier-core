@@ -215,6 +215,7 @@ fn database_with_every_property(workspace: &mut Workspace) -> DocumentId {
             PropertyValue::Date {
                 start: CalendarDate::new(2026, 12, 14).unwrap(),
                 end: Some(CalendarDate::new(2026, 12, 18).unwrap()),
+                reminder: None,
             },
         ),
     ] {

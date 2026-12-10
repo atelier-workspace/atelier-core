@@ -60,7 +60,7 @@ pub(super) fn value_text(
             .join(", "),
         PropertyValue::Checkbox(true) => "Yes".to_string(),
         PropertyValue::Checkbox(false) => "No".to_string(),
-        PropertyValue::Date { start, end } => date_text(*start, *end),
+        PropertyValue::Date { start, end, .. } => date_text(*start, *end),
     }
 }
 
@@ -186,7 +186,8 @@ mod tests {
                 &due,
                 Some(&PropertyValue::Date {
                     start,
-                    end: Some(end)
+                    end: Some(end),
+                    reminder: None
                 }),
                 ValueStyle::Reading
             ),
