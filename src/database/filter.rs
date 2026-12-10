@@ -385,6 +385,7 @@ impl DataSource {
                 (FilterCondition::DateIs(Some(target)), _) => Some(PropertyValue::Date {
                     start: target.resolve(today),
                     end: None,
+                    reminder: None,
                 }),
                 _ => None,
             };
@@ -877,7 +878,13 @@ mod tests {
     fn a_date_filter_before_today_shows_what_is_overdue() {
         // Seen from Friday Nov 27, 2026 (see `shown_titles`).
         let day = |month, day| CalendarDate::new(2026, month, day).unwrap();
-        let date = |start, end| Some(PropertyValue::Date { start, end });
+        let date = |start, end| {
+            Some(PropertyValue::Date {
+                start,
+                end,
+                reminder: None,
+            })
+        };
         let (mut database, rows, cell, view) = database_with(
             PropertyType::Date,
             vec![
@@ -944,6 +951,7 @@ mod tests {
                 PropertyValue::Date {
                     start: CalendarDate::new(2026, 11, 28).unwrap(),
                     end: None,
+                    reminder: None
                 }
             )]
         );

@@ -26,11 +26,12 @@ impl PropertyValue {
     /// let holidays = PropertyValue::Date {
     ///     start: CalendarDate::new(2026, 12, 24).unwrap(),
     ///     end: CalendarDate::new(2026, 12, 28),
+    ///     reminder: None,
     /// };
     /// assert_eq!(holidays.date_label(today).as_deref(), Some("Dec 24 → Dec 28"));
     /// ```
     pub fn date_label(&self, today: CalendarDate) -> Option<String> {
-        let PropertyValue::Date { start, end } = self else {
+        let PropertyValue::Date { start, end, .. } = self else {
             return None;
         };
         Some(period_label(*start, *end, today))
@@ -114,6 +115,7 @@ mod tests {
         let tomorrow_evening = PropertyValue::Date {
             start: at(day(2026, 11, 28), 17, 0),
             end: None,
+            reminder: None,
         };
         assert_eq!(
             tomorrow_evening.date_label(today()).as_deref(),

@@ -22,7 +22,7 @@ impl Property {
                 | PropertyValue::Phone(text),
             ) => text.clone(),
             Some(PropertyValue::Number(number)) => number.to_string(),
-            Some(PropertyValue::Date { start, end }) => date_editing_text(*start, *end),
+            Some(PropertyValue::Date { start, end, .. }) => date_editing_text(*start, *end),
             _ => String::new(),
         }
     }
@@ -69,7 +69,7 @@ impl Property {
     /// let due = Property::new("Due", PropertyType::Date);
     /// assert_eq!(
     ///     due.value_from_text("dec 25", today),
-    ///     Ok(Some(PropertyValue::Date { start: CalendarDate::new(2026, 12, 25).unwrap(), end: None }))
+    ///     Ok(Some(PropertyValue::Date { start: CalendarDate::new(2026, 12, 25).unwrap(), end: None, reminder: None }))
     /// );
     /// ```
     pub fn value_from_text(
@@ -92,7 +92,11 @@ impl Property {
             PropertyType::Date => {
                 let (start, end) = parse_typed_period(trimmed, today)
                     .ok_or(DatabaseError::ValueNotAccepted(self.id))?;
-                PropertyValue::Date { start, end }
+                PropertyValue::Date {
+                    start,
+                    end,
+                    reminder: None,
+                }
             }
             _ => return Err(DatabaseError::ReadOnlyProperty(self.id)),
         };
@@ -214,6 +218,7 @@ mod tests {
         let holidays = PropertyValue::Date {
             start: CalendarDate::new(2026, 12, 24).unwrap(),
             end: CalendarDate::new(2026, 12, 28),
+            reminder: None,
         };
         assert_eq!(
             due.value_from_text("Dec 24 to Dec 28", today()),
@@ -235,6 +240,7 @@ mod tests {
         let backwards = PropertyValue::Date {
             start: CalendarDate::new(2026, 12, 28).unwrap(),
             end: CalendarDate::new(2026, 12, 24),
+            reminder: None,
         };
         assert!(!PropertyType::Date.accepts(&backwards));
         assert!(!PropertyType::Text.accepts(&backwards));

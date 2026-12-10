@@ -15,8 +15,7 @@
 //! Layouts older than [`FIRST_RELEASED_SCHEMA_VERSION`] were never
 //! released: they are refused, not upgraded (ADR 0009).
 //!
-//! The steps list ([`STEPS`]) is empty until the first format change after
-//! the first release. A step that converts encoded rows keeps frozen
+//! The steps are listed in [`STEPS`]. A step that converts encoded rows keeps frozen
 //! copies of the old types it reads, in its own module here, used nowhere
 //! else.
 //!
@@ -29,6 +28,8 @@
 //!
 //! What upgrading does not do (it belongs to opening a workspace): the
 //! backup made before the upgrade, and showing the progress.
+
+mod layout_12;
 
 use std::time::SystemTime;
 
@@ -45,9 +46,9 @@ use crate::workspace::{DocumentKind, StoreError, settings_from_bytes, time_to_te
 /// database this build upgrades. Older ones come from prototypes and are
 /// refused ([`StoreError::OlderPrototypeDatabase`]).
 ///
-/// Equal to [`SCHEMA_VERSION`] until the first release candidate
-/// (`v0.1.0-rc.1`) is tagged; never changed after that.
-pub const FIRST_RELEASED_SCHEMA_VERSION: u32 = SCHEMA_VERSION;
+/// Layout 11 is the one of Atelier 0.0.6, whose workspaces are upgraded
+/// (an exception to ADR 0009, see ADR 0055); never changed again.
+pub const FIRST_RELEASED_SCHEMA_VERSION: u32 = 11;
 
 /// The version of Atelier written in the `meta` rows `created_by_version`
 /// (a new database) and `written_by_version` (after an upgrade), so an
@@ -80,7 +81,11 @@ pub(crate) struct MigrationStep {
 
 /// Every step, in order: the first reads [`FIRST_RELEASED_SCHEMA_VERSION`],
 /// the last writes [`SCHEMA_VERSION`].
-pub(crate) const STEPS: &[MigrationStep] = &[];
+pub(crate) const STEPS: &[MigrationStep] = &[MigrationStep {
+    from: 11,
+    keeps_older_readers: false,
+    run: layout_12::run,
+}];
 
 /// The name of the `meta` row that says which layouts can still read the
 /// database (ADR 0039).
@@ -798,6 +803,36 @@ mod tests {
         assert!(matches!(result, Err(StoreError::Database(_))));
         assert_eq!(layout_version(&connection), Ok(TWO_BEFORE));
         assert_eq!(meta_text(&connection, "steps_run"), None);
+    }
+
+    #[test]
+    fn a_workspace_of_atelier_0_0_6_is_upgraded() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("workspace.db");
+        let mut connection = database_at_layout(&path, 11);
+        // The values of a row without any, in format 2: no entry, then the
+        // next edit order.
+        connection
+            .execute(
+                "INSERT INTO page_properties_values (id, property_values)
+                 SELECT id, ?1 FROM pages",
+                [vec![2u8, 0, 0, 0]],
+            )
+            .unwrap();
+
+        assert_eq!(
+            upgrade(&mut connection, STEPS, SCHEMA_VERSION, SystemTime::now()),
+            Ok(11)
+        );
+        assert_eq!(layout_version(&connection), Ok(SCHEMA_VERSION));
+        let bytes: Vec<u8> = connection
+            .query_row(
+                "SELECT property_values FROM page_properties_values",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(decode_property_values(&bytes), Ok(Default::default()));
     }
 
     #[test]

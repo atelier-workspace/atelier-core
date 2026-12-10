@@ -122,7 +122,7 @@ pub(super) fn date_matches(
     let Some(target) = target else {
         return true;
     };
-    let Some(PropertyValue::Date { start, end }) = value else {
+    let Some(PropertyValue::Date { start, end, .. }) = value else {
         return false;
     };
     let day = target.resolve(today);
@@ -154,7 +154,11 @@ mod tests {
     }
 
     fn cell(start: CalendarDate, end: Option<CalendarDate>) -> PropertyValue {
-        PropertyValue::Date { start, end }
+        PropertyValue::Date {
+            start,
+            end,
+            reminder: None,
+        }
     }
 
     /// Which comparisons a cell passes against `target`, in the order Is,

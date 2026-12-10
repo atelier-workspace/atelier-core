@@ -7,6 +7,7 @@
 //! follow. Pages that left keep what they had (ADR 0008).
 
 use super::conversion::convert;
+use super::names::same_name;
 use super::page_properties_values::{ValueChange, property_snapshot};
 use super::view::check_icon;
 use super::{
@@ -104,8 +105,8 @@ impl DataSource {
         Ok(())
     }
 
-    /// Duplicates a property right after it, with the same name, type and
-    /// options, and copies its values in the pages of the database. Returns
+    /// Duplicates a property right after it, with the same type and options
+    /// and a numbered name ("Date 1", then "Date 2"), and copies its values in the pages of the database. Returns
     /// the new property's id. Refused for the title.
     pub fn duplicate_property<'page>(
         &mut self,
@@ -117,17 +118,83 @@ impl DataSource {
             return Err(DatabaseError::OnlyOneTitle);
         }
         let mut copy = self.properties[index].clone();
+        copy.name = self.numbered_name(&copy.name);
+        Ok(self.insert_copy(copy, property, index + 1, pages_in_database))
+    }
+
+    /// Pastes a copied property right after `after`, and returns the new
+    /// property's id. It keeps its name unless a property already has it,
+    /// in which case it is numbered. A property still in this database is
+    /// copied as it is now, with its values in `pages_in_database`; one from
+    /// elsewhere (another database, or deleted since) brings its type and
+    /// options only. Refused for a title.
+    pub fn paste_property<'page>(
+        &mut self,
+        copied: &Property,
+        after: PropertyId,
+        pages_in_database: impl IntoIterator<Item = &'page mut PagePropertiesValues>,
+    ) -> Result<PropertyId, DatabaseError> {
+        if matches!(copied.kind, PropertyType::Title) {
+            return Err(DatabaseError::OnlyOneTitle);
+        }
+        let position = self.property_index(after)? + 1;
+        let mut copy = self.property(copied.id).unwrap_or(copied).clone();
+        if self
+            .properties
+            .iter()
+            .any(|property| same_name(&property.name, &copy.name))
+        {
+            copy.name = self.numbered_name(&copy.name);
+        }
+        Ok(self.insert_copy(copy, copied.id, position, pages_in_database))
+    }
+
+    /// Inserts `copy` at `position` under a fresh id, with the values the
+    /// pages hold for the `original` property.
+    fn insert_copy<'page>(
+        &mut self,
+        mut copy: Property,
+        original: PropertyId,
+        position: usize,
+        pages_in_database: impl IntoIterator<Item = &'page mut PagePropertiesValues>,
+    ) -> PropertyId {
         copy.id = PropertyId::new();
-        for page in pages_in_database {
-            let Some(original) = page.entry(property).cloned() else {
-                continue;
-            };
-            let snapshot = property_snapshot(&copy, &original.value);
-            page.put(snapshot, original.value, original.edit_order, None);
+        // Another database's property: whatever its pages hold under that
+        // id isn't its values.
+        if self.property(original).is_some() {
+            for page in pages_in_database {
+                let Some(entry) = page.entry(original).cloned() else {
+                    continue;
+                };
+                let snapshot = property_snapshot(&copy, &entry.value);
+                page.put(snapshot, entry.value, entry.edit_order, None);
+            }
         }
         let copy_id = copy.id;
-        self.properties.insert(index + 1, copy);
-        Ok(copy_id)
+        self.properties.insert(position, copy);
+        copy_id
+    }
+
+    /// The first "name 1", "name 2"… no property has. The number of a name
+    /// that is itself a copy's is replaced, not added to.
+    fn numbered_name(&self, name: &str) -> String {
+        let is_taken = |candidate: &str| {
+            self.properties
+                .iter()
+                .any(|property| same_name(&property.name, candidate))
+        };
+        let base = match name.rsplit_once(' ') {
+            Some((base, number)) if number.parse::<u32>().is_ok() && is_taken(base) => base,
+            _ => name,
+        };
+        let mut number = 1_u32;
+        loop {
+            let candidate = format!("{base} {number}");
+            if !is_taken(&candidate) {
+                return candidate;
+            }
+            number += 1;
+        }
     }
 
     /// Moves a property to another column. The title stays first: it can't
@@ -228,6 +295,40 @@ impl DataSource {
         self.option_mut(property, option)?.color = new_color;
         self.refresh_snapshots(property, pages_in_database);
         Ok(())
+    }
+
+    /// Moves an option of a select, multi-select or status property just
+    /// before another, or last when `before` is `None`. Menus, sorts and
+    /// board columns follow this order; the values keep their option.
+    ///
+    /// A status option also takes `group` (its own, or another to change
+    /// group): its place among the options of that group is what counts.
+    /// `group` is ignored for the other types. Fails, changing nothing, if
+    /// either option is unknown.
+    pub fn move_option(
+        &mut self,
+        property: PropertyId,
+        option: SelectOptionId,
+        before: Option<SelectOptionId>,
+        group: Option<StatusGroup>,
+    ) -> Result<(), DatabaseError> {
+        match &mut self.property_mut(property)?.kind {
+            PropertyType::Select { options } | PropertyType::MultiSelect { options } => {
+                move_before(options, |candidate| candidate.id, option, before)
+            }
+            PropertyType::Status { options } => {
+                move_before(options, |candidate| candidate.option.id, option, before)?;
+                if let Some(group) = group
+                    && let Some(moved) = options
+                        .iter_mut()
+                        .find(|candidate| candidate.option.id == option)
+                {
+                    moved.group = group;
+                }
+                Ok(())
+            }
+            _ => Err(DatabaseError::NotAnOptionProperty(property)),
+        }
     }
 
     /// Removes an option, and takes it out of the pages of the database: a
@@ -371,6 +472,37 @@ impl DataSource {
         };
         found.ok_or(DatabaseError::UnknownOption(option))
     }
+}
+
+/// Moves the entry of `options` whose id is `moved` just before the one
+/// whose id is `before`, or to the end. Both ids are checked first, so a
+/// refused move changes nothing.
+fn move_before<Entry>(
+    options: &mut Vec<Entry>,
+    id_of: impl Fn(&Entry) -> SelectOptionId,
+    moved: SelectOptionId,
+    before: Option<SelectOptionId>,
+) -> Result<(), DatabaseError> {
+    let position_of = |options: &[Entry], wanted: SelectOptionId| {
+        options
+            .iter()
+            .position(|entry| id_of(entry) == wanted)
+            .ok_or(DatabaseError::UnknownOption(wanted))
+    };
+    let from = position_of(options, moved)?;
+    if let Some(before) = before {
+        position_of(options, before)?;
+        if before == moved {
+            return Ok(());
+        }
+    }
+    let entry = options.remove(from);
+    let to = match before {
+        Some(before) => position_of(options, before)?,
+        None => options.len(),
+    };
+    options.insert(to, entry);
+    Ok(())
 }
 
 /// The changes to the data that also concern the views: the data source
@@ -763,6 +895,119 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicated_property_gets_the_first_free_number() {
+        let mut books = books();
+        let score = books.score;
+        let source = books.database.source_mut();
+        let name_of = |source: &DataSource, id| source.property(id).unwrap().name.clone();
+        let original = name_of(source, score);
+        let first = source.duplicate_property(score, []).unwrap();
+        let second = source.duplicate_property(score, []).unwrap();
+        let of_a_copy = source.duplicate_property(first, []).unwrap();
+        assert_eq!(name_of(source, first), format!("{original} 1"));
+        assert_eq!(name_of(source, second), format!("{original} 2"));
+        assert_eq!(name_of(source, of_a_copy), format!("{original} 3"));
+    }
+
+    #[test]
+    fn a_pasted_property_brings_its_values_in_its_own_database_only() {
+        let mut source_books = books();
+        let score = source_books.score;
+        source_books
+            .database
+            .source()
+            .set_value(&mut source_books.dune, score, PropertyValue::Number(9.5))
+            .unwrap();
+        let copied = source_books
+            .database
+            .source()
+            .property(score)
+            .unwrap()
+            .clone();
+        let title = source_books.database.source().title_property().id;
+        let source = source_books.database.source_mut();
+        let here = source
+            .paste_property(&copied, title, [&mut source_books.dune])
+            .unwrap();
+        assert_eq!(source.properties()[1].id, here);
+        assert_eq!(source.properties()[1].name, format!("{} 1", copied.name));
+        assert_eq!(
+            source.visible_value(&source_books.dune, here),
+            Some(&PropertyValue::Number(9.5))
+        );
+
+        let mut other_books = books();
+        let other_title = other_books.database.source().title_property().id;
+        let other = other_books.database.source_mut();
+        other.remove_property(other_books.score, []).unwrap();
+        let there = other
+            .paste_property(&copied, other_title, [&mut other_books.dune])
+            .unwrap();
+        assert_eq!(other.properties()[1].name, copied.name, "the name is free");
+        assert_eq!(other.visible_value(&other_books.dune, there), None);
+        assert_eq!(
+            source.paste_property(&source.properties()[0].clone(), title, []),
+            Err(DatabaseError::OnlyOneTitle)
+        );
+    }
+
+    #[test]
+    fn an_option_moves_before_another_or_last() {
+        let mut books = books();
+        let source = books.database.source_mut();
+        let first = source
+            .add_select_option(books.tags, "A", OptionColor::Red)
+            .unwrap();
+        let second = source
+            .add_select_option(books.tags, "B", OptionColor::Blue)
+            .unwrap();
+        let names = |source: &DataSource| -> Vec<SelectOptionId> {
+            source.property(books.tags).unwrap().kind.option_ids()
+        };
+        let before_all = names(source);
+        source
+            .move_option(books.tags, second, Some(before_all[0]), None)
+            .unwrap();
+        assert_eq!(names(source)[0], second);
+        source.move_option(books.tags, second, None, None).unwrap();
+        assert_eq!(names(source).last(), Some(&second));
+        source
+            .move_option(books.tags, first, Some(first), None)
+            .unwrap();
+        let kept = names(source);
+        let unknown = SelectOptionId::new();
+        assert!(
+            source
+                .move_option(books.tags, first, Some(unknown), None)
+                .is_err()
+        );
+        assert!(source.move_option(books.tags, unknown, None, None).is_err());
+        assert_eq!(names(source), kept, "a refused move changes nothing");
+    }
+
+    #[test]
+    fn a_status_option_can_move_to_another_group() {
+        let mut books = books();
+        let source = books.database.source_mut();
+        let PropertyType::Status { options } = &source.property(books.status).unwrap().kind else {
+            panic!("a status");
+        };
+        let (to_do, done) = (options[0].option.id, options[2].option.id);
+        source
+            .move_option(books.status, to_do, None, Some(StatusGroup::Complete))
+            .unwrap();
+        let PropertyType::Status { options } = &source.property(books.status).unwrap().kind else {
+            panic!("a status");
+        };
+        assert_eq!(options.last().map(|status| status.option.id), Some(to_do));
+        assert_eq!(
+            options.last().map(|status| status.group),
+            Some(StatusGroup::Complete)
+        );
+        assert!(options.iter().any(|status| status.option.id == done));
+    }
+
+    #[test]
     fn options_only_exist_on_option_properties() {
         let mut books = books();
         assert_eq!(
@@ -800,7 +1045,7 @@ mod tests {
         );
         assert_eq!(
             books.database.source().property(copy).unwrap().name,
-            "Score"
+            "Score 1"
         );
         assert_eq!(
             books.database.source().visible_value(&books.dune, copy),

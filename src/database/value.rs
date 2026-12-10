@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::dates::CalendarDate;
+use crate::dates::{CalendarDate, Reminder, TextDate};
 use crate::ids::SelectOptionId;
 
 /// The value of one property, in one page of a database.
@@ -47,10 +47,38 @@ pub enum PropertyValue {
         start: CalendarDate,
         /// The last day of a period; `None` for a single day.
         end: Option<CalendarDate>,
+        /// When to be reminded of it, `None` for no reminder.
+        reminder: Option<Reminder>,
     },
 }
 
+impl From<TextDate> for PropertyValue {
+    fn from(date: TextDate) -> Self {
+        Self::Date {
+            start: date.start,
+            end: date.end,
+            reminder: date.reminder,
+        }
+    }
+}
+
 impl PropertyValue {
+    /// The day or period of a date value, with its reminder.
+    pub fn date(&self) -> Option<TextDate> {
+        match *self {
+            Self::Date {
+                start,
+                end,
+                reminder,
+            } => Some(TextDate {
+                start,
+                end,
+                reminder,
+            }),
+            _ => None,
+        }
+    }
+
     /// Whether the cell shows nothing, for the "is empty" filter.
     ///
     /// Empty text and an empty multi-select are empty. A number, an option

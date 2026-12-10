@@ -97,8 +97,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 ///   postcard) and `pages.made_in_a_page` (0 or 1) added (ADR 0023);
 /// - 10: `search` (an FTS5 index) and `search_rows` added (ADR 0027);
 /// - 11: `pages.reminders` (the dates with a reminder) and page format 16
-///   (ADR 0054).
-pub const SCHEMA_VERSION: u32 = 11;
+///   (ADR 0054);
+/// - 12: property values format 3: a date value can have a reminder (ADR
+///   0055).
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// The tables of the current layout.
 const CREATE_TABLES: &str = "

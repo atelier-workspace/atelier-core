@@ -834,6 +834,7 @@ fn value_of(
             PropertyValue::Date {
                 start,
                 end: dates.next(),
+                reminder: None,
             }
         }
         SourceType::CreatedTime | SourceType::LastEditedTime | SourceType::Dropped => return None,

@@ -64,6 +64,7 @@ impl Page {
             .filter(|block| !matches!(block.kind, BlockKind::Todo { checked: true }))
             .flat_map(|block| block.marks.iter().filter_map(|mark| mark.style.date()))
             .filter(|date| date.reminder.is_some())
+            .chain(self.properties.reminders())
             .collect()
     }
 }

@@ -47,16 +47,17 @@ pub(crate) fn convert(
         // A text is read as a date from today (the day of the change), like
         // a typed cell.
         PropertyType::Date => match value {
-            PropertyValue::Date { start, end } => Some(PropertyValue::Date {
-                start: *start,
-                end: *end,
-            }),
+            PropertyValue::Date { .. } => Some(value.clone()),
             PropertyValue::Text(text) => {
                 let (start, end) = super::date_value::parse_typed_period(
                     text,
                     crate::dates::CalendarDate::today(),
                 )?;
-                Some(PropertyValue::Date { start, end })
+                Some(PropertyValue::Date {
+                    start,
+                    end,
+                    reminder: None,
+                })
             }
             _ => None,
         },
@@ -114,7 +115,9 @@ fn displayed_text(value: &PropertyValue, source_kind: &PropertyType) -> String {
         },
         PropertyValue::Checkbox(true) => "Yes".to_string(),
         PropertyValue::Checkbox(false) => "No".to_string(),
-        PropertyValue::Date { start, end } => super::date_value::date_editing_text(*start, *end),
+        PropertyValue::Date { start, end, .. } => {
+            super::date_value::date_editing_text(*start, *end)
+        }
         PropertyValue::Select(_) | PropertyValue::MultiSelect(_) | PropertyValue::Status(_) => {
             chosen_options(value, source_kind)
                 .into_iter()
@@ -275,6 +278,7 @@ mod tests {
         let holidays = PropertyValue::Date {
             start: crate::CalendarDate::new(2026, 12, 24).unwrap(),
             end: crate::CalendarDate::new(2026, 12, 28),
+            reminder: None,
         };
         assert_eq!(
             convert(

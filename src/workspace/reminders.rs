@@ -43,7 +43,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Caret, Reminder, TextDate, TimeOfDay};
+    use crate::{Caret, PropertyType, Reminder, TextDate, TimeOfDay};
 
     fn day(day: u8) -> CalendarDate {
         CalendarDate::new(2026, 12, day).unwrap()
@@ -77,5 +77,26 @@ mod tests {
 
         workspace.move_to_trash(sooner);
         assert_eq!(workspace.upcoming_reminders(now).len(), 1);
+    }
+
+    #[test]
+    fn the_date_property_of_a_row_rings_too() {
+        let mut workspace = Workspace::new();
+        let books = workspace.create_database("Books");
+        let due = workspace
+            .add_property(books, "Due", PropertyType::Date)
+            .unwrap();
+        let row = workspace.add_database_row(books, "Dune").unwrap();
+        workspace
+            .set_property_value(row, due, reminded(day(10)).into())
+            .unwrap();
+        let now = day(8);
+
+        let upcoming = workspace.upcoming_reminders(now);
+        assert_eq!(upcoming.len(), 1);
+        assert_eq!(upcoming[0].page, row);
+
+        workspace.clear_property_value(row, due).unwrap();
+        assert!(workspace.upcoming_reminders(now).is_empty());
     }
 }

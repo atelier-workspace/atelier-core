@@ -88,7 +88,7 @@ pub const PAGE_FORMAT_VERSION: u16 = 16;
 pub const WHITEBOARD_FORMAT_VERSION: u16 = 1;
 
 /// The version written in front of every page's saved property values.
-pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 2;
+pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 3;
 
 /// The version written in front of the saved settings of a workspace.
 /// Raised whenever `WorkspaceSettings` changes shape (a new setting).
@@ -493,6 +493,7 @@ mod tests {
                 start: crate::CalendarDate::new(2026, 12, 24).unwrap(),
                 end: crate::CalendarDate::new(2026, 12, 28)
                     .map(|end| end.with_time(crate::TimeOfDay::new(18, 0))),
+                reminder: None,
             },
         );
         let bytes = encode_property_values(&values);
