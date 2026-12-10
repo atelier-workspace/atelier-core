@@ -32,7 +32,7 @@ use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
     COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
     ImportedColumn, ImportedDatabase, ImportedIcon, ImportedKind, ImportedLayout, ImportedPage,
-    ImportedTree, MarkdownFolderReader, WorkspaceBackupReader, closest_symbol,
+    ImportedTree, MarkdownFolderReader, ObjectBundleReader, WorkspaceBackupReader, closest_symbol,
 };
 use crate::page::{Page, PageCover, PageIcon};
 use crate::whiteboard::Whiteboard;
@@ -134,6 +134,17 @@ impl ImportJob {
         destination: ImportDestination,
     ) -> Result<Self, ImportError> {
         Self::with_reader(export, Box::<WorkspaceBackupReader>::default(), destination)
+    }
+
+    /// Reads an object bundle, a `.zip` of JSON objects listed by
+    /// `index.json`, and gets ready to import it at `destination`. Fill
+    /// `export` from [`ExportFiles::keeping_inner_archives`]. Refused when it
+    /// holds no page or states a version of the format it doesn't know.
+    pub fn object_bundle(
+        export: ExportFiles,
+        destination: ImportDestination,
+    ) -> Result<Self, ImportError> {
+        Self::with_reader(export, Box::<ObjectBundleReader>::default(), destination)
     }
 
     /// The same, for the format `reader` reads.
