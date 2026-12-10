@@ -32,7 +32,7 @@ use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
     COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
     ImportedColumn, ImportedDatabase, ImportedIcon, ImportedKind, ImportedPage, ImportedTree,
-    MarkdownFolderReader, closest_symbol,
+    MarkdownFolderReader, WorkspaceBackupReader, closest_symbol,
 };
 use crate::page::{Page, PageCover, PageIcon};
 use crate::whiteboard::Whiteboard;
@@ -124,6 +124,16 @@ impl ImportJob {
         destination: ImportDestination,
     ) -> Result<Self, ImportError> {
         Self::with_reader(export, Box::<MarkdownFolderReader>::default(), destination)
+    }
+
+    /// Reads a workspace backup, a `.zip` listing its documents in
+    /// `relation_map.json`, and gets ready to import it at `destination`.
+    /// Refused when it holds no page.
+    pub fn workspace_backup(
+        export: ExportFiles,
+        destination: ImportDestination,
+    ) -> Result<Self, ImportError> {
+        Self::with_reader(export, Box::<WorkspaceBackupReader>::default(), destination)
     }
 
     /// The same, for the format `reader` reads.
