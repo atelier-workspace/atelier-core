@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
-use crate::database::{Database, View};
+use crate::database::{Database, View, ViewLayout};
 use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
     COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
@@ -35,6 +35,7 @@ use crate::import::{
     MarkdownFolderReader, closest_symbol,
 };
 use crate::page::{Page, PageCover, PageIcon};
+use crate::whiteboard::Whiteboard;
 
 /// What an import did: the documents it created, and every conversion it
 /// made, page by page.
@@ -127,11 +128,11 @@ impl ImportJob {
 
     /// The same, for the format `reader` reads.
     fn with_reader(
-        export: ExportFiles,
+        mut export: ExportFiles,
         mut reader: Box<dyn ImportReader>,
         destination: ImportDestination,
     ) -> Result<Self, ImportError> {
-        let tree = reader.read_tree(&export)?;
+        let tree = reader.read_tree(&mut export)?;
         let to_read: Vec<usize> = (0..tree.documents.len())
             .rev()
             .filter(|&index| tree.documents[index].kind == ImportedKind::Database)
@@ -169,11 +170,15 @@ impl ImportJob {
                 self.plan_building();
                 continue;
             } else if let Some(index) = self.to_build.pop() {
-                if self.writer.tree.documents[index].kind == ImportedKind::Database {
-                    self.writer
-                        .build_database(workspace, &mut self.export, index);
-                } else {
-                    self.writer.build_page(workspace, &mut self.export, index);
+                match self.writer.tree.documents[index].kind {
+                    ImportedKind::Database => {
+                        self.writer
+                            .build_database(workspace, &mut self.export, index);
+                    }
+                    ImportedKind::Page => {
+                        self.writer.build_page(workspace, &mut self.export, index);
+                    }
+                    ImportedKind::Whiteboard => self.writer.build_whiteboard(index),
                 }
             } else {
                 return true;
@@ -283,6 +288,8 @@ struct ImportWriter {
     planned: bool,
     /// The documents imported, parents before children.
     order: Vec<usize>,
+    /// The whiteboards built, by index in the tree.
+    whiteboards: HashMap<usize, Whiteboard>,
     /// The databases read, by index in the tree.
     databases: HashMap<usize, ImportedDatabase>,
     /// The properties each built database gave its imported properties, in
@@ -307,6 +314,7 @@ impl ImportWriter {
             planned: false,
             order: Vec::new(),
             databases: HashMap::new(),
+            whiteboards: HashMap::new(),
             property_ids: HashMap::new(),
             parent_of: HashMap::new(),
             built: HashMap::new(),
@@ -577,6 +585,21 @@ impl ImportWriter {
         self.keep_notes(index, content.title, notes);
     }
 
+    fn build_whiteboard(&mut self, index: usize) {
+        let read = self.reader.read_whiteboard(&self.tree, index);
+        let document = &self.tree.documents[index];
+        let mut board = Whiteboard::new(document.title.clone());
+        board.id = document.id;
+        for (card, position) in read.cards {
+            if self.parent_of.get(&card) == Some(&Some(index)) && position.is_finite() {
+                board.place_document_card(self.id_of(card), position);
+            }
+        }
+        let title = board.title.clone();
+        self.whiteboards.insert(index, board);
+        self.keep_notes(index, title, read.notes);
+    }
+
     /// Gives a row page its values in its database's properties.
     fn set_values(
         &self,
@@ -628,6 +651,24 @@ impl ImportWriter {
         workspace.remember_root_documents_before_change();
         let mut under_destination = Vec::new();
         for &index in &self.order {
+            if let Some(mut board) = self.whiteboards.remove(&index) {
+                let parent = self.parent_of[&index];
+                board.parent = match parent {
+                    Some(parent) => Some(self.tree.documents[parent].id),
+                    None => destination,
+                };
+                let board_id = board.id;
+                workspace.remember_before_change(board_id);
+                if board.parent.is_none() {
+                    workspace.root_documents.push(board_id);
+                    workspace.root_order_changed = true;
+                } else if parent.is_none() {
+                    under_destination.push(board_id);
+                }
+                workspace.add_loaded_whiteboard(board);
+                self.report.created.push(board_id);
+                continue;
+            }
             let Some(mut page) = self.built.remove(&index) else {
                 continue;
             };
@@ -685,6 +726,20 @@ fn set_up_view(
     let Some(view) = database.views().first().map(|view| view.id) else {
         return;
     };
+    if let Some(column) = imported.board_column
+        && let Some(property) = ids.get(column).copied().flatten()
+    {
+        let mut views = database.views_mut();
+        views.add_view(
+            "Board",
+            ViewLayout::Board {
+                group_by: Some(property),
+            },
+        );
+        // Removing only fails for an unknown or last view.
+        let _ = views.remove_view(view);
+        return;
+    }
     let property_of = |column: ImportedColumn| match column {
         ImportedColumn::Title => Some(title),
         ImportedColumn::Property(index) => ids.get(index).copied().flatten(),
@@ -826,7 +881,7 @@ mod tests {
     struct OnePageReader;
 
     impl ImportReader for OnePageReader {
-        fn read_tree(&mut self, _export: &ExportFiles) -> Result<ImportedTree, ImportError> {
+        fn read_tree(&mut self, _export: &mut ExportFiles) -> Result<ImportedTree, ImportError> {
             Ok(ImportedTree {
                 documents: vec![ImportedDocument {
                     id: DocumentId::new(),

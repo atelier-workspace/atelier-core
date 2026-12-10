@@ -3,7 +3,10 @@
 //!
 //! - Each `.md` file is a page; each folder holding notes is a page too,
 //!   unless it holds a note of its own name, which then stands for it.
-//! - A `.canvas` or `.base` file becomes a page keeping it.
+//! - A note laid out as a board becomes a database with one card per row,
+//!   shown in columns (`board`).
+//! - A `.canvas` file becomes a whiteboard (`canvas`); a `.base` file, a
+//!   page keeping its source.
 //! - Hidden files and folders (settings) are ignored.
 //! - Links are resolved by path, then by name, then by alias (`index`).
 //!
@@ -11,6 +14,8 @@
 //! lines and `inline` the text of a line.
 
 mod blocks;
+mod board;
+mod canvas;
 mod frontmatter;
 mod index;
 mod inline;
@@ -18,16 +23,17 @@ mod inline;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use self::board::Board;
 use self::index::FolderIndex;
 use super::{
     ExportFiles, ImportError, ImportReader, ImportedDatabase, ImportedDocument, ImportedKind,
-    ImportedPage, ImportedTree,
+    ImportedPage, ImportedTree, ImportedWhiteboard,
 };
 use crate::ids::DocumentId;
 
-/// Reads a folder of linked Markdown notes. It holds no database.
+/// Reads a folder of linked Markdown notes.
 #[derive(Default)]
 pub(crate) struct MarkdownFolderReader {
     /// The names links are resolved with.
@@ -36,6 +42,12 @@ pub(crate) struct MarkdownFolderReader {
     knows_aliases: bool,
     /// The attachments some note shows or links to.
     used_files: HashSet<String>,
+    /// The boards, by their database's place in the tree.
+    boards: HashMap<usize, Board>,
+    /// The cards of each whiteboard, by its place in the tree.
+    whiteboards: HashMap<usize, ImportedWhiteboard>,
+    /// The text of each card made into a page, by its place in the tree.
+    cards: HashMap<usize, String>,
 }
 
 /// Whether a file is part of the folder's content (not settings, nor what
@@ -108,6 +120,16 @@ impl TreeBuilder {
         index
     }
 
+    /// Takes the document at `index` from where it is and puts it under
+    /// `parent`.
+    fn move_under(&mut self, index: usize, parent: usize) {
+        self.tree.top_level.retain(|&document| document != index);
+        for document in &mut self.tree.documents {
+            document.children.retain(|&child| child != index);
+        }
+        self.tree.documents[parent].children.push(index);
+    }
+
     /// The page standing for `folder` (a path without a final `/`), added
     /// with its own parents if needed; `None` for the top.
     fn folder(&mut self, folder: &str, root: &str, notes: &HashSet<&str>) -> Option<usize> {
@@ -135,10 +157,11 @@ impl TreeBuilder {
 }
 
 impl ImportReader for MarkdownFolderReader {
-    fn read_tree(&mut self, export: &ExportFiles) -> Result<ImportedTree, ImportError> {
+    fn read_tree(&mut self, export: &mut ExportFiles) -> Result<ImportedTree, ImportError> {
         let root = wrapping_folder(export.paths());
-        let files: Vec<&str> = export
-            .paths()
+        // A copy: reading the boards borrows the export again.
+        let paths = export.paths().to_vec();
+        let files: Vec<&str> = paths
             .iter()
             .filter_map(|path| path.strip_prefix(&root))
             .filter(|path| is_content(path))
@@ -165,36 +188,58 @@ impl ImportReader for MarkdownFolderReader {
                 builder.folder(folder, &root, &notes)
             } else {
                 let parent = builder.folder(folder, &root, &notes);
-                // Two files of one name (a note and a canvas) keep both.
+                // A base keeps its extension: it often has a note's name.
                 let title = match extension {
-                    ".md" => name.to_string(),
+                    ".md" | ".canvas" => name.to_string(),
                     _ => format!("{name}{extension}"),
                 };
-                Some(builder.add(path, &title, format!("{root}{path}"), parent))
+                let index = builder.add(path, &title, format!("{root}{path}"), parent);
+                if extension == ".md"
+                    && let Some(board) = export
+                        .read(&format!("{root}{path}"))
+                        .ok()
+                        .and_then(|bytes| Board::read(&String::from_utf8_lossy(&bytes)))
+                {
+                    builder.tree.documents[index].kind = ImportedKind::Database;
+                    for card in board.cards() {
+                        let source_id = format!("{path}#{}", self.cards.len());
+                        let row = builder.add(
+                            &source_id,
+                            &card.title,
+                            format!("{root}{path}"),
+                            Some(index),
+                        );
+                        self.cards.insert(row, card.text.clone());
+                    }
+                    self.boards.insert(index, board);
+                }
+                Some(index)
             };
             if let Some(document) = document {
                 self.index
                     .add_page(path, builder.tree.documents[document].id);
             }
         }
+        self.place_cards(export, &root, &mut builder);
         Ok(builder.tree)
+    }
+
+    fn read_whiteboard(&mut self, _tree: &ImportedTree, whiteboard: usize) -> ImportedWhiteboard {
+        self.whiteboards.remove(&whiteboard).unwrap_or_default()
     }
 
     fn read_database(
         &mut self,
         _export: &mut ExportFiles,
-        _tree: &ImportedTree,
-        _database: usize,
+        tree: &ImportedTree,
+        database: usize,
     ) -> ImportedDatabase {
-        // The tree holds pages only, so the writer never asks.
-        ImportedDatabase {
-            title_name: "Name".to_string(),
-            properties: Vec::new(),
-            rows: Vec::new(),
-            sorts: Vec::new(),
-            column_widths: Vec::new(),
-            notes: Vec::new(),
-        }
+        let rows = &tree.documents[database].children;
+        // Only boards are databases here.
+        self.boards
+            .get(&database)
+            .map(|board| board.database(rows))
+            .unwrap_or_else(|| Board::default().database(&[]))
     }
 
     fn read_page(
@@ -215,7 +260,20 @@ impl ImportReader for MarkdownFolderReader {
             blocks: Vec::new(),
             notes: Vec::new(),
         };
-        if imported.content_path.is_empty() {
+        // A board's content is its rows; a card's is its own text.
+        if imported.content_path.is_empty() || imported.kind == ImportedKind::Database {
+            return Ok(page);
+        }
+        if let Some(text) = self.cards.get(&document) {
+            if !text.is_empty() {
+                let path = self.index.relative(&imported.content_path).to_string();
+                let mut reading = blocks::NoteReading::new(&self.index, &path);
+                reading.read_card(text);
+                let (blocks, notes, used) = reading.finish();
+                self.used_files.extend(used);
+                page.blocks = blocks;
+                page.notes = notes;
+            }
             return Ok(page);
         }
         let bytes = export.read(&imported.content_path)?;

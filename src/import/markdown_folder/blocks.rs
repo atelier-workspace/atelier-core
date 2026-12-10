@@ -20,7 +20,7 @@ pub(super) struct NoteReading<'index> {
 }
 
 /// The columns before a line's first character, a tab counting as four.
-fn indentation_width(line: &str) -> usize {
+pub(super) fn indentation_width(line: &str) -> usize {
     line.chars()
         .take_while(|character| character.is_whitespace())
         .map(|character| if character == '\t' { 4 } else { 1 })
@@ -105,7 +105,7 @@ fn is_table_rule(line: &str) -> bool {
 
 /// The text without its comments (`%%…%%`, `<!--…-->`), which may span
 /// lines; code is left as it is.
-fn without_comments(text: &str, gathered: &mut Gathered) -> String {
+pub(super) fn without_comments(text: &str, gathered: &mut Gathered) -> String {
     let mut kept = String::with_capacity(text.len());
     let mut fence: Option<String> = None;
     // What closes the comment being skipped.
@@ -178,7 +178,7 @@ fn is_layout_tag(content: &str) -> bool {
 }
 
 /// A block's text without its final `^identifier`.
-fn without_block_identifier(text: &str) -> &str {
+pub(super) fn without_block_identifier(text: &str) -> &str {
     let Some(caret) = text.rfind('^') else {
         return text;
     };
@@ -269,6 +269,12 @@ impl<'index> NoteReading<'index> {
         }
         self.read_lines(&lines, 0, 0);
         self.append_footnotes();
+    }
+
+    /// The content of a board's card, as typed.
+    pub fn read_card(&mut self, text: &str) {
+        let lines: Vec<&str> = text.lines().collect();
+        self.read_lines(&lines, 0, 0);
     }
 
     /// A drawing: its texts, then the file itself.

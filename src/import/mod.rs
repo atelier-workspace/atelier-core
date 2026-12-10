@@ -46,7 +46,7 @@ pub(crate) use markdown_folder::MarkdownFolderReader;
 pub(crate) use page_content::COMMENTS_NOTE;
 pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
 pub use page_export::read_page_export;
-pub(crate) use reader::ImportReader;
+pub(crate) use reader::{ImportReader, ImportedWhiteboard};
 
 use std::fmt;
 
@@ -59,6 +59,8 @@ pub enum ImportedKind {
     Page,
     /// A database: properties and rows (its children).
     Database,
+    /// A whiteboard: cards, one per child.
+    Whiteboard,
 }
 
 /// One document found in an export.

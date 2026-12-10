@@ -3,7 +3,7 @@
 
 use super::index::{FolderIndex, Target};
 use crate::block::{INLINE_OBJECT_CHARACTER, TextMark, TextStyle, marks};
-use crate::dates::{CalendarDate, TextDate};
+use crate::dates::{CalendarDate, Reminder, TextDate};
 
 /// An attachment embedded in a line, shown as a block of its own.
 #[derive(Debug, PartialEq, Eq)]
@@ -158,6 +158,10 @@ fn read_object(rest: &str, line: &mut Line, gathered: &mut Gathered) -> Option<u
         line.push_styled(code, TextStyle::Code);
         return Some(2 * ticks + end);
     }
+    // Before links: `[due:: …]` also opens with a bracket.
+    if let Some(length) = read_task_date(rest, line, gathered) {
+        return Some(length);
+    }
     if let Some(math) = rest.strip_prefix('$') {
         let end = math.find('$').filter(|&end| {
             let inside = &math[..end];
@@ -196,22 +200,86 @@ fn read_object(rest: &str, line: &mut Line, gathered: &mut Gathered) -> Option<u
     if rest.starts_with("![") || rest.starts_with('[') {
         return read_markdown_link(rest, line, gathered);
     }
+    if let Some(length) = read_bare_address(rest, line) {
+        return Some(length);
+    }
     if rest.starts_with('<') {
         return read_tag(rest, line, gathered);
-    }
-    // The due date of a task, written after its emoji.
-    if let Some(after) = rest.strip_prefix('📅') {
-        let written = after.trim_start();
-        let date = date_at_start(written)?;
-        line.push_object(TextStyle::Date { date });
-        gathered.note("a task's due date became a date");
-        return Some(rest.len() - written.len() + 10);
     }
     None
 }
 
+/// A web address written as it is, outside any link: it becomes one. The
+/// punctuation ending the sentence around it stays out.
+fn read_bare_address(rest: &str, line: &mut Line) -> Option<usize> {
+    let scheme = ["https://", "http://"]
+        .into_iter()
+        .find(|scheme| rest.starts_with(scheme))?;
+    if line.text.ends_with(char::is_alphanumeric) {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '['))
+        .unwrap_or(rest.len());
+    let mut address = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_', '~']);
+    // A closing parenthesis belongs to the address only if one opened in it.
+    while address.ends_with(')') && address.matches(')').count() > address.matches('(').count() {
+        address = &address[..address.len() - 1];
+    }
+    if address.len() == scheme.len() {
+        return None;
+    }
+    let url = address.to_string();
+    line.push_styled(address, TextStyle::Link { url });
+    Some(address.len())
+}
+
+/// The note an application address (`scheme://open?file=…`) names, as a
+/// path of the folder.
+fn named_by_app_address(address: &str) -> Option<String> {
+    let (_, query) = address.split_once("://open?")?;
+    query
+        .split('&')
+        .find_map(|parameter| parameter.strip_prefix("file="))
+        .map(percent_decoded)
+}
+
+/// A date of a task: after its sign (created, scheduled, start, done,
+/// cancelled), kept; after the due sign or `[due:: …]`, alone and with a
+/// reminder (which stays silent once past, or ticked).
+fn read_task_date(rest: &str, line: &mut Line, gathered: &mut Gathered) -> Option<usize> {
+    let field = rest.strip_prefix("[due::");
+    let sign = match field {
+        Some(_) => None,
+        None => rest.chars().next(),
+    };
+    if let Some(sign) = sign
+        && !['➕', '⏳', '🛫', '✅', '❌', '📅'].contains(&sign)
+    {
+        return None;
+    }
+    let after = field.unwrap_or_else(|| &rest[sign.map_or(0, char::len_utf8)..]);
+    let written = after.trim_start();
+    let mut date = date_at_start(written)?;
+    let mut length = rest.len() - written.len() + 10;
+    let is_due = field.is_some() || sign == Some('📅');
+    if field.is_some() {
+        written[10..].strip_prefix(']')?;
+        length += 1;
+    }
+    if is_due {
+        date.reminder = Some(Reminder::AtTime);
+        gathered.note("a task's due date became a date with a reminder");
+    } else if let Some(sign) = sign {
+        line.text.push(sign);
+        line.text.push(' ');
+    }
+    line.push_object(TextStyle::Date { date });
+    Some(length)
+}
+
 /// The date `YYYY-MM-DD` at the start of `text`.
-fn date_at_start(text: &str) -> Option<TextDate> {
+pub(super) fn date_at_start(text: &str) -> Option<TextDate> {
     let written = text.get(..10)?;
     let mut parts = written.split('-');
     let year = parts.next()?.parse().ok()?;
@@ -287,7 +355,10 @@ fn read_markdown_link(rest: &str, line: &mut Line, gathered: &mut Gathered) -> O
     if address.is_empty() {
         return None;
     }
-    if address.contains("://") || address.starts_with("mailto:") {
+    let web = ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| address.starts_with(scheme));
+    if web {
         if image {
             gathered.note("an image on the web was kept as a link");
         }
@@ -302,7 +373,13 @@ fn read_markdown_link(rest: &str, line: &mut Line, gathered: &mut Gathered) -> O
         line.push_styled(shown, TextStyle::Link { url });
         return Some(closing);
     }
-    let decoded = percent_decoded(address);
+    // The address of another app opens nothing here: the note it names is
+    // mentioned, if the folder has it.
+    let decoded = if address.contains("://") {
+        named_by_app_address(address).unwrap_or_default()
+    } else {
+        percent_decoded(address)
+    };
     let target = decoded.split('#').next().unwrap_or_default();
     match gathered.index.resolve(target, gathered.from) {
         Some(Target::Page(page)) => line.push_object(TextStyle::Mention { page }),

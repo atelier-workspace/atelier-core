@@ -2,6 +2,17 @@
 //! and the shared writer (`workspace::importing`).
 
 use super::{ExportFiles, ImportError, ImportedDatabase, ImportedPage, ImportedTree};
+use crate::whiteboard::CanvasPoint;
+
+/// A whiteboard of an export, read: its cards are its children in the tree.
+#[derive(Debug, Default)]
+pub(crate) struct ImportedWhiteboard {
+    /// Each card's document (an index in the tree) and its place, back to
+    /// front.
+    pub cards: Vec<(usize, CanvasPoint)>,
+    /// What was converted or left out.
+    pub notes: Vec<String>,
+}
 
 /// Reads one export format (ADR 0024). The writer asks it for the documents
 /// first, then for every database, then for the content of each page and
@@ -12,7 +23,7 @@ use super::{ExportFiles, ImportError, ImportedDatabase, ImportedPage, ImportedTr
 pub(crate) trait ImportReader {
     /// The documents of the export and how they nest. Refused when the
     /// export holds nothing this reader understands.
-    fn read_tree(&mut self, export: &ExportFiles) -> Result<ImportedTree, ImportError>;
+    fn read_tree(&mut self, export: &mut ExportFiles) -> Result<ImportedTree, ImportError>;
 
     /// The properties and rows of `tree.documents[database]`.
     fn read_database(
@@ -30,6 +41,12 @@ pub(crate) trait ImportReader {
         tree: &ImportedTree,
         document: usize,
     ) -> Result<ImportedPage, ImportError>;
+
+    /// Where the cards of the whiteboard `tree.documents[whiteboard]` go.
+    /// A format without whiteboards leaves this out.
+    fn read_whiteboard(&mut self, _tree: &ImportedTree, _whiteboard: usize) -> ImportedWhiteboard {
+        ImportedWhiteboard::default()
+    }
 
     /// What the report says about the whole import because of this format's
     /// limits, as sentences to show. None by default.

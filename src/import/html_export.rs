@@ -10,7 +10,7 @@ use super::{
 pub(crate) struct HtmlExportReader;
 
 impl ImportReader for HtmlExportReader {
-    fn read_tree(&mut self, export: &ExportFiles) -> Result<ImportedTree, ImportError> {
+    fn read_tree(&mut self, export: &mut ExportFiles) -> Result<ImportedTree, ImportError> {
         read_page_export(export)
     }
 

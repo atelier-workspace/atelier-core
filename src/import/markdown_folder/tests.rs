@@ -5,7 +5,10 @@ use proptest::prelude::*;
 use crate::block::{BlockKind, TextStyle};
 use crate::import::ImportError;
 use crate::test_support::zip_of;
-use crate::{ExportFiles, ImportDestination, ImportJob, ImportReport, Page, Workspace};
+use crate::{
+    CalendarDate, ExportFiles, ImportDestination, ImportJob, ImportReport, Page, PropertyType,
+    ViewLayout, Workspace,
+};
 
 /// Imports a folder holding these files, as one compressed with its
 /// settings folder, and checks the workspace's rules.
@@ -215,6 +218,201 @@ fn a_drawing_keeps_its_texts_and_its_file() {
     assert_eq!(page.blocks[1].text, "Hello");
     assert!(matches!(page.blocks[2].kind, BlockKind::File { .. }));
     assert_eq!(report.pages[0].notes.len(), 1);
+}
+
+fn link_urls(page: &Page) -> Vec<&str> {
+    page.blocks
+        .iter()
+        .flat_map(|block| &block.marks)
+        .filter_map(|mark| match &mark.style {
+            TextStyle::Link { url } => Some(url.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_bare_web_address_becomes_a_link() {
+    let (workspace, report) = import(&[(
+        "N.md",
+        b"see https://example.org/a_b_c. (http://x.org) `https://code.org`",
+    )]);
+    let page = page_titled(&workspace, &report, "N");
+    assert_eq!(
+        link_urls(page),
+        ["https://example.org/a_b_c", "http://x.org"]
+    );
+    assert_eq!(
+        page.blocks[1].text,
+        "see https://example.org/a_b_c. (http://x.org) https://code.org"
+    );
+}
+
+#[test]
+fn an_address_naming_a_note_of_the_folder_mentions_it() {
+    let (workspace, report) = import(&[
+        ("Sub/My note.md", b""),
+        (
+            "N.md",
+            b"[open](obsidian://open?vault=V&file=Sub%2FMy%20note) [gone](obsidian://open?file=No)",
+        ),
+    ]);
+    let page = page_titled(&workspace, &report, "N");
+    let note = page_titled(&workspace, &report, "My note");
+    assert_eq!(mentions(page).len(), 1);
+    assert_eq!(
+        page.blocks[1].marks[0].style,
+        TextStyle::Mention {
+            page: report
+                .created
+                .iter()
+                .copied()
+                .find(|&id| workspace.page(id).unwrap().blocks[0].text == note.blocks[0].text)
+                .unwrap()
+        }
+    );
+    assert!(link_urls(page).is_empty());
+    assert!(page.blocks[1].text.ends_with("gone"));
+}
+
+fn dates(page: &Page) -> Vec<(u8, bool)> {
+    page.blocks
+        .iter()
+        .flat_map(|block| &block.marks)
+        .filter_map(|mark| mark.style.date())
+        .map(|date| (date.start.day(), date.reminder.is_some()))
+        .collect()
+}
+
+#[test]
+fn the_dates_of_tasks_become_dates_and_due_ones_remind() {
+    let (workspace, report) = import(&[(
+        "N.md",
+        "- [ ] a \u{2795} 2026-12-01 \u{23F3} 2026-12-02 \u{1F6EB} 2026-12-03\n- [ ] b \u{1F4C5} 2026-12-04 [due:: 2026-12-05]\n- [x] c \u{2705} 2026-12-06 \u{274C} 2026-12-07\n"
+            .as_bytes(),
+    )]);
+    let page = page_titled(&workspace, &report, "N");
+    assert_eq!(
+        dates(page),
+        [
+            (1, false),
+            (2, false),
+            (3, false),
+            (4, true),
+            (5, true),
+            (6, false),
+            (7, false)
+        ]
+    );
+}
+
+#[test]
+fn a_board_note_becomes_a_database_with_columns() {
+    let note = "---\nkanban-plugin: board\n---\n\n## To do\n\n- [ ] Plain\n- [ ] See [[Other]] @{2026-12-20} @@{14:30}\n\tmore\n\n## Done\n\n**Complete**\n- [x] **Old**\n\n## Empty\n\n***\n\n## Archive\n\n- [ ] Gone\n\n%% kanban:settings\n```\n{}\n```\n%%\n";
+    let (workspace, report) = import(&[("Plan.md", note.as_bytes()), ("Other.md", b"")]);
+    let board = page_titled(&workspace, &report, "Plan");
+    let database = board.database.as_ref().unwrap();
+    assert!(matches!(
+        database.views()[0].layout,
+        ViewLayout::Board { group_by: Some(_) }
+    ));
+    assert_eq!(database.views().len(), 1);
+    let names: Vec<&str> = database
+        .source()
+        .properties()
+        .iter()
+        .map(|property| property.name.as_str())
+        .collect();
+    assert_eq!(names, ["Name", "Status", "Date", "Done"]);
+    let PropertyType::Select { options } = &database.source().properties()[1].kind else {
+        panic!("columns come from a select property");
+    };
+    let columns: Vec<&str> = options.iter().map(|option| option.name.as_str()).collect();
+    assert_eq!(columns, ["To do", "Done", "Empty", "Archive"]);
+    assert_eq!(database.source().rows().len(), 4);
+    let card = page_titled(&workspace, &report, "See Other");
+    assert_eq!(mentions(card).len(), 1);
+    assert_eq!(card.blocks[1].text.lines().count(), 2);
+    // A card that is only its title has no content.
+    assert_eq!(page_titled(&workspace, &report, "Plain").blocks.len(), 1);
+    assert_eq!(page_titled(&workspace, &report, "Old").blocks.len(), 2);
+    let now = CalendarDate::new(2026, 12, 1).unwrap();
+    assert_eq!(workspace.upcoming_reminders(now).len(), 1);
+}
+
+#[test]
+fn a_cards_line_break_tag_ends_its_title() {
+    let note = b"---\nkanban-plugin: board\n---\n## A\n- [ ] one<br>two\n";
+    let (workspace, report) = import(&[("B.md", note)]);
+    assert_eq!(
+        page_titled(&workspace, &report, "one").blocks[1].text,
+        "one\ntwo"
+    );
+}
+
+#[test]
+fn a_canvas_becomes_a_whiteboard_of_cards() {
+    let canvas = br###"{"nodes":[
+        {"id":"g","type":"group","x":0,"y":0,"width":9,"height":9,"label":"G"},
+        {"id":"t","type":"text","x":10,"y":20,"text":"## Idea\nmore"},
+        {"id":"n","type":"file","x":300,"y":20,"file":"Sub/Note.md"},
+        {"id":"i","type":"file","x":600,"y":20,"file":"a.zip"},
+        {"id":"l","type":"link","x":900,"y":20,"url":"https://example.org"}],
+        "edges":[{"id":"e","fromNode":"t","toNode":"n"}]}"###;
+    let again = br#"{"nodes":[{"id":"n","type":"file","x":1,"y":2,"file":"Sub/Note.md"}]}"#;
+    let (mut workspace, report) = import(&[
+        ("Board.canvas", canvas),
+        ("Second.canvas", again),
+        ("Sub/Note.md", b"hello"),
+        ("a.zip", b"PK"),
+    ]);
+    let titled = |workspace: &Workspace, title: &str| {
+        report
+            .created
+            .iter()
+            .copied()
+            .filter(|&id| workspace.info(id).unwrap().title == title)
+            .collect::<Vec<_>>()
+    };
+    let board = titled(&workspace, "Board")[0];
+    let board = workspace.open_whiteboard(board).unwrap().clone();
+    let shown: Vec<(String, f32)> = board
+        .cards
+        .iter()
+        .map(|card| {
+            let info = workspace.info(card.document().unwrap()).unwrap();
+            (info.title.clone(), card.position.x)
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Idea".to_string(), 10.0),
+            ("Note".to_string(), 300.0),
+            ("a.zip".to_string(), 600.0),
+            ("https://example.org".to_string(), 900.0),
+        ]
+    );
+    // The note moved onto the first board showing it; the second one
+    // mentions it.
+    let notes = titled(&workspace, "Note");
+    assert_eq!(notes.len(), 2);
+    let moved = board.cards[1].document().unwrap();
+    let second = titled(&workspace, "Second")[0];
+    let second = workspace.open_whiteboard(second).unwrap().clone();
+    let stand_in = second.cards[0].document().unwrap();
+    assert_eq!(mentions(workspace.page(stand_in).unwrap()), [moved]);
+    assert!(report.pages.iter().any(|page| {
+        page.notes
+            .contains(&"the arrows and groups of a canvas were left out".to_string())
+    }));
+}
+
+#[test]
+fn a_canvas_that_cant_be_read_stays_a_page_with_its_file() {
+    let (workspace, report) = import(&[("B.canvas", b"{oops"), ("N.md", b"")]);
+    let page = page_titled(&workspace, &report, "B");
+    assert!(matches!(page.blocks[1].kind, BlockKind::File { .. }));
 }
 
 #[test]
