@@ -10,6 +10,7 @@ use super::super::{ExportFiles, ImportedBlock, ImportedTree};
 use super::local_file;
 use super::text::{Run, Text};
 use crate::block::{Block, BlockKind, marks};
+use crate::ids::DocumentId;
 
 /// A page's file.
 #[derive(Deserialize)]
@@ -48,16 +49,24 @@ pub(super) struct PageReading<'a> {
     export: &'a ExportFiles,
     root: &'a str,
     tree: &'a ImportedTree,
+    /// Each database's document, by the database's id.
+    databases: &'a HashMap<String, DocumentId>,
     blocks: Vec<ImportedBlock>,
     notes: Vec<String>,
 }
 
 impl<'a> PageReading<'a> {
-    pub fn new(export: &'a ExportFiles, root: &'a str, tree: &'a ImportedTree) -> Self {
+    pub fn new(
+        export: &'a ExportFiles,
+        root: &'a str,
+        tree: &'a ImportedTree,
+        databases: &'a HashMap<String, DocumentId>,
+    ) -> Self {
         Self {
             export,
             root,
             tree,
+            databases,
             blocks: Vec::new(),
             notes: Vec::new(),
         }
@@ -167,7 +176,15 @@ impl<'a> PageReading<'a> {
                 return None;
             }
             "grid" | "board" | "calendar" => {
-                self.note("databases shown in the page aren't imported yet");
+                let database = data["database_id"]
+                    .as_str()
+                    .and_then(|id| self.databases.get(id));
+                match database {
+                    Some(&database) => self
+                        .blocks
+                        .push(ImportedBlock::DatabaseView { database, depth }),
+                    None => self.note("a database shown in the page isn't in the backup"),
+                }
                 return Some(depth);
             }
             "outline" => {

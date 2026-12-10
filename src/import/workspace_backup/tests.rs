@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use crate::block::{BlockKind, INLINE_OBJECT_CHARACTER, TextStyle};
 use crate::test_support::zip_of;
 use crate::{
-    ExportFiles, ImportDestination, ImportError, ImportJob, ImportReport, PageIcon, Workspace,
+    ExportFiles, ImportDestination, ImportError, ImportJob, ImportReport, PageIcon, PropertyValue,
+    Workspace,
 };
 
 const WORKSPACE: &str = "workspace";
@@ -277,26 +278,125 @@ fn a_simple_table_becomes_a_line_per_row() {
     );
 }
 
-#[test]
-fn databases_and_row_pages_are_left_out_and_reported() {
-    let (row_id, mut row) = view("row", WORKSPACE, "", 0, &[]);
-    row["extra"] = json!(r#"{"row_document":{"source":{}}}"#);
-    let (workspace, report) = import(backup(
+/// A cell of a database file.
+fn cell(data: Value) -> Value {
+    json!({ "data": data })
+}
+
+/// A database with one row, shown by the views `base` (its container) and
+/// `table`, in the page `one`.
+fn database_backup(layout: u32) -> ExportFiles {
+    let database = |id: &str, parent: &str, extra: &str| {
+        let (key, mut value) = view(id, parent, "Base", layout, &[]);
+        value["extra"] = json!(extra);
+        (key, value)
+    };
+    let (base, mut container) = database(
+        "base",
+        "one",
+        r#"{"database_id":"db","is_database_container":true}"#,
+    );
+    container["children"] = json!(["table"]);
+    let (row_view, mut row_page) = view("written", WORKSPACE, "", 0, &[]);
+    row_page["extra"] = json!(r#"{"row_document":{"source":{"row_id":"r1"}}}"#);
+    let options = json!({"content": json!({"options": [
+        {"id": "a", "name": "Alpha", "color": "Pink"},
+        {"id": "b", "name": "Beta", "color": "Aqua"},
+    ]}).to_string()});
+    let field = |id: &str, name: &str, kind: i64| {
+        json!({"id": id, "name": name, "field_type": kind,
+               "is_primary": id == "title", "type_options": {"3": options, "4": options}})
+    };
+    let file = json!({
+        "database_id": "db",
+        "fields": [
+            field("title", "Name", 0), field("one", "Pick", 3), field("many", "Tags", 4),
+            field("done", "Done", 5), field("when", "When", 2), field("count", "Count", 1),
+            field("list", "Steps", 7), field("link", "Related", 10),
+        ],
+        "rows": [{"id": "r1", "cells": {
+            "title": cell(json!("First")),
+            "one": cell(json!("a")),
+            "many": cell(json!("a,b")),
+            "done": cell(json!("Yes")),
+            // Noon in UTC: the same day in nearly every time zone.
+            "when": cell(json!("1767268800")),
+            "count": cell(json!("-1.5")),
+            "list": cell(json!(json!({
+                "options": [{"id": "x", "name": "Pack"}, {"id": "y", "name": "Go"}],
+                "selected_option_ids": ["x"],
+            }).to_string())),
+            "link": cell(json!(["r1"])),
+        }}],
+        "views": [{"id": "table", "layout": 0,
+                   "sorts": [{"field_id": "count", "condition": 1}]}],
+    })
+    .to_string();
+    let row_file = page_file(vec![written("paragraph", "Inside the row")]).to_string();
+    let grid = part("grid", json!({"database_id": "db"}));
+    backup(
         vec![
             view("one", WORKSPACE, "One", 0, &["base"]),
-            view("base", "one", "Base", 1, &[]),
-            (row_id, row),
+            (base, container),
+            database("table", "base", r#"{"database_id":"db"}"#),
+            (row_view, row_page),
         ],
-        vec![("one", page_file(vec![part("grid", json!({}))]))],
-        &[],
-    ));
-    assert_eq!(report.created.len(), 1);
-    assert!(
-        report
-            .notes
-            .contains(&"databases aren't imported yet: 1".to_string())
+        vec![("one", page_file(vec![grid]))],
+        &[
+            ("collab_jsons/databases/table.json", file.as_bytes()),
+            (
+                "collab_jsons/databases/table/row_documents/written.json",
+                row_file.as_bytes(),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_database_is_imported_once_with_its_values_and_its_rows_pages() {
+    let (workspace, report) = import(database_backup(1));
+    let [one, base, row] = [0, 1, 2].map(|index| workspace.page(report.created[index]).unwrap());
+    assert_eq!(report.created.len(), 3);
+    assert_eq!(
+        one.blocks[1].kind,
+        BlockKind::DatabaseView { database: base.id }
     );
-    assert_eq!(blocks(&workspace, &report), []);
+    let source = base.database.as_ref().unwrap().source();
+    let names: Vec<&str> = source
+        .properties()
+        .iter()
+        .map(|property| property.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["Name", "Pick", "Tags", "Done", "When", "Count", "Related"]
+    );
+    assert_eq!(row.blocks[0].text, "First");
+    let value = |name: &str| {
+        let property = source.properties().iter().find(|p| p.name == name).unwrap();
+        row.properties
+            .entry(property.id)
+            .map(|entry| entry.value.clone())
+    };
+    assert_eq!(value("Done"), Some(PropertyValue::Checkbox(true)));
+    assert_eq!(value("Count"), Some(PropertyValue::Number(-1.5)));
+    assert_eq!(value("Related"), Some(PropertyValue::Text("First".into())));
+    assert!(matches!(value("Tags"), Some(PropertyValue::MultiSelect(tags)) if tags.len() == 2));
+    assert!(matches!(value("Pick"), Some(PropertyValue::Select(_))));
+    assert!(matches!(value("When"), Some(PropertyValue::Date { .. })));
+    let written: Vec<(BlockKind, &str)> = row.blocks[1..]
+        .iter()
+        .map(|block| (block.kind, block.text.as_str()))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            (BlockKind::Paragraph, "Steps"),
+            (BlockKind::Todo { checked: true }, "Pack"),
+            (BlockKind::Todo { checked: false }, "Go"),
+            (BlockKind::Paragraph, "Inside the row"),
+        ]
+    );
 }
 
 #[test]
