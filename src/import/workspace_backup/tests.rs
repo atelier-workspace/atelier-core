@@ -463,6 +463,21 @@ fn every_view_keeps_its_name_layout_sorts_filters_and_columns() {
 }
 
 #[test]
+fn a_diagram_is_kept_as_code_and_reported() {
+    let mut diagram = written("code", "graph TD\n  A --> B");
+    diagram.data = json!({"language": "mermaid"});
+    let (workspace, report) = import_page(vec![diagram], &[]);
+    assert_eq!(
+        blocks(&workspace, &report),
+        [(BlockKind::Code, "graph TD\n  A --> B".into(), 0)]
+    );
+    assert_eq!(
+        report.pages[0].notes,
+        ["a diagram was kept as code, not drawn"]
+    );
+}
+
+#[test]
 fn an_archive_that_is_not_a_backup_is_refused() {
     let mut export = ExportFiles::new();
     export

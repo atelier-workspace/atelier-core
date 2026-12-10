@@ -150,7 +150,12 @@ impl<'a> PageReading<'a> {
                 }
                 BlockKind::Callout
             }
-            "code" => BlockKind::Code,
+            "code" => {
+                if data["language"] == "mermaid" {
+                    self.note("a diagram was kept as code, not drawn");
+                }
+                BlockKind::Code
+            }
             "divider" => BlockKind::Divider,
             "math_equation" => {
                 text = Text::default();
