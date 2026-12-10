@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::markup;
 use crate::block::{BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle, marks};
-use crate::database::PropertyValue;
+use crate::database::{PropertyValue, ViewLayout};
 use crate::import::ImportedTree;
 use crate::page::Page;
 use crate::test_support::zip_of;
@@ -273,6 +273,51 @@ fn the_objects_of_a_type_become_the_rows_of_a_database() {
     assert_eq!(value("Author"), Some(author));
     assert!(matches!(value("Status"), Some(PropertyValue::Status(_))));
     assert!(matches!(row.blocks[1].kind, BlockKind::Image { .. }));
+}
+
+#[test]
+fn lists_in_pages_become_view_blocks_with_their_views_or_mentions() {
+    let view = json!({"name": "Late", "type": "kanban", "group_by": "Status",
+        "columns": [{"property": "Name", "width": 300},
+                    {"property": "Rating", "hidden": true},
+                    {"property": "Status"}],
+        "sorts": [{"property": "Rating", "direction": "desc"},
+                  {"property": "Last modified date"}],
+        "filters": [{"property": "Status", "condition": "in", "value": ["Done"]}]});
+    let book = json!({"id": "b", "type": "Book", "type_internal_key": "k",
+        "properties": {"Name": "Dune", "Rating": 5, "Status": ["Done"]}});
+    let shelf = json!({"id": "s", "type": "Collection",
+        "properties": {"Name": "Shelf"}, "collection_items": ["b"]});
+    let blocks = json!([
+        {"type": "dataview", "object_id": "type-k", "views": [view]},
+        {"type": "dataview", "object_id": "s", "is_collection": true},
+    ]);
+    let (workspace, report) = import(vec![book, shelf, object("p", "Page", blocks)]);
+
+    let page = page_titled(&workspace, &report, "Page");
+    let database = page_titled(&workspace, &report, "Book");
+    assert_eq!(
+        page.blocks[1].kind,
+        BlockKind::DatabaseView {
+            database: database.id
+        }
+    );
+    let shown = &page.blocks[1].views[0];
+    assert_eq!(shown.name, "Late");
+    assert!(matches!(
+        shown.layout,
+        ViewLayout::Board { group_by: Some(_) }
+    ));
+    assert_eq!((shown.sorts.len(), shown.filters.len()), (1, 1));
+    // The database keeps its own table.
+    assert_eq!(
+        database.database.as_ref().unwrap().views()[0].filters.len(),
+        0
+    );
+    assert_eq!(page.blocks[2].text, INLINE_OBJECT_CHARACTER.to_string());
+
+    let shelf = blocks_of(&workspace, &report, "Shelf");
+    assert_eq!(shelf.len(), 1);
 }
 
 #[test]

@@ -10,8 +10,13 @@
 //! at the top level; the objects of any other type are the rows of a database
 //! named after it.
 //!
-//! `blocks` reads the blocks of a page, `markup` their text and `database`
-//! the types and properties.
+//! A list of objects shown in a page becomes a view block of its database,
+//! with the block's own views. A list that holds a collection becomes the
+//! mentions of its objects, and a query becomes the view of the type it asks
+//! for.
+//!
+//! `blocks` reads the blocks of a page, `markup` their text, `database` the
+//! types and properties and `views` their views.
 //!
 //! The export must be filled with
 //! [`ExportFiles::keeping_inner_archives`], so that archives among the
@@ -20,6 +25,7 @@
 mod blocks;
 mod database;
 mod markup;
+mod views;
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +60,11 @@ pub(crate) struct ObjectBundleReader {
     names: HashMap<String, String>,
     /// The databases, by their place in the tree.
     databases: HashMap<usize, Type>,
+    /// The databases read, by their place in the tree: the pages showing
+    /// them need their columns.
+    read: HashMap<usize, ImportedDatabase>,
+    /// What each collection and query lists, by its id.
+    lists: HashMap<String, List>,
     archived_left_out: usize,
     templates_left_out: usize,
     /// Whether a page that isn't a row has properties.
@@ -70,6 +81,29 @@ struct Type {
     definitions: Vec<Value>,
     /// Its objects, by their place in the tree.
     rows: Vec<usize>,
+}
+
+/// What a collection or a query shows.
+enum List {
+    /// These objects, in order.
+    Collection(Vec<String>),
+    /// The objects of one type, given by its id.
+    Query(String),
+}
+
+impl List {
+    fn of(object: &Value) -> Option<List> {
+        if let Some(items) = object["collection_items"].as_array() {
+            let items = items.iter().map(|item| text_of(item).to_string());
+            return Some(List::Collection(items.collect()));
+        }
+        match object["query_source"]["types"].as_array()?.as_slice() {
+            [one] if object["query_source"]["properties"].is_null() => {
+                Some(List::Query(text_of(one).to_string()))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The types whose objects stay pages: their key and name.
@@ -173,6 +207,9 @@ impl ImportReader for ObjectBundleReader {
                             !self.dictionary.is_system(name) && !database::is_empty(value)
                         });
             }
+            if let Some(list) = List::of(&object) {
+                self.lists.insert(id.to_string(), list);
+            }
             let row_of = (!stays_page).then_some((key, kind));
             let created = text_of(&properties["Creation date"]).to_string();
             let title = title_of(&object);
@@ -255,7 +292,24 @@ impl ImportReader for ObjectBundleReader {
             names: &self.names,
             files: &self.files,
         };
-        database::read(&described.definitions, &rows, &around)
+        let mut read = database::read(&described.definitions, &rows, &around);
+        // The views of the type's own listing.
+        let listing = export
+            .read(&described.path)
+            .ok()
+            .and_then(|content| serde_json::from_slice::<Value>(&content).ok());
+        let blocks = listing.as_ref().and_then(|l| l["blocks"].as_array());
+        if let Some(block) = blocks
+            .into_iter()
+            .flatten()
+            .find(|b| b["type"] == "dataview")
+        {
+            let mut notes = std::mem::take(&mut read.notes);
+            read.views = views::read(&block["views"], &read, &mut notes);
+            read.notes = notes;
+        }
+        self.read.insert(database, read.clone());
+        read
     }
 
     fn read_page(
@@ -270,19 +324,29 @@ impl ImportReader for ObjectBundleReader {
             serde_json::from_slice(&content).map_err(|_| ImportError::UnreadableFile {
                 path: imported.content_path.clone(),
             })?;
+        // A database has no blocks: its listing was read with it.
+        let blocks = match imported.kind {
+            ImportedKind::Database => &[][..],
+            _ => object["blocks"].as_array().map_or(&[][..], Vec::as_slice),
+        };
         let mut reading = PageReading {
+            databases: &self.read,
+            lists: &self.lists,
+            page: &object,
             export,
             tree,
             files: &self.files,
             blocks: Vec::new(),
             notes: Vec::new(),
         };
-        reading.read(object["blocks"].as_array().map_or(&[], Vec::as_slice));
-        if object.get("collection_items").is_some() {
-            reading.note("a collection's list of objects wasn't imported");
-        }
-        if object.get("query_source").is_some() {
-            reading.note("a query wasn't imported");
+        reading.read(blocks);
+        // A collection or a query without a list block still shows what it
+        // holds.
+        let lists_something = blocks.iter().any(|block| block["type"] == "dataview");
+        let holds =
+            object.get("collection_items").is_some() || object.get("query_source").is_some();
+        if holds && !lists_something && imported.kind == ImportedKind::Page {
+            reading.read_list(&Value::Null, 0);
         }
 
         let icon = match text_of(&object["icon"]["format"]) {

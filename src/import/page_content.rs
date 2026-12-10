@@ -17,6 +17,7 @@
 use scraper::node::Element;
 use scraper::{ElementRef, Html, Node};
 
+use super::ImportedView;
 use super::{ExportFiles, ImportError, ImportedKind, ImportedTree};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::dates::{CalendarDate, TimeOfDay};
@@ -71,6 +72,8 @@ pub enum ImportedBlock {
         database: DocumentId,
         /// Its depth in the page's tree of blocks.
         depth: usize,
+        /// The views of this block. Empty shows the database's views.
+        views: Vec<ImportedView>,
     },
 }
 
@@ -437,10 +440,11 @@ impl PageReader<'_> {
                 .map(|document| document.id)
         };
         match by_link.or_else(by_rows).or_else(by_title) {
-            Some(database) => self
-                .page
-                .blocks
-                .push(ImportedBlock::DatabaseView { database, depth }),
+            Some(database) => self.page.blocks.push(ImportedBlock::DatabaseView {
+                database,
+                depth,
+                views: Vec::new(),
+            }),
             None => self.note("a database shown in the page isn't in the export"),
         }
     }

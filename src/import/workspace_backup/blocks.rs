@@ -185,9 +185,11 @@ impl<'a> PageReading<'a> {
                     .as_str()
                     .and_then(|id| self.databases.get(id));
                 match database {
-                    Some(&database) => self
-                        .blocks
-                        .push(ImportedBlock::DatabaseView { database, depth }),
+                    Some(&database) => self.blocks.push(ImportedBlock::DatabaseView {
+                        database,
+                        depth,
+                        views: Vec::new(),
+                    }),
                     None => self.note("a database shown in the page isn't in the backup"),
                 }
                 return Some(depth);

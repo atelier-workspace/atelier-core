@@ -32,7 +32,8 @@ use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
     COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
     ImportedColumn, ImportedDatabase, ImportedIcon, ImportedKind, ImportedLayout, ImportedPage,
-    ImportedTree, MarkdownFolderReader, ObjectBundleReader, WorkspaceBackupReader, closest_symbol,
+    ImportedTree, ImportedView, MarkdownFolderReader, ObjectBundleReader, WorkspaceBackupReader,
+    closest_symbol,
 };
 use crate::page::{Page, PageCover, PageIcon};
 use crate::whiteboard::Whiteboard;
@@ -316,6 +317,9 @@ struct ImportWriter {
     /// The properties each built database gave its imported properties, in
     /// the same order (`None` when one was refused).
     property_ids: HashMap<usize, Vec<Option<PropertyId>>>,
+    /// Each database before its views were set up, with its title property:
+    /// a view block with its own views starts from it.
+    unviewed: HashMap<usize, (Database, PropertyId)>,
     /// The parent of each imported document (an index in the tree), `None`
     /// at the top level.
     parent_of: HashMap<usize, Option<usize>>,
@@ -337,6 +341,7 @@ impl ImportWriter {
             databases: HashMap::new(),
             whiteboards: HashMap::new(),
             property_ids: HashMap::new(),
+            unviewed: HashMap::new(),
             parent_of: HashMap::new(),
             built: HashMap::new(),
             moved_to_top_level: HashSet::new(),
@@ -450,7 +455,8 @@ impl ImportWriter {
             for row in &imported.rows {
                 source.add_row(self.id_of(row.document));
             }
-            set_up_views(built, title_property, &ids, imported, &mut notes);
+            self.unviewed.insert(index, (built.clone(), title_property));
+            set_up_views(built, title_property, &ids, &imported.views, &mut notes);
             self.property_ids.insert(index, ids);
         }
         self.built.insert(index, database);
@@ -516,7 +522,11 @@ impl ImportWriter {
                         blocks.push(block);
                     }
                 }
-                ImportedBlock::DatabaseView { database, depth } => {
+                ImportedBlock::DatabaseView {
+                    database,
+                    depth,
+                    views,
+                } => {
                     let shown = self
                         .index_with_id(*database)
                         .filter(|&index| self.tree.documents[index].kind == ImportedKind::Database);
@@ -534,11 +544,7 @@ impl ImportWriter {
                         "",
                     )
                     .at_depth(*depth);
-                    view_block.views = self.built[&database_index]
-                        .database
-                        .as_ref()
-                        .map(|built| built.views().iter().map(View::copy_with_new_id).collect())
-                        .unwrap_or_default();
+                    view_block.views = self.block_views(database_index, views, &mut notes);
                     blocks.push(view_block);
                     // A database of this page shown in it lives at the top
                     // level, like one made in a page (ADR 0023).
@@ -604,6 +610,37 @@ impl ImportWriter {
         }
         self.built.insert(index, page);
         self.keep_notes(index, content.title, notes);
+    }
+
+    /// The views of a view block showing a database: its own, or else the
+    /// database's.
+    fn block_views(
+        &self,
+        database_index: usize,
+        views: &[ImportedView],
+        notes: &mut Vec<String>,
+    ) -> Vec<View> {
+        let built = self.built[&database_index].database.as_ref();
+        let own = self
+            .unviewed
+            .get(&database_index)
+            .filter(|_| !views.is_empty())
+            .map(|(unviewed, title)| {
+                let mut database = unviewed.clone();
+                let ids = &self.property_ids[&database_index];
+                set_up_views(&mut database, *title, ids, views, notes);
+                database
+            });
+        own.as_ref()
+            .or(built)
+            .map(|database| {
+                database
+                    .views()
+                    .iter()
+                    .map(View::copy_with_new_id)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn build_whiteboard(&mut self, index: usize) {
@@ -742,7 +779,7 @@ fn set_up_views(
     database: &mut Database,
     title: PropertyId,
     ids: &[Option<PropertyId>],
-    imported: &ImportedDatabase,
+    imported: &[ImportedView],
     notes: &mut Vec<String>,
 ) {
     let Some(first) = database.views().first().map(|view| view.id) else {
@@ -753,7 +790,7 @@ fn set_up_views(
         ImportedColumn::Title => Some(title),
         ImportedColumn::Property(index) => id_of(index),
     };
-    for (place, view) in imported.views.iter().enumerate() {
+    for (place, view) in imported.iter().enumerate() {
         let layout = match view.layout {
             ImportedLayout::Table => ViewLayout::Table,
             ImportedLayout::Gallery => ViewLayout::Gallery,

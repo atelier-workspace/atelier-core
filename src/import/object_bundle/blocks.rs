@@ -5,8 +5,10 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::super::{ExportFiles, ImportedBlock, ImportedTree};
+use super::super::{ExportFiles, ImportedBlock, ImportedDatabase, ImportedTree};
+use super::List;
 use super::markup::{self, DATE_ID, Parsed, text_of};
+use super::views;
 use crate::block::{Block, BlockKind, marks};
 use crate::page::is_openable_address;
 
@@ -14,6 +16,12 @@ use crate::page::is_openable_address;
 pub(super) struct PageReading<'a> {
     pub export: &'a ExportFiles,
     pub tree: &'a ImportedTree,
+    /// The databases read, by their place in the tree.
+    pub databases: &'a HashMap<usize, ImportedDatabase>,
+    /// What each collection and query lists, by its id.
+    pub lists: &'a HashMap<String, List>,
+    /// The object whose page is read.
+    pub page: &'a Value,
     /// The path in the export of each file's content, by the file's id.
     pub files: &'a HashMap<String, String>,
     pub blocks: Vec<ImportedBlock>,
@@ -86,7 +94,7 @@ impl PageReading<'_> {
                 return depth;
             }
             "link" => {
-                self.read_link(block, depth);
+                self.push_mention(text_of(&block["object_id"]), depth);
                 return depth;
             }
             "table" => {
@@ -100,7 +108,7 @@ impl PageReading<'_> {
                 return depth;
             }
             "dataview" => {
-                self.note("lists of objects shown in pages weren't imported");
+                self.read_list(block, depth);
                 return depth;
             }
             "table_of_contents" => {
@@ -214,18 +222,6 @@ impl PageReading<'_> {
         });
     }
 
-    /// A link to another document, or to a day.
-    fn read_link(&mut self, block: &Value, depth: usize) {
-        let target = text_of(&block["object_id"]);
-        if !target.starts_with(DATE_ID) && self.tree.find(target).is_none() {
-            self.note("a link to a page that isn't imported was left out");
-            return;
-        }
-        let written = format!("<mention object_id=\"{target}\"></mention>");
-        let parsed = markup::parse(&written, self.tree);
-        self.push_text(BlockKind::Paragraph, parsed, depth);
-    }
-
     /// A table: a bulleted line per row, its cells separated by " | ".
     fn read_table(&mut self, table: &Value, depth: usize) {
         self.note("simple tables became bulleted lists, a line per row");
@@ -239,6 +235,65 @@ impl PageReading<'_> {
             let parsed = markup::parse(&cells.join(" | "), self.tree);
             self.push_text(BlockKind::Bulleted, parsed, depth);
         }
+    }
+
+    /// A list of objects (`Null`: the page's own, without a block): a view
+    /// block of a database, or mentions.
+    pub fn read_list(&mut self, block: &Value, depth: usize) {
+        // What it shows: another object, or the page's own.
+        let target = text_of(&block["object_id"]);
+        let own = if target.starts_with("type-") {
+            Some(List::Query(target.to_string()))
+        } else if target.is_empty() {
+            let empty = || (block["is_collection"] == true).then(Vec::new);
+            List::of(self.page).or_else(|| empty().map(List::Collection))
+        } else {
+            None
+        };
+        match own.as_ref().or_else(|| self.lists.get(target)) {
+            Some(List::Query(kind)) => self.push_view(kind, block, depth),
+            Some(List::Collection(items)) => {
+                if !items.is_empty() {
+                    self.note("a collection became the list of its objects");
+                }
+                for item in items {
+                    self.push_mention(item, depth);
+                }
+            }
+            None => self.note("a list of objects Atelier can't show was left out"),
+        }
+    }
+
+    /// A view of the database of the type `kind`, with the block's views.
+    fn push_view(&mut self, kind: &str, block: &Value, depth: usize) {
+        let shown = self.tree.find(kind);
+        let columns = shown.and_then(|shown| {
+            let mut places = self.databases.iter();
+            places.find(|(place, _)| self.tree.documents[**place].id == shown.id)
+        });
+        let (Some(shown), Some((_, columns))) = (shown, columns) else {
+            self.note("a list of objects that aren't in a database was left out");
+            return;
+        };
+        let mut notes = std::mem::take(&mut self.notes);
+        let views = views::read(&block["views"], columns, &mut notes);
+        self.notes = notes;
+        self.blocks.push(ImportedBlock::DatabaseView {
+            database: shown.id,
+            depth,
+            views,
+        });
+    }
+
+    /// A paragraph mentioning the document with the id `target`.
+    fn push_mention(&mut self, target: &str, depth: usize) {
+        if !target.starts_with(DATE_ID) && self.tree.find(target).is_none() {
+            self.note("a link to a page that isn't imported was left out");
+            return;
+        }
+        let written = format!("<mention object_id=\"{target}\"></mention>");
+        let parsed = markup::parse(&written, self.tree);
+        self.push_text(BlockKind::Paragraph, parsed, depth);
     }
 
     /// Adds a note for the report, once.
