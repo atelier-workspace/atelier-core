@@ -18,6 +18,8 @@
 //! - `html_export`: the `ImportReader` of HTML exports;
 //! - `icons`: [`closest_symbol`], another app's symbols matched to
 //!   Atelier's;
+//! - `markdown_folder`: the `ImportReader` of a folder of Markdown notes
+//!   linked to each other;
 //! - `page_content`: [`read_page_content`], the content of one exported
 //!   page: its blocks ([`ImportedBlock`]) and notes for the report;
 //! - `page_export`: [`read_page_export`], the reader for HTML exports of a
@@ -29,6 +31,7 @@ mod archive;
 mod database_content;
 mod html_export;
 mod icons;
+mod markdown_folder;
 mod page_content;
 mod page_export;
 mod reader;
@@ -39,6 +42,7 @@ pub use database_content::{
 };
 pub(crate) use html_export::HtmlExportReader;
 pub use icons::{IMPORT_SYMBOLS, closest_symbol};
+pub(crate) use markdown_folder::MarkdownFolderReader;
 pub(crate) use page_content::COMMENTS_NOTE;
 pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
 pub use page_export::read_page_export;

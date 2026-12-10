@@ -32,7 +32,7 @@ use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
     COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
     ImportedColumn, ImportedDatabase, ImportedIcon, ImportedKind, ImportedPage, ImportedTree,
-    closest_symbol,
+    MarkdownFolderReader, closest_symbol,
 };
 use crate::page::{Page, PageCover, PageIcon};
 
@@ -112,6 +112,17 @@ impl ImportJob {
     /// at `destination`. Refused when the export holds nothing to import.
     pub fn new(export: ExportFiles, destination: ImportDestination) -> Result<Self, ImportError> {
         Self::with_reader(export, Box::new(HtmlExportReader), destination)
+    }
+
+    /// Reads a folder of Markdown notes linked to each other (or a `.zip`
+    /// of one) and gets ready to import it at `destination`. Fill `export`
+    /// from [`ExportFiles::keeping_inner_archives`], so that archives among
+    /// the notes stay attachments. Refused when it holds no note.
+    pub fn markdown_folder(
+        export: ExportFiles,
+        destination: ImportDestination,
+    ) -> Result<Self, ImportError> {
+        Self::with_reader(export, Box::<MarkdownFolderReader>::default(), destination)
     }
 
     /// The same, for the format `reader` reads.
