@@ -2,9 +2,9 @@
 //!
 //! An import runs in two halves:
 //!
-//! 1. a **reader**, one per app, turns that app's export into an
-//!    [`ImportedTree`]: the documents found, their kinds, titles and
-//!    places, and where their content is in the export;
+//! 1. a **reader**, one per app (an `ImportReader`), turns that app's
+//!    export into an [`ImportedTree`] (the documents found, their kinds,
+//!    titles and places), then gives the content of each;
 //! 2. one **writer**, shared by every reader, creates the documents in the
 //!    workspace (later steps of ADR 0024).
 //!
@@ -15,28 +15,34 @@
 //!   exports, read on demand;
 //! - `database_content`: [`read_database_content`], the properties and
 //!   rows of one exported database, and what it keeps of its view;
+//! - `html_export`: the `ImportReader` of HTML exports;
 //! - `icons`: [`closest_symbol`], another app's symbols matched to
 //!   Atelier's;
 //! - `page_content`: [`read_page_content`], the content of one exported
 //!   page: its blocks ([`ImportedBlock`]) and notes for the report;
 //! - `page_export`: [`read_page_export`], the reader for HTML exports of a
 //!   few pages or of a whole workspace (`Title <id>.html` files, each with
-//!   a folder of its sub-pages).
+//!   a folder of its sub-pages);
+//! - `reader`: `ImportReader`, what every reader provides to the writer.
 
 mod archive;
 mod database_content;
+mod html_export;
 mod icons;
 mod page_content;
 mod page_export;
+mod reader;
 
 pub use archive::ExportFiles;
 pub use database_content::{
     ImportedColumn, ImportedDatabase, ImportedProperty, ImportedRow, read_database_content,
 };
+pub(crate) use html_export::HtmlExportReader;
 pub use icons::{IMPORT_SYMBOLS, closest_symbol};
 pub(crate) use page_content::COMMENTS_NOTE;
 pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
 pub use page_export::read_page_export;
+pub(crate) use reader::ImportReader;
 
 use std::fmt;
 
