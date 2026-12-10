@@ -41,6 +41,7 @@ mod collapsing;
 mod database_lock;
 mod database_views;
 mod databases;
+mod favourites;
 mod history;
 mod importing;
 mod invariants;
@@ -315,6 +316,11 @@ pub struct Workspace {
     name: String,
     /// Whether the name changed since the last save.
     name_changed: bool,
+    /// The favourite documents, in order, those in the Bin included (see
+    /// [`Workspace::favourites`]).
+    favourites: Vec<DocumentId>,
+    /// Whether the favourites changed since the last save.
+    favourites_changed: bool,
 }
 
 impl Workspace {
@@ -340,11 +346,13 @@ impl Workspace {
         let stored_documents = store.load_index()?;
         let settings = store.load_settings()?.unwrap_or_default();
         let name = store.load_workspace_name()?.unwrap_or_default();
+        let favourites = store.load_favourites()?;
         let versions = store.load_versions()?;
         let mut workspace = Self::empty(store);
         workspace.settings = settings;
         workspace.versions = versions;
         workspace.name = name;
+        workspace.favourites = favourites;
         let mut children_by_parent: HashMap<DocumentId, Vec<DocumentId>> = HashMap::new();
         for document in &stored_documents {
             // A trashed document is listed nowhere: the trash finds it by
@@ -415,6 +423,8 @@ impl Workspace {
             settings_changed: false,
             name: String::new(),
             name_changed: false,
+            favourites: Vec::new(),
+            favourites_changed: false,
             loaded_assets: HashMap::new(),
             unsaved_assets: HashSet::new(),
         }
@@ -437,6 +447,7 @@ impl Workspace {
             || self.root_order_changed
             || self.settings_changed
             || self.name_changed
+            || self.favourites_changed
             || !self.unsaved_assets.is_empty()
     }
 
@@ -452,7 +463,7 @@ impl Workspace {
 
     /// Writes every change since the last save to the store, in one
     /// transaction: created and changed pages, deleted documents, the
-    /// order of pages that moved, the settings and the name. Does nothing if nothing
+    /// order of pages that moved, the settings, the name and the favourites. Does nothing if nothing
     /// changed.
     ///
     /// If it fails, nothing was saved and the changes are kept: the next
@@ -487,6 +498,14 @@ impl Workspace {
         if self.root_order_changed {
             orders.push((None, self.root_documents.as_slice()));
         }
+        // A favourite deleted for good leaves the saved list, even when the
+        // list itself didn't change.
+        let favourite_deleted = self
+            .favourites
+            .iter()
+            .any(|document_id| self.deleted_documents.contains(document_id));
+        let favourites =
+            (self.favourites_changed || favourite_deleted).then(|| self.favourites_to_save());
         let changes = StoreChanges {
             saved_pages,
             saved_whiteboards,
@@ -494,6 +513,7 @@ impl Workspace {
             orders,
             settings: self.settings_changed.then_some(&self.settings),
             workspace_name: self.name_changed.then_some(self.name.as_str()),
+            favourites: favourites.as_deref(),
             saved_assets: self
                 .unsaved_assets
                 .iter()
@@ -506,6 +526,7 @@ impl Workspace {
         self.store.save_changes(&changes)?;
         self.settings_changed = false;
         self.name_changed = false;
+        self.favourites_changed = false;
         // Saved images are read again from the store when needed.
         for asset_id in self.unsaved_assets.drain() {
             self.loaded_assets.remove(&asset_id);
