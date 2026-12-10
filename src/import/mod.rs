@@ -25,7 +25,9 @@
 //! - `page_export`: [`read_page_export`], the reader for HTML exports of a
 //!   few pages or of a whole workspace (`Title <id>.html` files, each with
 //!   a folder of its sub-pages);
-//! - `reader`: `ImportReader`, what every reader provides to the writer.
+//! - `reader`: `ImportReader`, what every reader provides to the writer;
+//! - `workspace_backup`: the `ImportReader` of a workspace backup (a `.zip`
+//!   of JSON files).
 
 mod archive;
 mod database_content;
@@ -35,10 +37,12 @@ mod markdown_folder;
 mod page_content;
 mod page_export;
 mod reader;
+mod workspace_backup;
 
 pub use archive::ExportFiles;
 pub use database_content::{
-    ImportedColumn, ImportedDatabase, ImportedProperty, ImportedRow, read_database_content,
+    ImportedColumn, ImportedDatabase, ImportedLayout, ImportedProperty, ImportedRow, ImportedView,
+    read_database_content,
 };
 pub(crate) use html_export::HtmlExportReader;
 pub use icons::{IMPORT_SYMBOLS, closest_symbol};
@@ -47,6 +51,7 @@ pub(crate) use page_content::COMMENTS_NOTE;
 pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
 pub use page_export::read_page_export;
 pub(crate) use reader::{ImportReader, ImportedWhiteboard};
+pub(crate) use workspace_backup::WorkspaceBackupReader;
 
 use std::fmt;
 

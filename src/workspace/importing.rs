@@ -27,12 +27,12 @@ use std::time::Instant;
 
 use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
-use crate::database::{Database, View, ViewLayout};
+use crate::database::{Database, Filter, View, ViewLayout};
 use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
     COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
-    ImportedColumn, ImportedDatabase, ImportedIcon, ImportedKind, ImportedPage, ImportedTree,
-    MarkdownFolderReader, closest_symbol,
+    ImportedColumn, ImportedDatabase, ImportedIcon, ImportedKind, ImportedLayout, ImportedPage,
+    ImportedTree, MarkdownFolderReader, WorkspaceBackupReader, closest_symbol,
 };
 use crate::page::{Page, PageCover, PageIcon};
 use crate::whiteboard::Whiteboard;
@@ -124,6 +124,16 @@ impl ImportJob {
         destination: ImportDestination,
     ) -> Result<Self, ImportError> {
         Self::with_reader(export, Box::<MarkdownFolderReader>::default(), destination)
+    }
+
+    /// Reads a workspace backup, a `.zip` listing its documents in
+    /// `relation_map.json`, and gets ready to import it at `destination`.
+    /// Refused when it holds no page.
+    pub fn workspace_backup(
+        export: ExportFiles,
+        destination: ImportDestination,
+    ) -> Result<Self, ImportError> {
+        Self::with_reader(export, Box::<WorkspaceBackupReader>::default(), destination)
     }
 
     /// The same, for the format `reader` reads.
@@ -429,7 +439,7 @@ impl ImportWriter {
             for row in &imported.rows {
                 source.add_row(self.id_of(row.document));
             }
-            set_up_view(built, title_property, &ids, imported);
+            set_up_views(built, title_property, &ids, imported, &mut notes);
             self.property_ids.insert(index, ids);
         }
         self.built.insert(index, database);
@@ -715,46 +725,75 @@ impl ImportWriter {
     }
 }
 
-/// Gives a new database's table view the sorts and column widths read from
-/// the export. `ids` are the properties added for the imported ones.
-fn set_up_view(
+/// Gives a new database the views read from the export, the first one in
+/// place of its table. `ids` are the properties added for the imported ones.
+fn set_up_views(
     database: &mut Database,
     title: PropertyId,
     ids: &[Option<PropertyId>],
     imported: &ImportedDatabase,
+    notes: &mut Vec<String>,
 ) {
-    let Some(view) = database.views().first().map(|view| view.id) else {
+    let Some(first) = database.views().first().map(|view| view.id) else {
         return;
     };
-    if let Some(column) = imported.board_column
-        && let Some(property) = ids.get(column).copied().flatten()
-    {
-        let mut views = database.views_mut();
-        views.add_view(
-            "Board",
-            ViewLayout::Board {
-                group_by: Some(property),
-            },
-        );
-        // Removing only fails for an unknown or last view.
-        let _ = views.remove_view(view);
-        return;
-    }
+    let id_of = |index: usize| ids.get(index).copied().flatten();
     let property_of = |column: ImportedColumn| match column {
         ImportedColumn::Title => Some(title),
-        ImportedColumn::Property(index) => ids.get(index).copied().flatten(),
+        ImportedColumn::Property(index) => id_of(index),
     };
-    let mut views = database.views_mut();
-    // Both only fail for an unknown view or property, or a width that
-    // isn't a number: none can happen here.
-    for &(column, direction) in &imported.sorts {
-        if let Some(property) = property_of(column) {
-            let _ = views.set_sort(view, property, direction);
+    for (place, view) in imported.views.iter().enumerate() {
+        let layout = match view.layout {
+            ImportedLayout::Table => ViewLayout::Table,
+            ImportedLayout::Gallery => ViewLayout::Gallery,
+            ImportedLayout::Board { group_by } => ViewLayout::Board {
+                group_by: group_by.and_then(id_of),
+            },
+        };
+        let mut views = database.views_mut();
+        let view_id = if place == 0 {
+            // A property a board can't be grouped by leaves it its usual one.
+            if views.set_view_layout(first, layout).is_err() {
+                let _ = views.set_view_layout(first, ViewLayout::Board { group_by: None });
+            }
+            first
+        } else {
+            views.add_view(layout.label(), layout)
+        };
+        // The calls below only fail for an unknown view or property, the
+        // title where it can't be, or a width that isn't a number.
+        if let Some(name) = &view.name {
+            let _ = views.rename_view(view_id, name.clone());
         }
-    }
-    for &(column, width) in &imported.column_widths {
-        if let Some(property) = property_of(column) {
-            let _ = views.set_column_width(view, property, width);
+        for &(column, direction) in &view.sorts {
+            if let Some(property) = property_of(column) {
+                let _ = views.set_sort(view_id, property, direction);
+            }
+        }
+        for (column, condition) in &view.filters {
+            let added = property_of(*column).map(|property| {
+                views.add_filter(
+                    view_id,
+                    Filter {
+                        property,
+                        condition: condition.clone(),
+                    },
+                )
+            });
+            if !matches!(added, Some(Ok(_))) {
+                note(notes, "a filter that doesn't fit its property was left out");
+            }
+        }
+        for &(column, width) in &view.column_widths {
+            if let Some(property) = property_of(column) {
+                let _ = views.set_column_width(view_id, property, width);
+            }
+        }
+        for property in view.order.iter().copied().filter_map(id_of) {
+            let _ = views.move_property(view_id, property, None);
+        }
+        for property in view.hidden.iter().copied().filter_map(id_of) {
+            let _ = views.set_property_hidden(view_id, property, true);
         }
     }
 }

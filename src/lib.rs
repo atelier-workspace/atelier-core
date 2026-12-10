@@ -93,8 +93,9 @@ pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportRep
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
 pub use import::{
     ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedColumn, ImportedDatabase,
-    ImportedDocument, ImportedIcon, ImportedKind, ImportedPage, ImportedProperty, ImportedRow,
-    ImportedTree, closest_symbol, read_database_content, read_page_content, read_page_export,
+    ImportedDocument, ImportedIcon, ImportedKind, ImportedLayout, ImportedPage, ImportedProperty,
+    ImportedRow, ImportedTree, ImportedView, closest_symbol, read_database_content,
+    read_page_content, read_page_export,
 };
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{
