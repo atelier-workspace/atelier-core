@@ -4,7 +4,9 @@
 //! - A field of a type Atelier doesn't have becomes text, or is left out,
 //!   with a note.
 //! - A checklist becomes to-dos at the top of its row's page.
-//! - Only the first view's sorts, column widths and board grouping are kept.
+//! - Every view is kept, with its sorts, its filters, its hidden columns and
+//!   its columns' order and widths. Calendar, list and chart views become
+//!   tables.
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,11 +14,14 @@ use jiff::tz::TimeZone;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::super::{ExportFiles, ImportedColumn, ImportedDatabase, ImportedProperty, ImportedRow};
+use super::super::{
+    ExportFiles, ImportedColumn, ImportedDatabase, ImportedLayout, ImportedProperty, ImportedRow,
+    ImportedView,
+};
 use super::local_file;
 use crate::database::{
-    NumberFormat, NumberStyle, OptionColor, PropertyType, PropertyValue, SelectOption,
-    SortDirection,
+    DateTarget, FilterCondition, NumberFormat, NumberStyle, OptionColor, PropertyType,
+    PropertyValue, SelectOption, SortDirection,
 };
 use crate::dates::{CalendarDate, TimeOfDay};
 use crate::ids::SelectOptionId;
@@ -88,8 +93,10 @@ pub(super) struct Row {
 #[serde(default)]
 struct DatabaseView {
     id: String,
-    /// 1 for a board.
+    name: String,
+    /// 0 table, 1 board, 2 calendar, 3 chart, 4 list, 5 gallery.
     layout: i64,
+    filters: Vec<Value>,
     row_orders: Vec<Reference>,
     field_orders: Vec<Reference>,
     field_settings: HashMap<String, Value>,
@@ -103,19 +110,24 @@ struct Reference {
 }
 
 impl DatabaseFile {
-    /// The view whose settings the database takes: the first of `wanted`
-    /// it has, or else its first.
-    fn view<'a>(&'a self, wanted: &[String]) -> Option<&'a DatabaseView> {
-        wanted
+    /// The views to import: those of `wanted` it has, in that order, or
+    /// else its first.
+    fn views_in<'a>(&'a self, wanted: &[String]) -> Vec<&'a DatabaseView> {
+        let mut views: Vec<&DatabaseView> = wanted
             .iter()
-            .find_map(|id| self.views.iter().find(|view| view.id == *id))
-            .or_else(|| self.views.first())
+            .filter_map(|id| self.views.iter().find(|view| view.id == *id))
+            .collect();
+        if views.is_empty() {
+            views.extend(self.views.first());
+        }
+        views
     }
 
     /// Puts the rows in the order of the view.
     pub fn order_rows(&mut self, wanted: &[String]) {
         let places: HashMap<String, usize> = self
-            .view(wanted)
+            .views_in(wanted)
+            .first()
             .into_iter()
             .flat_map(|view| &view.row_orders)
             .enumerate()
@@ -191,7 +203,7 @@ pub(super) fn read(
     around: &Surroundings,
 ) -> ImportedDatabase {
     let mut notes = Vec::new();
-    let view = database.view(around.views);
+    let views = database.views_in(around.views);
     let title_name = database
         .fields
         .iter()
@@ -200,13 +212,8 @@ pub(super) fn read(
 
     // The view's order of the fields; those it doesn't list come last.
     let mut fields: Vec<&Field> = database.fields.iter().filter(|f| !f.is_primary).collect();
-    if let Some(view) = view {
-        fields.sort_by_key(|field| {
-            view.field_orders
-                .iter()
-                .position(|kept| kept.id == field.id)
-                .unwrap_or(usize::MAX)
-        });
+    if let Some(view) = views.first() {
+        fields.sort_by_key(|field| place_in(&view.field_orders, &field.id));
     }
     let columns: Vec<Column> = fields
         .into_iter()
@@ -249,36 +256,10 @@ pub(super) fn read(
             .position(|column| column.field.id == field_id)
             .map(ImportedColumn::Property)
     };
-    let mut sorts = Vec::new();
-    let mut column_widths = Vec::new();
-    let mut board_column = None;
-    if let Some(view) = view {
-        for sort in &view.sorts {
-            if let Some(column) = sort["field_id"].as_str().and_then(place_of) {
-                let direction = match sort["condition"].as_i64() {
-                    Some(1) => SortDirection::Descending,
-                    _ => SortDirection::Ascending,
-                };
-                sorts.push((column, direction));
-            }
-        }
-        for (field_id, settings) in &view.field_settings {
-            if let (Some(column), Some(width)) = (place_of(field_id), settings["width"].as_f64()) {
-                column_widths.push((column, width as f32));
-            }
-        }
-        if view.layout == 1 {
-            board_column = view
-                .group_settings
-                .iter()
-                .find_map(|group| group["field_id"].as_str())
-                .and_then(place_of)
-                .and_then(|column| match column {
-                    ImportedColumn::Property(place) => Some(place),
-                    ImportedColumn::Title => None,
-                });
-        }
-    }
+    let views = views
+        .into_iter()
+        .map(|view| view_of(view, &columns, &place_of, &mut notes))
+        .collect();
 
     let mut names = HashSet::from([title_name.to_lowercase()]);
     let properties = columns
@@ -302,11 +283,178 @@ pub(super) fn read(
         title_name,
         properties,
         rows: imported_rows,
-        sorts,
-        column_widths,
-        board_column,
+        views,
         notes,
     }
+}
+
+/// Where a view's order puts a field; those it doesn't list come last.
+fn place_in(order: &[Reference], field: &str) -> usize {
+    order
+        .iter()
+        .position(|kept| kept.id == field)
+        .unwrap_or(usize::MAX)
+}
+
+/// What Atelier keeps of one view. `place_of` finds the column of a field.
+fn view_of(
+    view: &DatabaseView,
+    columns: &[Column],
+    place_of: &impl Fn(&str) -> Option<ImportedColumn>,
+    notes: &mut Vec<String>,
+) -> ImportedView {
+    let property_of = |field: &str| match place_of(field) {
+        Some(ImportedColumn::Property(place)) => Some(place),
+        _ => None,
+    };
+    let layout = match view.layout {
+        0 => ImportedLayout::Table,
+        1 => ImportedLayout::Board {
+            group_by: view
+                .group_settings
+                .iter()
+                .find_map(|group| group["field_id"].as_str())
+                .and_then(property_of),
+        },
+        5 => ImportedLayout::Gallery,
+        _ => {
+            note(notes, "calendar, list and chart views became tables");
+            ImportedLayout::Table
+        }
+    };
+    let sorts = view
+        .sorts
+        .iter()
+        .filter_map(|sort| {
+            let column = place_of(sort["field_id"].as_str()?)?;
+            let direction = match sort["condition"].as_i64() {
+                Some(1) => SortDirection::Descending,
+                _ => SortDirection::Ascending,
+            };
+            Some((column, direction))
+        })
+        .collect();
+    let mut filters = Vec::new();
+    for filter in &view.filters {
+        read_filter(filter, columns, place_of, &mut filters, notes);
+    }
+    let mut column_widths = Vec::new();
+    let mut hidden = Vec::new();
+    for (field, settings) in &view.field_settings {
+        if let (Some(column), Some(width)) = (place_of(field), settings["width"].as_f64()) {
+            column_widths.push((column, width as f32));
+        }
+        // 2 is "always hidden".
+        if settings["visibility"] == 2 {
+            hidden.extend(property_of(field));
+        }
+    }
+    hidden.sort_unstable();
+    // Every property, so the ones the view doesn't list stay last.
+    let mut order: Vec<usize> = (0..columns.len()).collect();
+    order.sort_by_key(|&place| place_in(&view.field_orders, &columns[place].field.id));
+    ImportedView {
+        name: Some(view.name.clone()).filter(|name| !name.is_empty()),
+        layout,
+        sorts,
+        filters,
+        column_widths,
+        hidden,
+        order,
+    }
+}
+
+/// Adds a filter to a view's. A group of filters all to pass is opened; a
+/// group of which one is enough can't be kept.
+fn read_filter(
+    filter: &Value,
+    columns: &[Column],
+    place_of: &impl Fn(&str) -> Option<ImportedColumn>,
+    filters: &mut Vec<(ImportedColumn, FilterCondition)>,
+    notes: &mut Vec<String>,
+) {
+    match filter["ty"].as_i64() {
+        Some(1) => {
+            for child in filter["children"].as_array().into_iter().flatten() {
+                read_filter(child, columns, place_of, filters, notes);
+            }
+            return;
+        }
+        Some(2) => {
+            note(notes, "filters joined by “or” were left out");
+            return;
+        }
+        _ => {}
+    }
+    let column = filter["field_id"].as_str().and_then(place_of);
+    let condition = column.and_then(|column| {
+        let (kind, options) = match column {
+            ImportedColumn::Title => (None, None),
+            ImportedColumn::Property(place) => {
+                let column = &columns[place];
+                (Some(column.field.field_type), Some(&column.options))
+            }
+        };
+        condition_of(
+            kind.unwrap_or(field_type::TEXT),
+            filter["condition"].as_i64()?,
+            filter["content"].as_str().unwrap_or_default(),
+            options,
+        )
+    });
+    match (column, condition) {
+        (Some(column), Some(condition)) => filters.push((column, condition)),
+        _ => note(notes, "a filter Atelier doesn't have was left out"),
+    }
+}
+
+/// The Atelier condition for a condition number of a field type.
+fn condition_of(
+    kind: i64,
+    condition: i64,
+    content: &str,
+    options: Option<&HashMap<String, SelectOptionId>>,
+) -> Option<FilterCondition> {
+    let text = || content.to_string();
+    let chosen = || -> Vec<SelectOptionId> {
+        content
+            .split(',')
+            .filter_map(|id| options?.get(id).copied())
+            .collect()
+    };
+    let number = || content.trim().parse::<f64>().ok();
+    let day = || {
+        let written: Value = serde_json::from_str(content).ok()?;
+        date_at(&written["timestamp"], false).map(DateTarget::Day)
+    };
+    Some(match (kind, condition) {
+        (field_type::TEXT | field_type::URL, 0) => FilterCondition::TextIs(text()),
+        (field_type::TEXT | field_type::URL, 2) => FilterCondition::TextContains(text()),
+        (field_type::TEXT | field_type::URL, 3) => FilterCondition::TextDoesNotContain(text()),
+        (field_type::TEXT | field_type::URL, 6) => FilterCondition::IsEmpty,
+        (field_type::TEXT | field_type::URL, 7) => FilterCondition::IsNotEmpty,
+        (field_type::NUMBER, 0) => FilterCondition::NumberEquals(number()),
+        (field_type::NUMBER, 2) => FilterCondition::NumberGreaterThan(number()),
+        (field_type::NUMBER, 3) => FilterCondition::NumberLessThan(number()),
+        (field_type::NUMBER, 6) => FilterCondition::IsEmpty,
+        (field_type::NUMBER, 7) => FilterCondition::IsNotEmpty,
+        (field_type::SELECT | field_type::MULTI_SELECT, 0 | 2) => {
+            FilterCondition::IsAnyOf(chosen())
+        }
+        (field_type::SELECT | field_type::MULTI_SELECT, 1 | 3) => {
+            FilterCondition::IsNoneOf(chosen())
+        }
+        (field_type::SELECT | field_type::MULTI_SELECT, 4) => FilterCondition::IsEmpty,
+        (field_type::SELECT | field_type::MULTI_SELECT, 5) => FilterCondition::IsNotEmpty,
+        (field_type::CHECKBOX, 0) => FilterCondition::IsChecked(true),
+        (field_type::CHECKBOX, 1) => FilterCondition::IsChecked(false),
+        (field_type::DATE, 0) => FilterCondition::DateIs(day()),
+        (field_type::DATE, 1) => FilterCondition::DateBefore(day()),
+        (field_type::DATE, 2) => FilterCondition::DateAfter(day()),
+        (field_type::DATE, 3) => FilterCondition::DateOnOrBefore(day()),
+        (field_type::DATE, 4) => FilterCondition::DateOnOrAfter(day()),
+        _ => return None,
+    })
 }
 
 /// The property a field becomes; `None` for a checklist, which goes to the

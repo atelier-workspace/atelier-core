@@ -41,7 +41,8 @@ mod workspace_backup;
 
 pub use archive::ExportFiles;
 pub use database_content::{
-    ImportedColumn, ImportedDatabase, ImportedProperty, ImportedRow, read_database_content,
+    ImportedColumn, ImportedDatabase, ImportedLayout, ImportedProperty, ImportedRow, ImportedView,
+    read_database_content,
 };
 pub(crate) use html_export::HtmlExportReader;
 pub use icons::{IMPORT_SYMBOLS, closest_symbol};

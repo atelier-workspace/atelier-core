@@ -6,7 +6,9 @@ use super::frontmatter::{self, Frontmatter};
 use super::inline::date_at_start;
 use crate::database::{OptionColor, PropertyType, PropertyValue, SelectOption};
 use crate::dates::{Reminder, TimeOfDay};
-use crate::import::{ImportedDatabase, ImportedProperty, ImportedRow};
+use crate::import::{
+    ImportedDatabase, ImportedLayout, ImportedProperty, ImportedRow, ImportedView,
+};
 
 /// The colours given to the columns, in turn.
 const COLUMN_COLORS: [OptionColor; 5] = [
@@ -172,9 +174,11 @@ impl Board {
             title_name: "Name".to_string(),
             properties,
             rows,
-            sorts: Vec::new(),
-            column_widths: Vec::new(),
-            board_column: Some(0),
+            views: vec![ImportedView {
+                name: Some("Board".to_string()),
+                layout: ImportedLayout::Board { group_by: Some(0) },
+                ..ImportedView::default()
+            }],
             notes: vec!["a board became a database shown in columns".to_string()],
         }
     }

@@ -238,9 +238,7 @@ impl ImportReader for WorkspaceBackupReader {
                 title_name: "Name".to_string(),
                 properties: Vec::new(),
                 rows: Vec::new(),
-                sorts: Vec::new(),
-                column_widths: Vec::new(),
-                board_column: None,
+                views: Vec::new(),
                 notes: vec!["its content isn't in the backup".to_string()],
             };
         };
@@ -302,9 +300,6 @@ impl ImportReader for WorkspaceBackupReader {
 
     fn closing_notes(&self, _tree: &ImportedTree) -> Vec<String> {
         let mut notes = vec!["a backup doesn't hold the pages in the bin".to_string()];
-        if !self.databases.is_empty() {
-            notes.push("each database kept one view for now".to_string());
-        }
         if self.chats_left_out > 0 {
             notes.push(format!("chats weren't imported: {}", self.chats_left_out));
         }
@@ -332,9 +327,7 @@ impl WorkspaceBackupReader {
         tree.documents[place].kind = ImportedKind::Database;
         self.database_documents
             .insert(database_id.to_string(), tree.documents[place].id);
-        // A container's views are its children; a lone view is its own.
-        let mut views = index.views[id].children.clone();
-        views.push(id.to_string());
+        let views = views_of(index, id, database_id);
         let found = index
             .views
             .iter()
@@ -370,6 +363,43 @@ impl WorkspaceBackupReader {
         }
         self.databases.insert(place, Database { file, views });
     }
+}
+
+/// The views of the database shown by `id`: a container's are its children,
+/// in order; then come its other views, oldest first. The views made to show
+/// it inside a page are left out.
+fn views_of(index: &Index, id: &str, database_id: &str) -> Vec<String> {
+    let belongs = |view: &View, settings: &Value| {
+        view.layout != PAGE_LAYOUT
+            && settings["database_id"] == database_id
+            && settings["is_database_container"] != true
+    };
+    let mut views: Vec<String> = index.views[id]
+        .children
+        .iter()
+        .filter(|child| {
+            index
+                .views
+                .get(*child)
+                .is_some_and(|view| belongs(view, &view.settings()))
+        })
+        .cloned()
+        .collect();
+    let mut others: Vec<(i64, &String)> = index
+        .views
+        .iter()
+        .filter(|(other, view)| {
+            let settings = view.settings();
+            belongs(view, &settings) && settings["embedded"] != true && !views.contains(other)
+        })
+        .map(|(other, view)| (view.created_at, other))
+        .collect();
+    others.sort_unstable();
+    views.extend(others.into_iter().map(|(_, other)| other.clone()));
+    if views.is_empty() {
+        views.push(id.to_string());
+    }
+    views
 }
 
 /// Which view stands for each database: its container, else a view of its

@@ -6,7 +6,7 @@ use crate::block::{BlockKind, INLINE_OBJECT_CHARACTER, TextStyle};
 use crate::test_support::zip_of;
 use crate::{
     ExportFiles, ImportDestination, ImportError, ImportJob, ImportReport, PageIcon, PropertyValue,
-    Workspace,
+    ViewLayout, Workspace,
 };
 
 const WORKSPACE: &str = "workspace";
@@ -296,7 +296,7 @@ fn database_backup(layout: u32) -> ExportFiles {
         "one",
         r#"{"database_id":"db","is_database_container":true}"#,
     );
-    container["children"] = json!(["table"]);
+    container["children"] = json!(["table", "board", "days"]);
     let (row_view, mut row_page) = view("written", WORKSPACE, "", 0, &[]);
     row_page["extra"] = json!(r#"{"row_document":{"source":{"row_id":"r1"}}}"#);
     let options = json!({"content": json!({"options": [
@@ -328,8 +328,22 @@ fn database_backup(layout: u32) -> ExportFiles {
             }).to_string())),
             "link": cell(json!(["r1"])),
         }}],
-        "views": [{"id": "table", "layout": 0,
-                   "sorts": [{"field_id": "count", "condition": 1}]}],
+        "views": [
+            {"id": "table", "name": "All", "layout": 0,
+             "sorts": [{"field_id": "count", "condition": 1}],
+             "filters": [
+                 {"field_id": "title", "condition": 2, "content": "fir", "ty": 0},
+                 {"ty": 1, "children": [
+                     {"field_id": "one", "condition": 0, "content": "a", "ty": 0},
+                 ]},
+                 {"ty": 2, "children": []},
+             ],
+             "field_settings": {"many": {"visibility": 2}, "one": {"width": 150}}},
+            {"id": "board", "name": "By pick", "layout": 1,
+             "group_settings": [{"field_id": "one"}],
+             "field_orders": [{"id": "count"}, {"id": "one"}]},
+            {"id": "days", "name": "Days", "layout": 2},
+        ],
     })
     .to_string();
     let row_file = page_file(vec![written("paragraph", "Inside the row")]).to_string();
@@ -339,6 +353,8 @@ fn database_backup(layout: u32) -> ExportFiles {
             view("one", WORKSPACE, "One", 0, &["base"]),
             (base, container),
             database("table", "base", r#"{"database_id":"db"}"#),
+            database("board", "base", r#"{"database_id":"db"}"#),
+            database("days", "base", r#"{"database_id":"db"}"#),
             (row_view, row_page),
         ],
         vec![("one", page_file(vec![grid]))],
@@ -397,6 +413,53 @@ fn a_database_is_imported_once_with_its_values_and_its_rows_pages() {
             (BlockKind::Paragraph, "Inside the row"),
         ]
     );
+}
+
+#[test]
+fn every_view_keeps_its_name_layout_sorts_filters_and_columns() {
+    let (workspace, report) = import(database_backup(1));
+    let base = workspace.page(report.created[1]).unwrap();
+    let database = base.database.as_ref().unwrap();
+    let id_of = |name: &str| {
+        let properties = database.source().properties();
+        properties.iter().find(|p| p.name == name).unwrap().id
+    };
+    let [all, board, days] = database.views() else {
+        panic!("three views: {:?}", database.views());
+    };
+    assert_eq!(
+        [&all.name, &board.name, &days.name],
+        ["All", "By pick", "Days"]
+    );
+    assert_eq!(all.layout, ViewLayout::Table);
+    assert_eq!(all.sorts[0].property, id_of("Count"));
+    let filtered: Vec<_> = all.filters.iter().map(|filter| filter.property).collect();
+    assert_eq!(filtered, [id_of("Name"), id_of("Pick")]);
+    assert_eq!(all.hidden_properties, [id_of("Tags")]);
+    assert_eq!(all.column_width(id_of("Pick")), Some(150.));
+    assert_eq!(
+        board.layout,
+        ViewLayout::Board {
+            group_by: Some(id_of("Pick"))
+        }
+    );
+    let first_two: Vec<_> = database
+        .source()
+        .ordered_properties(board)
+        .skip(1)
+        .take(2)
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(first_two, ["Count", "Pick"]);
+    assert_eq!(days.layout, ViewLayout::Table);
+    let notes = &report
+        .pages
+        .iter()
+        .find(|page| page.page == base.id)
+        .unwrap()
+        .notes;
+    assert!(notes.contains(&"filters joined by “or” were left out".to_string()));
+    assert!(notes.contains(&"calendar, list and chart views became tables".to_string()));
 }
 
 #[test]

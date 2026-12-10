@@ -34,8 +34,8 @@ use scraper::{ElementRef, Html};
 use super::page_content::{date_of, id_in_file_name, percent_decode, resolve};
 use super::{ExportFiles, ImportedTree};
 use crate::database::{
-    Currency, NumberFormat, NumberStyle, OptionColor, PropertyType, PropertyValue, SelectOption,
-    SortDirection, StatusGroup, StatusOption,
+    Currency, FilterCondition, NumberFormat, NumberStyle, OptionColor, PropertyType, PropertyValue,
+    SelectOption, SortDirection, StatusGroup, StatusOption,
 };
 use crate::ids::SelectOptionId;
 
@@ -52,6 +52,43 @@ pub enum ImportedColumn {
     Property(usize),
 }
 
+/// How an imported view shows its rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportedLayout {
+    /// A table.
+    #[default]
+    Table,
+    /// Cards.
+    Gallery,
+    /// Columns of cards.
+    Board {
+        /// The property whose options make the columns (an index in
+        /// [`ImportedDatabase::properties`]), `None` for the usual one.
+        group_by: Option<usize>,
+    },
+}
+
+/// One view of an imported database.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImportedView {
+    /// Its name, `None` for the name a new view has.
+    pub name: Option<String>,
+    /// How it shows the rows.
+    pub layout: ImportedLayout,
+    /// Its sorts, most important first.
+    pub sorts: Vec<(ImportedColumn, SortDirection)>,
+    /// A row is shown only if it passes all of these.
+    pub filters: Vec<(ImportedColumn, FilterCondition)>,
+    /// The widths of its resized columns, in pixels. They may be outside
+    /// the bounds a view accepts.
+    pub column_widths: Vec<(ImportedColumn, f32)>,
+    /// The properties it hides (indexes in
+    /// [`ImportedDatabase::properties`]).
+    pub hidden: Vec<usize>,
+    /// Its order of all the properties, when it has its own.
+    pub order: Vec<usize>,
+}
+
 /// A database of an export, read: what the writer needs to fill it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedDatabase {
@@ -61,15 +98,9 @@ pub struct ImportedDatabase {
     pub properties: Vec<ImportedProperty>,
     /// Its rows, in order.
     pub rows: Vec<ImportedRow>,
-    /// The sorts of its table view, most important first.
-    pub sorts: Vec<(ImportedColumn, SortDirection)>,
-    /// The widths of its table view's resized columns, in pixels. They may
-    /// be outside the bounds a view accepts.
-    pub column_widths: Vec<(ImportedColumn, f32)>,
-    /// The property whose options make the columns of a board, when the
-    /// database is shown as one instead of a table (an index in
-    /// `properties`).
-    pub board_column: Option<usize>,
+    /// Its views, in order. Empty keeps the single table of a new
+    /// database.
+    pub views: Vec<ImportedView>,
     /// What was converted or left out, each once.
     pub notes: Vec<String>,
 }
@@ -391,13 +422,20 @@ pub fn read_database_content(
     let column_widths = table.map_or_else(Vec::new, |table| {
         resized_widths(table, column_named, &mut notes)
     });
+    let views = if sorts.is_empty() && column_widths.is_empty() {
+        Vec::new()
+    } else {
+        vec![ImportedView {
+            sorts,
+            column_widths,
+            ..ImportedView::default()
+        }]
+    };
     ImportedDatabase {
         title_name,
         properties,
         rows: imported_rows,
-        sorts,
-        column_widths,
-        board_column: None,
+        views,
         notes,
     }
 }
