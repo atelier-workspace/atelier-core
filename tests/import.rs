@@ -242,6 +242,7 @@ fn importing_a_whole_workspace_creates_its_pages_files_and_databases() {
         [
             "About Sample Person",
             "Empty database",
+            "Import report",
             "Memories",
             "Page imbrication",
             "People",
@@ -293,8 +294,11 @@ fn importing_a_whole_workspace_creates_its_pages_files_and_databases() {
             .notes
             .contains(&"tabs became toggles".to_string())
     );
-    // The top level, 4 sub-pages and 4 database rows.
-    assert_eq!(report.created.len(), workspace.root_documents().len() + 8);
+    // The top level (less the report), 4 sub-pages and 4 database rows.
+    assert_eq!(
+        report.created.len(),
+        workspace.root_documents().len() - 1 + 8
+    );
 }
 
 #[test]
@@ -473,7 +477,8 @@ fn an_import_job_works_a_little_at_a_time_and_counts_its_progress() {
     // Nothing reaches the tree before the end.
     assert!(workspace.root_documents().is_empty());
     let report = job.finish(&mut workspace);
-    assert_eq!(workspace.root_documents().len(), 8);
+    // Eight imported at the top level, then the report.
+    assert_eq!(workspace.root_documents().len(), 9);
     assert_eq!(report.created.len(), 16);
     assert_eq!(workspace.validate(), Ok(()));
 }
@@ -494,7 +499,11 @@ fn a_page_export_can_go_under_a_page() {
     assert_eq!(workspace.root_documents(), [notes]);
     let sample = report.created[0];
     assert_eq!(workspace.info(sample).unwrap().parent, Some(notes));
-    assert_eq!(workspace.info(notes).unwrap().children, [sample]);
+    let report_page = report.report_page.unwrap();
+    assert_eq!(
+        workspace.info(notes).unwrap().children,
+        [sample, report_page]
+    );
 }
 
 #[test]

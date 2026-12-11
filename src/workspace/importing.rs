@@ -25,9 +25,11 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use super::import_report::report_page;
 use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::database::{Database, Filter, View, ViewLayout};
+use crate::dates::CalendarDate;
 use crate::ids::{DocumentId, PropertyId};
 use crate::import::{
     COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
@@ -47,6 +49,10 @@ pub struct ImportReport {
     pub pages: Vec<ImportedPageNotes>,
     /// What concerns the whole import, not one page.
     pub notes: Vec<String>,
+    /// The page the import wrote about its conversions (ADR 0062), not
+    /// counted in [`ImportReport::created`]; `None` when there was nothing
+    /// to report.
+    pub report_page: Option<DocumentId>,
 }
 
 /// The conversions made on one imported page.
@@ -249,6 +255,7 @@ impl ImportJob {
                 created: Vec::new(),
                 pages: Vec::new(),
                 notes: vec!["the workspace is read-only: nothing was imported".to_string()],
+                report_page: None,
             };
         }
         while !self.work(
@@ -721,7 +728,28 @@ impl ImportWriter {
                 .iter()
                 .position(|&created| created == notes.page)
         });
+        self.add_report_page(workspace, destination);
         self.report
+    }
+
+    /// Writes the report as a page of the workspace, next to what was
+    /// imported: last under `destination`, or last at the top level.
+    fn add_report_page(&mut self, workspace: &mut Workspace, destination: Option<DocumentId>) {
+        let Some(mut page) = report_page(&self.report, CalendarDate::today()) else {
+            return;
+        };
+        page.parent = destination;
+        let page_id = page.id;
+        workspace.remember_before_change(page_id);
+        if destination.is_none() {
+            workspace.root_documents.push(page_id);
+            workspace.root_order_changed = true;
+        }
+        workspace.add_loaded_page(page);
+        if let Some(destination) = destination {
+            workspace.edit_page(destination, |parent| parent.append_page_block(page_id));
+        }
+        self.report.report_page = Some(page_id);
     }
 }
 
@@ -978,6 +1006,60 @@ mod tests {
         assert_eq!(page.blocks[1].text, "Hello");
     }
 
+    /// A page whose link to a page placed elsewhere is reported, imported
+    /// at `destination`.
+    fn import_with_a_conversion(
+        workspace: &mut Workspace,
+        destination: ImportDestination,
+    ) -> ImportReport {
+        let notes = format!("Notes {NOTES}.html");
+        let html = format!(
+            r#"<article><h1 class="page-title">Notes</h1><div class="page-body"><figure class="link-to-page"><a data-notion-page-id="{DUNE}">Other</a></figure></div></article>"#
+        );
+        let other = format!("Other {DUNE}.html");
+        let mut export = ExportFiles::new();
+        export
+            .add_zip_bytes(
+                zip_of(&[(notes.as_str(), html.as_bytes()), (other.as_str(), b"")]),
+                "export.zip",
+            )
+            .unwrap();
+        ImportJob::new(export, destination)
+            .unwrap()
+            .finish(workspace)
+    }
+
+    #[test]
+    fn the_report_of_an_import_under_a_page_goes_last_under_it() {
+        let mut workspace = Workspace::new();
+        let destination = workspace.create_page("Home");
+        let report =
+            import_with_a_conversion(&mut workspace, ImportDestination::Under(destination));
+        assert_eq!(workspace.validate(), Ok(()));
+        let report_page = report.report_page.unwrap();
+        assert!(!report.created.contains(&report_page));
+        assert_eq!(
+            workspace.info(destination).unwrap().children.last(),
+            Some(&report_page)
+        );
+        let last = workspace.page(destination).unwrap().blocks.last().unwrap();
+        assert_eq!(last.kind, BlockKind::Page { page: report_page });
+    }
+
+    #[test]
+    fn one_undo_takes_the_report_back_with_the_import() {
+        let mut workspace = Workspace::new();
+        let caret = crate::PageCaret {
+            page: DocumentId::new(),
+            caret: crate::Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, crate::EditKind::Other);
+        let report = import_with_a_conversion(&mut workspace, ImportDestination::TopLevel);
+        assert!(report.report_page.is_some());
+        workspace.undo(caret);
+        assert!(workspace.root_documents().is_empty());
+    }
+
     #[test]
     fn a_database_shown_in_its_page_moves_to_the_top_level_as_made_in_a_page() {
         let notes = format!("Notes {NOTES}.html");
@@ -1001,10 +1083,14 @@ mod tests {
         let report = workspace.import_export(export).unwrap();
         assert_eq!(workspace.validate(), Ok(()));
         let [notes_id, books_id] = [report.created[0], report.created[1]];
-        assert_eq!(workspace.root_documents(), [notes_id, books_id]);
+        let report_page = report.report_page.unwrap();
+        assert_eq!(
+            workspace.root_documents(),
+            [notes_id, books_id, report_page]
+        );
         assert!(workspace.info(books_id).unwrap().made_in_a_page);
         // The sidebar shows it through the page only.
-        assert_eq!(workspace.top_level_in_sidebar(), [notes_id]);
+        assert_eq!(workspace.top_level_in_sidebar(), [notes_id, report_page]);
         let page = workspace.page(notes_id).unwrap();
         assert_eq!(
             page.blocks[1].kind,

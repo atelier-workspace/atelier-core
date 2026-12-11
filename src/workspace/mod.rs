@@ -43,6 +43,7 @@ mod database_views;
 mod databases;
 mod favourites;
 mod history;
+mod import_report;
 mod importing;
 mod invariants;
 mod links;

@@ -158,7 +158,11 @@ fn spaces_and_their_pages_keep_their_places_and_names() {
         &[],
     ));
     let [space, page, sub] = [0, 1, 2].map(|index| workspace.page(report.created[index]).unwrap());
-    assert_eq!(workspace.root_documents(), [space.id]);
+    // The import's report comes after what it imported.
+    assert_eq!(
+        workspace.root_documents(),
+        [space.id, report.report_page.unwrap()]
+    );
     assert_eq!(space.blocks[0].text, "General");
     assert_eq!(page.parent, Some(space.id));
     assert_eq!(page.icon, Some(PageIcon::emoji("🌟")));

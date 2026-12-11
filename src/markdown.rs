@@ -40,6 +40,7 @@
 
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::ids::DocumentId;
+use crate::internal_link::is_internal_address;
 use crate::page::Page;
 
 /// Writes blocks as Markdown, one line per block. The shallowest blocks
@@ -338,6 +339,8 @@ fn style_markers(style: &TextStyle) -> Option<(String, String)> {
         TextStyle::Italic => same("*"),
         TextStyle::Strikethrough => same("~~"),
         TextStyle::Code => same("`"),
+        // An address inside Atelier leads nowhere outside: the text alone.
+        TextStyle::Link { url } if is_internal_address(url) => None,
         TextStyle::Link { url } => Some(("[".to_string(), format!("]({url})"))),
         // Objects are written by `with_inline_objects`.
         TextStyle::Underline
@@ -1007,6 +1010,18 @@ mod tests {
         assert_eq!(blocks[0].marks.len(), 1);
         assert_eq!(blocks[1].text, "**not bold**", "code keeps its markers");
         assert!(blocks[1].marks.is_empty());
+    }
+
+    #[test]
+    fn a_link_inside_atelier_is_written_as_its_text_alone() {
+        let mut block = Block::new(BlockKind::Paragraph, "Trip");
+        block.marks = vec![TextMark::new(
+            0..4,
+            TextStyle::Link {
+                url: crate::internal_link::document_address(crate::DocumentId::new()),
+            },
+        )];
+        assert_eq!(blocks_to_markdown(&[block]).trim_end(), "Trip");
     }
 
     #[test]

@@ -61,6 +61,7 @@ mod dates;
 mod export;
 mod ids;
 mod import;
+mod internal_link;
 mod markdown;
 mod page;
 mod search;
@@ -97,6 +98,7 @@ pub use import::{
     ImportedRow, ImportedTree, ImportedView, closest_symbol, read_database_content,
     read_page_content, read_page_export,
 };
+pub use internal_link::{document_address, is_internal_address, linked_document};
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{
     BlockPlace, COVER_POSITION_MAX, CoverPattern, InvariantError, Page, PageCover, PageIcon,
