@@ -5,7 +5,9 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::super::{ExportFiles, ImportedBlock, ImportedDatabase, ImportedTree};
+use super::super::{
+    ExportFiles, ImportedBlock, ImportedDatabase, ImportedNote, ImportedTree, add_imported_note,
+};
 use super::List;
 use super::markup::{self, DATE_ID, Parsed, text_of};
 use super::views;
@@ -25,7 +27,7 @@ pub(super) struct PageReading<'a> {
     /// The path in the export of each file's content, by the file's id.
     pub files: &'a HashMap<String, String>,
     pub blocks: Vec<ImportedBlock>,
-    pub notes: Vec<String>,
+    pub notes: Vec<ImportedNote>,
 }
 
 impl PageReading<'_> {
@@ -275,9 +277,11 @@ impl PageReading<'_> {
             self.note("a list of objects that aren't in a database was left out");
             return;
         };
-        let mut notes = std::mem::take(&mut self.notes);
+        let mut notes = Vec::new();
         let views = views::read(&block["views"], columns, &mut notes);
-        self.notes = notes;
+        for note in notes {
+            self.note(&note);
+        }
         self.blocks.push(ImportedBlock::DatabaseView {
             database: shown.id,
             depth,
@@ -296,11 +300,16 @@ impl PageReading<'_> {
         self.push_text(BlockKind::Paragraph, parsed, depth);
     }
 
-    /// Adds a note for the report, once.
-    pub fn note(&mut self, note: &str) {
-        if !self.notes.iter().any(|kept| kept == note) {
-            self.notes.push(note.to_string());
-        }
+    /// Notes a conversion of the block about to be added, or something left
+    /// out there.
+    pub fn note(&mut self, message: &str) {
+        let next = self.blocks.len();
+        add_imported_note(&mut self.notes, message, Some(next));
+    }
+
+    /// Notes what concerns the page as a whole.
+    pub fn note_page(&mut self, message: &str) {
+        add_imported_note(&mut self.notes, message, None);
     }
 }
 

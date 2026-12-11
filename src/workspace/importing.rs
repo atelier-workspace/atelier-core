@@ -26,10 +26,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use super::DocumentKind;
+use super::import_report::{excerpt, report_page};
 use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::database::{Database, Filter, View, ViewLayout};
-use crate::ids::{DocumentId, PropertyId};
+use crate::dates::CalendarDate;
+use crate::ids::{BlockId, DocumentId, PropertyId};
 use crate::import::{
     COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
     ImportedColumn, ImportedDatabase, ImportedIcon, ImportedKind, ImportedLayout, ImportedPage,
@@ -49,6 +51,10 @@ pub struct ImportReport {
     pub pages: Vec<ImportedPageNotes>,
     /// What concerns the whole import, not one page.
     pub notes: Vec<String>,
+    /// The page the import wrote about its conversions (ADR 0062), not
+    /// counted in [`ImportReport::created`]; `None` when there was nothing
+    /// to report.
+    pub report_page: Option<DocumentId>,
 }
 
 /// The conversions made on one imported page.
@@ -58,8 +64,25 @@ pub struct ImportedPageNotes {
     pub page: DocumentId,
     /// Its title.
     pub title: String,
-    /// What was converted or left out, each once, as sentences to show.
-    pub notes: Vec<String>,
+    /// What was converted or left out, each sentence once.
+    pub notes: Vec<ReportedNote>,
+}
+
+/// One conversion made on an imported page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedNote {
+    /// What was converted or left out, as a sentence to show.
+    pub message: String,
+    /// The blocks of the page concerned; none for what concerns the page
+    /// as a whole.
+    pub blocks: Vec<BlockId>,
+}
+
+/// A note equals its sentence, wherever it happened.
+impl PartialEq<&str> for ReportedNote {
+    fn eq(&self, message: &&str) -> bool {
+        self.message == *message
+    }
 }
 
 /// Where an import puts the top of its export.
@@ -268,6 +291,7 @@ impl ImportJob {
                 created: Vec::new(),
                 pages: Vec::new(),
                 notes: vec!["the workspace is read-only: nothing was imported".to_string()],
+                report_page: None,
             };
         }
         while !self.work(
@@ -432,7 +456,11 @@ impl ImportWriter {
             database.icon = page_icon(content, &mut notes);
             database.cover = page_cover(workspace, export, content, &mut notes);
             // Its other notes are about blocks, which a database has none of.
-            if content.notes.iter().any(|kept| kept == COMMENTS_NOTE) {
+            if content
+                .notes
+                .iter()
+                .any(|kept| kept.message == COMMENTS_NOTE)
+            {
                 note(&mut notes, COMMENTS_NOTE);
             }
         }
@@ -466,7 +494,7 @@ impl ImportWriter {
             self.property_ids.insert(index, ids);
         }
         self.built.insert(index, database);
-        self.keep_notes(index, title, notes);
+        self.keep_notes(index, title, on_the_page(notes));
     }
 
     fn build_page(&mut self, workspace: &mut Workspace, export: &mut ExportFiles, index: usize) {
@@ -474,7 +502,11 @@ impl ImportWriter {
         let mut notes = Vec::new();
         let content = self.reader.read_page(export, &self.tree, index);
         let content = content.unwrap_or_else(|error| {
-            notes.push(format!("its content couldn't be read: {error}"));
+            add_reported_note(
+                &mut notes,
+                &format!("its content couldn't be read: {error}"),
+                None,
+            );
             ImportedPage {
                 title: document.title.clone(),
                 icon: None,
@@ -483,7 +515,10 @@ impl ImportWriter {
                 notes: Vec::new(),
             }
         });
-        notes.extend(content.notes.iter().cloned());
+        // What the writer converts, to tie to the block it made.
+        let mut converted: Vec<ReportedNote> = Vec::new();
+        // For each position of the content, the last block made so far.
+        let mut anchors: Vec<Option<BlockId>> = Vec::new();
         let children: Vec<usize> = document
             .children
             .iter()
@@ -493,6 +528,7 @@ impl ImportWriter {
         let mut linked_children: HashSet<usize> = HashSet::new();
         let mut blocks = vec![Block::new(BlockKind::Title, content.title.clone())];
         for imported in &content.blocks {
+            let mut raised: Vec<String> = Vec::new();
             match imported {
                 ImportedBlock::Ready(block) => match block.kind {
                     BlockKind::Page { page } => {
@@ -508,7 +544,7 @@ impl ImportWriter {
                                 // A page placed elsewhere: a mention of it.
                                 blocks.push(mention_block(page, block.depth));
                                 note(
-                                    &mut notes,
+                                    &mut raised,
                                     "a link to a page placed elsewhere became a mention",
                                 );
                             }
@@ -522,9 +558,15 @@ impl ImportWriter {
                     is_image,
                     depth,
                 } => {
-                    if let Some(block) =
-                        file_block(workspace, export, path, name, *is_image, *depth, &mut notes)
-                    {
+                    if let Some(block) = file_block(
+                        workspace,
+                        export,
+                        path,
+                        name,
+                        *is_image,
+                        *depth,
+                        &mut raised,
+                    ) {
                         blocks.push(block);
                     }
                 }
@@ -536,31 +578,50 @@ impl ImportWriter {
                     let shown = self
                         .index_with_id(*database)
                         .filter(|&index| self.tree.documents[index].kind == ImportedKind::Database);
-                    let Some(database_index) = shown else {
+                    if let Some(database_index) = shown {
+                        let mut view_block = Block::new(
+                            BlockKind::DatabaseView {
+                                database: *database,
+                            },
+                            "",
+                        )
+                        .at_depth(*depth);
+                        view_block.views = self.block_views(database_index, views, &mut raised);
+                        blocks.push(view_block);
+                        // A database of this page shown in it lives at the top
+                        // level, like one made in a page (ADR 0023).
+                        if children.contains(&database_index)
+                            && !linked_children.contains(&database_index)
+                        {
+                            linked_children.insert(database_index);
+                            self.moved_to_top_level.insert(database_index);
+                        }
+                    } else {
                         note(
-                            &mut notes,
+                            &mut raised,
                             "a database shown in the page isn't in the export",
                         );
-                        continue;
-                    };
-                    let mut view_block = Block::new(
-                        BlockKind::DatabaseView {
-                            database: *database,
-                        },
-                        "",
-                    )
-                    .at_depth(*depth);
-                    view_block.views = self.block_views(database_index, views, &mut notes);
-                    blocks.push(view_block);
-                    // A database of this page shown in it lives at the top
-                    // level, like one made in a page (ADR 0023).
-                    if children.contains(&database_index)
-                        && !linked_children.contains(&database_index)
-                    {
-                        linked_children.insert(database_index);
-                        self.moved_to_top_level.insert(database_index);
                     }
                 }
+            }
+            let anchor = last_content_block(&blocks);
+            for message in raised {
+                add_reported_note(&mut converted, &message, anchor);
+            }
+            anchors.push(anchor);
+        }
+        // The reader's notes, from places in the content to blocks.
+        for read in &content.notes {
+            add_reported_note(&mut notes, &read.message, None);
+            for &position in &read.positions {
+                let anchor = anchors.get(position).or(anchors.last()).copied().flatten();
+                add_reported_note(&mut notes, &read.message, anchor);
+            }
+        }
+        for reported in converted {
+            add_reported_note(&mut notes, &reported.message, None);
+            for block in reported.blocks {
+                add_reported_note(&mut notes, &reported.message, Some(block));
             }
         }
         // Sub-pages the content doesn't link: at the end, as page blocks.
@@ -592,27 +653,33 @@ impl ImportWriter {
                     .rsplit_once('/')
                     .map_or(path.as_str(), |(_, name)| name);
                 let is_image = has_image_extension(name);
-                if let Some(block) =
-                    file_block(workspace, export, path, name, is_image, 0, &mut notes)
-                {
-                    file_blocks.push(block);
+                let mut raised = Vec::new();
+                let block = file_block(workspace, export, path, name, is_image, 0, &mut raised);
+                let anchor = block.as_ref().map(|block| block.id);
+                for message in raised {
+                    add_reported_note(&mut notes, &message, anchor);
                 }
+                file_blocks.extend(block);
             }
             blocks.splice(1..1, file_blocks);
         }
         let mut page = Page::from_blocks(blocks);
         page.id = document.id;
-        page.icon = page_icon(&content, &mut notes);
-        page.cover = page_cover(workspace, export, &content, &mut notes);
+        let mut on_page = Vec::new();
+        page.icon = page_icon(&content, &mut on_page);
+        page.cover = page_cover(workspace, export, &content, &mut on_page);
         if let Some((database_index, row)) = row {
-            self.set_values(database_index, &row.values, &mut page, &mut notes);
+            self.set_values(database_index, &row.values, &mut page, &mut on_page);
         }
         page.normalize_depths();
         if page.validate().is_err() {
             for block in &mut page.blocks {
                 block.depth = 0;
             }
-            note(&mut notes, "nested blocks were put at the top level");
+            note(&mut on_page, "nested blocks were put at the top level");
+        }
+        for message in on_page {
+            add_reported_note(&mut notes, &message, None);
         }
         self.built.insert(index, page);
         self.keep_notes(index, content.title, notes);
@@ -661,7 +728,7 @@ impl ImportWriter {
         }
         let title = board.title.clone();
         self.whiteboards.insert(index, board);
-        self.keep_notes(index, title, read.notes);
+        self.keep_notes(index, title, on_the_page(read.notes));
     }
 
     /// Gives a row page its values in its database's properties.
@@ -694,7 +761,7 @@ impl ImportWriter {
         }
     }
 
-    fn keep_notes(&mut self, index: usize, title: String, notes: Vec<String>) {
+    fn keep_notes(&mut self, index: usize, title: String, notes: Vec<ReportedNote>) {
         if !notes.is_empty() {
             self.report.pages.push(ImportedPageNotes {
                 page: self.id_of(index),
@@ -781,8 +848,40 @@ impl ImportWriter {
                 .iter()
                 .position(|&created| created == notes.page)
         });
+        self.add_report_page(workspace, destination);
         self.report
     }
+
+    /// Writes the report as a page of the workspace, next to what was
+    /// imported: last under `destination`, or last at the top level.
+    fn add_report_page(&mut self, workspace: &mut Workspace, destination: Option<DocumentId>) {
+        let excerpt = |page, block| excerpt_of(workspace, page, block);
+        let Some(mut page) = report_page(&self.report, CalendarDate::today(), excerpt) else {
+            return;
+        };
+        page.parent = destination;
+        let page_id = page.id;
+        workspace.remember_before_change(page_id);
+        if destination.is_none() {
+            workspace.root_documents.push(page_id);
+            workspace.root_order_changed = true;
+        }
+        workspace.add_loaded_page(page);
+        if let Some(destination) = destination {
+            workspace.edit_page(destination, |parent| parent.append_page_block(page_id));
+        }
+        self.report.report_page = Some(page_id);
+    }
+}
+
+/// A few words of `block`, for the report to show.
+fn excerpt_of(workspace: &Workspace, page: DocumentId, block: BlockId) -> Option<String> {
+    let block = workspace
+        .page(page)?
+        .blocks
+        .iter()
+        .find(|kept| kept.id == block)?;
+    Some(excerpt(block))
 }
 
 /// Puts a card for each of `documents` on the board, in rows under the cards
@@ -980,6 +1079,43 @@ fn has_image_extension(name: &str) -> bool {
         .any(|image| extension.eq_ignore_ascii_case(image))
 }
 
+/// Notes about a document as a whole.
+fn on_the_page(messages: Vec<String>) -> Vec<ReportedNote> {
+    let mut notes = Vec::new();
+    for message in messages {
+        add_reported_note(&mut notes, &message, None);
+    }
+    notes
+}
+
+/// Adds `message` once to a page's notes, and `block` to its places.
+fn add_reported_note(notes: &mut Vec<ReportedNote>, message: &str, block: Option<BlockId>) {
+    let index = notes
+        .iter()
+        .position(|note| note.message == message)
+        .unwrap_or_else(|| {
+            notes.push(ReportedNote {
+                message: message.to_string(),
+                blocks: Vec::new(),
+            });
+            notes.len() - 1
+        });
+    let blocks = &mut notes[index].blocks;
+    if let Some(block) = block
+        && !blocks.contains(&block)
+    {
+        blocks.push(block);
+    }
+}
+
+/// The last block made from a page's content, its title aside.
+fn last_content_block(blocks: &[Block]) -> Option<BlockId> {
+    blocks
+        .last()
+        .filter(|block| block.kind != BlockKind::Title)
+        .map(|block| block.id)
+}
+
 /// Adds a note, once.
 fn note(notes: &mut Vec<String>, note: &str) {
     if !notes.iter().any(|kept| kept == note) {
@@ -1060,6 +1196,60 @@ mod tests {
         assert_eq!(page.blocks[1].text, "Hello");
     }
 
+    /// A page whose link to a page placed elsewhere is reported, imported
+    /// at `destination`.
+    fn import_with_a_conversion(
+        workspace: &mut Workspace,
+        destination: ImportDestination,
+    ) -> ImportReport {
+        let notes = format!("Notes {NOTES}.html");
+        let html = format!(
+            r#"<article><h1 class="page-title">Notes</h1><div class="page-body"><figure class="link-to-page"><a data-notion-page-id="{DUNE}">Other</a></figure></div></article>"#
+        );
+        let other = format!("Other {DUNE}.html");
+        let mut export = ExportFiles::new();
+        export
+            .add_zip_bytes(
+                zip_of(&[(notes.as_str(), html.as_bytes()), (other.as_str(), b"")]),
+                "export.zip",
+            )
+            .unwrap();
+        ImportJob::new(export, destination)
+            .unwrap()
+            .finish(workspace)
+    }
+
+    #[test]
+    fn the_report_of_an_import_under_a_page_goes_last_under_it() {
+        let mut workspace = Workspace::new();
+        let destination = workspace.create_page("Home");
+        let report =
+            import_with_a_conversion(&mut workspace, ImportDestination::Under(destination));
+        assert_eq!(workspace.validate(), Ok(()));
+        let report_page = report.report_page.unwrap();
+        assert!(!report.created.contains(&report_page));
+        assert_eq!(
+            workspace.info(destination).unwrap().children.last(),
+            Some(&report_page)
+        );
+        let last = workspace.page(destination).unwrap().blocks.last().unwrap();
+        assert_eq!(last.kind, BlockKind::Page { page: report_page });
+    }
+
+    #[test]
+    fn one_undo_takes_the_report_back_with_the_import() {
+        let mut workspace = Workspace::new();
+        let caret = crate::PageCaret {
+            page: DocumentId::new(),
+            caret: crate::Caret::new(0, 0),
+        };
+        workspace.start_undo_step(caret, crate::EditKind::Other);
+        let report = import_with_a_conversion(&mut workspace, ImportDestination::TopLevel);
+        assert!(report.report_page.is_some());
+        workspace.undo(caret);
+        assert!(workspace.root_documents().is_empty());
+    }
+
     #[test]
     fn an_import_under_a_whiteboard_adds_its_documents_as_cards() {
         let mut workspace = Workspace::new();
@@ -1103,10 +1293,14 @@ mod tests {
         let report = workspace.import_export(export).unwrap();
         assert_eq!(workspace.validate(), Ok(()));
         let [notes_id, books_id] = [report.created[0], report.created[1]];
-        assert_eq!(workspace.root_documents(), [notes_id, books_id]);
+        let report_page = report.report_page.unwrap();
+        assert_eq!(
+            workspace.root_documents(),
+            [notes_id, books_id, report_page]
+        );
         assert!(workspace.info(books_id).unwrap().made_in_a_page);
         // The sidebar shows it through the page only.
-        assert_eq!(workspace.top_level_in_sidebar(), [notes_id]);
+        assert_eq!(workspace.top_level_in_sidebar(), [notes_id, report_page]);
         let page = workspace.page(notes_id).unwrap();
         assert_eq!(
             page.blocks[1].kind,
@@ -1255,7 +1449,7 @@ mod tests {
             .pages
             .iter()
             .filter(|notes| notes.page == page)
-            .flat_map(|notes| notes.notes.clone())
+            .flat_map(|notes| notes.notes.iter().map(|note| note.message.clone()))
             .collect()
     }
 

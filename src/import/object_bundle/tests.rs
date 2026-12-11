@@ -208,7 +208,7 @@ fn links_between_objects_become_mentions_and_files_are_added() {
             .pages
             .iter()
             .flat_map(|page| &page.notes)
-            .any(|note| note.contains("doesn't hold"))
+            .any(|note| note.message.contains("doesn't hold"))
     );
 }
 

@@ -367,7 +367,7 @@ impl ImportReader for ObjectBundleReader {
             )),
             "" => None,
             _ => {
-                reading.note("an icon made of an image or a colour was left out");
+                reading.note_page("an icon made of an image or a colour was left out");
                 None
             }
         };
@@ -377,7 +377,7 @@ impl ImportReader for ObjectBundleReader {
             .filter(|path| reading.export.contains(path))
             .cloned();
         if cover.is_none() && !object["cover"].is_null() {
-            reading.note("a cover that isn't an image of the export was left out");
+            reading.note_page("a cover that isn't an image of the export was left out");
         }
         Ok(ImportedPage {
             title: imported.title.clone(),

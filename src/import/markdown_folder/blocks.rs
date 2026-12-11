@@ -6,7 +6,7 @@ use super::frontmatter::{self, Frontmatter};
 use super::index::FolderIndex;
 use super::inline::{self, Embed, Gathered, Line};
 use crate::block::{Block, BlockKind};
-use crate::import::ImportedBlock;
+use crate::import::{ImportedBlock, ImportedNote};
 
 /// How many quotes may nest before the rest is kept as text.
 const DEEPEST_QUOTE: usize = 16;
@@ -150,7 +150,7 @@ pub(super) fn without_comments(text: &str, gathered: &mut Gathered) -> String {
             if let Some((start, end)) = opened {
                 closing = Some(end);
                 rest = &rest[start.len()..];
-                gathered.note("hidden comments were left out");
+                gathered.note_on_page("hidden comments were left out");
                 continue;
             }
             in_code ^= next == '`';
@@ -203,6 +203,7 @@ impl<'index> NoteReading<'index> {
                 index,
                 from: path,
                 notes: Vec::new(),
+                next_block: 0,
                 used_files: Vec::new(),
                 inline_footnotes: Vec::new(),
                 footnote_names: Vec::new(),
@@ -213,7 +214,7 @@ impl<'index> NoteReading<'index> {
     }
 
     /// The blocks, the notes for the report and the attachments used.
-    pub fn finish(self) -> (Vec<ImportedBlock>, Vec<String>, Vec<String>) {
+    pub fn finish(self) -> (Vec<ImportedBlock>, Vec<ImportedNote>, Vec<String>) {
         (self.blocks, self.gathered.notes, self.gathered.used_files)
     }
 
@@ -331,7 +332,13 @@ impl<'index> NoteReading<'index> {
     }
 
     fn push(&mut self, block: Block) {
-        self.blocks.push(ImportedBlock::Ready(block));
+        self.add(ImportedBlock::Ready(block));
+    }
+
+    /// Adds a block; what is noted next is about the one after it.
+    fn add(&mut self, block: ImportedBlock) {
+        self.blocks.push(block);
+        self.gathered.next_block = self.blocks.len();
     }
 
     fn push_embed(&mut self, embed: Embed, depth: usize) {
@@ -345,7 +352,7 @@ impl<'index> NoteReading<'index> {
         let is_image = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"]
             .contains(&extension.as_str());
         self.gathered.used_files.push(embed.path);
-        self.blocks.push(ImportedBlock::File {
+        self.add(ImportedBlock::File {
             path: embed.export_path,
             name,
             is_image,

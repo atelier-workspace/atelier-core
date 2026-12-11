@@ -158,7 +158,11 @@ fn spaces_and_their_pages_keep_their_places_and_names() {
         &[],
     ));
     let [space, page, sub] = [0, 1, 2].map(|index| workspace.page(report.created[index]).unwrap());
-    assert_eq!(workspace.root_documents(), [space.id]);
+    // The import's report comes after what it imported.
+    assert_eq!(
+        workspace.root_documents(),
+        [space.id, report.report_page.unwrap()]
+    );
     assert_eq!(space.blocks[0].text, "General");
     assert_eq!(page.parent, Some(space.id));
     assert_eq!(page.icon, Some(PageIcon::emoji("🌟")));
@@ -220,7 +224,8 @@ fn styles_links_and_mentions_are_kept_colours_are_reported() {
     assert!(
         report.pages[0]
             .notes
-            .contains(&"colours were left out".to_string())
+            .iter()
+            .any(|note| *note == "colours were left out")
     );
 }
 
@@ -458,8 +463,16 @@ fn every_view_keeps_its_name_layout_sorts_filters_and_columns() {
         .find(|page| page.page == base.id)
         .unwrap()
         .notes;
-    assert!(notes.contains(&"filters joined by “or” were left out".to_string()));
-    assert!(notes.contains(&"calendar, list and chart views became tables".to_string()));
+    assert!(
+        notes
+            .iter()
+            .any(|note| *note == "filters joined by “or” were left out")
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|note| *note == "calendar, list and chart views became tables")
+    );
 }
 
 #[test]
