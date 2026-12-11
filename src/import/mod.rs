@@ -20,6 +20,8 @@
 //!   Atelier's;
 //! - `markdown_folder`: the `ImportReader` of a folder of Markdown notes
 //!   linked to each other;
+//! - `object_bundle`: the `ImportReader` of a bundle of objects (a `.zip`
+//!   of JSON files listed by `index.json`);
 //! - `page_content`: [`read_page_content`], the content of one exported
 //!   page: its blocks ([`ImportedBlock`]) and notes for the report;
 //! - `page_export`: [`read_page_export`], the reader for HTML exports of a
@@ -35,6 +37,7 @@ mod html_export;
 mod icons;
 mod markdown_folder;
 mod note;
+mod object_bundle;
 mod page_content;
 mod page_export;
 mod reader;
@@ -50,6 +53,7 @@ pub use icons::{IMPORT_SYMBOLS, closest_symbol};
 pub(crate) use markdown_folder::MarkdownFolderReader;
 pub use note::ImportedNote;
 pub(crate) use note::add_imported_note;
+pub(crate) use object_bundle::ObjectBundleReader;
 pub(crate) use page_content::COMMENTS_NOTE;
 pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
 pub use page_export::read_page_export;
@@ -130,6 +134,12 @@ pub enum ImportError {
         /// Its path in the export.
         path: String,
     },
+    /// The export is written in a version of its format this reader doesn't
+    /// know.
+    UnsupportedVersion {
+        /// The version it states.
+        version: String,
+    },
     /// The export holds no page this reader understands.
     NothingToImport,
     /// The workspace is read-only ([`Workspace::is_read_only`]): nothing
@@ -150,6 +160,12 @@ impl fmt::Display for ImportError {
             }
             ImportError::UnreadableFile { path } => {
                 write!(formatter, "“{path}” can't be read in the export")
+            }
+            ImportError::UnsupportedVersion { version } => {
+                write!(
+                    formatter,
+                    "version “{version}” of this export's format can't be read"
+                )
             }
             ImportError::NothingToImport => {
                 write!(formatter, "the export holds no page to import")

@@ -25,6 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use super::DocumentKind;
 use super::import_report::{excerpt, report_page};
 use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
@@ -34,10 +35,11 @@ use crate::ids::{BlockId, DocumentId, PropertyId};
 use crate::import::{
     COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
     ImportedColumn, ImportedDatabase, ImportedIcon, ImportedKind, ImportedLayout, ImportedPage,
-    ImportedTree, MarkdownFolderReader, WorkspaceBackupReader, closest_symbol,
+    ImportedTree, ImportedView, MarkdownFolderReader, ObjectBundleReader, WorkspaceBackupReader,
+    closest_symbol,
 };
 use crate::page::{Page, PageCover, PageIcon};
-use crate::whiteboard::Whiteboard;
+use crate::whiteboard::{CARD_SPACING, CanvasPoint, Whiteboard};
 
 /// What an import did: the documents it created, and every conversion it
 /// made, page by page.
@@ -88,9 +90,15 @@ impl PartialEq<&str> for ReportedNote {
 pub enum ImportDestination {
     /// After the top-level documents (a whole workspace).
     TopLevel,
-    /// Under this page, after its sub-pages (a page and its sub-pages).
+    /// Under this page, after its sub-pages (a page and its sub-pages), or
+    /// on this whiteboard, as cards under the ones it has.
     Under(DocumentId),
 }
+
+/// How many cards an import puts side by side on a whiteboard.
+const CARDS_PER_ROW: usize = 4;
+/// The height, in canvas units, of a row of imported cards.
+const CARD_ROW_SPACING: f32 = 120.0;
 
 /// How far an import has gone: `done` of `total` pieces of work (a
 /// database read, a document built).
@@ -157,6 +165,17 @@ impl ImportJob {
         destination: ImportDestination,
     ) -> Result<Self, ImportError> {
         Self::with_reader(export, Box::<WorkspaceBackupReader>::default(), destination)
+    }
+
+    /// Reads an object bundle, a `.zip` of JSON objects listed by
+    /// `index.json`, and gets ready to import it at `destination`. Fill
+    /// `export` from [`ExportFiles::keeping_inner_archives`]. Refused when it
+    /// holds no page or states a version of the format it doesn't know.
+    pub fn object_bundle(
+        export: ExportFiles,
+        destination: ImportDestination,
+    ) -> Result<Self, ImportError> {
+        Self::with_reader(export, Box::<ObjectBundleReader>::default(), destination)
     }
 
     /// The same, for the format `reader` reads.
@@ -280,13 +299,12 @@ impl ImportJob {
             Instant::now() + std::time::Duration::from_secs(3600),
         ) {}
         let destination = match self.destination {
-            ImportDestination::Under(page)
-                if workspace
-                    .info(page)
-                    .is_some_and(|info| info.kind == super::DocumentKind::Page)
-                    && !workspace.is_in_trash(page) =>
+            ImportDestination::Under(chosen)
+                if workspace.info(chosen).is_some_and(|info| {
+                    matches!(info.kind, DocumentKind::Page | DocumentKind::Whiteboard)
+                }) && !workspace.is_in_trash(chosen) =>
             {
-                Some(page)
+                Some(chosen)
             }
             ImportDestination::Under(_) => {
                 self.writer.report.notes.push(
@@ -329,6 +347,9 @@ struct ImportWriter {
     /// The properties each built database gave its imported properties, in
     /// the same order (`None` when one was refused).
     property_ids: HashMap<usize, Vec<Option<PropertyId>>>,
+    /// Each database before its views were set up, with its title property:
+    /// a view block with its own views starts from it.
+    unviewed: HashMap<usize, (Database, PropertyId)>,
     /// The parent of each imported document (an index in the tree), `None`
     /// at the top level.
     parent_of: HashMap<usize, Option<usize>>,
@@ -350,6 +371,7 @@ impl ImportWriter {
             databases: HashMap::new(),
             whiteboards: HashMap::new(),
             property_ids: HashMap::new(),
+            unviewed: HashMap::new(),
             parent_of: HashMap::new(),
             built: HashMap::new(),
             moved_to_top_level: HashSet::new(),
@@ -467,7 +489,8 @@ impl ImportWriter {
             for row in &imported.rows {
                 source.add_row(self.id_of(row.document));
             }
-            set_up_views(built, title_property, &ids, imported, &mut notes);
+            self.unviewed.insert(index, (built.clone(), title_property));
+            set_up_views(built, title_property, &ids, &imported.views, &mut notes);
             self.property_ids.insert(index, ids);
         }
         self.built.insert(index, database);
@@ -547,7 +570,11 @@ impl ImportWriter {
                         blocks.push(block);
                     }
                 }
-                ImportedBlock::DatabaseView { database, depth } => {
+                ImportedBlock::DatabaseView {
+                    database,
+                    depth,
+                    views,
+                } => {
                     let shown = self
                         .index_with_id(*database)
                         .filter(|&index| self.tree.documents[index].kind == ImportedKind::Database);
@@ -559,11 +586,7 @@ impl ImportWriter {
                             "",
                         )
                         .at_depth(*depth);
-                        view_block.views = self.built[&database_index]
-                            .database
-                            .as_ref()
-                            .map(|built| built.views().iter().map(View::copy_with_new_id).collect())
-                            .unwrap_or_default();
+                        view_block.views = self.block_views(database_index, views, &mut raised);
                         blocks.push(view_block);
                         // A database of this page shown in it lives at the top
                         // level, like one made in a page (ADR 0023).
@@ -660,6 +683,37 @@ impl ImportWriter {
         }
         self.built.insert(index, page);
         self.keep_notes(index, content.title, notes);
+    }
+
+    /// The views of a view block showing a database: its own, or else the
+    /// database's.
+    fn block_views(
+        &self,
+        database_index: usize,
+        views: &[ImportedView],
+        notes: &mut Vec<String>,
+    ) -> Vec<View> {
+        let built = self.built[&database_index].database.as_ref();
+        let own = self
+            .unviewed
+            .get(&database_index)
+            .filter(|_| !views.is_empty())
+            .map(|(unviewed, title)| {
+                let mut database = unviewed.clone();
+                let ids = &self.property_ids[&database_index];
+                set_up_views(&mut database, *title, ids, views, notes);
+                database
+            });
+        own.as_ref()
+            .or(built)
+            .map(|database| {
+                database
+                    .views()
+                    .iter()
+                    .map(View::copy_with_new_id)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn build_whiteboard(&mut self, index: usize) {
@@ -773,11 +827,17 @@ impl ImportWriter {
         if let Some(destination) = destination
             && !under_destination.is_empty()
         {
-            workspace.edit_page(destination, |page| {
-                for imported in &under_destination {
-                    page.append_page_block(*imported);
-                }
+            // A whiteboard shows them as cards, a page as page blocks.
+            let on_board = workspace.edit_whiteboard(destination, |board| {
+                place_cards(board, &under_destination);
             });
+            if on_board.is_none() {
+                workspace.edit_page(destination, |page| {
+                    for imported in &under_destination {
+                        page.append_page_block(*imported);
+                    }
+                });
+            }
         }
         self.report
             .notes
@@ -824,13 +884,35 @@ fn excerpt_of(workspace: &Workspace, page: DocumentId, block: BlockId) -> Option
     Some(excerpt(block))
 }
 
+/// Puts a card for each of `documents` on the board, in rows under the cards
+/// it already has.
+fn place_cards(board: &mut Whiteboard, documents: &[DocumentId]) {
+    let positions = board.cards.iter().map(|card| card.position);
+    let start = positions
+        .reduce(|corner, position| {
+            CanvasPoint::new(corner.x.min(position.x), corner.y.max(position.y))
+        })
+        .map_or_else(CanvasPoint::default, |corner| {
+            CanvasPoint::new(corner.x, corner.y + CARD_ROW_SPACING)
+        });
+    for (place, &document) in documents.iter().enumerate() {
+        let column = (place % CARDS_PER_ROW) as f32;
+        let row = (place / CARDS_PER_ROW) as f32;
+        let position = CanvasPoint::new(
+            start.x + column * CARD_SPACING,
+            start.y + row * CARD_ROW_SPACING,
+        );
+        board.place_document_card(document, position);
+    }
+}
+
 /// Gives a new database the views read from the export, the first one in
 /// place of its table. `ids` are the properties added for the imported ones.
 fn set_up_views(
     database: &mut Database,
     title: PropertyId,
     ids: &[Option<PropertyId>],
-    imported: &ImportedDatabase,
+    imported: &[ImportedView],
     notes: &mut Vec<String>,
 ) {
     let Some(first) = database.views().first().map(|view| view.id) else {
@@ -841,7 +923,7 @@ fn set_up_views(
         ImportedColumn::Title => Some(title),
         ImportedColumn::Property(index) => id_of(index),
     };
-    for (place, view) in imported.views.iter().enumerate() {
+    for (place, view) in imported.iter().enumerate() {
         let layout = match view.layout {
             ImportedLayout::Table => ViewLayout::Table,
             ImportedLayout::Gallery => ViewLayout::Gallery,
@@ -1166,6 +1248,26 @@ mod tests {
         assert!(report.report_page.is_some());
         workspace.undo(caret);
         assert!(workspace.root_documents().is_empty());
+    }
+
+    #[test]
+    fn an_import_under_a_whiteboard_adds_its_documents_as_cards() {
+        let mut workspace = Workspace::new();
+        let board = workspace.create_whiteboard("Ideas");
+        let job = ImportJob::with_reader(
+            ExportFiles::new(),
+            Box::new(OnePageReader),
+            ImportDestination::Under(board),
+        )
+        .unwrap();
+        let report = job.finish(&mut workspace);
+
+        let page = report.created[0];
+        assert_eq!(workspace.info(board).unwrap().children, [page]);
+        assert!(workspace.whiteboard(board).unwrap().card_of(page).is_some());
+        assert!(!workspace.root_documents().contains(&page));
+        assert!(report.notes.is_empty());
+        assert_eq!(workspace.validate(), Ok(()));
     }
 
     #[test]

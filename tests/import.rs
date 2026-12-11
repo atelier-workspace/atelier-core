@@ -216,6 +216,7 @@ fn a_workspace_export_finds_files_in_its_attachments_and_views_by_link() {
         [ImportedBlock::DatabaseView {
             database: tree.find(PROJECTS_DATABASE).unwrap().id,
             depth: 0,
+            views: Vec::new(),
         }]
     );
 }
