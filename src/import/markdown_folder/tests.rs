@@ -168,7 +168,8 @@ fn attachments_are_copied_and_the_unused_ones_are_counted() {
     assert!(
         report
             .notes
-            .contains(&"files no note uses weren't imported: 1".to_string())
+            .iter()
+            .any(|note| *note == "files no note uses weren't imported: 1")
     );
 }
 
@@ -404,7 +405,8 @@ fn a_canvas_becomes_a_whiteboard_of_cards() {
     assert_eq!(mentions(workspace.page(stand_in).unwrap()), [moved]);
     assert!(report.pages.iter().any(|page| {
         page.notes
-            .contains(&"the arrows and groups of a canvas were left out".to_string())
+            .iter()
+            .any(|note| *note == "the arrows and groups of a canvas were left out")
     }));
 }
 

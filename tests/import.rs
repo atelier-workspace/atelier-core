@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use atelier_core::{
     BlockKind, Currency, DocumentId, DocumentKind, ExportFiles, ImportDestination, ImportJob,
     ImportedBlock, ImportedIcon, ImportedKind, NumberFormat, NumberStyle, OptionColor, PageIcon,
-    PropertyType, PropertyValue, SqlitePageStore, Workspace, read_page_content, read_page_export,
+    PropertyType, PropertyValue, SqlitePageStore, TextStyle, Workspace, linked_block,
+    read_page_content, read_page_export,
 };
 
 const PROJECTS_DATABASE: &str = "426c94dd1d5b8012ab69df40a59fc557";
@@ -182,7 +183,7 @@ fn the_sample_page_reads_into_blocks_files_and_notes() {
         sub_pages,
         ["Meeting notes placeholder", "Child page placeholder"]
     );
-    assert!(page.notes.contains(&"tabs became toggles".to_string()));
+    assert!(page.notes.iter().any(|note| *note == "tabs became toggles"));
 }
 
 #[test]
@@ -292,7 +293,8 @@ fn importing_a_whole_workspace_creates_its_pages_files_and_databases() {
     assert!(
         sample_notes
             .notes
-            .contains(&"tabs became toggles".to_string())
+            .iter()
+            .any(|note| *note == "tabs became toggles")
     );
     // The top level (less the report), 4 sub-pages and 4 database rows.
     assert_eq!(
@@ -557,7 +559,8 @@ fn exported_symbols_become_the_closest_atelier_symbols() {
     assert!(
         notes
             .notes
-            .contains(&"its icon became the closest Atelier symbol".to_string())
+            .iter()
+            .any(|note| *note == "its icon became the closest Atelier symbol")
     );
     // An emoji stays an emoji.
     let quarterly = workspace.open_database(projects).unwrap().source().rows()[0];
@@ -565,4 +568,65 @@ fn exported_symbols_become_the_closest_atelier_symbols() {
         workspace.info(quarterly).unwrap().icon,
         Some(PageIcon::emoji("📖"))
     );
+}
+
+#[test]
+fn each_note_of_the_report_leads_to_the_block_it_concerns() {
+    let folder = tempfile::tempdir().unwrap();
+    let note = "Intro\n\n==Bright== idea\n\n![[missing.png]]\n\nEnd\n\n##### Small\n";
+    std::fs::write(folder.path().join("Note.md"), note).unwrap();
+    let mut export = ExportFiles::keeping_inner_archives();
+    export.add_folder(folder.path()).unwrap();
+    let mut workspace = Workspace::new();
+    let report = ImportJob::markdown_folder(export, ImportDestination::TopLevel)
+        .unwrap()
+        .finish(&mut workspace);
+
+    let page = workspace.page(report.created[0]).unwrap().clone();
+    let text_of = |id| {
+        let block = page.blocks.iter().find(|block| block.id == id).unwrap();
+        block.text.clone()
+    };
+    let places: Vec<(String, Vec<String>)> = report.pages[0]
+        .notes
+        .iter()
+        .map(|note| {
+            let texts = note.blocks.iter().map(|&id| text_of(id)).collect();
+            (note.message.clone(), texts)
+        })
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (
+                "highlighting was left out".to_string(),
+                vec!["Bright idea".to_string()]
+            ),
+            (
+                "a link to a note or file that doesn't exist became text".to_string(),
+                vec!["missing.png".to_string()]
+            ),
+            (
+                "small headings became heading 4".to_string(),
+                vec!["Small".to_string()]
+            ),
+        ]
+    );
+    // The report's page links to those very blocks.
+    let report_page = workspace.page(report.report_page.unwrap()).unwrap();
+    let linked: Vec<_> = report_page
+        .blocks
+        .iter()
+        .flat_map(|block| &block.marks)
+        .filter_map(|mark| match &mark.style {
+            TextStyle::Link { url } => linked_block(url),
+            _ => None,
+        })
+        .collect();
+    let concerned: Vec<_> = report.pages[0]
+        .notes
+        .iter()
+        .flat_map(|note| note.blocks.clone())
+        .collect();
+    assert_eq!(linked, concerned);
 }
