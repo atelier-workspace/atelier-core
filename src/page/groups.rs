@@ -105,7 +105,7 @@ impl Page {
     }
 
     /// Opens every closed toggle above a block, so it can be seen.
-    fn reveal(&mut self, block_index: usize) {
+    pub fn reveal(&mut self, block_index: usize) {
         let mut ancestor = self.parent_of(block_index);
         while let Some(index) = ancestor {
             self.blocks[index].kind.set_open(true);

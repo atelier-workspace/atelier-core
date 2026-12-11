@@ -120,6 +120,9 @@ pub struct StoreChanges<'workspace> {
     pub settings: Option<&'workspace WorkspaceSettings>,
     /// The workspace's name, when it changed.
     pub workspace_name: Option<&'workspace str>,
+    /// The favourite documents, in order, when they changed: the whole
+    /// list, replacing the saved one (ADR 0061).
+    pub favourites: Option<&'workspace [DocumentId]>,
     /// Images added: their id and bytes. Images never change, so an id
     /// already stored keeps its bytes.
     pub saved_assets: Vec<(AssetId, &'workspace [u8])>,
@@ -281,6 +284,14 @@ pub trait PageStore {
     /// The workspace's name, `Ok(None)` if it was never named.
     fn load_workspace_name(&self) -> Result<Option<String>, StoreError>;
 
+    /// The favourite documents, in order (ADR 0061); empty if none were
+    /// ever saved. The ids may name documents that no longer exist: the
+    /// workspace leaves them out. A store that keeps no favourites gives
+    /// none.
+    fn load_favourites(&self) -> Result<Vec<DocumentId>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// Which versions of Atelier made and changed the workspace. A store
     /// that keeps no history (in memory) gives this build's format alone.
     fn load_versions(&self) -> Result<WorkspaceVersions, StoreError> {
@@ -386,6 +397,10 @@ impl PageStore for ReadOnlyStore {
         self.0.load_workspace_name()
     }
 
+    fn load_favourites(&self) -> Result<Vec<DocumentId>, StoreError> {
+        self.0.load_favourites()
+    }
+
     fn load_versions(&self) -> Result<WorkspaceVersions, StoreError> {
         self.0.load_versions()
     }
@@ -468,6 +483,8 @@ pub struct MemoryPageStore {
     settings: Option<Vec<u8>>,
     /// The saved name of the workspace.
     workspace_name: Option<String>,
+    /// The saved favourites.
+    favourites: Vec<DocumentId>,
     /// The saved images, shared with the store's [`AssetReader`].
     assets: MemoryAssets,
 }
@@ -579,6 +596,10 @@ impl PageStore for MemoryPageStore {
         Ok(self.workspace_name.clone())
     }
 
+    fn load_favourites(&self) -> Result<Vec<DocumentId>, StoreError> {
+        Ok(self.favourites.clone())
+    }
+
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
         self.assets.load_asset(asset_id)
     }
@@ -641,6 +662,9 @@ impl PageStore for MemoryPageStore {
         }
         if let Some(workspace_name) = changes.workspace_name {
             self.workspace_name = Some(workspace_name.to_string());
+        }
+        if let Some(favourites) = changes.favourites {
+            self.favourites = favourites.to_vec();
         }
         for removed_id in &changes.removed_documents {
             self.rows.remove(removed_id);
@@ -770,6 +794,7 @@ mod tests {
                 orders: vec![(None, &order)],
                 settings: None,
                 workspace_name: None,
+                favourites: None,
                 saved_assets: Vec::new(),
             })
             .unwrap();

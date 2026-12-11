@@ -24,7 +24,10 @@
 //! settings are a `meta` row named `settings`, in their own versioned
 //! format: a new setting changes that format, not the tables. The
 //! workspace's name is a `meta` row named `workspace_name`, its UTF-8 text;
-//! a workspace never named has no such row.
+//! a workspace never named has no such row. The favourite documents are a
+//! `meta` row named `favourites` (ADR 0061): a format version, then their
+//! ids in order, 16 bytes each; a workspace that never had any has no such
+//! row.
 //!
 //! `content` is a page in the saved format of [`encode_page`] (or a
 //! whiteboard in that of [`encode_whiteboard`], when `pages.kind` is
@@ -99,8 +102,45 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 11: `pages.reminders` (the dates with a reminder) and page format 16
 ///   (ADR 0054);
 /// - 12: property values format 3: a date value can have a reminder (ADR
-///   0055).
-pub const SCHEMA_VERSION: u32 = 12;
+///   0055);
+/// - 13: the `meta` row `favourites` (ADR 0061).
+pub const SCHEMA_VERSION: u32 = 13;
+
+/// The version of the `favourites` row's format, its first two bytes
+/// (little-endian). Raised, with the layout, if the row's shape changes.
+const FAVOURITES_FORMAT_VERSION: u16 = 1;
+
+/// The `favourites` row's bytes for `favourites`: the format version,
+/// then each id's 16 bytes, in order.
+fn encode_favourites(favourites: &[DocumentId]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + favourites.len() * 16);
+    bytes.extend_from_slice(&FAVOURITES_FORMAT_VERSION.to_le_bytes());
+    for document_id in favourites {
+        bytes.extend_from_slice(document_id.0.as_bytes());
+    }
+    bytes
+}
+
+/// The favourites saved in `bytes` ([`encode_favourites`]). Fails on
+/// another format version or a length that isn't whole ids.
+fn decode_favourites(bytes: &[u8]) -> Result<Vec<DocumentId>, StoreError> {
+    let damaged = |reason: &str| StoreError::DamagedIndex(format!("the favourites {reason}"));
+    let (version, ids) = bytes
+        .split_first_chunk::<2>()
+        .ok_or_else(|| damaged("have no format version"))?;
+    let version = u16::from_le_bytes(*version);
+    if version != FAVOURITES_FORMAT_VERSION {
+        return Err(damaged(&format!("are in an unknown format ({version})")));
+    }
+    if ids.len() % 16 != 0 {
+        return Err(damaged("are cut in the middle of an id"));
+    }
+    let (whole_ids, _) = ids.as_chunks::<16>();
+    whole_ids
+        .iter()
+        .map(|id_bytes| document_id_from_bytes(id_bytes))
+        .collect()
+}
 
 /// The tables of the current layout.
 const CREATE_TABLES: &str = "
@@ -932,6 +972,19 @@ impl PageStore for SqlitePageStore {
             .transpose()
     }
 
+    fn load_favourites(&self) -> Result<Vec<DocumentId>, StoreError> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'favourites'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        bytes.map_or(Ok(Vec::new()), |bytes| decode_favourites(&bytes))
+    }
+
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
         select_asset(&self.connection, asset_id)
     }
@@ -1100,6 +1153,15 @@ impl PageStore for SqlitePageStore {
                         "INSERT INTO meta (name, value) VALUES ('workspace_name', ?1)
                          ON CONFLICT (name) DO UPDATE SET value = excluded.value",
                         params![workspace_name.as_bytes()],
+                    )
+                    .map_err(database_error)?;
+            }
+            if let Some(favourites) = changes.favourites {
+                transaction
+                    .execute(
+                        "INSERT INTO meta (name, value) VALUES ('favourites', ?1)
+                         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                        params![encode_favourites(favourites)],
                     )
                     .map_err(database_error)?;
             }
@@ -1474,6 +1536,24 @@ pub(super) fn document_id_from_bytes(bytes: &[u8]) -> Result<DocumentId, StoreEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favourites_come_back_from_their_bytes_in_order() {
+        let favourites = vec![DocumentId::new(), DocumentId::new(), DocumentId::new()];
+        let bytes = encode_favourites(&favourites);
+        assert_eq!(bytes.len(), 2 + 3 * 16);
+        assert_eq!(decode_favourites(&bytes), Ok(favourites));
+        assert_eq!(decode_favourites(&encode_favourites(&[])), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn damaged_favourites_are_reported() {
+        let mut bytes = encode_favourites(&[DocumentId::new()]);
+        assert!(decode_favourites(&bytes[..bytes.len() - 1]).is_err(), "cut");
+        assert!(decode_favourites(&[]).is_err(), "no version");
+        bytes[0] = 9;
+        assert!(decode_favourites(&bytes).is_err(), "unknown format");
+    }
     use crate::block::{Block, BlockKind};
 
     fn page_titled(title: &str, parent: Option<DocumentId>) -> Page {
@@ -1883,6 +1963,7 @@ mod tests {
                 orders: vec![(Some(top.id), &order), (None, &roots)],
                 settings: None,
                 workspace_name: None,
+                favourites: None,
                 saved_assets: Vec::new(),
             })
             .unwrap();
@@ -2140,6 +2221,7 @@ mod tests {
                     orders: vec![(Some(parent.id), &children)],
                     settings: None,
                     workspace_name: None,
+                    favourites: None,
                     saved_assets: Vec::new(),
                 })
                 .unwrap();
