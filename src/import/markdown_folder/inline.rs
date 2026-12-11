@@ -4,6 +4,7 @@
 use super::index::{FolderIndex, Target};
 use crate::block::{INLINE_OBJECT_CHARACTER, TextMark, TextStyle, marks};
 use crate::dates::{CalendarDate, Reminder, TextDate};
+use crate::import::{ImportedNote, add_imported_note};
 
 /// An attachment embedded in a line, shown as a block of its own.
 #[derive(Debug, PartialEq, Eq)]
@@ -18,7 +19,9 @@ pub(super) struct Gathered<'index> {
     /// The note's path in the folder.
     pub from: &'index str,
     /// What was converted or left out, each once.
-    pub notes: Vec<String>,
+    pub notes: Vec<ImportedNote>,
+    /// The position of the block about to be added: where a note is.
+    pub next_block: usize,
     /// The attachments shown or linked to.
     pub used_files: Vec<String>,
     /// The footnotes written inside the text, numbered after the others.
@@ -28,11 +31,14 @@ pub(super) struct Gathered<'index> {
 }
 
 impl Gathered<'_> {
-    /// Adds a note for the report, once.
-    pub fn note(&mut self, note: &str) {
-        if !self.notes.iter().any(|kept| kept == note) {
-            self.notes.push(note.to_string());
-        }
+    /// Notes a conversion of the block about to be added.
+    pub fn note(&mut self, message: &str) {
+        add_imported_note(&mut self.notes, message, Some(self.next_block));
+    }
+
+    /// Notes something that concerns the page as a whole.
+    pub fn note_on_page(&mut self, message: &str) {
+        add_imported_note(&mut self.notes, message, None);
     }
 
     /// The number shown for the footnote called `name`.

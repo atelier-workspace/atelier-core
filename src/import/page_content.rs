@@ -17,7 +17,9 @@
 use scraper::node::Element;
 use scraper::{ElementRef, Html, Node};
 
-use super::{ExportFiles, ImportError, ImportedKind, ImportedTree};
+use super::{
+    ExportFiles, ImportError, ImportedKind, ImportedNote, ImportedTree, add_imported_note,
+};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::dates::{CalendarDate, TimeOfDay};
 use crate::ids::DocumentId;
@@ -33,8 +35,8 @@ pub struct ImportedPage {
     pub cover: Option<String>,
     /// Its blocks, in order, the title left out.
     pub blocks: Vec<ImportedBlock>,
-    /// What was converted or left out, for the report, each once.
-    pub notes: Vec<String>,
+    /// What was converted or left out, for the report, each sentence once.
+    pub notes: Vec<ImportedNote>,
 }
 
 /// The icon of an imported page.
@@ -148,12 +150,12 @@ impl PageReader<'_> {
                 let (text, marks) = self.inline_content(element, BlockKind::Paragraph);
                 if !text.trim().is_empty() {
                     self.push_text_block(BlockKind::Paragraph, text, marks, 0);
-                    self.note("its description became the first paragraph");
+                    self.note_on_last("its description became the first paragraph");
                 }
             } else if has_class(element, "page-body") {
                 self.read_blocks(element, 0);
             } else if tag == "summary" && text_of(element).trim() == "Inline comments" {
-                self.note(COMMENTS_NOTE);
+                add_imported_note(&mut self.page.notes, COMMENTS_NOTE, None);
             }
         }
     }
@@ -194,7 +196,7 @@ impl PageReader<'_> {
             "figure" => self.read_figure(element, depth),
             "table" if has_class(element, "simple-table") => self.read_simple_table(element, depth),
             "nav" if has_class(element, "table_of_contents") => {
-                self.note("the table of contents was left out: Atelier will make its own");
+                self.note_on_last("the table of contents was left out: Atelier will make its own");
             }
             "div" => self.read_div(element, depth),
             // Code colouring scripts and styles.
@@ -203,7 +205,7 @@ impl PageReader<'_> {
                 let (text, marks) = self.inline_content(element, BlockKind::Paragraph);
                 if !text.trim().is_empty() {
                     self.push_text_block(BlockKind::Paragraph, text, marks, depth);
-                    self.note("an unknown kind of block became text");
+                    self.note_on_last("an unknown kind of block became text");
                 }
             }
         }
@@ -387,7 +389,7 @@ impl PageReader<'_> {
                     },
                 )];
                 self.push_text_block(BlockKind::Paragraph, text, marks, depth);
-                self.note("a file outside the export was kept as a link");
+                self.note_on_last("a file outside the export was kept as a link");
             }
         }
     }
@@ -405,7 +407,7 @@ impl PageReader<'_> {
             None => {
                 let title = link.map(text_of).unwrap_or_default();
                 self.push_text_block(BlockKind::Paragraph, title, Vec::new(), depth);
-                self.note("a link to a page that isn't in the export became text");
+                self.note_on_last("a link to a page that isn't in the export became text");
             }
         }
     }
@@ -441,7 +443,7 @@ impl PageReader<'_> {
                 .page
                 .blocks
                 .push(ImportedBlock::DatabaseView { database, depth }),
-            None => self.note("a database shown in the page isn't in the export"),
+            None => self.note_on_last("a database shown in the page isn't in the export"),
         }
     }
 
@@ -611,11 +613,17 @@ impl PageReader<'_> {
         self.page.blocks.push(ImportedBlock::Ready(block));
     }
 
-    /// Adds a note for the report, once.
-    fn note(&mut self, note: &str) {
-        if !self.page.notes.iter().any(|kept| kept == note) {
-            self.page.notes.push(note.to_string());
-        }
+    /// Notes a conversion of the block about to be added.
+    fn note(&mut self, message: &str) {
+        let next = self.page.blocks.len();
+        add_imported_note(&mut self.page.notes, message, Some(next));
+    }
+
+    /// Notes a conversion of the block just added, or something left out
+    /// after it.
+    fn note_on_last(&mut self, message: &str) {
+        let last = self.page.blocks.len().saturating_sub(1);
+        add_imported_note(&mut self.page.notes, message, Some(last));
     }
 
     /// The path in the export of a file linked from the page, if it is

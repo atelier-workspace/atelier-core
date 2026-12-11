@@ -61,6 +61,7 @@ mod dates;
 mod export;
 mod ids;
 mod import;
+mod internal_link;
 mod markdown;
 mod page;
 mod search;
@@ -93,9 +94,12 @@ pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportRep
 pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
 pub use import::{
     ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedColumn, ImportedDatabase,
-    ImportedDocument, ImportedIcon, ImportedKind, ImportedLayout, ImportedPage, ImportedProperty,
-    ImportedRow, ImportedTree, ImportedView, closest_symbol, read_database_content,
-    read_page_content, read_page_export,
+    ImportedDocument, ImportedIcon, ImportedKind, ImportedLayout, ImportedNote, ImportedPage,
+    ImportedProperty, ImportedRow, ImportedTree, ImportedView, closest_symbol,
+    read_database_content, read_page_content, read_page_export,
+};
+pub use internal_link::{
+    block_address, document_address, is_internal_address, linked_block, linked_document,
 };
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{
@@ -125,7 +129,7 @@ pub use workspace::{
     AssetError, AssetReader, CloseError, DataSourceState, DocumentInfo, DocumentKind, EditKind,
     ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes,
     MANY_ROWS_TO_COPY, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion,
-    PagePlace, PageStore, PastedRows, PendingAsset, StoreChanges, StoreError, StoredDocument,
-    TidyUp, UpcomingReminder, ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError,
-    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
+    PagePlace, PageStore, PastedRows, PendingAsset, ReportedNote, StoreChanges, StoreError,
+    StoredDocument, TidyUp, UpcomingReminder, ViewSource, ViewStart, ViewsOwner, Workspace,
+    WorkspaceError, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
 };

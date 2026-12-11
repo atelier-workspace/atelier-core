@@ -43,6 +43,7 @@ mod database_views;
 mod databases;
 mod favourites;
 mod history;
+mod import_report;
 mod importing;
 mod invariants;
 mod links;
@@ -68,7 +69,7 @@ pub use assets::{
 pub use database_views::{DataSourceState, ViewSource, ViewStart, ViewsOwner};
 pub use history::{EditKind, PageCaret};
 pub use importing::{
-    ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes,
+    ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes, ReportedNote,
 };
 pub use invariants::WorkspaceError;
 pub use moving::{MANY_ROWS_TO_COPY, PagePlace};

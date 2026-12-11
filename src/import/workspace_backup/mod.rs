@@ -33,6 +33,7 @@ use super::{
 };
 use crate::block::{Block, BlockKind};
 use crate::ids::DocumentId;
+use crate::import::add_imported_note;
 
 /// The file listing the documents, at the root of the backup.
 const INDEX_FILE: &str = "relation_map.json";
@@ -280,12 +281,16 @@ impl ImportReader for WorkspaceBackupReader {
         }
         let look = self.looks.remove(&document).unwrap_or_default();
         if look.colour_cover {
-            notes.push("a colour cover was left out".to_string());
+            add_imported_note(&mut notes, "a colour cover was left out", None);
         }
         let cover = look.cover.and_then(|address| {
             let file = local_file(export, &self.root, &address);
             if file.is_none() {
-                notes.push("a cover that isn't an image of the backup was left out".to_string());
+                add_imported_note(
+                    &mut notes,
+                    "a cover that isn't an image of the backup was left out",
+                    None,
+                );
             }
             file
         });

@@ -34,6 +34,7 @@ mod database_content;
 mod html_export;
 mod icons;
 mod markdown_folder;
+mod note;
 mod page_content;
 mod page_export;
 mod reader;
@@ -47,6 +48,8 @@ pub use database_content::{
 pub(crate) use html_export::HtmlExportReader;
 pub use icons::{IMPORT_SYMBOLS, closest_symbol};
 pub(crate) use markdown_folder::MarkdownFolderReader;
+pub use note::ImportedNote;
+pub(crate) use note::add_imported_note;
 pub(crate) use page_content::COMMENTS_NOTE;
 pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
 pub use page_export::read_page_export;

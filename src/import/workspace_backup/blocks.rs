@@ -11,6 +11,7 @@ use super::local_file;
 use super::text::{Run, Text};
 use crate::block::{Block, BlockKind, marks};
 use crate::ids::DocumentId;
+use crate::import::{ImportedNote, add_imported_note};
 
 /// A page's file.
 #[derive(Deserialize)]
@@ -52,7 +53,7 @@ pub(super) struct PageReading<'a> {
     /// Each database's document, by the database's id.
     databases: &'a HashMap<String, DocumentId>,
     blocks: Vec<ImportedBlock>,
-    notes: Vec<String>,
+    notes: Vec<ImportedNote>,
 }
 
 impl<'a> PageReading<'a> {
@@ -73,7 +74,7 @@ impl<'a> PageReading<'a> {
     }
 
     /// The blocks read and what the report says about them.
-    pub fn finish(self) -> (Vec<ImportedBlock>, Vec<String>) {
+    pub fn finish(self) -> (Vec<ImportedBlock>, Vec<ImportedNote>) {
         (self.blocks, self.notes)
     }
 
@@ -188,12 +189,12 @@ impl<'a> PageReading<'a> {
                     Some(&database) => self
                         .blocks
                         .push(ImportedBlock::DatabaseView { database, depth }),
-                    None => self.note("a database shown in the page isn't in the backup"),
+                    None => self.note_on_last("a database shown in the page isn't in the backup"),
                 }
                 return Some(depth);
             }
             "outline" => {
-                self.note("tables of contents were left out");
+                self.note_on_last("tables of contents were left out");
                 return Some(depth);
             }
             // Containers: their content follows, at their own depth.
@@ -282,7 +283,7 @@ impl<'a> PageReading<'a> {
             Some(page) => self.blocks.push(ImportedBlock::Ready(
                 Block::new(BlockKind::Page { page: page.id }, "").at_depth(depth),
             )),
-            None => self.note("a sub-page that isn't imported was left out"),
+            None => self.note_on_last("a sub-page that isn't imported was left out"),
         }
     }
 
@@ -314,7 +315,7 @@ impl<'a> PageReading<'a> {
             let mut text = Text::default();
             text.push_link(name, address);
             self.push_text(BlockKind::Paragraph, text, depth);
-            self.note("images and files kept on the web became links");
+            self.note_on_last("images and files kept on the web became links");
         }
     }
 
@@ -345,11 +346,17 @@ impl<'a> PageReading<'a> {
         }
     }
 
-    /// Adds a note for the report, once.
-    fn note(&mut self, note: &str) {
-        if !self.notes.iter().any(|kept| kept == note) {
-            self.notes.push(note.to_string());
-        }
+    /// Notes a conversion of the block about to be added.
+    fn note(&mut self, message: &str) {
+        let next = self.blocks.len();
+        add_imported_note(&mut self.notes, message, Some(next));
+    }
+
+    /// Notes a conversion of the block just added, or something left out
+    /// after it.
+    fn note_on_last(&mut self, message: &str) {
+        let last = self.blocks.len().saturating_sub(1);
+        add_imported_note(&mut self.notes, message, Some(last));
     }
 }
 
