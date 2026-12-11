@@ -321,6 +321,61 @@ fn lists_in_pages_become_view_blocks_with_their_views_or_mentions() {
 }
 
 #[test]
+fn a_formula_between_dollars_becomes_an_inline_equation() {
+    let object = INLINE_OBJECT_CHARACTER;
+    let latex = "x^2 = z".to_string();
+    assert_eq!(
+        parsed("so $x^2 = z$."),
+        (
+            format!("so {object}."),
+            vec![(3..3 + object.len_utf8(), TextStyle::Equation { latex })]
+        )
+    );
+    for text in ["it costs $5 and $10", "$ alone $", "`$a$`", r"\$a$"] {
+        let (_, marks) = parsed(text);
+        assert!(
+            !marks
+                .iter()
+                .any(|(_, style)| matches!(style, TextStyle::Equation { .. })),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn the_date_and_author_a_listing_shows_are_columns() {
+    let listing = json!({"type": "dataview", "views": [{"name": "All", "columns": [
+        {"property": "Name"}, {"property": "Creation date"}, {"property": "Created by"}]}]});
+    let kind = json!({"id": "type-k", "kind": "object_type", "internal_key": "k",
+    "properties": {"Name": "Book"}, "blocks": [listing],
+    "type_settings": {"property_definitions": [
+        {"property": "Creation date", "internal_key": "createdDate", "format": "date"},
+        {"property": "Created by", "internal_key": "creator", "format": "objects"},
+    ]}});
+    let author = json!({"id": "m", "kind": "participant", "properties": {"Name": "Ada"}});
+    let book = json!({"id": "b", "type": "Book", "type_internal_key": "k",
+        "properties": {"Name": "Dune", "Creation date": "2026-03-05T12:00:00Z",
+                       "Created by": "m"}});
+    let (workspace, report) = import(vec![kind, author, book]);
+
+    let database = page_titled(&workspace, &report, "Book");
+    let source = database.database.as_ref().unwrap().source();
+    let names: Vec<&str> = source
+        .properties()
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(names, ["Name", "Creation date", "Created by"]);
+    assert_eq!(
+        page_titled(&workspace, &report, "Dune")
+            .properties
+            .entries()
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn another_version_of_the_format_is_refused() {
     let export = bundle("3.0", vec![object("a", "Page", json!([]))]);
     let refused = ImportJob::object_bundle(export, ImportDestination::TopLevel).map(|_| ());

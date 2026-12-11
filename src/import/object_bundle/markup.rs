@@ -84,6 +84,7 @@ impl<'a> Parser<'a> {
             '\\' => self.escape(),
             '&' => self.entity(),
             '`' => self.code(),
+            '$' => self.equation(),
             '*' => self.stars(),
             '_' => self.underscores(),
             '~' => self.tildes(),
@@ -188,6 +189,28 @@ impl<'a> Parser<'a> {
         // Never closed: the backticks are text.
         self.out.text.push_str(&rest[..ticks]);
         self.position += ticks;
+        true
+    }
+
+    /// A formula between dollars. Prices stay text: nothing but the formula
+    /// touches the dollars, and no digit follows the closing one.
+    fn equation(&mut self) -> bool {
+        let inside = &self.rest()[1..];
+        let Some(end) = inside.find('$') else {
+            return false;
+        };
+        let latex = &inside[..end];
+        let touching = !latex.starts_with(char::is_whitespace)
+            && !latex.ends_with(char::is_whitespace)
+            && !inside[end + 1..].starts_with(|c: char| c.is_ascii_digit());
+        if latex.is_empty() || latex.contains('\n') || latex.ends_with('\\') || !touching {
+            return false;
+        }
+        let start = self.out.text.len();
+        self.out.text.push(INLINE_OBJECT_CHARACTER);
+        let latex = latex.to_string();
+        self.position += end + 2;
+        self.mark(start, TextStyle::Equation { latex });
         true
     }
 

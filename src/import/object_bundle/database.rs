@@ -62,6 +62,11 @@ const SYSTEM_KEYS: &[&str] = &[
     "widthInPixels",
 ];
 
+/// What the app keeps by itself that is a column all the same when the
+/// type's listing shows it, by name and internal key.
+const SHOWN_WHEN_LISTED: [(&str, &str); 2] =
+    [("Creation date", "createdDate"), ("Created by", "creator")];
+
 /// The properties of the whole bundle, by the name objects give them.
 #[derive(Default)]
 pub(super) struct Dictionary(HashMap<String, Value>);
@@ -124,6 +129,7 @@ struct Column {
 /// `rows` each row's place in the import's tree and its properties.
 pub(super) fn read(
     definitions: &[Value],
+    listed: &HashSet<&str>,
     rows: &[(usize, Map<String, Value>)],
     around: &Surroundings,
 ) -> ImportedDatabase {
@@ -132,18 +138,29 @@ pub(super) fn read(
     let mut wanted: Vec<(&str, &str)> = definitions
         .iter()
         .filter(|property| property["section"] != "hidden")
-        .filter(|property| !SYSTEM_KEYS.contains(&text_of(&property["internal_key"])))
+        .filter(|property| {
+            let key = text_of(&property["internal_key"]);
+            let kept = SHOWN_WHEN_LISTED.iter().any(|&(_, shown)| shown == key);
+            kept || !SYSTEM_KEYS.contains(&key)
+        })
         .map(|property| (text_of(&property["property"]), text_of(&property["format"])))
         .collect();
     for (_, properties) in rows {
         for (name, value) in properties {
-            let listed = wanted.iter().any(|(kept, _)| kept == name);
-            if !listed && !is_empty(value) {
+            let known = wanted.iter().any(|(kept, _)| kept == name);
+            if !known && !is_empty(value) {
                 wanted.push((name, text_of(&around.dictionary.entry(name)["format"])));
             }
         }
     }
-    wanted.retain(|(name, _)| !name.is_empty() && !around.dictionary.is_system(name));
+    wanted.retain(|(name, _)| {
+        let shown = SHOWN_WHEN_LISTED.iter().any(|(kept, _)| kept == name);
+        let column = match shown {
+            true => listed.contains(name),
+            false => !around.dictionary.is_system(name),
+        };
+        !name.is_empty() && column
+    });
 
     // Files aren't a column: they go on the row's page.
     let (file_properties, wanted): (Vec<_>, Vec<_>) = wanted

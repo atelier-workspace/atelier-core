@@ -286,24 +286,33 @@ impl ImportReader for ObjectBundleReader {
                 (row, properties)
             })
             .collect();
-        let around = Surroundings {
-            export,
-            dictionary: &self.dictionary,
-            names: &self.names,
-            files: &self.files,
-        };
-        let mut read = database::read(&described.definitions, &rows, &around);
         // The views of the type's own listing.
         let listing = export
             .read(&described.path)
             .ok()
             .and_then(|content| serde_json::from_slice::<Value>(&content).ok());
         let blocks = listing.as_ref().and_then(|l| l["blocks"].as_array());
-        if let Some(block) = blocks
+        let block = blocks
             .into_iter()
             .flatten()
-            .find(|b| b["type"] == "dataview")
-        {
+            .find(|block| block["type"] == "dataview");
+        let listed: HashSet<&str> = block
+            .and_then(|block| block["views"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|view| view["columns"].as_array())
+            .flatten()
+            .filter(|column| column["hidden"] != true)
+            .map(|column| text_of(&column["property"]))
+            .collect();
+        let around = Surroundings {
+            export,
+            dictionary: &self.dictionary,
+            names: &self.names,
+            files: &self.files,
+        };
+        let mut read = database::read(&described.definitions, &listed, &rows, &around);
+        if let Some(block) = block {
             let mut notes = std::mem::take(&mut read.notes);
             read.views = views::read(&block["views"], &read, &mut notes);
             read.notes = notes;
