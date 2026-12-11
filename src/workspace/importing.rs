@@ -25,6 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use super::DocumentKind;
 use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::database::{Database, Filter, View, ViewLayout};
@@ -36,7 +37,7 @@ use crate::import::{
     closest_symbol,
 };
 use crate::page::{Page, PageCover, PageIcon};
-use crate::whiteboard::Whiteboard;
+use crate::whiteboard::{CARD_SPACING, CanvasPoint, Whiteboard};
 
 /// What an import did: the documents it created, and every conversion it
 /// made, page by page.
@@ -66,9 +67,15 @@ pub struct ImportedPageNotes {
 pub enum ImportDestination {
     /// After the top-level documents (a whole workspace).
     TopLevel,
-    /// Under this page, after its sub-pages (a page and its sub-pages).
+    /// Under this page, after its sub-pages (a page and its sub-pages), or
+    /// on this whiteboard, as cards under the ones it has.
     Under(DocumentId),
 }
+
+/// How many cards an import puts side by side on a whiteboard.
+const CARDS_PER_ROW: usize = 4;
+/// The height, in canvas units, of a row of imported cards.
+const CARD_ROW_SPACING: f32 = 120.0;
 
 /// How far an import has gone: `done` of `total` pieces of work (a
 /// database read, a document built).
@@ -268,13 +275,12 @@ impl ImportJob {
             Instant::now() + std::time::Duration::from_secs(3600),
         ) {}
         let destination = match self.destination {
-            ImportDestination::Under(page)
-                if workspace
-                    .info(page)
-                    .is_some_and(|info| info.kind == super::DocumentKind::Page)
-                    && !workspace.is_in_trash(page) =>
+            ImportDestination::Under(chosen)
+                if workspace.info(chosen).is_some_and(|info| {
+                    matches!(info.kind, DocumentKind::Page | DocumentKind::Whiteboard)
+                }) && !workspace.is_in_trash(chosen) =>
             {
-                Some(page)
+                Some(chosen)
             }
             ImportDestination::Under(_) => {
                 self.writer.report.notes.push(
@@ -754,11 +760,17 @@ impl ImportWriter {
         if let Some(destination) = destination
             && !under_destination.is_empty()
         {
-            workspace.edit_page(destination, |page| {
-                for imported in &under_destination {
-                    page.append_page_block(*imported);
-                }
+            // A whiteboard shows them as cards, a page as page blocks.
+            let on_board = workspace.edit_whiteboard(destination, |board| {
+                place_cards(board, &under_destination);
             });
+            if on_board.is_none() {
+                workspace.edit_page(destination, |page| {
+                    for imported in &under_destination {
+                        page.append_page_block(*imported);
+                    }
+                });
+            }
         }
         self.report
             .notes
@@ -770,6 +782,28 @@ impl ImportWriter {
                 .position(|&created| created == notes.page)
         });
         self.report
+    }
+}
+
+/// Puts a card for each of `documents` on the board, in rows under the cards
+/// it already has.
+fn place_cards(board: &mut Whiteboard, documents: &[DocumentId]) {
+    let positions = board.cards.iter().map(|card| card.position);
+    let start = positions
+        .reduce(|corner, position| {
+            CanvasPoint::new(corner.x.min(position.x), corner.y.max(position.y))
+        })
+        .map_or_else(CanvasPoint::default, |corner| {
+            CanvasPoint::new(corner.x, corner.y + CARD_ROW_SPACING)
+        });
+    for (place, &document) in documents.iter().enumerate() {
+        let column = (place % CARDS_PER_ROW) as f32;
+        let row = (place / CARDS_PER_ROW) as f32;
+        let position = CanvasPoint::new(
+            start.x + column * CARD_SPACING,
+            start.y + row * CARD_ROW_SPACING,
+        );
+        board.place_document_card(document, position);
     }
 }
 
@@ -1024,6 +1058,26 @@ mod tests {
         assert_eq!(report.notes, Vec::<String>::new());
         let page = workspace.page(report.created[0]).unwrap();
         assert_eq!(page.blocks[1].text, "Hello");
+    }
+
+    #[test]
+    fn an_import_under_a_whiteboard_adds_its_documents_as_cards() {
+        let mut workspace = Workspace::new();
+        let board = workspace.create_whiteboard("Ideas");
+        let job = ImportJob::with_reader(
+            ExportFiles::new(),
+            Box::new(OnePageReader),
+            ImportDestination::Under(board),
+        )
+        .unwrap();
+        let report = job.finish(&mut workspace);
+
+        let page = report.created[0];
+        assert_eq!(workspace.info(board).unwrap().children, [page]);
+        assert!(workspace.whiteboard(board).unwrap().card_of(page).is_some());
+        assert!(!workspace.root_documents().contains(&page));
+        assert!(report.notes.is_empty());
+        assert_eq!(workspace.validate(), Ok(()));
     }
 
     #[test]
