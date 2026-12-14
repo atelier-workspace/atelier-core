@@ -118,6 +118,29 @@ pub enum DocumentKind {
 }
 
 impl DocumentKind {
+    /// The kind whose name is the first word of `query`, and what is typed
+    /// after it: `db trip` asks for the databases about "trip". `None` when
+    /// the first word isn't the whole name of a kind.
+    ///
+    /// ```
+    /// use atelier_core::DocumentKind;
+    ///
+    /// let (kind, rest) = DocumentKind::named_by("db trip").unwrap();
+    /// assert_eq!((kind, rest), (DocumentKind::Database, "trip"));
+    /// assert_eq!(DocumentKind::named_by("data"), None);
+    /// ```
+    pub fn named_by(query: &str) -> Option<(Self, &str)> {
+        let query = query.trim();
+        let (name, rest) = query.split_once(char::is_whitespace).unwrap_or((query, ""));
+        let kind = match name.to_lowercase().as_str() {
+            "page" | "pages" => DocumentKind::Page,
+            "db" | "database" | "databases" => DocumentKind::Database,
+            "whiteboard" | "whiteboards" | "board" | "boards" => DocumentKind::Whiteboard,
+            _ => return None,
+        };
+        Some((kind, rest.trim_start()))
+    }
+
     /// The kind of `page`: a database if it holds one.
     pub fn of_page(page: &Page) -> Self {
         if page.is_database() {
@@ -694,11 +717,42 @@ impl Workspace {
     /// `@` menu: titles starting with it first, then the others, each group
     /// by title. Documents in the trash are left out; an empty query
     /// matches every other document.
+    ///
+    /// A query starting with the name of a kind lists the documents of that
+    /// kind first (see [`DocumentKind::named_by`]): `db` every database,
+    /// `db trip` those with "trip" in their title. The documents with the
+    /// words themselves in their title follow.
+    ///
+    /// ```
+    /// use atelier_core::Workspace;
+    ///
+    /// let mut workspace = Workspace::new();
+    /// workspace.create_page("Budget");
+    /// let trips = workspace.create_database("Trips");
+    /// assert_eq!(workspace.documents_matching("db"), [trips]);
+    /// ```
     pub fn documents_matching(&self, query: &str) -> Vec<DocumentId> {
+        let Some((kind, rest)) = DocumentKind::named_by(query) else {
+            return self.documents_titled(query, None);
+        };
+        let mut matching = self.documents_titled(rest, Some(kind));
+        let of_the_kind: HashSet<DocumentId> = matching.iter().copied().collect();
+        matching.extend(
+            self.documents_titled(query.trim(), None)
+                .into_iter()
+                .filter(|document| !of_the_kind.contains(document)),
+        );
+        matching
+    }
+
+    /// The documents of `kind` (of any kind when `None`) with `query` in
+    /// their title, in the order of [`Workspace::documents_matching`].
+    fn documents_titled(&self, query: &str, kind: Option<DocumentKind>) -> Vec<DocumentId> {
         let query = query.to_lowercase();
         let mut matching: Vec<(bool, String, DocumentId)> = self
             .index
             .values()
+            .filter(|info| kind.is_none_or(|kind| info.kind == kind))
             .filter(|info| !self.is_in_trash(info.id))
             .filter_map(|info| {
                 let title = info.title.to_lowercase();
@@ -1260,6 +1314,31 @@ mod tests {
         assert_eq!(workspace.documents_matching("").len(), 4);
         assert!(workspace.documents_matching("zzz").is_empty());
         assert!(workspace.documents_matching("").contains(&budget));
+    }
+
+    #[test]
+    fn the_name_of_a_kind_filters_the_documents() {
+        let mut workspace = Workspace::new();
+        let notes = workspace.create_page("Page of notes");
+        let trip = workspace.create_page("Trip");
+        let books = workspace.create_database("Books");
+        let trips = workspace.create_database("Trips");
+        let sketches = workspace.create_whiteboard("Sketches");
+        for name in ["db", "DB", "database", "Databases "] {
+            assert_eq!(workspace.documents_matching(name), [books, trips], "{name}");
+        }
+        assert_eq!(workspace.documents_matching("db tri"), [trips]);
+        assert_eq!(workspace.documents_matching("whiteboard"), [sketches]);
+        assert_eq!(workspace.documents_matching("page"), [notes, trip]);
+        // A title with the words themselves is still found, after.
+        let old = workspace.create_page("Database ideas");
+        assert_eq!(
+            workspace.documents_matching("database"),
+            [books, trips, old]
+        );
+        assert_eq!(workspace.documents_matching("database id"), [old]);
+        // Not the start of another word.
+        assert!(workspace.documents_matching("dbx").is_empty());
     }
 
     #[test]

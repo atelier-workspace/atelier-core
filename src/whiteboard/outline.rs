@@ -11,7 +11,14 @@ use super::geometry::{CanvasPoint, CanvasRect};
 const PIECES_PER_TURN: usize = 64;
 
 /// The radius of a rectangle's corners, in canvas units.
-const CORNER_RADIUS: f32 = 6.0;
+const CORNER_RADIUS: f32 = 12.0;
+
+/// How far from its tip a corner of a triangle or a diamond starts to
+/// turn, in canvas units.
+const TIP_ROUNDING: f32 = 14.0;
+
+/// How many pieces a round tip is drawn with.
+const PIECES_PER_TIP: usize = 8;
 
 /// The height of a cylinder's lid, as a share of its height.
 const LID_SHARE: f32 = 0.2;
@@ -40,8 +47,8 @@ impl ShapeForm {
     ///
     /// let frame = CanvasRect::new(CanvasPoint::default(), CanvasSize::new(100.0, 80.0));
     /// let outline = ShapeForm::TriangleUp.outline(frame);
-    /// assert_eq!(outline.edge[0], CanvasPoint::new(50.0, 0.0));
-    /// assert_eq!(outline.edge.len(), 3);
+    /// // Its tips are round, and still reach the frame.
+    /// assert!(outline.edge.iter().any(|point| point.y.abs() < 0.01));
     /// ```
     pub fn outline(self, frame: CanvasRect) -> ShapeOutline {
         let at = |across: f32, down: f32| {
@@ -61,9 +68,16 @@ impl ShapeForm {
                 0.0,
                 TAU * (1.0 - 1.0 / PIECES_PER_TURN as f32),
             ),
-            ShapeForm::Diamond => vec![at(0.5, 0.0), at(1.0, 0.5), at(0.5, 1.0), at(0.0, 0.5)],
-            ShapeForm::TriangleUp => vec![at(0.5, 0.0), at(1.0, 1.0), at(0.0, 1.0)],
-            ShapeForm::TriangleDown => vec![at(0.0, 0.0), at(1.0, 0.0), at(0.5, 1.0)],
+            ShapeForm::Diamond => rounded_polygon(
+                frame,
+                &[at(0.5, 0.0), at(1.0, 0.5), at(0.5, 1.0), at(0.0, 0.5)],
+            ),
+            ShapeForm::TriangleUp => {
+                rounded_polygon(frame, &[at(0.5, 0.0), at(1.0, 1.0), at(0.0, 1.0)])
+            }
+            ShapeForm::TriangleDown => {
+                rounded_polygon(frame, &[at(0.0, 0.0), at(1.0, 0.0), at(0.5, 1.0)])
+            }
             ShapeForm::Cylinder => {
                 let (across, down) = (frame.size.width / 2.0, frame.size.height * LID_SHARE / 2.0);
                 let mut edge = arc(at(0.5, LID_SHARE / 2.0), across, down, PI, TAU);
@@ -112,6 +126,49 @@ fn rounded_rectangle(frame: CanvasRect, radius: f32) -> Vec<CanvasPoint> {
     .into_iter()
     .flat_map(|(centre, start)| arc(centre, radius, radius, start, start + FRAC_PI_2))
     .collect()
+}
+
+/// The shape through `tips`, its tips made round, filling `frame`: an arrow
+/// held by a tip still touches it.
+fn rounded_polygon(frame: CanvasRect, tips: &[CanvasPoint]) -> Vec<CanvasPoint> {
+    let between = |from: CanvasPoint, to: CanvasPoint, share: f32| {
+        CanvasPoint::new(
+            from.x + (to.x - from.x) * share,
+            from.y + (to.y - from.y) * share,
+        )
+    };
+    let toward = |tip: CanvasPoint, next: CanvasPoint| {
+        let length = tip.distance_to(next).max(f32::EPSILON);
+        // Two round tips never meet past the middle of a side.
+        between(tip, next, (TIP_ROUNDING / length).min(0.5))
+    };
+    let count = tips.len();
+    let edge: Vec<CanvasPoint> = (0..count)
+        .flat_map(|index| {
+            let tip = tips[index];
+            let start = toward(tip, tips[(index + count - 1) % count]);
+            let end = toward(tip, tips[(index + 1) % count]);
+            // A curve from one side to the other, drawn to the tip.
+            (0..=PIECES_PER_TIP).map(move |piece| {
+                let share = piece as f32 / PIECES_PER_TIP as f32;
+                between(between(start, tip, share), between(tip, end, share), share)
+            })
+        })
+        .collect();
+    // Round tips are shorter: what is left is stretched back to the frame.
+    let Some(covered) = CanvasRect::around(edge.iter().copied()) else {
+        return edge;
+    };
+    let across = frame.size.width / covered.size.width.max(f32::EPSILON);
+    let down = frame.size.height / covered.size.height.max(f32::EPSILON);
+    edge.into_iter()
+        .map(|point| {
+            CanvasPoint::new(
+                frame.origin.x + (point.x - covered.origin.x) * across,
+                frame.origin.y + (point.y - covered.origin.y) * down,
+            )
+        })
+        .collect()
 }
 
 /// The arrowhead at the last point of `path`: one side, the tip, the other
@@ -194,6 +251,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_tip_is_round_and_still_where_arrows_hold() {
+        let frame = CanvasRect::new(CanvasPoint::default(), CanvasSize::new(144.0, 144.0));
+        let edge = ShapeForm::Diamond.outline(frame).edge;
+        let top = CanvasPoint::new(72.0, 0.0);
+        assert!(edge.iter().any(|point| point.distance_to(top) < 0.01));
+        // Just beside the tip, a sharp one would already be going down.
+        let beside = edge
+            .iter()
+            .filter(|point| (point.x - 72.0).abs() < 4.0 && point.y < 72.0)
+            .map(|point| point.y)
+            .fold(0.0, f32::max);
+        assert!(beside < 2.0, "{beside}");
     }
 
     #[test]
