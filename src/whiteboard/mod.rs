@@ -34,7 +34,7 @@ pub use element::{
     DocumentCard, DocumentDisplay, ElementKind, FILE_CARD_SIZE, MIN_ELEMENT_SIZE, SECTION_SIZE,
     SHAPE_SIZE, Shape, ShapeForm, TEXT_SIZE, WhiteboardElement,
 };
-pub use geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize};
+pub use geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, GRID_STEP};
 pub use outline::{ShapeOutline, arrowhead, path_middle};
 pub use strokes::{
     PenTilt, Stroke, StrokePoint, StrokeTool, Strokes, TILE_SIZE, Tile, TileId,
@@ -572,13 +572,13 @@ mod tests {
     #[test]
     fn a_single_card_is_the_centre() {
         let board = board_with_cards_at(&[(1000.0, -500.0)]);
-        assert_eq!(board.centre(), CanvasPoint::new(1120.0, -470.0));
+        assert_eq!(board.centre(), CanvasPoint::new(1126.0, -473.0));
     }
 
     #[test]
     fn a_group_of_cards_is_centred_on_its_middle() {
         let board = board_with_cards_at(&[(0.0, 0.0), (300.0, 0.0), (0.0, 100.0), (300.0, 100.0)]);
-        assert_eq!(board.centre(), CanvasPoint::new(270.0, 80.0));
+        assert_eq!(board.centre(), CanvasPoint::new(276.0, 77.0));
     }
 
     #[test]
@@ -590,7 +590,7 @@ mod tests {
             (300.0, 100.0),
             (50_000.0, 30_000.0),
         ]);
-        assert_eq!(board.centre(), CanvasPoint::new(270.0, 80.0));
+        assert_eq!(board.centre(), CanvasPoint::new(276.0, 77.0));
     }
 
     #[test]
@@ -611,11 +611,29 @@ mod tests {
     #[test]
     fn a_group_split_across_patches_still_counts_as_one() {
         // Cards on both sides of a patch's edge, on negative coordinates.
-        let board = board_with_cards_at(&[(-150.0, -30.0), (40.0, -30.0), (-150.0, 30.0)]);
+        let board = board_with_cards_at(&[(-150.0, -27.0), (40.0, -27.0), (-150.0, 33.0)]);
         let centre = board.centre();
-        // Middles at (-30, 0), (160, 0) and (-30, 60).
-        assert!((centre.x - 100.0 / 3.0).abs() < 0.01, "{centre:?}");
+        // Middles at (-24, 0), (166, 0) and (-24, 60).
+        assert!((centre.x - 118.0 / 3.0).abs() < 0.01, "{centre:?}");
         assert!((centre.y - 20.0).abs() < 0.01, "{centre:?}");
+    }
+
+    #[test]
+    fn the_default_sizes_fall_on_the_grid() {
+        for size in [
+            DOCUMENT_CARD_SIZE,
+            DOCUMENT_PREVIEW_SIZE,
+            SHAPE_SIZE,
+            DATABASE_PREVIEW_SIZE,
+            TEXT_SIZE,
+            SECTION_SIZE,
+            FILE_CARD_SIZE,
+            TABLE_CELL_SIZE,
+            CanvasSize::new(MIN_ELEMENT_SIZE, SECTION_TITLE_HEIGHT),
+        ] {
+            let corner = CanvasPoint::new(size.width, size.height);
+            assert_eq!(corner.on_grid(), corner);
+        }
     }
 
     #[test]

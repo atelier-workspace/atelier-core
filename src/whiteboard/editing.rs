@@ -25,7 +25,7 @@ use crate::ids::{DocumentId, ElementId, SceneId};
 
 /// The height of a section's title, drawn over its top edge: part of the
 /// section for the mouse.
-pub const SECTION_TITLE_HEIGHT: f32 = 32.0;
+pub const SECTION_TITLE_HEIGHT: f32 = 36.0;
 
 /// A named set of elements of a board, to bring the view to them in one
 /// click. It shows nothing on the board: an invisible group.
@@ -280,9 +280,26 @@ impl Whiteboard {
     /// The rectangle holding all of `ids`, `None` if the board has none of
     /// them: what the view frames for a selection or a scene.
     pub fn bounds_of_all(&self, ids: &[ElementId]) -> Option<CanvasRect> {
-        ids.iter()
-            .filter_map(|&id| self.bounds_of(id))
+        self.all_bounds_of(&ids.iter().copied().collect())
+            .flatten()
             .reduce(CanvasRect::union)
+    }
+
+    /// The bounds of each thing of `ids` the board has (`None` for an
+    /// arrow without a path). Goes over the board once, whatever the number
+    /// of ids: a board may have thousands of strokes, all selected.
+    fn all_bounds_of(&self, ids: &HashSet<ElementId>) -> impl Iterator<Item = Option<CanvasRect>> {
+        let elements = self
+            .elements
+            .iter()
+            .filter(|element| ids.contains(&element.id))
+            .map(|element| bounds_of_element(element, |held| self.element(held)));
+        let strokes = self
+            .strokes
+            .iter()
+            .filter(|stroke| ids.contains(&stroke.id))
+            .map(|stroke| Some(stroke.bounds()));
+        elements.chain(strokes)
     }
 
     /// What lies in the section `id`: the elements and strokes whose middle
@@ -490,14 +507,15 @@ impl Whiteboard {
             return false;
         }
         let moved = self.with_section_contents(ids);
-        let lands_on_the_canvas = moved.iter().all(|&id| {
-            self.bounds_of(id)
-                .is_none_or(|bounds| bounds.moved_by(offset).is_drawable())
+        let moved_set: HashSet<ElementId> = moved.iter().copied().collect();
+        let mut moves_something = false;
+        let lands_on_the_canvas = self.all_bounds_of(&moved_set).all(|bounds| {
+            moves_something = true;
+            bounds.is_none_or(|bounds| bounds.moved_by(offset).is_drawable())
         });
-        if !lands_on_the_canvas || !moved.iter().any(|&id| self.holds(id)) {
+        if !lands_on_the_canvas || !moves_something {
             return false;
         }
-        let moved_set: HashSet<ElementId> = moved.iter().copied().collect();
         for element in &mut self.elements {
             if !moved_set.contains(&element.id) {
                 continue;

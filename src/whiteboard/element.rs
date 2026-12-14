@@ -13,29 +13,29 @@ use crate::database::{OptionColor, View};
 use crate::ids::{AssetId, DocumentId, ElementId};
 
 /// The size of a document's card: its icon and its title on one line.
-pub const DOCUMENT_CARD_SIZE: CanvasSize = CanvasSize::new(240.0, 60.0);
+pub const DOCUMENT_CARD_SIZE: CanvasSize = CanvasSize::new(252.0, 54.0);
 
 /// The size a page or a database takes when the board starts showing its
 /// content.
-pub const DOCUMENT_PREVIEW_SIZE: CanvasSize = CanvasSize::new(480.0, 600.0);
+pub const DOCUMENT_PREVIEW_SIZE: CanvasSize = CanvasSize::new(486.0, 594.0);
 
 /// The size of a new shape.
 pub const SHAPE_SIZE: CanvasSize = CanvasSize::new(144.0, 144.0);
 
 /// The size of a database shown by its content.
-pub const DATABASE_PREVIEW_SIZE: CanvasSize = CanvasSize::new(720.0, 480.0);
+pub const DATABASE_PREVIEW_SIZE: CanvasSize = CanvasSize::new(720.0, 486.0);
 
 /// The size of a new free text: its height follows its lines.
-pub const TEXT_SIZE: CanvasSize = CanvasSize::new(240.0, 36.0);
+pub const TEXT_SIZE: CanvasSize = CanvasSize::new(252.0, 36.0);
 
 /// The size of a new section.
-pub const SECTION_SIZE: CanvasSize = CanvasSize::new(600.0, 480.0);
+pub const SECTION_SIZE: CanvasSize = CanvasSize::new(612.0, 486.0);
 
 /// The size of a file's card.
-pub const FILE_CARD_SIZE: CanvasSize = CanvasSize::new(240.0, 60.0);
+pub const FILE_CARD_SIZE: CanvasSize = CanvasSize::new(252.0, 54.0);
 
 /// The smallest width and height an element can be resized to.
-pub const MIN_ELEMENT_SIZE: f32 = 24.0;
+pub const MIN_ELEMENT_SIZE: f32 = 18.0;
 
 /// One thing placed on a whiteboard.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

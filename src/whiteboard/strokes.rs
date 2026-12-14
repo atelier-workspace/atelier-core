@@ -16,7 +16,7 @@
 //! Coordinates are whole numbers of [`UNITS_PER_CANVAS_UNIT`]ths of a
 //! canvas unit: exact, small once saved, and compared without surprises.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -324,7 +324,8 @@ impl Strokes {
         if ids.is_empty() {
             return;
         }
-        for stroke in self.take(|stroke| ids.contains(&stroke.id)) {
+        let changed: HashSet<ElementId> = ids.iter().copied().collect();
+        for stroke in self.take(|stroke| changed.contains(&stroke.id)) {
             let mut stroke = Arc::unwrap_or_clone(stroke);
             change(&mut stroke);
             self.insert(stroke);

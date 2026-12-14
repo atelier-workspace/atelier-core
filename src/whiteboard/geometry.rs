@@ -3,6 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The distance between two points of the grid elements snap to, in canvas
+/// units. The default sizes of the elements are multiples of it, so their
+/// edges all fall on the grid.
+pub const GRID_STEP: f32 = 18.0;
+
 /// A point on a whiteboard's canvas, in canvas units: the board's own
 /// coordinates, whatever the zoom. `x` grows to the right, `y` downwards.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -39,6 +44,20 @@ impl CanvasPoint {
     /// ```
     pub fn moved_by(self, offset: CanvasOffset) -> Self {
         Self::new(self.x + offset.x, self.y + offset.y)
+    }
+
+    /// The nearest point of the grid ([`GRID_STEP`]).
+    ///
+    /// ```
+    /// use atelier_core::CanvasPoint;
+    ///
+    /// let near = CanvasPoint::new(40.0, -4.0);
+    /// assert_eq!(near.on_grid(), CanvasPoint::new(36.0, 0.0));
+    /// ```
+    pub fn on_grid(self) -> Self {
+        // `+ 0.0` turns the -0 of rounding into 0.
+        let nearest = |length: f32| (length / GRID_STEP).round() * GRID_STEP + 0.0;
+        Self::new(nearest(self.x), nearest(self.y))
     }
 
     /// How far `other` is from this point: what to move by to go there.
