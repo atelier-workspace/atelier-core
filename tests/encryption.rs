@@ -12,7 +12,11 @@ use atelier_core::{
 /// A new workspace in `folder`: returns it with its recovery phrase.
 fn create(folder: &Path, vault: &mut dyn KeyVault) -> (Workspace, RecoveryPhrase) {
     match open_workspace_folder(folder, vault).unwrap() {
-        OpenedFolder::Created { workspace, phrase } => (workspace, phrase),
+        OpenedFolder::New(mut new) => {
+            let workspace = new.create(vault).unwrap();
+            let phrase = RecoveryPhrase::parse(&new.phrase().to_text()).unwrap();
+            (workspace, phrase)
+        }
         other => panic!("expected a new workspace, got {other:?}"),
     }
 }
@@ -374,13 +378,19 @@ fn a_refusing_keychain_stops_creation_but_never_blocks_the_phrase() {
     // Creating needs the keychain: otherwise the key would only live in the
     // phrase, and nothing would be written.
     let refused = root.path().join("refused");
+    let OpenedFolder::New(mut new) = open_workspace_folder(&refused, &mut RefusingVault).unwrap()
+    else {
+        panic!("a new folder");
+    };
     assert_eq!(
-        open_workspace_folder(&refused, &mut RefusingVault).err(),
+        new.create(&mut RefusingVault).err(),
         Some(StoreError::Key(KeyError::Vault(
             "access denied".to_string()
         )))
     );
     assert!(!refused.join(KEYS_FILE_NAME).exists());
+    // The same phrase works once the keychain allows it.
+    assert!(new.create(&mut MemoryKeyVault::default()).is_ok());
 
     // An existing workspace still opens with its phrase.
     let folder = root.path().join("workspace");
@@ -413,4 +423,41 @@ fn a_workspace_open_in_another_app_is_refused_even_while_locked() {
     ));
     drop(first);
     assert!(open_workspace_folder(&folder, &mut MemoryKeyVault::default()).is_ok());
+}
+
+#[test]
+fn nothing_is_written_until_the_new_workspace_is_created() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("workspace");
+    let mut vault = MemoryKeyVault::default();
+    let OpenedFolder::New(new) = open_workspace_folder(&folder, &mut vault).unwrap() else {
+        panic!("a new folder");
+    };
+    let first_phrase = new.phrase().to_text();
+    assert!(!folder.join(KEYS_FILE_NAME).exists());
+    assert!(!folder.join(DATABASE_FILE_NAME).exists());
+    drop(new);
+
+    // Left before the end: the folder is new again, with another phrase.
+    let OpenedFolder::New(again) = open_workspace_folder(&folder, &mut vault).unwrap() else {
+        panic!("still a new folder");
+    };
+    assert_ne!(*again.phrase().to_text(), *first_phrase);
+}
+
+#[test]
+fn a_new_workspace_stays_locked_and_is_created_only_once() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("workspace");
+    let mut vault = MemoryKeyVault::default();
+    let OpenedFolder::New(mut new) = open_workspace_folder(&folder, &mut vault).unwrap() else {
+        panic!("a new folder");
+    };
+    assert!(matches!(
+        open_workspace_folder(&folder, &mut vault),
+        Err(StoreError::AlreadyOpen(_))
+    ));
+    let workspace = new.create(&mut vault).unwrap();
+    assert!(new.create(&mut vault).is_err());
+    drop(workspace);
 }

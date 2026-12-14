@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rusqlite::Transaction;
 
 use super::{APP_VERSION, MigrationStep, UpgradePlan};
-use crate::crypto::{InsecureFileKeyVault, WorkspaceKey};
+use crate::crypto::{InsecureFileKeyVault, RecoveryPhrase, WorkspaceKey};
 use crate::storage::backup::{BackupFolder, BackupKind, check_backup_of};
 use crate::storage::folder::{DATABASE_FILE_NAME, OpenedFolder, open_workspace_folder_with};
 use crate::storage::sqlite::{
@@ -179,13 +179,11 @@ impl ChildProcess {
 /// Returns its key.
 fn older_release_workspace(folders: &TestFolders) -> WorkspaceKey {
     let opened = open_workspace_folder_with(&folders.workspace(), &mut folders.vault(), plan());
-    let Ok(OpenedFolder::Created {
-        mut workspace,
-        phrase,
-    }) = opened
-    else {
+    let Ok(OpenedFolder::New(mut new)) = opened else {
         panic!("a new folder creates a workspace");
     };
+    let mut workspace = new.create(&mut folders.vault()).unwrap();
+    let phrase = RecoveryPhrase::parse(&new.phrase().to_text()).unwrap();
     for number in 0..PAGE_COUNT {
         workspace.create_page(format!("Page {number}"));
     }

@@ -15,8 +15,8 @@
 //!
 //! | The folder holds | Outcome |
 //! |---|---|
-//! | nothing (new) | [`OpenedFolder::Created`]: a phrase and a key are created; the phrase must be shown |
-//! | a plain database (saved before encryption) | [`OpenedFolder::Created`] too: it is encrypted in place |
+//! | nothing (new) | [`OpenedFolder::New`]: a phrase is made, **nothing is written** until [`NewWorkspace::create`] |
+//! | a plain database (saved before encryption) | [`OpenedFolder::New`] too: `create` encrypts it in place |
 //! | keys + database, key on this computer | [`OpenedFolder::Unlocked`] |
 //! | keys + database, key not here | [`OpenedFolder::Locked`]: ask for the phrase |
 //! | a database without keys file | [`OpenedFolder::Locked`]: the phrase reopens it and writes the keys file again |
@@ -64,17 +64,16 @@ pub const LOCK_FILE_NAME: &str = "workspace.lock";
 
 /// What [`open_workspace_folder`] found.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "made once per launch and taken apart at once; a box would only add noise"
+)]
 pub enum OpenedFolder {
     /// Opened with the key kept on this computer.
     Unlocked(Workspace),
-    /// A new workspace (or one saved before encryption, now encrypted). The
-    /// phrase must be shown to the user now: it is not kept anywhere.
-    Created {
-        /// The workspace, empty if the folder was new.
-        workspace: Workspace,
-        /// The recovery phrase, to show once.
-        phrase: RecoveryPhrase,
-    },
+    /// No workspace yet (or one saved before encryption): its phrase is
+    /// ready to be shown, and [`NewWorkspace::create`] makes it.
+    New(NewWorkspace),
     /// The recovery phrase is needed (see [`LockedFolder::reason`]).
     Locked(LockedFolder),
     /// The keys file is here but the database (the pages) is not.
@@ -85,6 +84,58 @@ pub enum OpenedFolder {
     /// The database was upgraded by a newer Atelier: this version can't
     /// open it (ADR 0039).
     Newer(NewerWorkspace),
+}
+
+/// A workspace about to be made: its recovery phrase exists only here, in
+/// memory, and nothing of it is written yet. Show the phrase, make sure the
+/// user has stored it, then call [`create`](Self::create). Dropped before
+/// that, it leaves the folder as it was, and the next opening makes another
+/// phrase: no workspace ever exists whose phrase nobody saw.
+///
+/// The folder stays locked meanwhile, so a second app can't make the same
+/// workspace.
+#[derive(Debug)]
+pub struct NewWorkspace {
+    folder: PathBuf,
+    workspace_id: WorkspaceId,
+    phrase: RecoveryPhrase,
+    lock: Option<File>,
+}
+
+impl NewWorkspace {
+    /// The recovery phrase of the workspace to make. It is not kept anywhere.
+    pub fn phrase(&self) -> &RecoveryPhrase {
+        &self.phrase
+    }
+
+    /// Makes the workspace: keeps its key in `vault`, writes the keys file,
+    /// then creates (or encrypts) the database. The workspace is empty if
+    /// the folder was.
+    ///
+    /// After a failure it can be called again, with the same phrase. The
+    /// order matters if the app stops half-way: once the keys file exists,
+    /// the next launch finds the key and finishes encrypting a database
+    /// that is still plain.
+    ///
+    /// Fails when the key, the keys file or the database can't be written,
+    /// and if the workspace was already made.
+    pub fn create(&mut self, vault: &mut dyn KeyVault) -> Result<Workspace, StoreError> {
+        if self.lock.is_none() {
+            return Err(StoreError::Database(
+                "this workspace was already created".to_string(),
+            ));
+        }
+        let key = self.phrase.workspace_key().map_err(StoreError::Key)?;
+        let keys_file = KeysFile::new(self.workspace_id, &key).map_err(StoreError::Key)?;
+        vault
+            .store(self.workspace_id, &key)
+            .map_err(StoreError::Key)?;
+        write_atomically(&self.folder.join(KEYS_FILE_NAME), &keys_file.encode())?;
+        // A plain database predates every release: it is never upgraded.
+        let mut store = open_store(&self.folder.join(DATABASE_FILE_NAME), &key)?;
+        store.set_workspace_id(self.workspace_id)?;
+        finish_opening(store, &mut self.lock)
+    }
 }
 
 /// A workspace opened with its key: ready, or saved by an older release and
@@ -645,9 +696,13 @@ pub(crate) fn open_workspace_folder_with(
                 plan,
             }));
         }
-        // New, or plain: set up encryption.
-        let (workspace, phrase) = create(folder, vault, &mut lock)?;
-        return Ok(OpenedFolder::Created { workspace, phrase });
+        // New, or plain: nothing is written before the phrase was shown.
+        return Ok(OpenedFolder::New(NewWorkspace {
+            folder: folder.to_path_buf(),
+            workspace_id: WorkspaceId::new(),
+            phrase: RecoveryPhrase::generate().map_err(StoreError::Key)?,
+            lock,
+        }));
     };
 
     let kept_key = match vault.load(keys_file.workspace_id()) {
@@ -722,31 +777,6 @@ pub(crate) fn open_workspace_folder_with(
             plan,
         })),
     }
-}
-
-/// A new workspace, or one saved before encryption: creates the phrase and
-/// its key, keeps the key in the vault, writes the keys file, then creates
-/// or encrypts the database.
-///
-/// The order matters if the app stops half-way: once the keys file exists,
-/// the next launch finds the key and finishes encrypting a database that is
-/// still plain.
-fn create(
-    folder: &Path,
-    vault: &mut dyn KeyVault,
-    lock: &mut Option<File>,
-) -> Result<(Workspace, RecoveryPhrase), StoreError> {
-    let workspace_id = WorkspaceId::new();
-    let phrase = RecoveryPhrase::generate().map_err(StoreError::Key)?;
-    let key = phrase.workspace_key().map_err(StoreError::Key)?;
-    let keys_file = KeysFile::new(workspace_id, &key).map_err(StoreError::Key)?;
-    vault.store(workspace_id, &key).map_err(StoreError::Key)?;
-    write_atomically(&folder.join(KEYS_FILE_NAME), &keys_file.encode())?;
-    // A plain database predates every release: it is never upgraded.
-    let mut store = open_store(&folder.join(DATABASE_FILE_NAME), &key)?;
-    store.set_workspace_id(workspace_id)?;
-    let workspace = finish_opening(store, lock)?;
-    Ok((workspace, phrase))
 }
 
 /// Opens the database with `key`, encrypting it first if it is still plain
@@ -979,13 +1009,11 @@ mod tests {
     /// A workspace in `folder` with one page, closed, then marked as
     /// saved by an older release ([`OLDER`]). Returns its phrase.
     fn older_release_workspace(folder: &Path, vault: &mut MemoryKeyVault) -> RecoveryPhrase {
-        let OpenedFolder::Created {
-            mut workspace,
-            phrase,
-        } = open_workspace_folder(folder, vault).unwrap()
-        else {
+        let OpenedFolder::New(mut new) = open_workspace_folder(folder, vault).unwrap() else {
             panic!("a new folder creates a workspace");
         };
+        let mut workspace = new.create(vault).unwrap();
+        let phrase = RecoveryPhrase::parse(&new.phrase().to_text()).unwrap();
         workspace.create_page("Written by an older release");
         workspace.save_changes().unwrap();
         drop(workspace);
@@ -1221,13 +1249,11 @@ mod tests {
 
     /// A workspace with one page, in `folder`, closed. Returns its phrase.
     fn closed_workspace(folder: &Path, vault: &mut MemoryKeyVault, title: &str) -> RecoveryPhrase {
-        let OpenedFolder::Created {
-            mut workspace,
-            phrase,
-        } = open_workspace_folder(folder, vault).unwrap()
-        else {
+        let OpenedFolder::New(mut new) = open_workspace_folder(folder, vault).unwrap() else {
             panic!("a new folder creates a workspace");
         };
+        let mut workspace = new.create(vault).unwrap();
+        let phrase = RecoveryPhrase::parse(&new.phrase().to_text()).unwrap();
         workspace.create_page(title);
         workspace.save_changes().unwrap();
         phrase
