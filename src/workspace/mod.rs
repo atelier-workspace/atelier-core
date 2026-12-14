@@ -67,7 +67,7 @@ pub use assets::{
     image_size,
 };
 pub use database_views::{DataSourceState, ViewSource, ViewStart, ViewsOwner};
-pub use history::{EditKind, PageCaret};
+pub use history::{Actor, EditKind, PageCaret};
 pub use importing::{
     ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes, ReportedNote,
 };

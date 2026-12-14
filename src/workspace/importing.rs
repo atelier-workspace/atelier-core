@@ -1251,6 +1251,21 @@ mod tests {
     }
 
     #[test]
+    fn an_import_step_belongs_to_the_import_and_one_undo_takes_it_back() {
+        let mut workspace = Workspace::new();
+        let caret = crate::PageCaret {
+            page: DocumentId::new(),
+            caret: crate::Caret::new(0, 0),
+        };
+        workspace.start_undo_step_as(crate::Actor::Import, caret, crate::EditKind::Other);
+        import_with_a_conversion(&mut workspace, ImportDestination::TopLevel);
+
+        assert_eq!(workspace.undo_actor(), Some(&crate::Actor::Import));
+        workspace.undo(caret);
+        assert!(workspace.root_documents().is_empty());
+    }
+
+    #[test]
     fn an_import_under_a_whiteboard_adds_its_documents_as_cards() {
         let mut workspace = Workspace::new();
         let board = workspace.create_whiteboard("Ideas");
