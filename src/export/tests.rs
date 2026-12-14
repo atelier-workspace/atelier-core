@@ -431,10 +431,10 @@ fn a_callout_is_exported_as_an_obsidian_callout() {
         Block::new(BlockKind::Callout, "Two\nlines"),
     ]);
     assert!(
-        markdown.contains("\n> [!note]\n> Mind the gap\n"),
+        markdown.contains("\n> [!note] Mind the gap\n"),
         "{markdown}"
     );
-    assert!(markdown.contains("> [!note]\n> Two<br>lines"), "{markdown}");
+    assert!(markdown.contains("> [!note] Two\n> lines"), "{markdown}");
 }
 
 #[test]
@@ -456,7 +456,7 @@ fn a_nested_callout_keeps_its_indentation() {
         Block::new(BlockKind::Bulleted, "Parent"),
         Block::new(BlockKind::Callout, "Child").at_depth(1),
     ]);
-    assert!(markdown.contains("  > [!note]\n  > Child"), "{markdown}");
+    assert!(markdown.contains("  > [!note] Child"), "{markdown}");
 }
 
 #[test]
@@ -509,6 +509,322 @@ fn a_date_property_is_a_yaml_date_and_a_period_stays_text() {
         period.starts_with("---\nDue: \"2026-12-24 → 2026-12-28\"\n---\n"),
         "{period}"
     );
+}
+
+// --- The `.base` file of a database (Obsidian's views, ADR 0064) ---
+
+use crate::database::{SortDirection, ViewLayout};
+use crate::ids::PropertyId;
+use crate::workspace::ViewsOwner;
+
+/// A Books database with a Status select (Read, Reading, To read), a Price
+/// number and one row, and the id of its first view.
+struct Shelf {
+    workspace: Workspace,
+    books: DocumentId,
+    view: crate::ids::ViewId,
+    status: PropertyId,
+    price: PropertyId,
+}
+
+fn shelf() -> Shelf {
+    let mut workspace = Workspace::new();
+    let books = workspace.create_database("Books");
+    let status = workspace
+        .add_property(
+            books,
+            "Status",
+            PropertyType::Select {
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+    for name in ["Read", "Reading", "To read"] {
+        workspace
+            .add_option(books, status, name, OptionColor::Green)
+            .unwrap();
+    }
+    let price = workspace
+        .add_property(
+            books,
+            "Price",
+            PropertyType::Number {
+                format: NumberFormat::default(),
+            },
+        )
+        .unwrap();
+    workspace.add_database_row(books, "Dune").unwrap();
+    let view = workspace.views(ViewsOwner::Database(books)).unwrap()[0].id;
+    Shelf {
+        workspace,
+        books,
+        view,
+        status,
+        price,
+    }
+}
+
+fn exported_base(shelf: &mut Shelf) -> String {
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut shelf.workspace,
+        &[shelf.books],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    read(folder.path(), "Books.base")
+}
+
+#[test]
+fn a_database_gets_a_base_file_listing_its_columns() {
+    let mut shelf = shelf();
+    let base = exported_base(&mut shelf);
+    assert_eq!(
+        base,
+        "filters:\n  and:\n    - 'file.inFolder(\"Books\")'\nviews:\n  - type: table\n    name: \"Table\"\n    order:\n      - file.name\n      - Status\n      - Price\n"
+    );
+}
+
+#[test]
+fn a_base_file_follows_the_views_hidden_and_moved_columns() {
+    let mut shelf = shelf();
+    let (view, status, price) = (shelf.view, shelf.status, shelf.price);
+    shelf
+        .workspace
+        .edit_views(ViewsOwner::Database(shelf.books), |views| {
+            views.set_property_hidden(view, status, true)?;
+            views.move_property(view, price, Some(status))
+        })
+        .unwrap();
+    let base = exported_base(&mut shelf);
+    assert!(
+        base.contains("    order:\n      - file.name\n      - Price\n"),
+        "{base}"
+    );
+    assert!(!base.contains("Status"), "{base}");
+}
+
+#[test]
+fn a_base_file_keeps_the_sorts_of_a_view() {
+    let mut shelf = shelf();
+    let (view, price, status) = (shelf.view, shelf.price, shelf.status);
+    let title = shelf
+        .workspace
+        .database(shelf.books)
+        .unwrap()
+        .source()
+        .title_property()
+        .id;
+    shelf
+        .workspace
+        .edit_views(ViewsOwner::Database(shelf.books), |views| {
+            views.set_sort(view, price, SortDirection::Descending)?;
+            views.set_sort(view, title, SortDirection::Ascending)?;
+            views.set_sort(view, status, SortDirection::Ascending)
+        })
+        .unwrap();
+    let base = exported_base(&mut shelf);
+    assert!(
+        base.contains(
+            "    sort:\n      - property: Price\n        direction: DESC\n      - property: file.name\n        direction: ASC\n      - property: Status\n        direction: ASC\n"
+        ),
+        "{base}"
+    );
+}
+
+#[test]
+fn a_gallery_becomes_cards() {
+    let mut shelf = shelf();
+    let view = shelf.view;
+    shelf
+        .workspace
+        .edit_views(ViewsOwner::Database(shelf.books), |views| {
+            views.set_view_layout(view, ViewLayout::Gallery)
+        })
+        .unwrap();
+    let base = exported_base(&mut shelf);
+    assert!(base.contains("  - type: cards\n"), "{base}");
+}
+
+#[test]
+fn a_board_becomes_a_kanban_with_its_columns_in_menu_order() {
+    let mut shelf = shelf();
+    let (view, status) = (shelf.view, shelf.status);
+    shelf
+        .workspace
+        .edit_views(ViewsOwner::Database(shelf.books), |views| {
+            views.set_view_layout(
+                view,
+                ViewLayout::Board {
+                    group_by: Some(status),
+                },
+            )
+        })
+        .unwrap();
+    let base = exported_base(&mut shelf);
+    assert!(base.contains("  - type: kanban\n"), "{base}");
+    assert!(
+        base.contains(
+            "    groupBy:\n      property: Status\n      direction: ASC\n    groupOrder:\n      - \"Read\"\n      - \"Reading\"\n      - \"To read\"\n"
+        ),
+        "{base}"
+    );
+}
+
+#[test]
+fn a_board_without_a_property_to_group_by_is_written_as_a_table() {
+    // No select or status property: the board has no columns to make.
+    let mut workspace = Workspace::new();
+    let books = workspace.create_database("Books");
+    workspace
+        .add_property(
+            books,
+            "Price",
+            PropertyType::Number {
+                format: NumberFormat::default(),
+            },
+        )
+        .unwrap();
+    let view = workspace.views(ViewsOwner::Database(books)).unwrap()[0].id;
+    workspace
+        .edit_views(ViewsOwner::Database(books), |views| {
+            views.set_view_layout(view, ViewLayout::Board { group_by: None })
+        })
+        .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[books],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let base = read(folder.path(), "Books.base");
+    assert!(base.contains("  - type: table\n"), "{base}");
+    assert!(!base.contains("kanban"), "{base}");
+}
+
+#[test]
+fn every_view_of_a_database_is_in_the_base_file() {
+    let mut shelf = shelf();
+    shelf
+        .workspace
+        .edit_views(ViewsOwner::Database(shelf.books), |views| {
+            views.add_view("Covers", ViewLayout::Gallery);
+            Ok(())
+        })
+        .unwrap();
+    let base = exported_base(&mut shelf);
+    assert!(base.contains("name: \"Table\"\n"), "{base}");
+    assert!(base.contains("name: \"Covers\"\n"), "{base}");
+    assert_eq!(base.matches("  - type: ").count(), 2, "{base}");
+}
+
+#[test]
+fn a_property_name_that_is_not_a_plain_word_is_written_as_a_note_property() {
+    let mut shelf = shelf();
+    shelf
+        .workspace
+        .add_property(shelf.books, "Due date", PropertyType::Date)
+        .unwrap();
+    let base = exported_base(&mut shelf);
+    assert!(base.contains("      - 'note[\"Due date\"]'\n"), "{base}");
+}
+
+#[test]
+fn a_database_inside_a_page_is_found_by_its_path_in_the_export() {
+    let mut sample = sample_workspace();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.trip],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let base = read(folder.path(), "Trip to Kyoto/Budget.base");
+    assert!(
+        base.contains("    - 'file.inFolder(\"Trip to Kyoto/Budget\")'\n"),
+        "{base}"
+    );
+}
+
+#[test]
+fn an_html_export_has_no_base_file() {
+    let mut shelf = shelf();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut shelf.workspace,
+        &[shelf.books],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    assert!(!folder.path().join("Export/Books.base").exists());
+}
+
+/// Imports an exported folder the way the app imports an Obsidian vault.
+fn import_vault(folder: &Path) -> Workspace {
+    let mut files = crate::ExportFiles::new();
+    files.add_folder(&folder.join("Export")).unwrap();
+    let mut job =
+        crate::ImportJob::markdown_folder(files, crate::ImportDestination::TopLevel).unwrap();
+    let mut imported = Workspace::new();
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    while !job.work(&mut imported, deadline) {}
+    job.finish(&mut imported);
+    imported
+}
+
+/// Every document of a workspace with its title, parents first.
+fn titles(workspace: &Workspace) -> Vec<(DocumentId, String)> {
+    let mut found = Vec::new();
+    let mut pending: Vec<DocumentId> = workspace.root_documents().to_vec();
+    pending.reverse();
+    while let Some(id) = pending.pop() {
+        let info = workspace.info(id).unwrap();
+        found.push((id, info.title.clone()));
+        pending.extend(info.children.iter().rev());
+    }
+    found
+}
+
+#[test]
+fn an_exported_folder_opens_again_as_a_vault() {
+    let mut sample = sample_workspace();
+    sample.workspace.edit_page(sample.trip, |page| {
+        page.blocks
+            .push(Block::new(BlockKind::Callout, "Mind the gap"));
+    });
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.trip, sample.books],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    // The `.base` file is there, and reading the folder does not choke on it.
+    assert!(folder.path().join("Export/Books.base").exists());
+
+    let imported = import_vault(folder.path());
+    assert_eq!(imported.validate(), Ok(()));
+    let found = titles(&imported);
+    for title in ["Trip to Kyoto", "Temples", "Books", "Dune"] {
+        assert!(
+            found.iter().any(|(_, found_title)| found_title == title),
+            "{title} is missing from {found:?}"
+        );
+    }
+    let trip = found
+        .iter()
+        .find(|(_, title)| title == "Trip to Kyoto")
+        .unwrap()
+        .0;
+    let callout = imported
+        .page(trip)
+        .unwrap()
+        .blocks
+        .iter()
+        .find(|block| block.kind == BlockKind::Callout)
+        .expect("the callout is a callout again");
+    assert_eq!(callout.text, "Mind the gap");
 }
 
 /// The types of blocks Markdown has.

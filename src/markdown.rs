@@ -98,9 +98,10 @@ pub(crate) trait MarkdownLinks {
     fn separates_blocks(&self) -> bool {
         false
     }
-    /// The first line of a callout, after its `> `, if callouts are written
-    /// as such (`[!note]`: what some apps draw as a boxed note), with their
-    /// text on the lines below. `None` writes a callout as a plain quote.
+    /// The start of a callout's first line, after its `> `, if callouts are
+    /// written as such (`[!note]`: what some apps draw as a boxed note): its
+    /// first line of text follows it as the title, the other lines below.
+    /// `None` writes a callout as a plain quote.
     fn callout_header(&self) -> Option<&str> {
         None
     }
@@ -203,16 +204,17 @@ pub(crate) fn blocks_to_markdown_with(blocks: &[Block], links: &dyn MarkdownLink
             && let Some(header) = links.callout_header()
         {
             next_numbers[depth] = 1;
-            lines.push(format!("{indentation}> {header}"));
-            if !block.text.is_empty() {
-                let text = with_inline_objects(
-                    &styled_text(&block.text, &block.marks),
-                    &block.marks,
-                    links,
-                )
-                .replace('\n', links.line_break());
-                lines.push(format!("{indentation}> {text}"));
-            }
+            let text =
+                with_inline_objects(&styled_text(&block.text, &block.marks), &block.marks, links);
+            // The first line is the callout's title, the others its body.
+            let mut text_lines = text.split('\n');
+            let title = text_lines.next().unwrap_or_default();
+            lines.push(
+                format!("{indentation}> {header} {title}")
+                    .trim_end()
+                    .to_string(),
+            );
+            lines.extend(text_lines.map(|line| format!("{indentation}> {line}")));
             continue;
         }
         let marker = match block.kind {

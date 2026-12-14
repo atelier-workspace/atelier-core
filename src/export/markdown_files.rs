@@ -11,8 +11,8 @@
 //!   properties;
 //! - a single day in a row's property is a plain YAML date (`Due: 2026-12-25`),
 //!   which Obsidian sorts and filters as a date; a period stays text;
-//! - a callout is `> [!note]` and its text on the next line, which Obsidian
-//!   draws as a boxed note (other readers show a quote);
+//! - a callout is `> [!note] its first line`, then its other lines quoted,
+//!   which Obsidian draws as a boxed note (other readers show a quote);
 //! - equations are `$…$` and `$$…$$`, which Obsidian draws as formulas;
 //! - a line break inside a block (Shift+Enter) is `<br>`, so a block stays
 //!   one line of Markdown.
@@ -391,7 +391,7 @@ fn yaml_key(key: &str) -> String {
 
 /// A YAML double-quoted string: backslashes, quotes and control
 /// characters escaped.
-fn yaml_string(text: &str) -> String {
+pub(super) fn yaml_string(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
     quoted.push('"');
     for character in text.chars() {
