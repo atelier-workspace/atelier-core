@@ -4,12 +4,14 @@
 //! A Markdown export already holds a database's rows as notes in a folder
 //! (`Books/Dune.md`, their properties in the front matter), and the database
 //! itself as a page with a table and a CSV file. The `.base` file beside
-//! them (`Books.base`) gives Obsidian the live views:
+//! them, inside the rows' folder (`Books/Books.base`), gives Obsidian the
+//! live views. A row is a note beside the `.base` file, whichever folder of
+//! the vault the export was put in:
 //!
 //! ```yaml
 //! filters:
 //!   and:
-//!     - 'file.inFolder("Books")'
+//!     - 'file.folder == this.file.folder'
 //! views:
 //!   - type: table
 //!     name: "Table"
@@ -31,9 +33,7 @@
 //! | Sorts | `sort` |
 //!
 //! Left out for now: the views' filters (they would need translating into
-//! Obsidian's expressions), widths, row limits and colours. The rows are the
-//! notes of the database's folder, so a note inside a row's own folder
-//! (`Books/Dune/Notes.md`) shows in the base too.
+//! Obsidian's expressions), widths, row limits and colours.
 
 use std::collections::HashSet;
 
@@ -45,20 +45,30 @@ use super::markdown_files::yaml_string;
 use super::plan::ExportPlan;
 use super::values::is_exported;
 
+/// What makes a note a row: it sits in the same folder as the `.base` file.
+/// No path is written, so the exported folder works wherever it is put in
+/// a vault, and a note inside a row's own folder is not taken for a row.
+const ROWS_FILTER: &str = "file.folder == this.file.folder";
+
+/// Where a database's `.base` file goes: in the folder of its rows,
+/// named like it (`Books/Books.base`). `stem` is the database's path
+/// without extension (`Books`, `Trip to Kyoto/Budget`).
+pub(super) fn base_path(stem: &str) -> String {
+    let name = stem.rsplit('/').next().unwrap_or(stem);
+    format!("{stem}/{name}.base")
+}
+
 /// The `.base` file of a database, `None` for any other document (or a
 /// database that isn't in the plan).
 pub(super) fn database_base(plan: &ExportPlan, content: &DocumentContent) -> Option<String> {
     let DocumentContent::Database { id, database, .. } = content else {
         return None;
     };
-    let folder = &plan.document(*id)?.stem;
+    plan.document(*id)?;
     let mut lines = vec![
         "filters:".to_string(),
         "  and:".to_string(),
-        format!(
-            "    - {}",
-            single_quoted(&format!("file.inFolder(\"{folder}\")"))
-        ),
+        format!("    - {}", single_quoted(ROWS_FILTER)),
         "views:".to_string(),
     ];
     let references = PropertyReferences::new(database);

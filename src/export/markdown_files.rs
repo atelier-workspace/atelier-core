@@ -11,6 +11,8 @@
 //!   properties;
 //! - a single day in a row's property is a plain YAML date (`Due: 2026-12-25`),
 //!   which Obsidian sorts and filters as a date; a period stays text;
+//! - the page of a database embeds its `.base` file (`![[Books/Books.base]]`),
+//!   which Obsidian draws as the live views, above the table other readers see;
 //! - a callout is `> [!note] its first line`, then its other lines quoted,
 //!   which Obsidian draws as a boxed note (other readers show a quote);
 //! - equations are `$…$` and `$$…$$`, which Obsidian draws as formulas;
@@ -25,6 +27,7 @@ use crate::markdown::{MarkdownLinks, ObjectLine, blocks_to_markdown_with};
 use crate::page::{PageCover, PageIcon};
 use crate::workspace::Workspace;
 
+use super::base_file;
 use super::plan::ExportPlan;
 use super::values::{ValueStyle, csv_file, is_exported, value_text};
 use super::{DocumentContent, FileLinks};
@@ -96,6 +99,14 @@ fn database_page(
     let mut front_matter = FrontMatter::default();
     front_matter.icon(icon);
     let mut lines = vec![heading(title), String::new()];
+    // In Obsidian the page shows the database's live views; the table below
+    // stays for every other reader.
+    if let Some(planned) = plan.document(database_id)
+        && let Some(embed) = base_embed(&base_file::base_path(&planned.stem))
+    {
+        lines.push(embed);
+        lines.push(String::new());
+    }
     let table = view_table(workspace, database_id, database);
     let header = table
         .header
@@ -117,6 +128,16 @@ fn database_page(
         ));
     }
     format!("{}{}\n", front_matter.finish(), lines.join("\n"))
+}
+
+/// `![[Books/Books.base]]`: Obsidian shows a `.base` file where it is
+/// embedded. `None` when the path holds a character a wikilink can't
+/// (`[`, `]`, `#`, `^`, `|`).
+fn base_embed(base_path: &str) -> Option<String> {
+    if base_path.contains(['[', ']', '#', '^', '|']) {
+        return None;
+    }
+    Some(format!("![[{base_path}]]"))
 }
 
 /// A database's first view as rows of text: the title column's name and

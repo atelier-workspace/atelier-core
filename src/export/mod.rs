@@ -11,7 +11,7 @@
 //! Trip to Kyoto/Temples.md    its sub-pages, in the folder named like it
 //! Books.md   Books.csv        a database: its first view as a table, and
 //!                             every row and property for spreadsheets
-//! Books.base                  (Markdown only) its views for Obsidian's Bases
+//! Books/Books.base            (Markdown only) its views for Obsidian's Bases
 //! Books/Dune.md               its rows, each a page
 //! Ideas.md                    a whiteboard: links to its cards' documents
 //! attachments/…               images and files, decrypted
@@ -307,7 +307,7 @@ impl ExportJob {
         if self.format == ExportFormat::Markdown
             && let Some(base) = base_file::database_base(&self.plan, &content)
         {
-            self.write_text(&format!("{}.base", document.stem), &base)?;
+            self.write_text(&base_file::base_path(&document.stem), &base)?;
         }
         Ok(())
     }

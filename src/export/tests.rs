@@ -572,7 +572,7 @@ fn exported_base(shelf: &mut Shelf) -> String {
         ExportFormat::Markdown,
         folder.path(),
     );
-    read(folder.path(), "Books.base")
+    read(folder.path(), "Books/Books.base")
 }
 
 #[test]
@@ -581,7 +581,7 @@ fn a_database_gets_a_base_file_listing_its_columns() {
     let base = exported_base(&mut shelf);
     assert_eq!(
         base,
-        "filters:\n  and:\n    - 'file.inFolder(\"Books\")'\nviews:\n  - type: table\n    name: \"Table\"\n    order:\n      - file.name\n      - Status\n      - Price\n"
+        "filters:\n  and:\n    - 'file.folder == this.file.folder'\nviews:\n  - type: table\n    name: \"Table\"\n    order:\n      - file.name\n      - Status\n      - Price\n"
     );
 }
 
@@ -698,7 +698,7 @@ fn a_board_without_a_property_to_group_by_is_written_as_a_table() {
         ExportFormat::Markdown,
         folder.path(),
     );
-    let base = read(folder.path(), "Books.base");
+    let base = read(folder.path(), "Books/Books.base");
     assert!(base.contains("  - type: table\n"), "{base}");
     assert!(!base.contains("kanban"), "{base}");
 }
@@ -731,7 +731,9 @@ fn a_property_name_that_is_not_a_plain_word_is_written_as_a_note_property() {
 }
 
 #[test]
-fn a_database_inside_a_page_is_found_by_its_path_in_the_export() {
+fn a_base_file_sits_in_the_folder_of_its_rows_wherever_the_export_goes() {
+    // The filter names no path: the base looks at the notes beside it, so
+    // the exported folder can be put anywhere in a vault.
     let mut sample = sample_workspace();
     let folder = tempfile::tempdir().unwrap();
     export(
@@ -740,11 +742,78 @@ fn a_database_inside_a_page_is_found_by_its_path_in_the_export() {
         ExportFormat::Markdown,
         folder.path(),
     );
-    let base = read(folder.path(), "Trip to Kyoto/Budget.base");
+    let base = read(folder.path(), "Trip to Kyoto/Budget/Budget.base");
     assert!(
-        base.contains("    - 'file.inFolder(\"Trip to Kyoto/Budget\")'\n"),
+        base.contains("    - 'file.folder == this.file.folder'\n"),
         "{base}"
     );
+    assert!(!base.contains("inFolder"), "{base}");
+}
+
+#[test]
+fn the_page_of_a_database_shows_its_base_above_the_table() {
+    let mut shelf = shelf();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut shelf.workspace,
+        &[shelf.books],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let page = read(folder.path(), "Books.md");
+    assert!(
+        page.contains("# Books\n\n![[Books/Books.base]]\n\n| Name |"),
+        "{page}"
+    );
+}
+
+#[test]
+fn a_database_in_a_page_is_embedded_by_its_path_in_the_export() {
+    let mut sample = sample_workspace();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.trip],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let page = read(folder.path(), "Trip to Kyoto/Budget.md");
+    assert!(
+        page.contains("![[Trip to Kyoto/Budget/Budget.base]]"),
+        "{page}"
+    );
+}
+
+#[test]
+fn a_name_a_wikilink_cannot_hold_is_not_embedded() {
+    let mut workspace = Workspace::new();
+    let tasks = workspace.create_database("Q4 [#1]");
+    workspace.add_database_row(tasks, "First").unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[tasks],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let page = read(folder.path(), "Q4 [#1].md");
+    assert!(!page.contains("![["), "{page}");
+    // The base file is still written.
+    assert!(folder.path().join("Export/Q4 [#1]/Q4 [#1].base").exists());
+}
+
+#[test]
+fn an_html_page_of_a_database_has_no_embed() {
+    let mut shelf = shelf();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut shelf.workspace,
+        &[shelf.books],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let page = read(folder.path(), "Books.html");
+    assert!(!page.contains("![["), "{page}");
 }
 
 #[test]
@@ -757,7 +826,7 @@ fn an_html_export_has_no_base_file() {
         ExportFormat::Html,
         folder.path(),
     );
-    assert!(!folder.path().join("Export/Books.base").exists());
+    assert!(!folder.path().join("Export/Books/Books.base").exists());
 }
 
 /// Imports an exported folder the way the app imports an Obsidian vault.
@@ -801,7 +870,7 @@ fn an_exported_folder_opens_again_as_a_vault() {
         folder.path(),
     );
     // The `.base` file is there, and reading the folder does not choke on it.
-    assert!(folder.path().join("Export/Books.base").exists());
+    assert!(folder.path().join("Export/Books/Books.base").exists());
 
     let imported = import_vault(folder.path());
     assert_eq!(imported.validate(), Ok(()));
