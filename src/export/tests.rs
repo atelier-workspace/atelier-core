@@ -915,6 +915,7 @@ fn markdown_kind() -> impl proptest::strategy::Strategy<Value = BlockKind> {
         Just(BlockKind::Divider),
         Just(BlockKind::Code),
         Just(BlockKind::Equation),
+        Just(BlockKind::Table),
     ]
 }
 
@@ -932,7 +933,7 @@ proptest::proptest! {
         let mut blocks: Vec<Block> = lines
             .into_iter()
             .map(|(kind, text, depth)| {
-                let text = if kind == BlockKind::Divider { String::new() } else { text };
+                let text = if kind.has_text() { text } else { String::new() };
                 Block::new(kind, text).at_depth(depth)
             })
             .collect();
@@ -971,9 +972,10 @@ proptest::proptest! {
 #[test]
 fn a_boards_elements_are_exported_with_their_text_and_their_drawing() {
     use crate::ids::ElementId;
+    use crate::text_table::TextTable;
     use crate::whiteboard::{
-        BoardTable, CanvasRect, Connector, ConnectorEnd, ConnectorRoute, ElementKind, SHAPE_SIZE,
-        Shape, ShapeForm, Stroke, StrokePoint, StrokeTool, WhiteboardElement,
+        CanvasRect, Connector, ConnectorEnd, ConnectorRoute, ElementKind, SHAPE_SIZE, Shape,
+        ShapeForm, Stroke, StrokePoint, StrokeTool, WhiteboardElement,
     };
     let mut workspace = Workspace::new();
     let board = workspace.create_whiteboard("Ideas");
@@ -997,7 +999,7 @@ fn a_boards_elements_are_exported_with_their_text_and_their_drawing() {
         let mut shape = Shape::new(ShapeForm::Ellipse);
         shape.text = "Eat <here>".to_string();
         shape.font = crate::block::BlockFont::Serif;
-        let mut table = BoardTable::new(2, 2);
+        let mut table = TextTable::new(2, 2);
         table.set_cell(0, 0, "City");
         table.set_cell(1, 1, "3 | 4");
         table.has_header = true;
@@ -1089,4 +1091,28 @@ fn a_scene_in_a_page_is_exported_as_a_link_to_its_board() {
     );
     let html = read(folder.path(), "Trip.html");
     assert!(html.contains("href=\"Ideas.html\">Ideas - Scene 1</a>"));
+}
+
+#[test]
+fn a_table_in_a_page_is_exported_with_its_heading() {
+    let mut block = Block::new(BlockKind::Table, "");
+    let table = block.table.as_mut().unwrap();
+    table.remove_row(2);
+    table.remove_column(2);
+    table.set_cell(0, 0, "City");
+    table.set_cell(1, 1, "<3>\nnights");
+    let after = Block::new(BlockKind::Paragraph, "After");
+    assert_eq!(
+        exported_page(vec![block.clone(), after]),
+        "# Notes\n\n| City |  |\n| --- | --- |\n|  | <3><br>nights |\n\nAfter\n"
+    );
+
+    let mut workspace = Workspace::new();
+    let page = workspace.create_page("Notes");
+    workspace.edit_page(page, |exported| exported.blocks.push(block));
+    let folder = tempfile::tempdir().unwrap();
+    export(&mut workspace, &[page], ExportFormat::Html, folder.path());
+    let html = read(folder.path(), "Notes.html");
+    assert!(html.contains("<th>City</th>"), "{html}");
+    assert!(html.contains("<td>&lt;3&gt;<br>nights</td>"), "{html}");
 }

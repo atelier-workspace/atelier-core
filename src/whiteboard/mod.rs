@@ -10,7 +10,6 @@
 //! - `connector`: arrows, and the path they take;
 //! - `outline`: the lines shapes and arrowheads are drawn with;
 //! - `strokes`: what is drawn by hand, kept in tiles;
-//! - `table`: simple tables;
 //! - `editing`: moving, resizing, ordering, copying, scenes;
 //! - `geometry`: points, sizes and rectangles of the canvas.
 
@@ -20,7 +19,6 @@ mod element;
 mod geometry;
 mod outline;
 mod strokes;
-mod table;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -34,7 +32,7 @@ pub use editing::{
 pub use element::{
     BoardText, BoardTextSize, DATABASE_PREVIEW_SIZE, DOCUMENT_CARD_SIZE, DOCUMENT_PREVIEW_SIZE,
     DocumentCard, DocumentDisplay, ElementKind, FILE_CARD_SIZE, MIN_ELEMENT_SIZE, SECTION_SIZE,
-    SHAPE_SIZE, Shape, ShapeForm, TEXT_SIZE, WhiteboardElement,
+    SHAPE_SIZE, Shape, ShapeForm, TABLE_CELL_SIZE, TEXT_SIZE, WhiteboardElement,
 };
 pub use geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, GRID_STEP};
 pub use outline::{ShapeOutline, arrowhead, path_middle};
@@ -42,7 +40,6 @@ pub use strokes::{
     PenTilt, Stroke, StrokePoint, StrokeTool, Strokes, TILE_SIZE, Tile, TileId,
     UNITS_PER_CANVAS_UNIT,
 };
-pub use table::{BoardTable, MAX_TABLE_SIDE, NEW_TABLE_SIZE, TABLE_CELL_SIZE};
 
 use crate::ids::{AssetId, DocumentId, ElementId, SceneId};
 use crate::page::PageIcon;

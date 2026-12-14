@@ -33,6 +33,7 @@ mod layout_12;
 mod layout_13;
 mod layout_14;
 mod layout_15;
+mod layout_16;
 
 use std::time::SystemTime;
 
@@ -104,6 +105,11 @@ pub(crate) const STEPS: &[MigrationStep] = &[
         from: 14,
         keeps_older_readers: false,
         run: layout_15::run,
+    },
+    MigrationStep {
+        from: 15,
+        keeps_older_readers: false,
+        run: layout_16::run,
     },
 ];
 
@@ -850,6 +856,19 @@ mod tests {
                 [vec![2u8, 0, 0, 0]],
             )
             .unwrap();
+        // The page, in format 16.
+        let content = |connection: &Connection| -> Vec<u8> {
+            connection
+                .query_row("SELECT content FROM page_content", [], |row| row.get(0))
+                .unwrap()
+        };
+        let page = decode_page(&content(&connection)).unwrap();
+        connection
+            .execute(
+                "UPDATE page_content SET content = ?1",
+                [layout_16::tests::old_bytes(&page)],
+            )
+            .unwrap();
 
         assert_eq!(
             upgrade(&mut connection, STEPS, SCHEMA_VERSION, SystemTime::now()),
@@ -864,6 +883,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decode_property_values(&bytes), Ok(Default::default()));
+        assert_eq!(decode_page(&content(&connection)), Ok(page));
     }
 
     #[test]

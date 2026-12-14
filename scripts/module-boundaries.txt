@@ -17,26 +17,27 @@
 #   - storage <-> workspace
 #
 # The intended direction, bottom to top:
-#   ids, dates, text, caret, crypto, internal_link   (no dependencies, or only ids)
+#   ids, dates, text, text_table, caret, crypto, internal_link   (no dependencies, or only ids)
 #   block, page, database, whiteboard                (the content)
 #   markdown, clipboard, search, storage             (what is done with the content)
 #   import, export                                   (leave and enter the workspace)
 #   workspace                                        (the top: uses everything)
 
-block: database dates ids
+block: database dates ids text_table
 caret:
 clipboard: block whiteboard
 crypto: ids
 database: dates ids page
 dates:
-export: block database dates ids markdown page whiteboard workspace
+export: block database dates ids markdown page text_table whiteboard workspace
 ids:
-import: block database dates ids page whiteboard
+import: block database dates ids markdown page text_table whiteboard
 internal_link: ids
-markdown: block ids internal_link page
-page: block caret database dates ids
+markdown: block ids internal_link page text_table
+page: block caret database dates ids text_table
 search: block database ids page whiteboard
-storage: block crypto database dates ids page search whiteboard workspace
+storage: block crypto database dates ids page search text_table whiteboard workspace
 text:
-whiteboard: block database ids page
+text_table:
+whiteboard: block database ids page text_table
 workspace: block caret crypto database dates ids import internal_link page search storage whiteboard

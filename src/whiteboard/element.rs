@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use super::connector::Connector;
 use super::geometry::{CanvasPoint, CanvasRect, CanvasSize};
-use super::table::BoardTable;
 use crate::block::BlockFont;
 use crate::database::{OptionColor, View};
 use crate::ids::{AssetId, DocumentId, ElementId};
+use crate::text_table::TextTable;
 
 /// The size of a document's card: its icon and its title on one line.
 pub const DOCUMENT_CARD_SIZE: CanvasSize = CanvasSize::new(252.0, 54.0);
@@ -22,6 +22,10 @@ pub const DOCUMENT_PREVIEW_SIZE: CanvasSize = CanvasSize::new(486.0, 594.0);
 
 /// The size of a new shape.
 pub const SHAPE_SIZE: CanvasSize = CanvasSize::new(144.0, 144.0);
+
+/// The size of a cell of a new table, and of the rows and columns added.
+/// The element's frame is shared out: its rows have the same height.
+pub const TABLE_CELL_SIZE: CanvasSize = CanvasSize::new(144.0, 36.0);
 
 /// The size of a database shown by its content.
 pub const DATABASE_PREVIEW_SIZE: CanvasSize = CanvasSize::new(720.0, 486.0);
@@ -82,7 +86,7 @@ pub enum ElementKind {
     /// An arrow or a line, between two elements or two points.
     Connector(Connector),
     /// A simple table of text.
-    Table(BoardTable),
+    Table(TextTable),
     /// An image, kept in the workspace.
     Image {
         /// The image shown.

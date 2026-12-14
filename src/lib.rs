@@ -42,6 +42,7 @@
 //! | `import` | Importing other apps' exports (ADR 0024): [`ExportFiles`] (the archives), [`read_page_export`] (HTML page exports) into an [`ImportedTree`] |
 //! | `search` | Finding documents by title and content (ADR 0027): [`SearchFilter`], [`SearchResult`], [`Excerpt`]; [`Workspace::search`] puts them together |
 //! | `markdown`, `clipboard` | Blocks as Markdown and on the clipboard: [`encode_blocks`], [`decode_blocks`] |
+//! | `text_table` | [`TextTable`]: the simple tables of pages and whiteboards (ADR 0074) |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
 //!
 //! ## Text positions
@@ -67,6 +68,7 @@ mod page;
 mod search;
 mod storage;
 mod text;
+mod text_table;
 mod whiteboard;
 mod workspace;
 
@@ -125,15 +127,16 @@ pub use storage::{
     inspect_backup, open_workspace_folder, restore_backup,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
+pub use text_table::{MAX_TABLE_SIDE, NEW_TABLE_SIZE, TextTable};
 pub use whiteboard::{
-    BoardClip, BoardTable, BoardText, BoardTextSize, CARD_SPACING, CanvasOffset, CanvasPoint,
-    CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DATABASE_PREVIEW_SIZE,
-    DOCUMENT_CARD_SIZE, DOCUMENT_PREVIEW_SIZE, DocumentCard, DocumentConnection, DocumentDisplay,
-    Drawn, ElementKind, ElementSide, FILE_CARD_SIZE, GRID_STEP, LayerMove, MAX_TABLE_SIDE,
-    MIN_ELEMENT_SIZE, NEW_TABLE_SIZE, NearbyAnchor, PenTilt, ResizeHandle, SECTION_SIZE,
-    SECTION_TITLE_HEIGHT, SHAPE_SIZE, Scene, SceneName, Shape, ShapeForm, ShapeOutline, Stroke,
-    StrokePoint, StrokeTool, Strokes, TABLE_CELL_SIZE, TEXT_SIZE, TILE_SIZE, Tile, TileId,
-    UNITS_PER_CANVAS_UNIT, Whiteboard, WhiteboardElement, WhiteboardError, arrowhead, path_middle,
+    BoardClip, BoardText, BoardTextSize, CARD_SPACING, CanvasOffset, CanvasPoint, CanvasRect,
+    CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DATABASE_PREVIEW_SIZE, DOCUMENT_CARD_SIZE,
+    DOCUMENT_PREVIEW_SIZE, DocumentCard, DocumentConnection, DocumentDisplay, Drawn, ElementKind,
+    ElementSide, FILE_CARD_SIZE, GRID_STEP, LayerMove, MIN_ELEMENT_SIZE, NearbyAnchor, PenTilt,
+    ResizeHandle, SECTION_SIZE, SECTION_TITLE_HEIGHT, SHAPE_SIZE, Scene, SceneName, Shape,
+    ShapeForm, ShapeOutline, Stroke, StrokePoint, StrokeTool, Strokes, TABLE_CELL_SIZE, TEXT_SIZE,
+    TILE_SIZE, Tile, TileId, UNITS_PER_CANVAS_UNIT, Whiteboard, WhiteboardElement, WhiteboardError,
+    arrowhead, path_middle,
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, DataSourceState, DocumentInfo, DocumentKind,

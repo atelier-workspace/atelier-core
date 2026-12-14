@@ -15,9 +15,10 @@ use crate::ids::{AssetId, DocumentId, ElementId};
 use crate::page::PageIcon;
 use crate::storage::sqlite::{NO_SCENES, database_error, document_id_from_bytes};
 use crate::storage::{PageFormatError, WHITEBOARD_FORMAT_VERSION, encode_whiteboard};
+use crate::text_table::TextTable;
 use crate::whiteboard::{
-    BoardTable, BoardText, BoardTextSize, CanvasRect, Connector, DocumentCard, ElementKind, Scene,
-    SceneName, Shape, ShapeForm, Whiteboard, WhiteboardElement,
+    BoardText, BoardTextSize, CanvasRect, Connector, DocumentCard, ElementKind, Scene, SceneName,
+    Shape, ShapeForm, Whiteboard, WhiteboardElement,
 };
 use crate::workspace::StoreError;
 
@@ -58,7 +59,7 @@ enum ElementKindV2 {
         color: OptionColor,
     },
     Connector(Connector),
-    Table(BoardTable),
+    Table(TextTable),
     Image {
         image: AssetId,
     },

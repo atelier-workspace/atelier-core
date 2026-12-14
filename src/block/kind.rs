@@ -119,13 +119,20 @@ pub enum BlockKind {
         /// Whether its children are shown. Saved with the page.
         open: bool,
     },
+    /// A simple table (`/table`): rows and columns of plain text, kept in
+    /// [`Block::table`](crate::Block::table) (ADR 0074). Holds no text of
+    /// its own: its cells are typed in one by one. Added last: saved pages
+    /// keep the other types' numbers.
+    Table,
 }
 
 impl BlockKind {
     /// Block types offered in the `/` menu and in "Turn into…", in display
     /// order. `Title` is excluded: a page has exactly one title. `Page` is
     /// excluded too: a page block needs a page, which only the
-    /// [`Workspace`](crate::Workspace) can create.
+    /// [`Workspace`](crate::Workspace) can create. `Table` is placed by
+    /// [`Page::place_table_block`](crate::Page::place_table_block): no
+    /// text turns into one.
     pub const MENU: [BlockKind; 18] = [
         BlockKind::Paragraph,
         BlockKind::Heading1,
@@ -176,6 +183,7 @@ impl BlockKind {
             BlockKind::ToggleHeading2 { .. } => "Toggle heading 2",
             BlockKind::ToggleHeading3 { .. } => "Toggle heading 3",
             BlockKind::ToggleHeading4 { .. } => "Toggle heading 4",
+            BlockKind::Table => "Table",
         }
     }
 
@@ -206,6 +214,7 @@ impl BlockKind {
             BlockKind::ToggleHeading2 { .. } => "toggle h2 heading collapse fold",
             BlockKind::ToggleHeading3 { .. } => "toggle h3 heading collapse fold",
             BlockKind::ToggleHeading4 { .. } => "toggle h4 heading collapse fold",
+            BlockKind::Table => "simple table grid cells rows columns",
         }
     }
 
@@ -236,7 +245,8 @@ impl BlockKind {
             | BlockKind::ToggleHeading1 { .. }
             | BlockKind::ToggleHeading2 { .. }
             | BlockKind::ToggleHeading3 { .. }
-            | BlockKind::ToggleHeading4 { .. } => None,
+            | BlockKind::ToggleHeading4 { .. }
+            | BlockKind::Table => None,
         }
     }
 
@@ -263,7 +273,8 @@ impl BlockKind {
     }
 
     /// Whether blocks of this type hold editable text. Dividers, page
-    /// blocks and databases don't; the cursor never stops on them.
+    /// blocks, databases and tables (whose cells are typed in one by one)
+    /// don't; the cursor never stops on them.
     pub fn has_text(self) -> bool {
         !matches!(
             self,
@@ -272,6 +283,7 @@ impl BlockKind {
                 | BlockKind::DatabaseView { .. }
                 | BlockKind::Image { .. }
                 | BlockKind::File { .. }
+                | BlockKind::Table
         )
     }
 
@@ -388,6 +400,13 @@ impl BlockKind {
             self,
             BlockKind::Page { .. } | BlockKind::DatabaseView { .. }
         )
+    }
+
+    /// Whether typing next to blocks of this type (Backspace below, Delete
+    /// above) leaves them: a page block (ADR 0004) and a table, whose
+    /// cells would go with it. They are deleted on purpose only.
+    pub(crate) fn survives_typing(self) -> bool {
+        matches!(self, BlockKind::Page { .. } | BlockKind::Table)
     }
 
     /// Whether Enter at the end of this block creates another one of the same

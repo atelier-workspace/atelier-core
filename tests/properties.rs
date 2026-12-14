@@ -56,6 +56,7 @@ fn any_kind() -> impl Strategy<Value = BlockKind> {
         Just(BlockKind::Code),
         any::<bool>().prop_map(|open| BlockKind::ToggleHeading1 { open }),
         any::<bool>().prop_map(|open| BlockKind::ToggleHeading4 { open }),
+        Just(BlockKind::Table),
     ]
 }
 

@@ -1,33 +1,33 @@
-//! Simple tables on a whiteboard: rows of plain text. No properties and no
-//! types: a database stays the tool for structured data.
+//! Simple tables: rows of plain text, in a page (a table block) or on a
+//! whiteboard. No properties and no types: a database stays the tool for
+//! structured data (ADR 0074).
 
 use serde::{Deserialize, Serialize};
-
-use super::geometry::CanvasSize;
 
 /// The rows and columns of a new table.
 pub const NEW_TABLE_SIZE: (usize, usize) = (3, 3);
 
-/// The most rows or columns a board's table can have: it is drawn whole.
+/// The most rows or columns a table can have: it is drawn whole.
 pub const MAX_TABLE_SIDE: usize = 50;
 
-/// The size of a cell of a new table, and of the rows and columns added.
-pub const TABLE_CELL_SIZE: CanvasSize = CanvasSize::new(144.0, 36.0);
+/// What joins the texts of the columns past [`MAX_TABLE_SIDE`] in the last
+/// one, when rows come from elsewhere.
+const JOINED_COLUMNS: &str = " | ";
 
-/// A simple table of text. Its columns have the same width and its rows the
-/// same height: its element's frame, shared out.
+/// A simple table of text. Its columns have the same width.
 ///
 /// Invariant: at least one row and one column, every row as long as the
-/// first, at most [`MAX_TABLE_SIDE`] of each.
+/// first, at most [`MAX_TABLE_SIDE`] of each. A line break in a cell is a
+/// line feed, as in a block's text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BoardTable {
+pub struct TextTable {
     /// The text of each cell, row after row.
     rows: Vec<Vec<String>>,
     /// Whether the first row stands out as a heading.
     pub has_header: bool,
 }
 
-impl BoardTable {
+impl TextTable {
     /// An empty table of `row_count` by `column_count`, brought within the
     /// limits, its first row a heading.
     pub fn new(row_count: usize, column_count: usize) -> Self {
@@ -36,6 +36,55 @@ impl BoardTable {
             rows: vec![vec![String::new(); side(column_count)]; side(row_count)],
             has_header: true,
         }
+    }
+
+    /// Tables holding `rows` written elsewhere (an import, pasted text):
+    /// short rows are completed with empty cells. Nothing is lost past the
+    /// limits: the rows that don't fit go in more tables, each repeating
+    /// the heading when there is one, and the columns that don't fit are
+    /// joined in the last one. Empty when `rows` hold no cell.
+    ///
+    /// ```
+    /// use atelier_core::TextTable;
+    ///
+    /// let rows = vec![vec!["City".to_string(), "Days".to_string()], vec!["Kyoto".to_string()]];
+    /// let tables = TextTable::from_rows(rows, true);
+    /// assert_eq!(tables.len(), 1);
+    /// assert_eq!(tables[0].cell(1, 1), Some(""));
+    /// ```
+    pub fn from_rows(mut rows: Vec<Vec<String>>, has_header: bool) -> Vec<Self> {
+        let column_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if column_count == 0 {
+            return Vec::new();
+        }
+        for row in &mut rows {
+            for cell in row.iter_mut() {
+                *cell = with_line_feeds(cell);
+            }
+            if row.len() > MAX_TABLE_SIDE {
+                let joined = row.split_off(MAX_TABLE_SIDE - 1).join(JOINED_COLUMNS);
+                row.push(joined);
+            }
+            row.resize(column_count.min(MAX_TABLE_SIDE), String::new());
+        }
+        if !has_header || rows.len() <= MAX_TABLE_SIDE {
+            return rows
+                .chunks(MAX_TABLE_SIDE)
+                .map(|rows| Self {
+                    rows: rows.to_vec(),
+                    has_header,
+                })
+                .collect();
+        }
+        let heading = rows.remove(0);
+        rows.chunks(MAX_TABLE_SIDE - 1)
+            .map(|rows| Self {
+                rows: std::iter::once(heading.clone())
+                    .chain(rows.iter().cloned())
+                    .collect(),
+                has_header,
+            })
+            .collect()
     }
 
     /// The text of each cell, row after row.
@@ -63,7 +112,7 @@ impl BoardTable {
         let Some(cell) = self.rows.get_mut(row).and_then(|row| row.get_mut(column)) else {
             return false;
         };
-        *cell = text.to_string();
+        *cell = with_line_feeds(text);
         true
     }
 
@@ -120,13 +169,18 @@ impl BoardTable {
     }
 }
 
+/// `text` with every kind of line break written as a line feed.
+fn with_line_feeds(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn rows_and_columns_are_added_and_removed_around_the_text() {
-        let mut table = BoardTable::new(2, 2);
+        let mut table = TextTable::new(2, 2);
         assert!(table.set_cell(1, 1, "Kyoto"));
         assert!(table.insert_row(0));
         assert!(table.insert_column(1));
@@ -139,7 +193,7 @@ mod tests {
 
     #[test]
     fn a_table_keeps_a_cell_and_never_grows_past_its_limit() {
-        let mut table = BoardTable::new(0, 0);
+        let mut table = TextTable::new(0, 0);
         assert_eq!((table.row_count(), table.column_count()), (1, 1));
         assert!(!table.remove_row(0));
         assert!(!table.remove_column(0));
@@ -147,5 +201,43 @@ mod tests {
         while table.insert_row(0) {}
         assert_eq!(table.row_count(), MAX_TABLE_SIDE);
         assert!(table.is_valid());
+    }
+
+    #[test]
+    fn line_breaks_in_a_cell_are_line_feeds() {
+        let mut table = TextTable::new(1, 1);
+        table.set_cell(0, 0, "a\r\nb\rc");
+        assert_eq!(table.cell(0, 0), Some("a\nb\nc"));
+        assert!(table.is_valid());
+    }
+
+    #[test]
+    fn rows_from_elsewhere_lose_nothing_past_the_limits() {
+        let row = |row: usize, columns: usize| -> Vec<String> {
+            (0..columns)
+                .map(|column| format!("{row}.{column}"))
+                .collect()
+        };
+        let long = (0..120).map(|index| row(index, 2)).collect();
+        let tables = TextTable::from_rows(long, true);
+        assert_eq!(
+            tables.iter().map(TextTable::row_count).collect::<Vec<_>>(),
+            [50, 50, 22]
+        );
+        assert!(
+            tables
+                .iter()
+                .all(|table| table.is_valid() && table.has_header)
+        );
+        assert!(tables.iter().all(|table| table.cell(0, 0) == Some("0.0")));
+        assert_eq!(tables[2].cell(21, 1), Some("119.1"));
+
+        let wide = TextTable::from_rows(vec![row(0, 52), row(1, 1)], false);
+        assert_eq!((wide.len(), wide[0].column_count()), (1, MAX_TABLE_SIDE));
+        assert_eq!(wide[0].cell(0, 49), Some("0.49 | 0.50 | 0.51"));
+        assert_eq!(wide[0].cell(1, 49), Some(""));
+        assert!(wide[0].is_valid());
+
+        assert!(TextTable::from_rows(vec![Vec::new()], true).is_empty());
     }
 }

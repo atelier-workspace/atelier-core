@@ -8,7 +8,7 @@
 //! in hexadecimal.
 //!
 //! ```text
-//! atelier-blocks/2:0302…
+//! atelier-blocks/3:0302…
 //! ```
 //!
 //! A clipboard only lives while the app runs, so an unknown version is
@@ -22,8 +22,9 @@ use crate::whiteboard::BoardClip;
 
 /// What starts the text of copied blocks, with the version of their
 /// encoding.
-/// Version 2: blocks gained their views (ADR 0023).
-const PREFIX: &str = "atelier-blocks/2:";
+/// Version 2: blocks gained their views (ADR 0023). Version 3: blocks
+/// gained their table (ADR 0074).
+const PREFIX: &str = "atelier-blocks/3:";
 
 /// What starts the text of copied whiteboard elements, the same way.
 const BOARD_PREFIX: &str = "atelier-board/1:";
@@ -96,7 +97,7 @@ mod tests {
             Block::new(BlockKind::Callout, "note"),
         ];
         let text = encode_blocks(&blocks);
-        assert!(text.starts_with("atelier-blocks/2:"));
+        assert!(text.starts_with("atelier-blocks/3:"));
         assert_eq!(decode_blocks(&text), Some(blocks));
     }
 
@@ -121,5 +122,13 @@ mod tests {
         let mut damaged = encode_blocks(&[Block::new(BlockKind::Paragraph, "a")]);
         damaged.push_str("00");
         assert_eq!(decode_blocks(&damaged), None, "bytes left over");
+    }
+
+    #[test]
+    fn a_copied_table_keeps_its_cells() {
+        let mut block = Block::new(BlockKind::Table, "");
+        block.table.as_mut().unwrap().set_cell(1, 1, "Kyoto");
+        let blocks = vec![block];
+        assert_eq!(decode_blocks(&encode_blocks(&blocks)), Some(blocks));
     }
 }

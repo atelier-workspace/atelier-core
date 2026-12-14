@@ -12,6 +12,7 @@ use crate::database::{Database, PagePropertiesValues};
 use crate::ids::DocumentId;
 use crate::markdown::styled_text_with;
 use crate::page::{PageCover, PageIcon, is_openable_address};
+use crate::text_table::TextTable;
 use crate::workspace::Workspace;
 
 use super::board_html::board;
@@ -65,6 +66,7 @@ table.properties td { border: none; }
 .arrow-label { display: flex; align-items: center; justify-content: center; height: 100%; }
 .arrow-label span { background: #faf9f5; padding: 0 6px; border-radius: 4px; }
 .board-image { width: 100%; height: 100%; object-fit: contain; }
+table.text-table { table-layout: fixed; }
 table.board-table { height: 100%; margin: 0; background: white; font-size: 14px; table-layout: fixed; }
 ul.tree { list-style: none; padding-left: 0; }
 ul.tree li { margin: 4px 0 4px calc(var(--depth, 0) * 24px); }
@@ -330,6 +332,13 @@ fn blocks_html(blocks: &[Block], links: &FileLinks) -> String {
                 "<p class=\"block database-view\"{style}>{}</p>",
                 document_link(links, database)
             ),
+            BlockKind::Table => match &block.table {
+                Some(table) => format!(
+                    "<table class=\"block text-table\"{style}>\n{}</table>",
+                    text_table_rows(table)
+                ),
+                None => continue,
+            },
             BlockKind::Image { image } => match links.attachment(image) {
                 Some(link) => format!(
                     "<figure class=\"block\"{style}><img src=\"{}\" alt=\"\"></figure>",
@@ -352,6 +361,25 @@ fn blocks_html(blocks: &[Block], links: &FileLinks) -> String {
         };
         html.push_str(&element);
         html.push('\n');
+    }
+    html
+}
+
+/// The rows of a simple table, its heading in `<th>` cells.
+pub(super) fn text_table_rows(table: &TextTable) -> String {
+    let mut html = String::new();
+    for (index, row) in table.rows().iter().enumerate() {
+        let cell = if index == 0 && table.has_header {
+            "th"
+        } else {
+            "td"
+        };
+        html.push_str("<tr>");
+        for content in row {
+            let content = escape(content).replace('\n', "<br>");
+            html.push_str(&format!("<{cell}>{content}</{cell}>"));
+        }
+        html.push_str("</tr>\n");
     }
     html
 }

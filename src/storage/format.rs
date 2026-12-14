@@ -48,6 +48,8 @@
 //!   coloured and its cards' size; a database gains `locked` (last).
 //! - version 16 (periods and reminders, ADR 0054): a date in the text
 //!   gains its end and its reminder.
+//! - version 17 (simple tables, ADR 0074): each block gains `table` (last),
+//!   the cells of the new table block.
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -80,7 +82,7 @@ use crate::workspace::WorkspaceSettings;
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 16;
+pub const PAGE_FORMAT_VERSION: u16 = 17;
 
 /// The version written in front of every saved whiteboard. Raised
 /// whenever the saved shape of a whiteboard changes.
@@ -387,6 +389,7 @@ mod tests {
             marks: Vec::new(),
             font: crate::block::BlockFont::Sans,
             views: Vec::new(),
+            table: None,
         };
         let mut page = Page::from_blocks(vec![
             block(1, BlockKind::Title, "Kyoto"),
@@ -601,11 +604,11 @@ mod tests {
         assert_round_trip(&page);
     }
 
-    /// The bytes of `known_page()` in format version 14, in hexadecimal.
+    /// The bytes of `known_page()` in format version 17, in hexadecimal.
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "1000",                                 // format version 16
+        "1100",                                 // format version 17
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
         "010006e29c88efb88f",                   // icon: Some, emoji, "✈️" (6 bytes)
@@ -616,12 +619,14 @@ mod tests {
         "00",                                   // no styles
         "00",                                   // font: sans
         "00",                                   // no views
+        "00",                                   // no table
         "1000000000000000000000000000000002",   // block 2: id
         "080104426f6f6b",                       // To-do (variant 8), ticked, "Book"
         "00",                                   // depth 0
         "00",                                   // no styles
         "00",                                   // font: sans
         "00",                                   // no views
+        "00",                                   // no table
         "1000000000000000000000000000000003",   // block 3: id
         "0d1000000000000000000000000000000009", // Page block (variant 13), sub-page id
         "00",                                   // no text
@@ -629,6 +634,7 @@ mod tests {
         "00",                                   // no styles
         "00",                                   // font: sans
         "00",                                   // no views
+        "00",                                   // no table
         "00",                                   // database: None
         "00",                                   // trashed_at: None
         "00",                                   // cover: None
@@ -748,9 +754,10 @@ mod tests {
     /// the number of each: what is saved by variant number.
     #[test]
     fn every_kind_of_element_keeps_its_saved_number() {
+        use crate::text_table::TextTable;
         use crate::whiteboard::{
-            BoardTable, BoardText, BoardTextSize, Connector, ConnectorEnd, ConnectorRoute,
-            DocumentCard, ElementKind, Shape, ShapeForm,
+            BoardText, BoardTextSize, Connector, ConnectorEnd, ConnectorRoute, DocumentCard,
+            ElementKind, Shape, ShapeForm,
         };
         let asset = crate::ids::AssetId(Uuid::from_u128(1));
         let card = DocumentCard::new(DocumentId(Uuid::from_u128(2)));
@@ -770,7 +777,7 @@ mod tests {
                 color: crate::database::OptionColor::Default,
             },
             ElementKind::Connector(Connector::new(free, free, ConnectorRoute::Elbow, true)),
-            ElementKind::Table(BoardTable::new(1, 1)),
+            ElementKind::Table(TextTable::new(1, 1)),
             ElementKind::Image { image: asset },
             ElementKind::File {
                 file: asset,
@@ -980,6 +987,7 @@ mod tests {
             BlockKind::ToggleHeading2 { open: false },
             BlockKind::ToggleHeading3 { open: true },
             BlockKind::ToggleHeading4 { open: false },
+            BlockKind::Table,
         ];
         kinds
             .into_iter()
@@ -1008,6 +1016,7 @@ mod tests {
                     BlockKind::ToggleHeading2 { .. } => 20,
                     BlockKind::ToggleHeading3 { .. } => 21,
                     BlockKind::ToggleHeading4 { .. } => 22,
+                    BlockKind::Table => 23,
                 };
                 (kind, saved_number)
             })
@@ -1134,11 +1143,11 @@ mod tests {
         let bytes = encode_page(&page);
         assert_eq!(decode_page(&bytes).as_ref(), Ok(&page));
         // Per block: an id (17 bytes), a type and a text length (a few
-        // bytes), and one byte for its empty list of views (ADR 0023). No
-        // hidden bloat on big pages.
+        // bytes), one byte for its empty list of views (ADR 0023) and one for
+        // its absent table (ADR 0074). No hidden bloat on big pages.
         let overhead_per_block = (bytes.len() - text_bytes) / page.blocks.len();
         assert!(
-            overhead_per_block <= 23,
+            overhead_per_block <= 24,
             "{overhead_per_block} bytes per block"
         );
     }

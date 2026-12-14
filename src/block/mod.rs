@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::database::View;
 use crate::ids::BlockId;
+use crate::text_table::{NEW_TABLE_SIZE, TextTable};
 
 /// One block of a page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -44,6 +45,10 @@ pub struct Block {
     /// and undo carry them. Empty for every other block, and never empty
     /// for a database view.
     pub views: Vec<View>,
+    /// The cells of a [`BlockKind::Table`] block (ADR 0074). Kept in the
+    /// block so copies, moves, the clipboard and undo carry them. `None`
+    /// for every other block, and never for a table.
+    pub table: Option<TextTable>,
 }
 
 /// The font family of a block's text. New fonts go last: saved pages store
@@ -78,6 +83,7 @@ impl BlockFont {
 
 impl Block {
     /// Creates a block with a fresh id. `text` can be a `&str` or a `String`.
+    /// A table starts with empty cells.
     pub fn new(kind: BlockKind, text: impl Into<String>) -> Self {
         Self {
             id: BlockId::new(),
@@ -87,6 +93,15 @@ impl Block {
             marks: Vec::new(),
             font: BlockFont::Sans,
             views: Vec::new(),
+            table: new_table_of(kind),
+        }
+    }
+
+    /// A table block holding `table`.
+    pub fn of_table(table: TextTable) -> Self {
+        Self {
+            table: Some(table),
+            ..Self::new(BlockKind::Table, "")
         }
     }
 
@@ -131,6 +146,13 @@ impl Block {
         self.depth = depth;
         self
     }
+}
+
+/// The cells a new block of type `kind` starts with: empty ones for a
+/// table, none for every other type.
+pub(crate) fn new_table_of(kind: BlockKind) -> Option<TextTable> {
+    let (row_count, column_count) = NEW_TABLE_SIZE;
+    (kind == BlockKind::Table).then(|| TextTable::new(row_count, column_count))
 }
 
 #[cfg(test)]

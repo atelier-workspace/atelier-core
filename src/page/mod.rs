@@ -27,6 +27,7 @@ mod inline_objects;
 mod invariants;
 mod mentions;
 mod styles;
+mod tables;
 mod tree;
 
 pub use appearance::{COVER_POSITION_MAX, CoverPattern, PageCover, PageIcon};
@@ -55,6 +56,7 @@ use crate::ids::DocumentId;
 /// - `blocks` is never empty, and `blocks[0]` is the only [`BlockKind::Title`].
 /// - No carriage return anywhere, and no line break in the title.
 /// - Blocks that hold no text (dividers, page blocks) have no text.
+/// - A table block holds its cells, and no other block holds a table.
 /// - Every block has its own id: no two blocks share one.
 /// - The blocks form a tree (see the `tree` module): the title is at depth
 ///   0, and a block is at most one level deeper than the block above it,

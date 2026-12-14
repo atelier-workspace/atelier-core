@@ -7,13 +7,14 @@
 
 use crate::block::BlockFont;
 use crate::database::OptionColor;
+use crate::text_table::TextTable;
 use crate::whiteboard::{
-    BoardTable, CanvasPoint, CanvasRect, CanvasSize, Drawn, ElementKind, SECTION_TITLE_HEIGHT,
-    Stroke, StrokeTool, Whiteboard, WhiteboardElement, arrowhead, path_middle,
+    CanvasPoint, CanvasRect, CanvasSize, Drawn, ElementKind, SECTION_TITLE_HEIGHT, Stroke,
+    StrokeTool, Whiteboard, WhiteboardElement, arrowhead, path_middle,
 };
 
 use super::FileLinks;
-use super::html_files::{document_link, escape, file_size};
+use super::html_files::{document_link, escape, file_size, text_table_rows};
 
 /// The empty space kept around the board's elements, in pixels.
 const MARGIN: f32 = 32.0;
@@ -202,22 +203,11 @@ fn stroke(stroke: &Stroke) -> String {
 }
 
 /// The table of an element, filling it.
-fn board_table(table: &BoardTable) -> String {
-    let mut html = String::from("<table class=\"board-table\">");
-    for (index, row) in table.rows().iter().enumerate() {
-        let cell = if index == 0 && table.has_header {
-            "th"
-        } else {
-            "td"
-        };
-        html.push_str("<tr>");
-        for content in row {
-            html.push_str(&format!("<{cell}>{}</{cell}>", text(content)));
-        }
-        html.push_str("</tr>");
-    }
-    html.push_str("</table>");
-    html
+fn board_table(table: &TextTable) -> String {
+    format!(
+        "<table class=\"board-table\">{}</table>",
+        text_table_rows(table)
+    )
 }
 
 /// `html` placed in `frame`, inside the drawing.

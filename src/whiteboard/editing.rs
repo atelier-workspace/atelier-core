@@ -19,9 +19,9 @@ use super::connector::{ConnectorEnd, ElementSide, connector_path};
 use super::element::{ElementKind, MIN_ELEMENT_SIZE, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize};
 use super::strokes::Stroke;
-use super::table::BoardTable;
 use crate::database::OptionColor;
 use crate::ids::{DocumentId, ElementId, SceneId};
+use crate::text_table::TextTable;
 
 /// The height of a section's title, drawn over its top edge: part of the
 /// section for the mouse.
@@ -663,7 +663,7 @@ impl Whiteboard {
     pub fn change_table<R>(
         &mut self,
         id: ElementId,
-        change: impl FnOnce(&mut BoardTable) -> R,
+        change: impl FnOnce(&mut TextTable) -> R,
     ) -> Option<R> {
         self.change_element(id, |element| {
             let ElementKind::Table(table) = &mut element.kind else {
@@ -1178,7 +1178,7 @@ mod tests {
     fn a_table_grows_by_a_cell_when_a_row_is_added() {
         let mut board = Whiteboard::new("Plan");
         let table = board.add_element(WhiteboardElement::new(
-            ElementKind::Table(BoardTable::new(2, 2)),
+            ElementKind::Table(TextTable::new(2, 2)),
             rect(
                 0.0,
                 0.0,

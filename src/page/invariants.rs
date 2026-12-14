@@ -55,6 +55,9 @@ pub enum InvariantError {
     /// The block at this index is a database view without views, or
     /// another block holding views (ADR 0023).
     MisplacedViews(usize),
+    /// The block at this index is a table without its cells (or with
+    /// broken ones), or another block holding a table (ADR 0074).
+    InvalidTable(usize),
 }
 
 impl fmt::Display for InvariantError {
@@ -99,6 +102,10 @@ impl fmt::Display for InvariantError {
             InvariantError::MisplacedViews(index) => write!(
                 formatter,
                 "block {index} has views but is not a database view, or is one without views"
+            ),
+            InvariantError::InvalidTable(index) => write!(
+                formatter,
+                "block {index} is a table with broken cells, or holds one without being a table"
             ),
         }
     }
@@ -154,6 +161,13 @@ impl Page {
             let is_view_block = matches!(block.kind, BlockKind::DatabaseView { .. });
             if is_view_block == block.views.is_empty() {
                 return Err(InvariantError::MisplacedViews(index));
+            }
+            let table_is_valid = match &block.table {
+                Some(table) => block.kind == BlockKind::Table && table.is_valid(),
+                None => block.kind != BlockKind::Table,
+            };
+            if !table_is_valid {
+                return Err(InvariantError::InvalidTable(index));
             }
             let deepest_allowed = match index.checked_sub(1).map(|above| &self.blocks[above]) {
                 None => 0,

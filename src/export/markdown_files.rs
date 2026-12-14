@@ -23,9 +23,11 @@ use crate::block::Block;
 use crate::database::{Database, PropertyType, PropertyValue};
 use crate::dates::CalendarDate;
 use crate::ids::{DocumentId, SceneId};
-use crate::markdown::{MarkdownLinks, ObjectLine, blocks_to_markdown_with};
+use crate::markdown::{
+    MarkdownLinks, ObjectLine, blocks_to_markdown_with, table_cell, table_lines,
+};
 use crate::page::{PageCover, PageIcon};
-use crate::whiteboard::{BoardTable, ElementKind, Whiteboard, WhiteboardElement};
+use crate::whiteboard::{ElementKind, Whiteboard, WhiteboardElement};
 use crate::workspace::Workspace;
 
 use super::base_file;
@@ -257,7 +259,7 @@ fn board_lines(whiteboard: &Whiteboard, links: &FileLinks) -> Vec<String> {
             ElementKind::Shape(_) | ElementKind::Text(_) => {
                 element.text().unwrap_or_default().trim().to_string()
             }
-            ElementKind::Table(table) => board_table(table),
+            ElementKind::Table(table) => table_lines(table).join("\n"),
             ElementKind::Image { image } => links
                 .attachment(*image)
                 .map(|link| format!("![]({link})"))
@@ -295,25 +297,6 @@ fn board_lines(whiteboard: &Whiteboard, links: &FileLinks) -> Vec<String> {
     lines
 }
 
-/// A whiteboard's table. Markdown tables always have a header: a table
-/// without one gets empty titles.
-fn board_table(table: &BoardTable) -> String {
-    let row = |cells: &[String]| {
-        let cells: Vec<String> = cells.iter().map(|cell| table_cell(cell)).collect();
-        format!("| {} |", cells.join(" | "))
-    };
-    let separator = format!("|{}", " --- |".repeat(table.column_count()));
-    let mut rows = table.rows().iter();
-    let header = if table.has_header {
-        rows.next().map(|cells| row(cells)).unwrap_or_default()
-    } else {
-        row(&vec![String::new(); table.column_count()])
-    };
-    let mut lines = vec![header, separator];
-    lines.extend(rows.map(|cells| row(cells)));
-    lines.join("\n")
-}
-
 /// A link to `document` (`[Title](path.md)`), or its title alone when it
 /// isn't exported.
 fn document_link(links: &FileLinks, document: DocumentId) -> String {
@@ -344,11 +327,6 @@ fn link_text(text: &str) -> String {
         }
     }
     escaped
-}
-
-/// A table cell: `|` escaped, line breaks as `<br>`.
-fn table_cell(text: &str) -> String {
-    text.replace('|', "\\|").replace('\n', "<br>")
 }
 
 /// How an export writes mentions and the blocks that show other things.

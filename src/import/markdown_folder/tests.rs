@@ -139,8 +139,7 @@ fn blocks_are_read() {
             (BlockKind::Code, "code", 0),
             (BlockKind::Equation, "x", 0),
             (BlockKind::Divider, "", 0),
-            (BlockKind::Bulleted, "a · b", 0),
-            (BlockKind::Bulleted, "1 · 2", 0),
+            (BlockKind::Table, "", 0),
             (BlockKind::Paragraph, "simple", 0),
         ]
     );
@@ -438,4 +437,28 @@ proptest! {
     ) {
         import(&[("N.md", note.as_bytes()), ("Other.md", b"")]);
     }
+}
+
+#[test]
+fn a_table_keeps_its_cells_and_its_heading() {
+    let note = b"| Place | Day |\n|:---|---:|\n| **Kyoto** [map](https://example.org) | 1 \\| 2<br>late |\n| [[Other]] |\nAfter\n";
+    let (workspace, report) = import(&[("N.md", note), ("Other.md", b"")]);
+    let page = page_titled(&workspace, &report, "N");
+    assert_eq!(
+        blocks_of(page),
+        [
+            (BlockKind::Table, "", 0),
+            (BlockKind::Paragraph, "After", 0)
+        ]
+    );
+    let table = page.blocks[1].table.as_ref().unwrap();
+    assert!(table.has_header);
+    assert_eq!(
+        table.rows(),
+        [
+            ["Place", "Day"],
+            ["Kyoto map (https://example.org)", "1 | 2\nlate"],
+            ["Other", ""]
+        ]
+    );
 }

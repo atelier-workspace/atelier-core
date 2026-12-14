@@ -109,8 +109,9 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 ///   (ADR 0068) and `pages.connections` (the documents joined by a
 ///   whiteboard's arrows, with postcard) added;
 /// - 15: whiteboard format 3 (the font of a text) and `pages.scenes` (the
-///   names of a whiteboard's scenes, with postcard) added (ADR 0069).
-pub const SCHEMA_VERSION: u32 = 15;
+///   names of a whiteboard's scenes, with postcard) added (ADR 0069);
+/// - 16: page format 17: the cells of a table block (ADR 0074).
+pub const SCHEMA_VERSION: u32 = 16;
 
 /// The version of the `favourites` row's format, its first two bytes
 /// (little-endian). Raised, with the layout, if the row's shape changes.

@@ -10,13 +10,13 @@
 //! type, a setting…), add it here: the next golden workspace will hold it.
 
 use atelier_core::{
-    Block, BlockFont, BlockKind, BoardTable, BoardText, BoardTextSize, CalendarDate, CanvasPoint,
-    CanvasRect, Caret, Connector, ConnectorEnd, ConnectorRoute, CoverPattern, Currency, DocumentId,
+    Block, BlockFont, BlockKind, BoardText, BoardTextSize, CalendarDate, CanvasPoint, CanvasRect,
+    Caret, Connector, ConnectorEnd, ConnectorRoute, CoverPattern, Currency, DocumentId,
     DocumentKind, ElementId, ElementKind, Filter, FilterCondition, NumberFormat, NumberStyle,
     OptionColor, PageCover, PageIcon, PropertyType, PropertyValue, SECTION_SIZE, SHAPE_SIZE, Shape,
     ShapeForm, SortDirection, Stroke, StrokePoint, StrokeTool, TEXT_SIZE, TextMark, TextStyle,
-    TimeOfDay, ViewLayout, ViewSource, ViewStart, ViewsOwner, WhiteboardElement, Workspace,
-    WorkspaceSettings,
+    TextTable, TimeOfDay, ViewLayout, ViewSource, ViewStart, ViewsOwner, WhiteboardElement,
+    Workspace, WorkspaceSettings,
 };
 
 /// The smallest image there is: a GIF of one pixel.
@@ -305,7 +305,7 @@ fn elements_of_every_kind(workspace: &mut Workspace, whiteboard: DocumentId) {
     let mut shape = Shape::new(ShapeForm::Cylinder);
     shape.text = "Text in\na shape".to_string();
     shape.color = OptionColor::Green;
-    let mut table = BoardTable::new(2, 2);
+    let mut table = TextTable::new(2, 2);
     table.set_cell(0, 1, "A cell");
     workspace.edit_whiteboard(whiteboard, |board| {
         let held = |index: usize| ConnectorEnd::Attached {
