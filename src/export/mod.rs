@@ -11,7 +11,7 @@
 //! Trip to Kyoto/Temples.md    its sub-pages, in the folder named like it
 //! Books.md   Books.csv        a database: its first view as a table, and
 //!                             every row and property for spreadsheets
-//! Books/Books.base            (Markdown only) its views for Obsidian's Bases
+//! Books.base                  (Markdown only) its views for Obsidian's Bases
 //! Books/Dune.md               its rows, each a page
 //! Ideas.md                    a whiteboard: links to its cards' documents
 //! attachments/…               images and files, decrypted

@@ -4,14 +4,14 @@
 //! A Markdown export already holds a database's rows as notes in a folder
 //! (`Books/Dune.md`, their properties in the front matter), and the database
 //! itself as a page with a table and a CSV file. The `.base` file beside
-//! them, inside the rows' folder (`Books/Books.base`), gives Obsidian the
-//! live views. A row is a note beside the `.base` file, whichever folder of
-//! the vault the export was put in:
+//! them (`Books.base`, beside `Books.md`) gives Obsidian the live views. A row
+//! is a note of the folder named like the base, next to it, whichever folder
+//! of the vault the export was put in:
 //!
 //! ```yaml
 //! filters:
 //!   and:
-//!     - 'file.folder == this.file.folder'
+//!     - 'file.folder == if(this.file.folder == "/" || …) + this.file.basename'
 //! views:
 //!   - type: table
 //!     name: "Table"
@@ -45,17 +45,23 @@ use super::markdown_files::yaml_string;
 use super::plan::ExportPlan;
 use super::values::is_exported;
 
-/// What makes a note a row: it sits in the same folder as the `.base` file.
-/// No path is written, so the exported folder works wherever it is put in
-/// a vault, and a note inside a row's own folder is not taken for a row.
-const ROWS_FILTER: &str = "file.folder == this.file.folder";
+/// What makes a note a row: it sits in the folder named like the base, in
+/// the base's own folder (`Books.base` and `Books/`). No path is written, so
+/// the exported folder works wherever it is put in a vault, and a note
+/// inside a row's own folder is not taken for a row.
+///
+/// `this` is the base itself when it is opened on its own, and the page
+/// embedding it when it is shown in one: the page has the base's name and
+/// folder, so both give the same rows. The `if` covers a base at the root of
+/// a vault, whose folder is written `/` or empty. The documentation of
+/// Bases doesn't say which: both are handled.
+const ROWS_FILTER: &str = "file.folder == if(this.file.folder == \"/\" || this.file.folder == \"\", \"\", this.file.folder + \"/\") + this.file.basename";
 
-/// Where a database's `.base` file goes: in the folder of its rows,
-/// named like it (`Books/Books.base`). `stem` is the database's path
-/// without extension (`Books`, `Trip to Kyoto/Budget`).
+/// Where a database's `.base` file goes: beside its page (`Books.base`
+/// next to `Books.md`). `stem` is the database's path without extension
+/// (`Books`, `Trip to Kyoto/Budget`).
 pub(super) fn base_path(stem: &str) -> String {
-    let name = stem.rsplit('/').next().unwrap_or(stem);
-    format!("{stem}/{name}.base")
+    format!("{stem}.base")
 }
 
 /// The `.base` file of a database, `None` for any other document (or a
