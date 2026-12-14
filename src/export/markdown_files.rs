@@ -9,6 +9,10 @@
 //! - a page's icon, its cover and, for a row of a database, its property
 //!   values go in a YAML front matter, which Obsidian shows as the note's
 //!   properties;
+//! - a single day in a row's property is a plain YAML date (`Due: 2026-12-25`),
+//!   which Obsidian sorts and filters as a date; a period stays text;
+//! - a callout is `> [!note]` and its text on the next line, which Obsidian
+//!   draws as a boxed note (other readers show a quote);
 //! - equations are `$…$` and `$$…$$`, which Obsidian draws as formulas;
 //! - a line break inside a block (Shift+Enter) is `<br>`, so a block stays
 //!   one line of Markdown.
@@ -288,6 +292,10 @@ impl MarkdownLinks for ExportLinks<'_> {
     fn separates_blocks(&self) -> bool {
         true
     }
+
+    fn callout_header(&self) -> Option<&str> {
+        Some("[!note]")
+    }
 }
 
 /// A YAML front matter (`---` lines around `key: value` lines), written
@@ -337,6 +345,11 @@ impl FrontMatter {
             let written = match value {
                 PropertyValue::Number(number) if number.is_finite() => number.to_string(),
                 PropertyValue::Checkbox(checked) => checked.to_string(),
+                // A single day is a YAML date, which Obsidian sorts and
+                // filters as one. A period has no such type: it stays text.
+                PropertyValue::Date {
+                    start, end: None, ..
+                } => start.to_string(),
                 PropertyValue::MultiSelect(options) => {
                     let names: Vec<String> = options
                         .iter()

@@ -98,6 +98,12 @@ pub(crate) trait MarkdownLinks {
     fn separates_blocks(&self) -> bool {
         false
     }
+    /// The first line of a callout, after its `> `, if callouts are written
+    /// as such (`[!note]`: what some apps draw as a boxed note), with their
+    /// text on the lines below. `None` writes a callout as a plain quote.
+    fn callout_header(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// The clipboard's way: a mention is `@` and a title, a sub-page has one
@@ -191,6 +197,22 @@ pub(crate) fn blocks_to_markdown_with(blocks: &[Block], links: &dyn MarkdownLink
                     .map(|line| format!("{indentation}{line}")),
             );
             lines.push(format!("{indentation}```"));
+            continue;
+        }
+        if block.kind == BlockKind::Callout
+            && let Some(header) = links.callout_header()
+        {
+            next_numbers[depth] = 1;
+            lines.push(format!("{indentation}> {header}"));
+            if !block.text.is_empty() {
+                let text = with_inline_objects(
+                    &styled_text(&block.text, &block.marks),
+                    &block.marks,
+                    links,
+                )
+                .replace('\n', links.line_break());
+                lines.push(format!("{indentation}> {text}"));
+            }
             continue;
         }
         let marker = match block.kind {

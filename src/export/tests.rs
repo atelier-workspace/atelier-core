@@ -406,6 +406,111 @@ fn an_export_can_go_into_an_empty_folder_but_not_into_the_workspace() {
     assert_eq!(report.documents, 1);
 }
 
+/// The Markdown of the page `title` of a one-page export.
+fn exported_page(blocks: Vec<Block>) -> String {
+    let mut workspace = Workspace::new();
+    let page = workspace.create_page("Notes");
+    workspace.edit_page(page, |exported| {
+        exported.blocks.truncate(1);
+        exported.blocks.extend(blocks);
+    });
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[page],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    read(folder.path(), "Notes.md")
+}
+
+#[test]
+fn a_callout_is_exported_as_an_obsidian_callout() {
+    let markdown = exported_page(vec![
+        Block::new(BlockKind::Callout, "Mind the gap"),
+        Block::new(BlockKind::Callout, "Two\nlines"),
+    ]);
+    assert!(
+        markdown.contains("\n> [!note]\n> Mind the gap\n"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("> [!note]\n> Two<br>lines"), "{markdown}");
+}
+
+#[test]
+fn an_empty_callout_is_only_its_header() {
+    let markdown = exported_page(vec![Block::new(BlockKind::Callout, "")]);
+    assert!(markdown.ends_with("> [!note]\n"), "{markdown}");
+}
+
+#[test]
+fn a_quote_stays_a_plain_quote() {
+    let markdown = exported_page(vec![Block::new(BlockKind::Quote, "Said")]);
+    assert!(markdown.contains("\n> Said\n"), "{markdown}");
+    assert!(!markdown.contains("[!"), "{markdown}");
+}
+
+#[test]
+fn a_nested_callout_keeps_its_indentation() {
+    let markdown = exported_page(vec![
+        Block::new(BlockKind::Bulleted, "Parent"),
+        Block::new(BlockKind::Callout, "Child").at_depth(1),
+    ]);
+    assert!(markdown.contains("  > [!note]\n  > Child"), "{markdown}");
+}
+
+#[test]
+fn a_date_property_is_a_yaml_date_and_a_period_stays_text() {
+    let mut workspace = Workspace::new();
+    let tasks = workspace.create_database("Tasks");
+    let due = workspace
+        .add_property(tasks, "Due", PropertyType::Date)
+        .unwrap();
+    let day = |day| crate::dates::CalendarDate::new(2026, 12, day).unwrap();
+    let single = workspace.add_database_row(tasks, "Single").unwrap();
+    workspace
+        .set_property_value(
+            single,
+            due,
+            PropertyValue::Date {
+                start: day(25),
+                end: None,
+                reminder: None,
+            },
+        )
+        .unwrap();
+    let period = workspace.add_database_row(tasks, "Period").unwrap();
+    workspace
+        .set_property_value(
+            period,
+            due,
+            PropertyValue::Date {
+                start: day(24),
+                end: Some(day(28)),
+                reminder: None,
+            },
+        )
+        .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[tasks],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+
+    let single = read(folder.path(), "Tasks/Single.md");
+    assert!(
+        single.starts_with("---\nDue: 2026-12-25\n---\n"),
+        "{single}"
+    );
+    let period = read(folder.path(), "Tasks/Period.md");
+    assert!(
+        period.starts_with("---\nDue: \"2026-12-24 → 2026-12-28\"\n---\n"),
+        "{period}"
+    );
+}
+
 /// The types of blocks Markdown has.
 fn markdown_kind() -> impl proptest::strategy::Strategy<Value = BlockKind> {
     use proptest::prelude::*;
