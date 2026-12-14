@@ -1,6 +1,6 @@
 //! Text styles inside a block (ADR 0013): bold, italic, underline,
 //! strikethrough, inline code, links, and the inline objects (page
-//! mentions, equations and dates).
+//! mentions, equations, dates and scenes).
 //!
 //! A block's text stays plain text; its styles are **marks** beside it,
 //! each one a byte range of the text and a [`TextStyle`]. The cursor, words,
@@ -23,7 +23,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::dates::TextDate;
-use crate::ids::DocumentId;
+use crate::ids::{DocumentId, SceneId};
 
 /// The character that stands for an inline object in a block's text: a
 /// page mention, an equation or a date (U+FFFC, "object replacement
@@ -72,6 +72,15 @@ pub enum TextStyle {
         /// The day or period, with its reminder; always valid.
         date: TextDate,
     },
+    /// A scene of a whiteboard (`/scene`, ADR 0069), on exactly one
+    /// [`INLINE_OBJECT_CHARACTER`]: a click opens the board on it. It
+    /// counts as a mention of the board.
+    Scene {
+        /// The board. It may have been deleted since.
+        whiteboard: DocumentId,
+        /// The scene. It may have been removed from the board since.
+        scene: SceneId,
+    },
 }
 
 impl TextStyle {
@@ -86,22 +95,27 @@ impl TextStyle {
                 | TextStyle::Mention { .. }
                 | TextStyle::Equation { .. }
                 | TextStyle::Date { .. }
+                | TextStyle::Scene { .. }
         )
     }
 
     /// Whether this style makes an inline object (a mention, an equation,
-    /// a date): it sits on exactly one [`INLINE_OBJECT_CHARACTER`], and
+    /// a date, a scene): it sits on exactly one [`INLINE_OBJECT_CHARACTER`], and
     /// only the functions making objects create it.
     pub fn is_inline_object(&self) -> bool {
         matches!(
             self,
-            TextStyle::Mention { .. } | TextStyle::Equation { .. } | TextStyle::Date { .. }
+            TextStyle::Mention { .. }
+                | TextStyle::Equation { .. }
+                | TextStyle::Date { .. }
+                | TextStyle::Scene { .. }
         )
     }
 
     /// The text an inline object leaves when its block can't keep styles
     /// (turned into code, merged into the title): an equation its source,
-    /// a date its ISO form (`2026-12-25`). `None` for a mention, which goes
+    /// a date its ISO form (`2026-12-25`). `None` for a mention
+    /// and a scene, which go
     /// (the core doesn't know how the app names pages), and for the other
     /// styles.
     pub fn text_without_object(&self) -> Option<String> {
@@ -128,10 +142,12 @@ impl TextStyle {
         }
     }
 
-    /// The page this style mentions, `None` for other styles.
+    /// The document this style mentions (a scene mentions its board),
+    /// `None` for other styles.
     pub fn mentioned_page(&self) -> Option<DocumentId> {
         match self {
             TextStyle::Mention { page } => Some(*page),
+            TextStyle::Scene { whiteboard, .. } => Some(*whiteboard),
             _ => None,
         }
     }

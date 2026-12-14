@@ -996,6 +996,7 @@ fn a_boards_elements_are_exported_with_their_text_and_their_drawing() {
         arrow.label = "by train".to_string();
         let mut shape = Shape::new(ShapeForm::Ellipse);
         shape.text = "Eat <here>".to_string();
+        shape.font = crate::block::BlockFont::Serif;
         let mut table = BoardTable::new(2, 2);
         table.set_cell(0, 0, "City");
         table.set_cell(1, 1, "3 | 4");
@@ -1036,9 +1037,56 @@ fn a_boards_elements_are_exported_with_their_text_and_their_drawing() {
     let folder = tempfile::tempdir().unwrap();
     export(&mut workspace, &[board], ExportFormat::Html, folder.path());
     let html = read(folder.path(), "Ideas.html");
-    assert!(html.contains("Eat &lt;here&gt;"));
+    assert!(html.contains("<div class=\"shape-text serif\">Eat &lt;here&gt;"));
     assert!(html.contains("by train"));
     assert!(html.contains("<polygon "), "the shape");
     assert!(html.contains("5,400 5,400"), "the dot");
     assert!(html.contains("<th>City</th>"));
+}
+
+#[test]
+fn a_scene_in_a_page_is_exported_as_a_link_to_its_board() {
+    use crate::caret::Caret;
+    let mut workspace = Workspace::new();
+    let board = workspace.create_whiteboard("Ideas");
+    workspace
+        .create_on_whiteboard(
+            board,
+            crate::workspace::DocumentKind::Page,
+            "Kyoto",
+            CanvasPoint::default(),
+        )
+        .unwrap();
+    let scene = workspace
+        .edit_whiteboard(board, |board| {
+            let card = board.elements[0].id;
+            board.create_scene(&[card])
+        })
+        .flatten()
+        .unwrap();
+    let page = workspace.create_page("Trip");
+    workspace.edit_page(page, |page| {
+        page.insert_block_after(0, crate::block::BlockKind::Paragraph);
+        page.insert_scene(Caret::new(1, 0), board, scene);
+    });
+
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[page, board],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let text = read(folder.path(), "Trip.md");
+    assert!(text.contains("[Ideas - Scene 1](Ideas.md)"), "{text}");
+
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[page, board],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let html = read(folder.path(), "Trip.html");
+    assert!(html.contains("href=\"Ideas.html\">Ideas - Scene 1</a>"));
 }

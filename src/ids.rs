@@ -131,7 +131,7 @@ impl Default for ElementId {
 }
 
 /// Stable identifier of a scene of a whiteboard, so renaming it keeps it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SceneId(pub Uuid);
 
 impl SceneId {

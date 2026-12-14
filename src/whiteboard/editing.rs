@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::Whiteboard;
-use super::connector::{ConnectorEnd, connector_path};
+use super::connector::{ConnectorEnd, ElementSide, connector_path};
 use super::element::{ElementKind, MIN_ELEMENT_SIZE, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize};
 use super::strokes::Stroke;
@@ -76,6 +76,20 @@ pub enum LayerMove {
     ToBack,
 }
 
+/// A place where the end of an arrow can hold (see
+/// [`Whiteboard::anchors_near`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NearbyAnchor {
+    /// The element.
+    pub element: ElementId,
+    /// The side the arrow would hold on.
+    pub side: ElementSide,
+    /// Where it is on the canvas.
+    pub place: CanvasPoint,
+    /// How far it is from the point asked about.
+    pub distance: f32,
+}
+
 /// Which corner or edge of an element is dragged to resize it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResizeHandle {
@@ -127,8 +141,8 @@ impl ResizeHandle {
 
     /// `frame` once this handle was dragged to `pointer`: the opposite edge
     /// or corner stays, and no side gets under [`MIN_ELEMENT_SIZE`]. With
-    /// `keeps_ratio`, a corner keeps the frame's proportions, following the
-    /// axis pulled the most.
+    /// `keeps_ratio`, the frame keeps its proportions: a corner follows the
+    /// axis pulled the most, an edge grows the other axis around its middle.
     ///
     /// ```
     /// use atelier_core::{CanvasPoint, CanvasRect, CanvasSize, ResizeHandle};
@@ -138,6 +152,9 @@ impl ResizeHandle {
     /// assert_eq!(taller.size, CanvasSize::new(100.0, 80.0));
     /// let larger = ResizeHandle::BottomRight.drag(frame, CanvasPoint::new(200.0, 60.0), true);
     /// assert_eq!(larger.size, CanvasSize::new(200.0, 100.0));
+    /// let from_a_side = ResizeHandle::Right.drag(frame, CanvasPoint::new(200.0, 25.0), true);
+    /// assert_eq!(from_a_side.size, CanvasSize::new(200.0, 100.0));
+    /// assert_eq!(from_a_side.centre().y, frame.centre().y);
     /// ```
     pub fn drag(self, frame: CanvasRect, pointer: CanvasPoint, keeps_ratio: bool) -> CanvasRect {
         let (across, down) = self.pulls();
@@ -150,13 +167,23 @@ impl ResizeHandle {
             length(across, frame.origin.x, frame.right(), pointer.x),
             length(down, frame.origin.y, frame.bottom(), pointer.y),
         );
-        let is_corner = across != 0 && down != 0;
-        if keeps_ratio && is_corner && frame.size.width > 0.0 && frame.size.height > 0.0 {
-            let growth = (size.width / frame.size.width).max(size.height / frame.size.height);
+        if keeps_ratio && frame.size.width > 0.0 && frame.size.height > 0.0 {
+            let wider = size.width / frame.size.width;
+            let taller = size.height / frame.size.height;
+            let pulled = match (across, down) {
+                (0, _) => taller,
+                (_, 0) => wider,
+                _ => wider.max(taller),
+            };
+            // The axis that follows has the same smallest length.
+            let shortest = frame.size.width.min(frame.size.height);
+            let growth = pulled.max(MIN_ELEMENT_SIZE / shortest);
             size = CanvasSize::new(frame.size.width * growth, frame.size.height * growth);
         }
-        let start = |pull: i8, low: f32, high: f32, length: f32| {
-            if pull < 0 { high - length } else { low }
+        let start = |pull: i8, low: f32, high: f32, length: f32| match pull {
+            -1 => high - length,
+            1 => low,
+            _ => (low + high - length) / 2.0,
         };
         CanvasRect::new(
             CanvasPoint::new(
@@ -381,6 +408,41 @@ impl Whiteboard {
             }
             _ => element.frame.contains(point),
         }
+    }
+
+    /// The places within `reach` of `point` where an arrow can hold, the
+    /// closest first: the sides of every element but the sections, the
+    /// arrows and `without` (the element holding the arrow's other end).
+    pub fn anchors_near(
+        &self,
+        point: CanvasPoint,
+        reach: f32,
+        without: Option<ElementId>,
+    ) -> Vec<NearbyAnchor> {
+        let mut near: Vec<NearbyAnchor> = self
+            .elements
+            .iter()
+            .filter(|element| {
+                Some(element.id) != without
+                    && !element.is_section()
+                    && element.connector().is_none()
+                    && element.frame.grown_by(reach).contains(point)
+            })
+            .flat_map(|element| {
+                ElementSide::ALL.map(|side| {
+                    let place = element.anchor(side);
+                    NearbyAnchor {
+                        element: element.id,
+                        side,
+                        place,
+                        distance: place.distance_to(point),
+                    }
+                })
+            })
+            .filter(|anchor| anchor.distance <= reach)
+            .collect();
+        near.sort_by(|first, second| first.distance.total_cmp(&second.distance));
+        near
     }
 
     /// Everything a rectangle drawn on the board selects: what it touches,
@@ -718,9 +780,10 @@ impl Whiteboard {
         order
     }
 
-    /// Gives every element, stroke, scene and view of the board a new id,
-    /// the arrows and the scenes following: a copy must share none with
-    /// the original.
+    /// Gives every element, stroke and view of the board a new id, the
+    /// arrows and the scenes following: a copy must share none with the
+    /// original. The scenes keep theirs: a page copied with the board still
+    /// leads to them (`TextStyle::Scene` names the board too).
     pub(crate) fn give_new_ids(&mut self) {
         let mut new_ids: HashMap<ElementId, ElementId> = HashMap::new();
         for element in &mut self.elements {
@@ -751,7 +814,6 @@ impl Whiteboard {
             }
         }
         for scene in &mut self.scenes {
-            scene.id = SceneId::new();
             for id in &mut scene.elements {
                 *id = new_id_of(*id);
             }
@@ -1075,6 +1137,41 @@ mod tests {
         }
         let moved_corner = ResizeHandle::TopLeft.drag(frame, CanvasPoint::new(50.0, 80.0), false);
         assert_eq!(moved_corner, rect(50.0, 80.0, 150.0, 120.0));
+    }
+
+    #[test]
+    fn a_side_dragged_with_the_proportions_kept_grows_around_its_middle() {
+        let frame = rect(0.0, 0.0, 100.0, 50.0);
+        let wider = ResizeHandle::Left.drag(frame, CanvasPoint::new(-100.0, 400.0), true);
+        assert_eq!(wider, rect(-100.0, -25.0, 200.0, 100.0));
+        let taller = ResizeHandle::Bottom.drag(frame, CanvasPoint::new(400.0, 100.0), true);
+        assert_eq!(taller, rect(-50.0, 0.0, 200.0, 100.0));
+        // Pulled to nothing, the shortest side stops at the smallest size.
+        let smallest = ResizeHandle::Right.drag(frame, CanvasPoint::new(-900.0, 0.0), true);
+        assert_eq!(smallest.size, CanvasSize::new(36.0, MIN_ELEMENT_SIZE));
+    }
+
+    #[test]
+    fn the_nearest_anchor_is_the_closest_one_in_reach() {
+        let mut board = Whiteboard::new("Board");
+        let left = add_square(&mut board, 0.0, 0.0);
+        let right = add_square(&mut board, 130.0, 0.0);
+        add_section(&mut board, rect(-50.0, -50.0, 400.0, 400.0));
+        add_stroke(&mut board, 110.0, 50.0);
+        let between = CanvasPoint::new(112.0, 50.0);
+        let near: Vec<_> = board
+            .anchors_near(between, 40.0, None)
+            .iter()
+            .map(|anchor| (anchor.element, anchor.side))
+            .collect();
+        assert_eq!(
+            near,
+            [(left, ElementSide::Right), (right, ElementSide::Left)],
+            "the closest first; no section, no stroke"
+        );
+        let without_left = board.anchors_near(between, 40.0, Some(left));
+        assert_eq!(without_left[0].element, right);
+        assert!(board.anchors_near(between, 5.0, None).is_empty());
     }
 
     #[test]

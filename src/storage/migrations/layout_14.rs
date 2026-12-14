@@ -1,8 +1,10 @@
 //! Layout 13 to 14: whiteboards hold elements and strokes (ADR 0067, ADR
 //! 0068).
 //!
-//! - the whiteboards go from format 1 to format 2: each card becomes an
-//!   element, at the same place and in the same order;
+//! - the whiteboards go from format 1 to the current one: each card becomes
+//!   an element, at the same place and in the same order. No layout 14 was
+//!   released: writing format 2 only for the next step to read it again
+//!   would do nothing;
 //! - `whiteboard_strokes` is added, empty: nothing was drawn before;
 //! - `pages.connections` is added, empty: there were no arrows.
 
@@ -86,8 +88,8 @@ fn upgraded(bytes: &[u8]) -> Option<Vec<u8>> {
         .then(|| encode_whiteboard(&Whiteboard::from(old)))
 }
 
-/// Adds the table and the column, then rewrites every whiteboard in
-/// format 2.
+/// Adds the table and the column, then rewrites every whiteboard in the
+/// current format.
 pub(super) fn run(transaction: &Transaction<'_>) -> Result<(), StoreError> {
     transaction
         .execute_batch(&format!(

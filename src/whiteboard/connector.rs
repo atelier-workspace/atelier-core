@@ -15,6 +15,13 @@ use crate::ids::ElementId;
 /// How far an elbow line leaves an element before its first turn.
 const ELBOW_STUB: f32 = 24.0;
 
+/// How round the corners of an elbow line are: the radius of each, shorter
+/// between two close turns.
+const ELBOW_CORNER_RADIUS: f32 = 12.0;
+
+/// How many straight pieces a round corner is drawn with.
+const CORNER_PIECES: usize = 6;
+
 /// How many straight pieces a curve is drawn with.
 const CURVE_PIECES: usize = 24;
 
@@ -94,7 +101,7 @@ impl ConnectorEnd {
 /// How an arrow goes from one end to the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ConnectorRoute {
-    /// Horizontal and vertical pieces, with right angles.
+    /// Horizontal and vertical pieces, with round corners.
     Elbow,
     /// A curve.
     Curved,
@@ -202,6 +209,20 @@ pub(super) fn connector_path<'board>(
     connector: &Connector,
     find: impl Fn(ElementId) -> Option<&'board WhiteboardElement>,
 ) -> Option<Vec<CanvasPoint>> {
+    let (start, end) = placed_ends(connector, find)?;
+    Some(match connector.route {
+        ConnectorRoute::Straight => vec![start.point, end.point],
+        ConnectorRoute::Curved => curve(start, end),
+        ConnectorRoute::Elbow => with_round_corners(&elbow(start, end)),
+    })
+}
+
+/// Where the two ends of an arrow are. `None` if an element holding one
+/// isn't there.
+fn placed_ends<'board>(
+    connector: &Connector,
+    find: impl Fn(ElementId) -> Option<&'board WhiteboardElement>,
+) -> Option<(PlacedEnd, PlacedEnd)> {
     let found = |end: ConnectorEnd| -> Option<FoundEnd<'board>> {
         match end.element() {
             Some(element) => Some((end, Some(find(element)?))),
@@ -210,14 +231,10 @@ pub(super) fn connector_path<'board>(
     };
     let start = found(connector.start)?;
     let end = found(connector.end)?;
-    let placed_start = placed_end(start, middle_of(end));
-    let placed_end = placed_end(end, middle_of(start));
-    let points = match connector.route {
-        ConnectorRoute::Straight => vec![placed_start.point, placed_end.point],
-        ConnectorRoute::Curved => curve(placed_start, placed_end),
-        ConnectorRoute::Elbow => elbow(placed_start, placed_end),
-    };
-    Some(points)
+    Some((
+        placed_end(start, middle_of(end)),
+        placed_end(end, middle_of(start)),
+    ))
 }
 
 /// What the other end looks at: an element's middle, or the point itself.
@@ -352,6 +369,40 @@ fn elbow(start: PlacedEnd, end: PlacedEnd) -> Vec<CanvasPoint> {
     without_useless_points(path)
 }
 
+/// `path` with each turn rounded by [`ELBOW_CORNER_RADIUS`], or by half of
+/// its shortest side when the turns are closer. Keeps the two ends.
+fn with_round_corners(path: &[CanvasPoint]) -> Vec<CanvasPoint> {
+    let mut rounded: Vec<CanvasPoint> = path.first().copied().into_iter().collect();
+    for corner in path.windows(3) {
+        let [before, turn, after] = [corner[0], corner[1], corner[2]];
+        let (arriving, leaving) = (before.distance_to(turn), turn.distance_to(after));
+        let radius = ELBOW_CORNER_RADIUS.min(arriving / 2.0).min(leaving / 2.0);
+        if radius <= 0.0 {
+            rounded.push(turn);
+            continue;
+        }
+        let toward = |other: CanvasPoint, length: f32| {
+            let offset = turn.offset_to(other);
+            turn.moved_by(CanvasOffset::new(
+                offset.x * radius / length,
+                offset.y * radius / length,
+            ))
+        };
+        let (from, to) = (toward(before, arriving), toward(after, leaving));
+        // A curve bending at the turn, close enough to a quarter circle.
+        rounded.extend((0..=CORNER_PIECES).map(|piece| {
+            let share = piece as f32 / CORNER_PIECES as f32;
+            let left = 1.0 - share;
+            let mix = |from: f32, turn: f32, to: f32| {
+                left * left * from + 2.0 * left * share * turn + share * share * to
+            };
+            CanvasPoint::new(mix(from.x, turn.x, to.x), mix(from.y, turn.y, to.y))
+        }));
+    }
+    rounded.extend(path.last());
+    rounded
+}
+
 /// `path` without the points that repeat the one before, or lie on the
 /// straight line between their neighbours. Keeps the two ends.
 fn without_useless_points(path: Vec<CanvasPoint>) -> Vec<CanvasPoint> {
@@ -441,12 +492,19 @@ mod tests {
             let second = square_at(x, y);
             for start_side in ElementSide::ALL {
                 for end_side in ElementSide::ALL {
-                    let path = path_between(
-                        &first,
-                        &second,
-                        (Some(start_side), Some(end_side)),
+                    let arrow = Connector::new(
+                        held_by(&first, Some(start_side)),
+                        held_by(&second, Some(end_side)),
                         ConnectorRoute::Elbow,
+                        true,
                     );
+                    let (start, end) = placed_ends(&arrow, |id| {
+                        [&first, &second]
+                            .into_iter()
+                            .find(|element| element.id == id)
+                    })
+                    .unwrap();
+                    let path = elbow(start, end);
                     assert_eq!(path.first(), Some(&first.anchor(start_side)));
                     assert_eq!(path.last(), Some(&second.anchor(end_side)));
                     for piece in path.windows(2) {
@@ -458,6 +516,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_turns_of_an_elbow_are_round() {
+        let first = square_at(0.0, 0.0);
+        let second = square_at(300.0, 200.0);
+        let path = path_between(&first, &second, (None, None), ConnectorRoute::Elbow);
+        assert_eq!(path.first(), Some(&CanvasPoint::new(100.0, 50.0)));
+        assert_eq!(path.last(), Some(&CanvasPoint::new(300.0, 250.0)));
+        assert!(
+            !path.contains(&CanvasPoint::new(200.0, 50.0)),
+            "the line passes inside of its turn"
+        );
+        // It leaves the straight line one radius before the turn.
+        assert!(path.contains(&CanvasPoint::new(200.0 - ELBOW_CORNER_RADIUS, 50.0)));
+        assert!(path.contains(&CanvasPoint::new(200.0, 50.0 + ELBOW_CORNER_RADIUS)));
     }
 
     #[test]

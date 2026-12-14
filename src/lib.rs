@@ -130,10 +130,10 @@ pub use whiteboard::{
     CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DATABASE_PREVIEW_SIZE,
     DOCUMENT_CARD_SIZE, DOCUMENT_PREVIEW_SIZE, DocumentCard, DocumentConnection, DocumentDisplay,
     Drawn, ElementKind, ElementSide, FILE_CARD_SIZE, GRID_STEP, LayerMove, MAX_TABLE_SIDE,
-    MIN_ELEMENT_SIZE, NEW_TABLE_SIZE, PenTilt, ResizeHandle, SECTION_SIZE, SECTION_TITLE_HEIGHT,
-    SHAPE_SIZE, Scene, Shape, ShapeForm, ShapeOutline, Stroke, StrokePoint, StrokeTool, Strokes,
-    TABLE_CELL_SIZE, TEXT_SIZE, TILE_SIZE, Tile, TileId, UNITS_PER_CANVAS_UNIT, Whiteboard,
-    WhiteboardElement, WhiteboardError, arrowhead, path_middle,
+    MIN_ELEMENT_SIZE, NEW_TABLE_SIZE, NearbyAnchor, PenTilt, ResizeHandle, SECTION_SIZE,
+    SECTION_TITLE_HEIGHT, SHAPE_SIZE, Scene, SceneName, Shape, ShapeForm, ShapeOutline, Stroke,
+    StrokePoint, StrokeTool, Strokes, TABLE_CELL_SIZE, TEXT_SIZE, TILE_SIZE, Tile, TileId,
+    UNITS_PER_CANVAS_UNIT, Whiteboard, WhiteboardElement, WhiteboardError, arrowhead, path_middle,
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, DataSourceState, DocumentInfo, DocumentKind,

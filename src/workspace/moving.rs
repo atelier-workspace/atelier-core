@@ -489,7 +489,11 @@ fn copied_page(original: &Page, new_ids: &HashMap<DocumentId, DocumentId>) -> Pa
             *page = new_id_of(*page);
         }
         for mark in &mut block.marks {
-            if let TextStyle::Mention { page } = &mut mark.style {
+            if let TextStyle::Mention { page }
+            | TextStyle::Scene {
+                whiteboard: page, ..
+            } = &mut mark.style
+            {
                 *page = new_id_of(*page);
             }
         }

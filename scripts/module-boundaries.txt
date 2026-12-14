@@ -36,7 +36,7 @@ internal_link: ids
 markdown: block ids internal_link page
 page: block caret database dates ids
 search: block database ids page whiteboard
-storage: crypto database dates ids page search whiteboard workspace
+storage: block crypto database dates ids page search whiteboard workspace
 text:
-whiteboard: database ids page
+whiteboard: block database ids page
 workspace: block caret crypto database dates ids import internal_link page search storage whiteboard

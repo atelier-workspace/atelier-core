@@ -5,6 +5,7 @@
 //! cards, the text of shapes, the tables) is HTML placed inside the
 //! drawing, so it can be selected and its links followed.
 
+use crate::block::BlockFont;
 use crate::database::OptionColor;
 use crate::whiteboard::{
     BoardTable, CanvasPoint, CanvasRect, Drawn, ElementKind, SECTION_TITLE_HEIGHT, Stroke,
@@ -86,7 +87,11 @@ fn element(whiteboard: &Whiteboard, element: &WhiteboardElement, links: &FileLin
             if !shape.text.is_empty() {
                 svg.push_str(&html_at(
                     shape.form.text_area(frame),
-                    &format!("<div class=\"shape-text\">{}</div>", text(&shape.text)),
+                    &format!(
+                        "<div class=\"shape-text{}\">{}</div>",
+                        font_class(shape.font),
+                        text(&shape.text)
+                    ),
                 ));
             }
             svg
@@ -94,7 +99,8 @@ fn element(whiteboard: &Whiteboard, element: &WhiteboardElement, links: &FileLin
         ElementKind::Text(board_text) => html_at(
             frame,
             &format!(
-                "<div class=\"board-text\" style=\"font-size: {}px; color: {}\">{}</div>",
+                "<div class=\"board-text{}\" style=\"font-size: {}px; color: {}\">{}</div>",
+                font_class(board_text.font),
                 board_text.size.in_canvas_units(),
                 line_color(board_text.color),
                 text(&board_text.text)
@@ -284,5 +290,15 @@ fn tint(color: OptionColor) -> &'static str {
         OptionColor::Purple => "#ede4f7",
         OptionColor::Pink => "#f9e3ee",
         OptionColor::Red => "#fae2e0",
+    }
+}
+
+/// The class added to a text in `font` (see `html_files::STYLE_SHEET`);
+/// nothing for the document's own font.
+fn font_class(font: BlockFont) -> &'static str {
+    match font {
+        BlockFont::Sans => "",
+        BlockFont::Serif => " serif",
+        BlockFont::Mono => " mono",
     }
 }

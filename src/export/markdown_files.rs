@@ -22,7 +22,7 @@
 use crate::block::Block;
 use crate::database::{Database, PropertyType, PropertyValue};
 use crate::dates::CalendarDate;
-use crate::ids::DocumentId;
+use crate::ids::{DocumentId, SceneId};
 use crate::markdown::{MarkdownLinks, ObjectLine, blocks_to_markdown_with};
 use crate::page::{PageCover, PageIcon};
 use crate::whiteboard::{BoardTable, ElementKind, Whiteboard, WhiteboardElement};
@@ -361,6 +361,14 @@ impl MarkdownLinks for ExportLinks<'_> {
         match self.links.document(page) {
             (title, Some(link)) => format!("[{}]({link})", link_text(title)),
             (title, None) => format!("@{title}"),
+        }
+    }
+
+    fn scene(&self, whiteboard: DocumentId, scene: SceneId) -> String {
+        let (title, link) = self.links.scene(whiteboard, scene);
+        match link {
+            Some(link) => format!("[{}]({link})", link_text(&title)),
+            None => title,
         }
     }
 

@@ -28,7 +28,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use connector::{Connector, ConnectorEnd, ConnectorRoute, ElementSide};
-pub use editing::{BoardClip, Drawn, LayerMove, ResizeHandle, SECTION_TITLE_HEIGHT, Scene};
+pub use editing::{
+    BoardClip, Drawn, LayerMove, NearbyAnchor, ResizeHandle, SECTION_TITLE_HEIGHT, Scene,
+};
 pub use element::{
     BoardText, BoardTextSize, DATABASE_PREVIEW_SIZE, DOCUMENT_CARD_SIZE, DOCUMENT_PREVIEW_SIZE,
     DocumentCard, DocumentDisplay, ElementKind, FILE_CARD_SIZE, MIN_ELEMENT_SIZE, SECTION_SIZE,
@@ -42,7 +44,7 @@ pub use strokes::{
 };
 pub use table::{BoardTable, MAX_TABLE_SIDE, NEW_TABLE_SIZE, TABLE_CELL_SIZE};
 
-use crate::ids::{AssetId, DocumentId, ElementId};
+use crate::ids::{AssetId, DocumentId, ElementId, SceneId};
 use crate::page::PageIcon;
 
 /// How far apart, in canvas units, cards are placed when no place on the
@@ -193,6 +195,19 @@ impl Whiteboard {
                     goes_both_ways,
                     label: connector.label.clone(),
                 })
+            })
+            .collect()
+    }
+
+    /// The scenes by name, in the order of their list: what the workspace
+    /// keeps in its index, so a page can name a scene without loading the
+    /// board.
+    pub fn scene_names(&self) -> Vec<SceneName> {
+        self.scenes
+            .iter()
+            .map(|scene| SceneName {
+                id: scene.id,
+                name: scene.name.clone(),
             })
             .collect()
     }
@@ -475,6 +490,15 @@ pub struct DocumentConnection {
     pub goes_both_ways: bool,
     /// Its label (may be empty).
     pub label: String,
+}
+
+/// A scene of a board by its name: what a page needs to name it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneName {
+    /// The scene.
+    pub id: SceneId,
+    /// Its name.
+    pub name: String,
 }
 
 /// A card for `document`, at the canvas's origin.

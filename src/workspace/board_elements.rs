@@ -349,6 +349,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block::{BlockKind, TextStyle};
     use crate::caret::Caret;
     use crate::database::{OptionColor, PropertyType};
     use crate::whiteboard::{Connector, ConnectorEnd, ConnectorRoute, Shape, ShapeForm};
@@ -566,6 +567,56 @@ mod tests {
             .place_link_on_whiteboard(board, other, CanvasPoint::default())
             .unwrap();
         assert!(!workspace.show_on_whiteboard(board, link, DocumentDisplay::Content));
+    }
+
+    #[test]
+    fn a_boards_scenes_are_named_without_loading_it() {
+        let (mut workspace, board, ..) = trip();
+        let scene = workspace
+            .edit_whiteboard(board, |board| {
+                let card = board.elements[0].id;
+                board.create_scene(&[card])
+            })
+            .flatten()
+            .unwrap();
+        workspace.edit_whiteboard(board, |board| board.rename_scene(scene, "Arrival"));
+        let scenes = &workspace.info(board).unwrap().scenes;
+        assert_eq!((scenes[0].id, scenes[0].name.as_str()), (scene, "Arrival"));
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_page_copied_with_its_board_leads_to_the_scene_of_the_copy() {
+        let mut workspace = Workspace::new();
+        let trip = workspace.create_page("Trip");
+        let board = workspace.create_whiteboard("Map");
+        assert!(workspace.move_page(board, PagePlace::Inside(trip)));
+        workspace
+            .create_on_whiteboard(board, DocumentKind::Page, "Kyoto", CanvasPoint::default())
+            .unwrap();
+        let scene = workspace
+            .edit_whiteboard(board, |board| {
+                let card = board.elements[0].id;
+                board.create_scene(&[card])
+            })
+            .flatten()
+            .unwrap();
+        workspace.edit_page(trip, |page| {
+            page.insert_block_after(0, BlockKind::Paragraph);
+            page.insert_scene(Caret::new(1, 0), board, scene)
+        });
+        let copy = workspace.copy_page(trip, PagePlace::After(trip)).unwrap();
+        let copied_board = workspace.info(copy).unwrap().children[0];
+        assert_ne!(copied_board, board);
+        let style = workspace.page(copy).unwrap().blocks[1].marks[0]
+            .style
+            .clone();
+        let TextStyle::Scene { whiteboard, scene } = style else {
+            panic!("the scene is copied");
+        };
+        assert_eq!(whiteboard, copied_board);
+        let scenes = &workspace.info(copied_board).unwrap().scenes;
+        assert_eq!(scenes[0].id, scene);
     }
 
     #[test]

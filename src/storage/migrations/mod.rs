@@ -32,6 +32,7 @@
 mod layout_12;
 mod layout_13;
 mod layout_14;
+mod layout_15;
 
 use std::time::SystemTime;
 
@@ -98,6 +99,11 @@ pub(crate) const STEPS: &[MigrationStep] = &[
         from: 13,
         keeps_older_readers: false,
         run: layout_14::run,
+    },
+    MigrationStep {
+        from: 14,
+        keeps_older_readers: false,
+        run: layout_15::run,
     },
 ];
 
@@ -827,10 +833,12 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("workspace.db");
         let mut connection = database_at_layout(&path, 11);
-        // The helper makes the current tables: without what layout 14 adds.
+        // The helper makes the current tables: without what layouts 14
+        // and 15 add.
         connection
             .execute_batch(
-                "DROP TABLE whiteboard_strokes; ALTER TABLE pages DROP COLUMN connections;",
+                "DROP TABLE whiteboard_strokes; ALTER TABLE pages DROP COLUMN connections;
+                 ALTER TABLE pages DROP COLUMN scenes;",
             )
             .unwrap();
         // The values of a row without any, in format 2: no entry, then the

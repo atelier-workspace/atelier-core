@@ -332,6 +332,7 @@ fn elements_of_every_kind(workspace: &mut Workspace, whiteboard: DocumentId) {
                     text: "Free text".to_string(),
                     size: BoardTextSize::Large,
                     color: OptionColor::Red,
+                    font: BlockFont::Serif,
                 }),
                 CanvasRect::new(CanvasPoint::new(240.0, 504.0), TEXT_SIZE),
             ),

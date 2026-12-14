@@ -88,8 +88,9 @@ pub const PAGE_FORMAT_VERSION: u16 = 16;
 /// History: version 1, the first whiteboards (ADR 0025): id, parent,
 /// title, icon, date in the Bin, cards for sub-documents; version 2 (ADR
 /// 0067): the cards become elements of every kind, and the scenes are
-/// added after them.
-pub const WHITEBOARD_FORMAT_VERSION: u16 = 2;
+/// added after them; version 3 (ADR 0069): a shape's text and a free text
+/// gain their font, last.
+pub const WHITEBOARD_FORMAT_VERSION: u16 = 3;
 
 /// The version written in front of every saved tile of strokes (ADR 0068).
 /// Raised whenever the saved shape of a stroke changes.
@@ -762,6 +763,7 @@ mod tests {
                 text: String::new(),
                 size: BoardTextSize::Medium,
                 color: crate::database::OptionColor::Default,
+                font: crate::block::BlockFont::Sans,
             }),
             ElementKind::Section {
                 title: String::new(),
@@ -873,7 +875,7 @@ mod tests {
     }
 
     const KNOWN_WHITEBOARD_BYTES: &str = concat!(
-        "0200", // format version 2
+        "0300", // format version 3
         "10",
         "00000000000000000000000000000007", // id (16 bytes)
         "01",

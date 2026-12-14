@@ -67,7 +67,7 @@ use crate::storage::{
     decode_page, decode_page_repairing, decode_property_values, decode_strokes, decode_whiteboard,
     encode_page, encode_property_values, encode_strokes, encode_whiteboard,
 };
-use crate::whiteboard::{DocumentConnection, Strokes, TileId, Whiteboard};
+use crate::whiteboard::{DocumentConnection, SceneName, Strokes, TileId, Whiteboard};
 use crate::workspace::{
     AssetReader, DocumentKind, PageStore, ReadStoredAssets, SavedWhiteboard, StoreChanges,
     StoreError, StoredDocument, TidyUp, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
@@ -107,8 +107,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 13: the `meta` row `favourites` (ADR 0061);
 /// - 14: whiteboard format 2 (elements, ADR 0067), `whiteboard_strokes`
 ///   (ADR 0068) and `pages.connections` (the documents joined by a
-///   whiteboard's arrows, with postcard) added.
-pub const SCHEMA_VERSION: u32 = 14;
+///   whiteboard's arrows, with postcard) added;
+/// - 15: whiteboard format 3 (the font of a text) and `pages.scenes` (the
+///   names of a whiteboard's scenes, with postcard) added (ADR 0069).
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// The version of the `favourites` row's format, its first two bytes
 /// (little-endian). Raised, with the layout, if the row's shape changes.
@@ -150,6 +152,9 @@ fn decode_favourites(bytes: &[u8]) -> Result<Vec<DocumentId>, StoreError> {
 /// postcard.
 pub(super) const NO_CONNECTIONS: &str = "x'00'";
 
+/// The `scenes` column of a document without any.
+pub(super) const NO_SCENES: &str = "x'00'";
+
 /// The table of the strokes, apart from [`CREATE_TABLES`] so the upgrade to
 /// layout 14 creates the same one.
 pub(super) const CREATE_WHITEBOARD_STROKES: &str = "
@@ -178,7 +183,8 @@ const CREATE_TABLES: &str = "
         view_blocks BLOB NOT NULL,
         made_in_a_page INTEGER NOT NULL,
         reminders BLOB NOT NULL,
-        connections BLOB NOT NULL DEFAULT x'00'
+        connections BLOB NOT NULL DEFAULT x'00',
+        scenes BLOB NOT NULL DEFAULT x'00'
     ) WITHOUT ROWID;
     CREATE INDEX pages_by_parent ON pages (parent, position);
     CREATE TABLE page_content (
@@ -798,7 +804,7 @@ impl PageStore for SqlitePageStore {
             .connection
             .prepare(
                 "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets, \
-                 view_blocks, made_in_a_page, reminders, connections FROM pages \
+                 view_blocks, made_in_a_page, reminders, connections, scenes FROM pages \
                  ORDER BY parent, position",
             )
             .map_err(database_error)?;
@@ -818,6 +824,7 @@ impl PageStore for SqlitePageStore {
                     row.get::<_, bool>(10)?,
                     row.get::<_, Vec<u8>>(11)?,
                     row.get::<_, Vec<u8>>(12)?,
+                    row.get::<_, Vec<u8>>(13)?,
                 ))
             })
             .map_err(database_error)?;
@@ -837,6 +844,7 @@ impl PageStore for SqlitePageStore {
                 made_in_a_page,
                 reminders,
                 connections,
+                scenes,
             ) = row.map_err(database_error)?;
             let Some(kind) = kind_from_name(&kind) else {
                 return Err(StoreError::DamagedIndex(format!(
@@ -887,6 +895,9 @@ impl PageStore for SqlitePageStore {
                 })?,
                 connections: postcard::from_bytes(&connections).map_err(|error| {
                     StoreError::DamagedIndex(format!("unreadable connections: {error}"))
+                })?,
+                scenes: postcard::from_bytes(&scenes).map_err(|error| {
+                    StoreError::DamagedIndex(format!("unreadable scenes: {error}"))
                 })?,
             });
         }
@@ -1223,15 +1234,16 @@ impl PageStore for SqlitePageStore {
             // until their parent's order is written below.
             let mut save_page = transaction
                 .prepare_cached(
-                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders, connections)
-                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders, connections, scenes)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                      ON CONFLICT (id) DO UPDATE SET
                         kind = excluded.kind, parent = excluded.parent,
                         title = excluded.title, icon = excluded.icon,
                         trashed_at = excluded.trashed_at, mentions = excluded.mentions,
                         cover = excluded.cover, block_assets = excluded.block_assets,
                         view_blocks = excluded.view_blocks, made_in_a_page = excluded.made_in_a_page,
-                        reminders = excluded.reminders, connections = excluded.connections",
+                        reminders = excluded.reminders, connections = excluded.connections,
+                        scenes = excluded.scenes",
                 )
                 .map_err(database_error)?;
             let mut save_content = transaction
@@ -1273,6 +1285,8 @@ impl PageStore for SqlitePageStore {
                         crate::workspace::made_in_a_page(page),
                         postcard::to_allocvec(&page.reminders()).expect("dates hold only numbers"),
                         postcard::to_allocvec(&Vec::<DocumentConnection>::new())
+                            .expect("an empty list can be encoded"),
+                        postcard::to_allocvec(&Vec::<SceneName>::new())
                             .expect("an empty list can be encoded"),
                     ])
                     .map_err(database_error)?;
@@ -1339,6 +1353,8 @@ impl PageStore for SqlitePageStore {
                             .expect("an empty list can be encoded"),
                         postcard::to_allocvec(&whiteboard.document_connections())
                             .expect("connections hold only ids and text"),
+                        postcard::to_allocvec(&whiteboard.scene_names())
+                            .expect("scene names hold only ids and text"),
                     ])
                     .map_err(database_error)?;
                 save_content

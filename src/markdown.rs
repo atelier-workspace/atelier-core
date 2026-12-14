@@ -39,7 +39,7 @@
 //! dates, only that text.
 
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
-use crate::ids::DocumentId;
+use crate::ids::{DocumentId, SceneId};
 use crate::internal_link::is_internal_address;
 use crate::page::Page;
 
@@ -86,6 +86,11 @@ pub(crate) enum ObjectLine {
 pub(crate) trait MarkdownLinks {
     /// A mention of `page`, in the text.
     fn mention(&self, page: DocumentId) -> String;
+    /// A scene of `whiteboard`, in the text: by default, a mention of the
+    /// board.
+    fn scene(&self, whiteboard: DocumentId, _scene: SceneId) -> String {
+        self.mention(whiteboard)
+    }
     /// The line of a block showing something else.
     fn object_line(&self, block: &Block) -> ObjectLine;
     /// What a line break inside a block's text (Shift+Enter) becomes.
@@ -370,7 +375,8 @@ fn style_markers(style: &TextStyle) -> Option<(String, String)> {
         TextStyle::Underline
         | TextStyle::Mention { .. }
         | TextStyle::Equation { .. }
-        | TextStyle::Date { .. } => None,
+        | TextStyle::Date { .. }
+        | TextStyle::Scene { .. } => None,
     }
 }
 
@@ -382,6 +388,7 @@ fn with_inline_objects(line: &str, marks: &[TextMark], links: &dyn MarkdownLinks
         TextStyle::Mention { page } => Some(links.mention(*page)),
         TextStyle::Equation { latex } => Some(format!("${latex}$")),
         TextStyle::Date { date } => Some(date.to_string()),
+        TextStyle::Scene { whiteboard, scene } => Some(links.scene(*whiteboard, *scene)),
         _ => None,
     });
     line.chars()

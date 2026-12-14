@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::connector::Connector;
 use super::geometry::{CanvasPoint, CanvasRect, CanvasSize};
 use super::table::BoardTable;
+use crate::block::BlockFont;
 use crate::database::{OptionColor, View};
 use crate::ids::{AssetId, DocumentId, ElementId};
 
@@ -145,6 +146,8 @@ pub struct Shape {
     pub filled: bool,
     /// The text inside, possibly on several lines.
     pub text: String,
+    /// The font of its text: one of the blocks' fonts.
+    pub font: BlockFont,
 }
 
 impl Shape {
@@ -155,6 +158,7 @@ impl Shape {
             color: OptionColor::Default,
             filled: true,
             text: String::new(),
+            font: BlockFont::Sans,
         }
     }
 }
@@ -233,6 +237,8 @@ pub struct BoardText {
     pub size: BoardTextSize,
     /// Its colour.
     pub color: OptionColor,
+    /// Its font: one of the blocks' fonts.
+    pub font: BlockFont,
 }
 
 /// How large the letters of a free text are.
@@ -350,6 +356,26 @@ impl WhiteboardElement {
             _ => return false,
         }
         true
+    }
+
+    /// The font of this element's text, `None` for one that has no choice
+    /// of font.
+    pub fn font(&self) -> Option<BlockFont> {
+        match &self.kind {
+            ElementKind::Shape(shape) => Some(shape.font),
+            ElementKind::Text(text) => Some(text.font),
+            _ => None,
+        }
+    }
+
+    /// Changes the font of [`font`](Self::font); an element that has none
+    /// stays as it is.
+    pub fn set_font(&mut self, new_font: BlockFont) {
+        match &mut self.kind {
+            ElementKind::Shape(shape) => shape.font = new_font,
+            ElementKind::Text(text) => text.font = new_font,
+            _ => {}
+        }
     }
 
     /// The colour chosen for this element, `None` for one that has none.

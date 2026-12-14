@@ -93,7 +93,7 @@ use crate::database::PagePropertiesValues;
 use crate::dates::TextDate;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
-use crate::whiteboard::{DocumentConnection, Strokes, Whiteboard};
+use crate::whiteboard::{DocumentConnection, SceneName, Strokes, Whiteboard};
 use history::UndoHistory;
 
 /// How many pages stay loaded, at most, besides the pages in view (see
@@ -173,6 +173,10 @@ pub struct DocumentInfo {
     /// For a whiteboard: the documents its arrows join, what
     /// [`Workspace::linked_pages`] reads without loading any board.
     pub connections: Vec<DocumentConnection>,
+    /// For a whiteboard: its scenes by name (see
+    /// [`Whiteboard::scene_names`]), which pages name without loading any
+    /// board.
+    pub scenes: Vec<SceneName>,
 }
 
 impl DocumentInfo {
@@ -193,6 +197,7 @@ impl DocumentInfo {
             view_blocks: page.view_blocks(),
             made_in_a_page: made_in_a_page(page),
             connections: Vec::new(),
+            scenes: Vec::new(),
         }
     }
 
@@ -214,6 +219,7 @@ impl DocumentInfo {
             view_blocks: Vec::new(),
             made_in_a_page: false,
             connections: whiteboard.document_connections(),
+            scenes: whiteboard.scene_names(),
         }
     }
 }
@@ -401,6 +407,7 @@ impl Workspace {
                 view_blocks: document.view_blocks,
                 made_in_a_page: document.made_in_a_page,
                 connections: document.connections,
+                scenes: document.scenes,
             };
             workspace.index.insert(info.id, info);
         }

@@ -1,5 +1,5 @@
-//! Inline objects (ADR 0013): a page mention, an equation or a date,
-//! standing in the text as one [`INLINE_OBJECT_CHARACTER`] with a mark
+//! Inline objects (ADR 0013): a page mention, an equation, a date or a
+//! scene of a whiteboard, standing in the text as one [`INLINE_OBJECT_CHARACTER`] with a mark
 //! saying what it is. This module puts them in the text; `mentions`,
 //! `equations` and `dates` are the kinds.
 

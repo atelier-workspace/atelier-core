@@ -57,6 +57,8 @@ table.properties td { border: none; }
 .board svg { display: block; }
 .in-board { width: 100%; height: 100%; font-size: 14px; line-height: 1.4; }
 .card { height: 100%; overflow: hidden; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: white; }
+.serif { font-family: "Source Serif 4", Georgia, serif; }
+.mono { font-family: "Lilex", ui-monospace, Menlo, monospace; }
 .shape-text { display: flex; align-items: center; justify-content: center; text-align: center; height: 100%; overflow: hidden; }
 .board-text { line-height: 1.4; }
 .section-title { font-size: 14px; font-weight: 600; fill: var(--text); }
@@ -370,6 +372,17 @@ fn inline_text(block: &Block, links: &FileLinks) -> String {
         TextStyle::Equation { latex } => {
             Some(format!("<code class=\"equation\">{}</code>", escape(latex)))
         }
+        TextStyle::Scene { whiteboard, scene } => {
+            let (title, link) = links.scene(*whiteboard, *scene);
+            Some(match link {
+                Some(link) => format!(
+                    "<a class=\"mention\" href=\"{}\">{}</a>",
+                    escape(link),
+                    escape(&title)
+                ),
+                None => escape(&title),
+            })
+        }
         TextStyle::Date { date } => Some(format!(
             "<time datetime=\"{}\">{}</time>",
             date.start.to_string().replace(' ', "T"),
@@ -404,7 +417,8 @@ fn style_elements(style: &TextStyle) -> Option<(String, String)> {
         TextStyle::Link { .. }
         | TextStyle::Mention { .. }
         | TextStyle::Equation { .. }
-        | TextStyle::Date { .. } => None,
+        | TextStyle::Date { .. }
+        | TextStyle::Scene { .. } => None,
     }
 }
 
@@ -422,7 +436,7 @@ pub(super) fn document_link(links: &FileLinks, document: DocumentId) -> String {
 }
 
 /// "Untitled" for an empty title, as the apps show it.
-fn shown_title(title: &str) -> &str {
+pub(super) fn shown_title(title: &str) -> &str {
     if title.trim().is_empty() {
         "Untitled"
     } else {

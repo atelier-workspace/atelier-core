@@ -27,7 +27,7 @@ use crate::storage::{
     PageFormatError, decode_page, decode_page_repairing, decode_property_values, decode_settings,
     decode_whiteboard, encode_page, encode_property_values, encode_settings, encode_whiteboard,
 };
-use crate::whiteboard::{DocumentConnection, Strokes, Whiteboard};
+use crate::whiteboard::{DocumentConnection, SceneName, Strokes, Whiteboard};
 use uuid::Uuid;
 
 /// One document as the store lists it at startup: what the sidebar needs,
@@ -62,6 +62,10 @@ pub struct StoredDocument {
     /// For a whiteboard: the documents its arrows join (see
     /// [`Whiteboard::document_connections`]).
     pub connections: Vec<DocumentConnection>,
+    /// For a whiteboard: its scenes by name (see
+    /// [`Whiteboard::scene_names`]), which pages name without loading any
+    /// board.
+    pub scenes: Vec<SceneName>,
 }
 
 impl StoredDocument {
@@ -81,6 +85,7 @@ impl StoredDocument {
             view_blocks: page.view_blocks(),
             made_in_a_page: super::made_in_a_page(page),
             connections: Vec::new(),
+            scenes: Vec::new(),
         }
     }
 
@@ -102,6 +107,7 @@ impl StoredDocument {
             view_blocks: Vec::new(),
             made_in_a_page: false,
             connections: whiteboard.document_connections(),
+            scenes: whiteboard.scene_names(),
         }
     }
 }

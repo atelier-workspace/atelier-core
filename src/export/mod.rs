@@ -42,8 +42,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::block::{Block, BlockKind, TextStyle};
-use crate::ids::{AssetId, DocumentId};
+use crate::block::{Block, BlockKind};
+use crate::ids::{AssetId, DocumentId, SceneId};
 use crate::page::{PageCover, PageIcon};
 use crate::whiteboard::ElementKind;
 use crate::workspace::{DocumentKind, ImageKind, Workspace};
@@ -326,6 +326,7 @@ impl ExportJob {
             file: file.to_string(),
             extension: self.format.extension(),
             documents: HashMap::new(),
+            scenes: HashMap::new(),
             attachments: HashMap::new(),
         };
         let mut mentioned: Vec<DocumentId> = Vec::new();
@@ -335,8 +336,8 @@ impl ExportJob {
         }
         for block in content.blocks() {
             for mark in &block.marks {
-                if let TextStyle::Mention { page } = mark.style {
-                    mentioned.push(page);
+                if let Some(document) = mark.style.mentioned_page() {
+                    mentioned.push(document);
                 }
             }
             match block.kind {
@@ -370,6 +371,12 @@ impl ExportJob {
                     &format!("{}.{}", planned.stem, self.format.extension()),
                 )
             });
+            if let Some(info) = workspace.info(document) {
+                let names = info.scenes.iter();
+                links
+                    .scenes
+                    .extend(names.map(|scene| (scene.id, scene.name.clone())));
+            }
             links.documents.insert(document, (title, link));
         }
         for (asset, file_name) in attachments {
@@ -624,6 +631,8 @@ pub(super) struct FileLinks {
     /// Each document it links to: its title, and the relative link to its
     /// file (`None` when it isn't exported).
     documents: HashMap<DocumentId, (String, Option<String>)>,
+    /// The names of the scenes of the whiteboards it links to.
+    scenes: HashMap<SceneId, String>,
     /// Each attachment it uses: the relative link (`None` when missing).
     attachments: HashMap<AssetId, Option<String>>,
 }
@@ -635,6 +644,19 @@ impl FileLinks {
             Some((title, link)) => (title.as_str(), link.as_deref()),
             None => ("", None),
         }
+    }
+
+    /// How a scene of `whiteboard` is written ("Board - Scene 1"), and the
+    /// link to the board's file. A scene that is gone leaves the board's
+    /// title alone.
+    fn scene(&self, whiteboard: DocumentId, scene: SceneId) -> (String, Option<&str>) {
+        let (title, link) = self.document(whiteboard);
+        let title = html_files::shown_title(title);
+        let written = match self.scenes.get(&scene) {
+            Some(name) => format!("{title} - {name}"),
+            None => title.to_string(),
+        };
+        (written, link)
     }
 
     /// The link to an attachment, `None` when it is missing.

@@ -160,6 +160,32 @@ impl CanvasRect {
         )
     }
 
+    /// Like [`between`](Self::between), with the proportions of `size`: what
+    /// a drag draws with Shift held. `start` stays a corner, and the
+    /// rectangle reaches as far as the axis dragged the most.
+    ///
+    /// ```
+    /// use atelier_core::{CanvasPoint, CanvasRect, CanvasSize};
+    ///
+    /// let start = CanvasPoint::new(100.0, 100.0);
+    /// let square = CanvasSize::new(1.0, 1.0);
+    /// let drawn = CanvasRect::drawn_like(start, CanvasPoint::new(60.0, 110.0), square);
+    /// assert_eq!(drawn.origin, CanvasPoint::new(60.0, 100.0));
+    /// assert_eq!(drawn.size, CanvasSize::new(40.0, 40.0));
+    /// ```
+    pub fn drawn_like(start: CanvasPoint, end: CanvasPoint, size: CanvasSize) -> Self {
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return Self::between(start, end);
+        }
+        let dragged = start.offset_to(end);
+        let growth = (dragged.x.abs() / size.width).max(dragged.y.abs() / size.height);
+        let reach = CanvasOffset::new(
+            (size.width * growth).copysign(dragged.x),
+            (size.height * growth).copysign(dragged.y),
+        );
+        Self::between(start, start.moved_by(reach))
+    }
+
     /// The smallest rectangle holding every one of `points`, `None` if
     /// there are none.
     pub fn around(points: impl IntoIterator<Item = CanvasPoint>) -> Option<Self> {

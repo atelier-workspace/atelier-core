@@ -205,6 +205,7 @@ impl Workspace {
                 && whiteboard.linked_documents() == info.mentions
                 && whiteboard.assets() == info.block_assets
                 && whiteboard.document_connections() == info.connections
+                && whiteboard.scene_names() == info.scenes
                 && whiteboard.sub_documents() == info.children
                 && !self.loaded_pages.contains_key(whiteboard_id);
             if !agrees_with_index {
