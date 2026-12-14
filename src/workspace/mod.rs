@@ -37,6 +37,7 @@
 //!   database row, a whiteboard card), for every operation on the tree.
 
 mod assets;
+mod board_elements;
 mod collapsing;
 mod database_lock;
 mod database_views;
@@ -66,6 +67,7 @@ pub use assets::{
     AssetError, AssetReader, CloseError, ImageKind, MAX_FILE_BYTES, MAX_IMAGE_BYTES, PendingAsset,
     image_size,
 };
+pub use board_elements::{LinkDirection, LinkedPage};
 pub use database_views::{DataSourceState, ViewSource, ViewStart, ViewsOwner};
 pub use history::{Actor, EditKind, PageCaret};
 pub use importing::{
@@ -77,7 +79,9 @@ pub use reminders::UpcomingReminder;
 pub use row_copies::PastedRows;
 pub use settings::WorkspaceSettings;
 pub(crate) use store::settings_from_bytes;
-pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocument, TidyUp};
+pub use store::{
+    MemoryPageStore, PageStore, SavedWhiteboard, StoreChanges, StoreError, StoredDocument, TidyUp,
+};
 pub use versions::{WorkspaceUpgrade, WorkspaceVersions};
 pub(crate) use versions::{time_from_text, time_to_text};
 
@@ -89,7 +93,7 @@ use crate::database::PagePropertiesValues;
 use crate::dates::TextDate;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
-use crate::whiteboard::Whiteboard;
+use crate::whiteboard::{DocumentConnection, Strokes, Whiteboard};
 use history::UndoHistory;
 
 /// How many pages stay loaded, at most, besides the pages in view (see
@@ -147,7 +151,8 @@ pub struct DocumentInfo {
     /// document keeps its `parent` (where it goes back when restored), but
     /// is listed neither there nor at the top level (ADR 0011).
     pub trashed_at: Option<u64>,
-    /// The pages it mentions (`@Page`), once each, in reading order: what
+    /// The pages it mentions (`@Page`), or that a whiteboard links to, once
+    /// each, in reading order: what
     /// [`Workspace::backlinks`] reads, without loading any page.
     pub mentions: Vec<DocumentId>,
     /// Its dates with a reminder, for [`Workspace::upcoming_reminders`].
@@ -155,8 +160,8 @@ pub struct DocumentInfo {
     /// The image of its cover, if it has one: which images are still used
     /// is known without loading any page.
     pub cover: Option<AssetId>,
-    /// The assets its blocks use (see [`Page::block_assets`]: images and
-    /// files), for the same reason.
+    /// The assets its blocks or a whiteboard's elements use (see
+    /// [`Page::block_assets`]: images and files), for the same reason.
     pub block_assets: Vec<AssetId>,
     /// The databases its view blocks show (see [`Page::view_blocks`]): the
     /// sidebar lists them under the page, and a database made in a page is
@@ -165,6 +170,9 @@ pub struct DocumentInfo {
     /// For a database: whether it was made by a view block in a page
     /// ([`Database::is_made_in_a_page`](crate::Database::is_made_in_a_page)).
     pub made_in_a_page: bool,
+    /// For a whiteboard: the documents its arrows join, what
+    /// [`Workspace::linked_pages`] reads without loading any board.
+    pub connections: Vec<DocumentConnection>,
 }
 
 impl DocumentInfo {
@@ -184,6 +192,7 @@ impl DocumentInfo {
             block_assets: page.block_assets(),
             view_blocks: page.view_blocks(),
             made_in_a_page: made_in_a_page(page),
+            connections: Vec::new(),
         }
     }
 
@@ -198,12 +207,13 @@ impl DocumentInfo {
             icon: whiteboard.icon.clone(),
             children: whiteboard.sub_documents(),
             trashed_at: whiteboard.trashed_at,
-            mentions: Vec::new(),
+            mentions: whiteboard.linked_documents(),
             reminders: Vec::new(),
             cover: None,
-            block_assets: Vec::new(),
+            block_assets: whiteboard.assets(),
             view_blocks: Vec::new(),
             made_in_a_page: false,
+            connections: whiteboard.document_connections(),
         }
     }
 }
@@ -269,6 +279,11 @@ pub struct Workspace {
     /// rules of pages: `recently_used`, `pages_in_view` and the unsaved
     /// documents count both.
     loaded_whiteboards: HashMap<DocumentId, Whiteboard>,
+    /// The strokes of the loaded whiteboards as the store holds them: what
+    /// changed since is found by comparing, and only those tiles are
+    /// written (ADR 0068). A loaded whiteboard missing here is written
+    /// whole.
+    saved_strokes: HashMap<DocumentId, Strokes>,
     /// The property values of database rows that are not loaded, read when
     /// their database was opened. A page is never both here and in
     /// `loaded_pages`: a loaded page holds its own values.
@@ -385,6 +400,7 @@ impl Workspace {
                 block_assets: document.block_assets,
                 view_blocks: document.view_blocks,
                 made_in_a_page: document.made_in_a_page,
+                connections: document.connections,
             };
             workspace.index.insert(info.id, info);
         }
@@ -407,6 +423,7 @@ impl Workspace {
             root_documents: Vec::new(),
             loaded_pages: HashMap::new(),
             loaded_whiteboards: HashMap::new(),
+            saved_strokes: HashMap::new(),
             unloaded_property_values: HashMap::new(),
             databases_with_all_values: HashMap::new(),
             recently_used: VecDeque::new(),
@@ -484,10 +501,14 @@ impl Workspace {
             .iter()
             .filter_map(|document_id| self.loaded_pages.get(document_id))
             .collect();
-        let saved_whiteboards: Vec<&Whiteboard> = self
+        let saved_whiteboards: Vec<SavedWhiteboard<'_>> = self
             .unsaved_documents
             .iter()
             .filter_map(|document_id| self.loaded_whiteboards.get(document_id))
+            .map(|whiteboard| SavedWhiteboard {
+                whiteboard,
+                strokes_before: self.saved_strokes.get(&whiteboard.id),
+            })
             .collect();
         // A changed page may have gained, lost or reordered sub-pages.
         let mut orders: Vec<(Option<DocumentId>, &[DocumentId])> = self
@@ -525,6 +546,12 @@ impl Workspace {
                 .collect(),
         };
         self.store.save_changes(&changes)?;
+        for document_id in &self.unsaved_documents {
+            if let Some(whiteboard) = self.loaded_whiteboards.get(document_id) {
+                self.saved_strokes
+                    .insert(*document_id, whiteboard.strokes.clone());
+            }
+        }
         self.settings_changed = false;
         self.name_changed = false;
         self.favourites_changed = false;
@@ -808,7 +835,8 @@ impl Workspace {
     }
 
     /// Removes the mentions of pages deleted for good from every page that
-    /// still has some, in the trash too: nothing points to a page that is
+    /// still has some, and their links from the whiteboards, in the trash
+    /// too: nothing points to a page that is
     /// gone. These edits join the undo step of the deletion, so undo brings
     /// the mentions back with the pages.
     fn remove_mentions_of(&mut self, deleted: &[DocumentId]) {
@@ -819,7 +847,11 @@ impl Workspace {
             .map(|info| info.id)
             .collect();
         for page_id in mentioning {
-            self.edit_page(page_id, |page| page.remove_mentions_of(deleted));
+            if self.kind_of(page_id) == Some(DocumentKind::Whiteboard) {
+                self.edit_whiteboard(page_id, |board| board.remove_links_to(deleted));
+            } else {
+                self.edit_page(page_id, |page| page.remove_mentions_of(deleted));
+            }
         }
     }
 
@@ -1072,6 +1104,7 @@ impl Workspace {
                 break;
             };
             self.loaded_whiteboards.remove(&released_id);
+            self.saved_strokes.remove(&released_id);
             if let Some(released_page) = self.loaded_pages.remove(&released_id)
                 && self.is_database_row(&released_page)
             {

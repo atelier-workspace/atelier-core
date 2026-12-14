@@ -24,7 +24,7 @@ use crate::block::{BlockKind, INLINE_OBJECT_CHARACTER};
 use crate::database::{PropertyValue, comparable_text};
 use crate::ids::DocumentId;
 use crate::page::Page;
-use crate::whiteboard::Whiteboard;
+use crate::whiteboard::{ElementKind, Whiteboard};
 
 /// Fewest characters a query needs before the content is searched. A single
 /// letter starts a word of nearly every page: only titles are searched then.
@@ -41,7 +41,7 @@ const EXCERPT_LEAD: usize = 30;
 pub struct SearchableText {
     /// The document's title.
     pub title: String,
-    /// Everything else, one line per block or value. Empty for a
+    /// Everything else, one line per block, value or element of a
     /// whiteboard.
     pub body: String,
 }
@@ -79,11 +79,24 @@ impl SearchableText {
         }
     }
 
-    /// The searchable text of `whiteboard`: its title only, for now.
+    /// The searchable text of `whiteboard`: its title, then as the body
+    /// the text of its elements (shapes, texts, sections, arrows, tables)
+    /// and the names of its files. What is drawn by hand isn't read.
     pub fn of_whiteboard(whiteboard: &Whiteboard) -> Self {
+        let mut lines: Vec<&str> = Vec::new();
+        for element in &whiteboard.elements {
+            match &element.kind {
+                ElementKind::Table(table) => {
+                    lines.extend(table.rows().iter().flatten().map(String::as_str));
+                }
+                ElementKind::File { name, .. } => lines.push(name),
+                _ => lines.extend(element.text()),
+            }
+        }
+        lines.retain(|line| !line.trim().is_empty());
         Self {
             title: whiteboard.title.clone(),
-            body: String::new(),
+            body: lines.join("\n"),
         }
     }
 
@@ -421,6 +434,27 @@ mod tests {
             text.body,
             "See  today\nlet a = 1;\nlet b = 2;\nhttps://example.org"
         );
+    }
+
+    #[test]
+    fn a_whiteboard_is_searched_by_the_text_of_its_elements() {
+        use crate::whiteboard::{
+            BoardTable, CanvasRect, Shape, ShapeForm, TABLE_CELL_SIZE, WhiteboardElement,
+        };
+        let mut board = Whiteboard::new("Plans");
+        let mut shape = Shape::new(ShapeForm::Ellipse);
+        shape.text = "Ryokan".to_string();
+        let mut table = BoardTable::new(2, 2);
+        table.set_cell(1, 1, "onsen");
+        for kind in [ElementKind::Shape(shape), ElementKind::Table(table)] {
+            board.add_element(WhiteboardElement::new(
+                kind,
+                CanvasRect::new(Default::default(), TABLE_CELL_SIZE),
+            ));
+        }
+        let text = SearchableText::of_whiteboard(&board);
+        assert_eq!(text.body, "Ryokan\nonsen");
+        assert!(text.matches(&search_words("plan onsen")));
     }
 
     #[test]

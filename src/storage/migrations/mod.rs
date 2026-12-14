@@ -31,6 +31,7 @@
 
 mod layout_12;
 mod layout_13;
+mod layout_14;
 
 use std::time::SystemTime;
 
@@ -92,6 +93,11 @@ pub(crate) const STEPS: &[MigrationStep] = &[
         from: 12,
         keeps_older_readers: true,
         run: layout_13::run,
+    },
+    MigrationStep {
+        from: 13,
+        keeps_older_readers: false,
+        run: layout_14::run,
     },
 ];
 
@@ -255,7 +261,10 @@ fn read_every_document(connection: &Connection) -> Result<(), StoreError> {
             StoreError::DamagedIndex(format!("unknown kind of document `{kind_name}`"))
         })?;
         let decoded = match kind {
-            DocumentKind::Whiteboard => decode_whiteboard(&content).map(|_| ()),
+            DocumentKind::Whiteboard => {
+                let strokes = super::sqlite::load_strokes(connection, document_id)?;
+                decode_whiteboard(&content, strokes).map(|_| ())
+            }
             DocumentKind::Page | DocumentKind::Database => decode_page(&content).map(|_| ()),
         };
         decoded.map_err(|error| StoreError::DamagedPage(document_id, error))?;
@@ -818,6 +827,12 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("workspace.db");
         let mut connection = database_at_layout(&path, 11);
+        // The helper makes the current tables: without what layout 14 adds.
+        connection
+            .execute_batch(
+                "DROP TABLE whiteboard_strokes; ALTER TABLE pages DROP COLUMN connections;",
+            )
+            .unwrap();
         // The values of a row without any, in format 2: no entry, then the
         // next edit order.
         connection

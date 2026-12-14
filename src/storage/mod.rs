@@ -31,9 +31,9 @@ pub use folder::{
 };
 
 pub use format::{
-    PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError,
-    WHITEBOARD_FORMAT_VERSION, decode_page, decode_property_values, decode_whiteboard, encode_page,
-    encode_property_values, encode_whiteboard,
+    PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, STROKES_FORMAT_VERSION,
+    WHITEBOARD_FORMAT_VERSION, decode_page, decode_property_values, decode_strokes,
+    decode_whiteboard, encode_page, encode_property_values, encode_strokes, encode_whiteboard,
 };
 pub(crate) use format::{decode_page_repairing, decode_settings, encode_settings};
 pub use migrations::FIRST_RELEASED_SCHEMA_VERSION;

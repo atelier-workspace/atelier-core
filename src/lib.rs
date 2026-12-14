@@ -34,7 +34,7 @@
 //! | `database` | [`Database`]: its data ([`DataSource`]: properties, [`Property`], [`PropertyType`]); the values of each page ([`PagePropertiesValues`], [`PropertyValue`]); its views ([`View`], [`ViewLayout`]); matching a page that enters a database |
 //! | `dates` | [`CalendarDate`], [`TimeOfDay`]: dates in the text, typed with `@` |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
-//! | `whiteboard` | [`Whiteboard`]: an infinite canvas holding cards ([`WhiteboardCard`]) for its sub-documents (ADR 0025) |
+//! | `whiteboard` | [`Whiteboard`]: an infinite canvas holding elements ([`WhiteboardElement`]: cards of documents, shapes, arrows…) and strokes (ADR 0025, 0067, 0068) |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`], [`Actor`]); the settings ([`WorkspaceSettings`]); the versions behind it ([`WorkspaceVersions`]) |
 //! | `storage` | Saving documents: [`encode_page`], [`decode_page`], [`encode_whiteboard`], [`decode_whiteboard`] (versioned formats), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk), [`BackupFolder`] and [`restore_backup`] (backups, ADR 0032) |
 //! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
@@ -75,7 +75,7 @@ mod test_support;
 
 pub use block::{Block, BlockFont, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 pub use caret::Caret;
-pub use clipboard::{decode_blocks, encode_blocks};
+pub use clipboard::{decode_blocks, decode_board_clip, encode_blocks, encode_board_clip};
 pub use crypto::{
     InsecureFileKeyVault, KEY_LENGTH, KEYS_FORMAT_VERSION, KeyError, KeyVault, KeysFile,
     MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
@@ -91,7 +91,10 @@ pub use dates::{
     CalendarDate, CalendarMonth, CalendarWeek, Reminder, TextDate, TimeOfDay, WEEKS_SHOWN,
 };
 pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport};
-pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
+pub use ids::{
+    AssetId, BlockId, DocumentId, ElementId, PropertyId, SceneId, SelectOptionId, ViewId,
+    WorkspaceId,
+};
 pub use import::{
     ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedColumn, ImportedDatabase,
     ImportedDocument, ImportedIcon, ImportedKind, ImportedLayout, ImportedNote, ImportedPage,
@@ -116,21 +119,28 @@ pub use storage::{
     KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder,
     MissingDatabase, NewWorkspace, NewerWorkspace, OpenedFolder, OpenedWorkspace,
     PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade,
-    SCHEMA_VERSION, SqlitePageStore, UpgradedWorkspace, WHITEBOARD_FORMAT_VERSION, decode_page,
-    decode_property_values, decode_whiteboard, encode_page, encode_property_values,
-    encode_whiteboard, inspect_backup, open_workspace_folder, restore_backup,
+    SCHEMA_VERSION, STROKES_FORMAT_VERSION, SqlitePageStore, UpgradedWorkspace,
+    WHITEBOARD_FORMAT_VERSION, decode_page, decode_property_values, decode_strokes,
+    decode_whiteboard, encode_page, encode_property_values, encode_strokes, encode_whiteboard,
+    inspect_backup, open_workspace_folder, restore_backup,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use whiteboard::{
-    CARD_SPACING, CanvasOffset, CanvasPoint, Whiteboard, WhiteboardCard, WhiteboardCardKind,
-    WhiteboardError,
+    BoardClip, BoardTable, BoardText, BoardTextSize, CARD_SPACING, CanvasOffset, CanvasPoint,
+    CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DATABASE_PREVIEW_SIZE,
+    DOCUMENT_CARD_SIZE, DOCUMENT_PREVIEW_SIZE, DocumentCard, DocumentConnection, DocumentDisplay,
+    Drawn, ElementKind, ElementSide, FILE_CARD_SIZE, LayerMove, MAX_TABLE_SIDE, MIN_ELEMENT_SIZE,
+    NEW_TABLE_SIZE, PenTilt, ResizeHandle, SECTION_SIZE, SECTION_TITLE_HEIGHT, SHAPE_SIZE, Scene,
+    Shape, ShapeForm, ShapeOutline, Stroke, StrokePoint, StrokeTool, Strokes, TABLE_CELL_SIZE,
+    TEXT_SIZE, TILE_SIZE, Tile, TileId, UNITS_PER_CANVAS_UNIT, Whiteboard, WhiteboardElement,
+    WhiteboardError, arrowhead, path_middle,
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, DataSourceState, DocumentInfo, DocumentKind,
     EditKind, ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport,
-    ImportedPageNotes, MANY_ROWS_TO_COPY, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore,
-    PageCaret, PageDeletion, PagePlace, PageStore, PastedRows, PendingAsset, ReportedNote,
-    StoreChanges, StoreError, StoredDocument, TidyUp, UpcomingReminder, ViewSource, ViewStart,
-    ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
-    image_size,
+    ImportedPageNotes, LinkDirection, LinkedPage, MANY_ROWS_TO_COPY, MAX_FILE_BYTES,
+    MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion, PagePlace, PageStore, PastedRows,
+    PendingAsset, ReportedNote, SavedWhiteboard, StoreChanges, StoreError, StoredDocument, TidyUp,
+    UpcomingReminder, ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError,
+    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
 };

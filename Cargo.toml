@@ -77,6 +77,10 @@ harness = false
 name = "row_copies"
 harness = false
 
+[[bench]]
+name = "strokes"
+harness = false
+
 # Dependencies are optimized even in test builds: the key hardening
 # (Argon2id) is deliberately slow, and would be very slow unoptimized.
 [profile.dev.package."*"]

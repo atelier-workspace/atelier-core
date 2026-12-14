@@ -1,4 +1,4 @@
-//! Blocks on the clipboard: copied blocks travel as Markdown for other apps
+//! Blocks and whiteboard elements on the clipboard: copied blocks travel as Markdown for other apps
 //! (see the `markdown` module) and, next to it, as the blocks themselves,
 //! so that pasting them in Atelier gives them back exactly (types, nesting,
 //! ticked to-dos, closed toggles).
@@ -15,24 +15,22 @@
 //! simply not read (the Markdown is pasted instead): no conversion is ever
 //! needed.
 
+use serde::{Serialize, de::DeserializeOwned};
+
 use crate::block::Block;
+use crate::whiteboard::BoardClip;
 
 /// What starts the text of copied blocks, with the version of their
 /// encoding.
 /// Version 2: blocks gained their views (ADR 0023).
 const PREFIX: &str = "atelier-blocks/2:";
 
+/// What starts the text of copied whiteboard elements, the same way.
+const BOARD_PREFIX: &str = "atelier-board/1:";
+
 /// Writes blocks as clipboard text (see the module documentation).
 pub fn encode_blocks(blocks: &[Block]) -> String {
-    // Postcard only fails on types it can't represent, and blocks hold
-    // none: strings, numbers, ids and enums.
-    let bytes = postcard::to_allocvec(blocks).expect("every part of a block can be encoded");
-    let mut text = String::with_capacity(PREFIX.len() + bytes.len() * 2);
-    text.push_str(PREFIX);
-    for byte in bytes {
-        text.push_str(&format!("{byte:02x}"));
-    }
-    text
+    encode(PREFIX, blocks)
 }
 
 /// Reads back blocks written by [`encode_blocks`]. `None` for any other
@@ -42,7 +40,38 @@ pub fn encode_blocks(blocks: &[Block]) -> String {
 /// The blocks keep their ids: give them new ones before putting them in a
 /// page ([`Page::paste_blocks`](crate::Page::paste_blocks) does).
 pub fn decode_blocks(text: &str) -> Option<Vec<Block>> {
-    let hex = text.strip_prefix(PREFIX)?;
+    decode(PREFIX, text)
+}
+
+/// Writes what was copied from a whiteboard as clipboard text, the way
+/// [`encode_blocks`] does for blocks.
+pub fn encode_board_clip(clip: &BoardClip) -> String {
+    encode(BOARD_PREFIX, clip)
+}
+
+/// Reads back what [`encode_board_clip`] wrote, `None` for any other text.
+/// [`Workspace::paste_on_whiteboard`](crate::Workspace::paste_on_whiteboard)
+/// gives it new ids.
+pub fn decode_board_clip(text: &str) -> Option<BoardClip> {
+    decode(BOARD_PREFIX, text)
+}
+
+/// `content` as clipboard text: `prefix`, then its bytes in hexadecimal.
+fn encode<Content: Serialize + ?Sized>(prefix: &str, content: &Content) -> String {
+    // Postcard only fails on types it can't represent, and what is copied
+    // holds none: strings, numbers, ids and enums.
+    let bytes = postcard::to_allocvec(content).expect("everything copied can be encoded");
+    let mut text = String::with_capacity(prefix.len() + bytes.len() * 2);
+    text.push_str(prefix);
+    for byte in bytes {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+/// What [`encode`] wrote after `prefix`, `None` for any other text.
+fn decode<Content: DeserializeOwned>(prefix: &str, text: &str) -> Option<Content> {
+    let hex = text.strip_prefix(prefix)?;
     if hex.len() % 2 != 0 {
         return None;
     }
@@ -50,8 +79,8 @@ pub fn decode_blocks(text: &str) -> Option<Vec<Block>> {
         .step_by(2)
         .map(|index| u8::from_str_radix(hex.get(index..index + 2)?, 16).ok())
         .collect::<Option<_>>()?;
-    let (blocks, rest) = postcard::take_from_bytes::<Vec<Block>>(&bytes).ok()?;
-    rest.is_empty().then_some(blocks)
+    let (content, rest) = postcard::take_from_bytes::<Content>(&bytes).ok()?;
+    rest.is_empty().then_some(content)
 }
 
 #[cfg(test)]

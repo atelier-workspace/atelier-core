@@ -31,6 +31,7 @@
 //! a whole export.
 
 mod base_file;
+mod board_html;
 mod html_files;
 mod markdown_files;
 mod plan;
@@ -44,6 +45,7 @@ use std::time::Instant;
 use crate::block::{Block, BlockKind, TextStyle};
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{PageCover, PageIcon};
+use crate::whiteboard::ElementKind;
 use crate::workspace::{DocumentKind, ImageKind, Workspace};
 
 use plan::{ExportPlan, PlannedDocument, relative_link};
@@ -345,6 +347,17 @@ impl ExportJob {
                 _ => {}
             }
         }
+        if let DocumentContent::Whiteboard(whiteboard) = content {
+            for element in &whiteboard.elements {
+                match &element.kind {
+                    ElementKind::Image { image } => attachments.push((*image, None)),
+                    ElementKind::File { file, name, .. } => {
+                        attachments.push((*file, Some(name.clone())));
+                    }
+                    _ => {}
+                }
+            }
+        }
         mentioned.extend(content.linked_documents());
         for document in mentioned {
             let title = workspace
@@ -592,7 +605,11 @@ impl DocumentContent {
     fn linked_documents(&self) -> Vec<DocumentId> {
         match self {
             DocumentContent::Database { database, .. } => database.source().rows().to_vec(),
-            DocumentContent::Whiteboard(whiteboard) => whiteboard.sub_documents(),
+            DocumentContent::Whiteboard(whiteboard) => whiteboard
+                .elements
+                .iter()
+                .filter_map(|element| element.shown_document())
+                .collect(),
             _ => Vec::new(),
         }
     }

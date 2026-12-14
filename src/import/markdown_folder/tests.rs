@@ -378,11 +378,11 @@ fn a_canvas_becomes_a_whiteboard_of_cards() {
     let board = titled(&workspace, "Board")[0];
     let board = workspace.open_whiteboard(board).unwrap().clone();
     let shown: Vec<(String, f32)> = board
-        .cards
+        .elements
         .iter()
         .map(|card| {
             let info = workspace.info(card.document().unwrap()).unwrap();
-            (info.title.clone(), card.position.x)
+            (info.title.clone(), card.frame.origin.x)
         })
         .collect();
     assert_eq!(
@@ -398,10 +398,10 @@ fn a_canvas_becomes_a_whiteboard_of_cards() {
     // mentions it.
     let notes = titled(&workspace, "Note");
     assert_eq!(notes.len(), 2);
-    let moved = board.cards[1].document().unwrap();
+    let moved = board.elements[1].document().unwrap();
     let second = titled(&workspace, "Second")[0];
     let second = workspace.open_whiteboard(second).unwrap().clone();
-    let stand_in = second.cards[0].document().unwrap();
+    let stand_in = second.elements[0].document().unwrap();
     assert_eq!(mentions(workspace.page(stand_in).unwrap()), [moved]);
     assert!(report.pages.iter().any(|page| {
         page.notes

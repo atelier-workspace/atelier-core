@@ -25,7 +25,7 @@
 
 block: database dates ids
 caret:
-clipboard: block
+clipboard: block whiteboard
 crypto: ids
 database: dates ids page
 dates:
@@ -38,5 +38,5 @@ page: block caret database dates ids
 search: block database ids page whiteboard
 storage: crypto database dates ids page search whiteboard workspace
 text:
-whiteboard: ids page
+whiteboard: database ids page
 workspace: block caret crypto database dates ids import internal_link page search storage whiteboard

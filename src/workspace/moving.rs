@@ -21,7 +21,7 @@ use super::{DocumentKind, Workspace};
 use crate::block::{BlockKind, TextStyle};
 use crate::ids::{BlockId, DocumentId};
 use crate::page::Page;
-use crate::whiteboard::{Whiteboard, WhiteboardCardKind};
+use crate::whiteboard::Whiteboard;
 
 /// Added to the title of a copied page, to tell it from the original.
 const COPY_TITLE_SUFFIX: &str = " (copy)";
@@ -140,18 +140,25 @@ impl Workspace {
             return false;
         }
 
-        let mut link = match old_parent {
+        // Reordered on its own board: the card keeps its place on the canvas,
+        // its arrows and its scenes, so it never leaves the board.
+        if let Some(board_id) = new_parent
+            && old_parent == new_parent
+            && self.kind_of(board_id) == Some(DocumentKind::Whiteboard)
+        {
+            self.edit_whiteboard(board_id, |board| {
+                board.reorder_document_card(page_id, neighbor_of(place));
+            });
+            return true;
+        }
+
+        let link = match old_parent {
             Some(parent_id) => self.take_link(parent_id, page_id),
             None => {
                 self.take_from_top_level(page_id);
                 None
             }
         };
-        // A card keeps its place on the canvas only on its own board: the
-        // coordinates of another board mean nothing here.
-        if old_parent != new_parent && matches!(link, Some(ParentLink::Card(_))) {
-            link = None;
-        }
         self.set_parent(page_id, new_parent);
         self.attach_at(page_id, link, new_parent, place);
         self.revision += 1;
@@ -251,12 +258,7 @@ impl Workspace {
     ) {
         match new_parent {
             Some(parent_id) => {
-                let neighbor: Neighbor = match place {
-                    PagePlace::Before(target) => Some((target, false)),
-                    PagePlace::After(target) => Some((target, true)),
-                    PagePlace::Inside(_) => None,
-                };
-                self.attach_link(parent_id, document_id, link, neighbor);
+                self.attach_link(parent_id, document_id, link, neighbor_of(place));
             }
             None => {
                 let target_index = self
@@ -449,6 +451,15 @@ impl Workspace {
     }
 }
 
+/// The sibling next to which `place` puts a document, `None` for last.
+fn neighbor_of(place: PagePlace) -> Neighbor {
+    match place {
+        PagePlace::Before(target) => Some((target, false)),
+        PagePlace::After(target) => Some((target, true)),
+        PagePlace::Inside(_) => None,
+    }
+}
+
 /// Above this many rows, the apps ask before copying the databases of a
 /// page with their rows, or with their properties and views only
 /// ([`Workspace::copy_page_without_rows`], ADR 0023).
@@ -490,7 +501,8 @@ fn copied_page(original: &Page, new_ids: &HashMap<DocumentId, DocumentId>) -> Pa
 }
 
 /// A copy of the whiteboard `original` under its new id, its cards opening
-/// the copies of its sub-documents (`new_ids`), at the same places.
+/// the copies of its sub-documents (`new_ids`), at the same places. Its
+/// links to documents of the copied branch follow the copies.
 fn copied_whiteboard(
     original: &Whiteboard,
     new_ids: &HashMap<DocumentId, DocumentId>,
@@ -499,10 +511,12 @@ fn copied_whiteboard(
     let mut copy = original.clone();
     copy.id = new_id_of(original.id);
     copy.parent = original.parent.map(new_id_of);
-    for card in &mut copy.cards {
-        let WhiteboardCardKind::Document { document } = &mut card.kind;
-        *document = new_id_of(*document);
+    for element in &mut copy.elements {
+        if let Some(card) = element.document_card_mut() {
+            card.document = new_id_of(card.document);
+        }
     }
+    copy.give_new_ids();
     copy
 }
 

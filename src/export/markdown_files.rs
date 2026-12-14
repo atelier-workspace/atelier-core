@@ -25,6 +25,7 @@ use crate::dates::CalendarDate;
 use crate::ids::DocumentId;
 use crate::markdown::{MarkdownLinks, ObjectLine, blocks_to_markdown_with};
 use crate::page::{PageCover, PageIcon};
+use crate::whiteboard::{BoardTable, ElementKind, Whiteboard, WhiteboardElement};
 use crate::workspace::Workspace;
 
 use super::base_file;
@@ -62,20 +63,7 @@ pub(super) fn document(
         } => database_page(workspace, plan, *id, title, icon.as_ref(), database, links),
         DocumentContent::Whiteboard(whiteboard) => {
             let mut lines = vec![heading(&whiteboard.title)];
-            let mut cards: Vec<_> = whiteboard.cards.iter().collect();
-            cards.sort_by(|first, second| {
-                (first.position.y, first.position.x)
-                    .partial_cmp(&(second.position.y, second.position.x))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            if !cards.is_empty() {
-                lines.push(String::new());
-            }
-            for card in cards {
-                if let Some(document) = card.document() {
-                    lines.push(format!("- {}", document_link(links, document)));
-                }
-            }
+            lines.extend(board_lines(whiteboard, links));
             let mut front_matter = FrontMatter::default();
             front_matter.icon(whiteboard.icon.as_ref());
             format!("{}{}\n", front_matter.finish(), lines.join("\n"))
@@ -236,6 +224,94 @@ fn heading(title: &str) -> String {
         title
     };
     format!("# {title}")
+}
+
+/// What a whiteboard holds, in reading order (from the top, then from the
+/// left): its documents as a list, then everything with text, its images
+/// and its files, then the documents its arrows join. Markdown can't hold
+/// the drawing itself: strokes, and shapes without text, are left out (the
+/// HTML export draws them).
+fn board_lines(whiteboard: &Whiteboard, links: &FileLinks) -> Vec<String> {
+    let mut elements: Vec<_> = whiteboard.elements.iter().collect();
+    elements.sort_by(|first, second| {
+        let place = |element: &WhiteboardElement| (element.frame.origin.y, element.frame.origin.x);
+        place(first)
+            .partial_cmp(&place(second))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let documents: Vec<String> = elements
+        .iter()
+        .filter_map(|element| element.shown_document())
+        .map(|document| format!("- {}", document_link(links, document)))
+        .collect();
+    let mut lines = Vec::new();
+    if !documents.is_empty() {
+        lines.push(String::new());
+        lines.extend(documents);
+    }
+    for element in &elements {
+        let text = match &element.kind {
+            ElementKind::Section { title, .. } if !title.trim().is_empty() => {
+                format!("## {title}")
+            }
+            ElementKind::Shape(_) | ElementKind::Text(_) => {
+                element.text().unwrap_or_default().trim().to_string()
+            }
+            ElementKind::Table(table) => board_table(table),
+            ElementKind::Image { image } => links
+                .attachment(*image)
+                .map(|link| format!("![]({link})"))
+                .unwrap_or_default(),
+            ElementKind::File { file, name, .. } => match links.attachment(*file) {
+                Some(link) => format!("[{}]({link})", link_text(name)),
+                None => link_text(name),
+            },
+            _ => String::new(),
+        };
+        if !text.is_empty() {
+            lines.extend([String::new(), text]);
+        }
+    }
+    let connections = whiteboard.document_connections();
+    if !connections.is_empty() {
+        lines.push(String::new());
+    }
+    for connection in connections {
+        let arrow = if connection.goes_both_ways {
+            "↔"
+        } else {
+            "→"
+        };
+        let label = match connection.label.trim() {
+            "" => String::new(),
+            label => format!(": {label}"),
+        };
+        lines.push(format!(
+            "- {} {arrow} {}{label}",
+            document_link(links, connection.from),
+            document_link(links, connection.to)
+        ));
+    }
+    lines
+}
+
+/// A whiteboard's table. Markdown tables always have a header: a table
+/// without one gets empty titles.
+fn board_table(table: &BoardTable) -> String {
+    let row = |cells: &[String]| {
+        let cells: Vec<String> = cells.iter().map(|cell| table_cell(cell)).collect();
+        format!("| {} |", cells.join(" | "))
+    };
+    let separator = format!("|{}", " --- |".repeat(table.column_count()));
+    let mut rows = table.rows().iter();
+    let header = if table.has_header {
+        rows.next().map(|cells| row(cells)).unwrap_or_default()
+    } else {
+        row(&vec![String::new(); table.column_count()])
+    };
+    let mut lines = vec![header, separator];
+    lines.extend(rows.map(|cells| row(cells)));
+    lines.join("\n")
 }
 
 /// A link to `document` (`[Title](path.md)`), or its title alone when it
