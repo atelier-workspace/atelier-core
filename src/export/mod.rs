@@ -11,6 +11,7 @@
 //! Trip to Kyoto/Temples.md    its sub-pages, in the folder named like it
 //! Books.md   Books.csv        a database: its first view as a table, and
 //!                             every row and property for spreadsheets
+//! Books.base                  (Markdown only) its views for Obsidian's Bases
 //! Books/Dune.md               its rows, each a page
 //! Ideas.md                    a whiteboard: links to its cards' documents
 //! attachments/…               images and files, decrypted
@@ -29,6 +30,7 @@
 //! ([`ExportJob::finish`]): a folder with the destination's name is always
 //! a whole export.
 
+mod base_file;
 mod html_files;
 mod markdown_files;
 mod plan;
@@ -301,6 +303,11 @@ impl ExportJob {
             && let Some(csv) = markdown_files::database_csv(workspace, &content)
         {
             self.write_text(&format!("{}.csv", document.stem), &csv)?;
+        }
+        if self.format == ExportFormat::Markdown
+            && let Some(base) = base_file::database_base(&self.plan, &content)
+        {
+            self.write_text(&base_file::base_path(&document.stem), &base)?;
         }
         Ok(())
     }

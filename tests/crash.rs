@@ -662,10 +662,10 @@ fn vault_folder(folder: &Path) -> PathBuf {
 /// Creates the workspace in `folder` the way the app does, and closes it.
 fn create_workspace_folder(folder: &Path) {
     let mut vault = InsecureFileKeyVault::new(vault_folder(folder));
-    let Ok(OpenedFolder::Created { workspace, .. }) = open_workspace_folder(folder, &mut vault)
-    else {
+    let Ok(OpenedFolder::New(mut new)) = open_workspace_folder(folder, &mut vault) else {
         panic!("a new workspace");
     };
+    let workspace = new.create(&mut vault).unwrap();
     workspace.close(Duration::from_secs(5)).unwrap();
 }
 

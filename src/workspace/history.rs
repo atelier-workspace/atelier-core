@@ -7,6 +7,10 @@
 //! and keeps the current versions in a redo step, so the action can be
 //! redone.
 //!
+//! Every step knows who made it, an [`Actor`] (ADR 0063): the user by
+//! default, the import, or a named agent. Nothing is saved with it, and
+//! nothing yet acts on it beyond keeping two actors out of the same step.
+//!
 //! Typing and deleting are grouped, as in macOS text fields:
 //! typing a word is one step, and so is holding Backspace. See
 //! [`EditKind`].
@@ -33,6 +37,24 @@ pub struct PageCaret {
     pub page: DocumentId,
     /// The cursor in that page.
     pub caret: Caret,
+}
+
+/// Who made a change: the person at the keyboard, an import, or an agent
+/// (an assistant or an outside tool). It decides whose work an undo step
+/// holds, so the work of an agent can later be reviewed and undone apart from
+/// the user's own (ADR 0063).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Actor {
+    /// The person using the app: what every step is until said otherwise.
+    #[default]
+    User,
+    /// An import of notes from another app.
+    Import,
+    /// An agent, named so the app can say whose work it is.
+    Agent {
+        /// How the app shows the agent ("Helper").
+        name: String,
+    },
 }
 
 /// What a user action does, which decides whether it joins the previous
@@ -63,6 +85,8 @@ pub(super) enum DocumentVersion {
 /// One action that can be undone (or redone): what to put back.
 #[derive(Debug)]
 struct UndoStep {
+    /// Who made the changes of this step.
+    actor: Actor,
     kind: EditKind,
     /// Where the cursor goes when this step is put back.
     caret_to_restore: PageCaret,
@@ -78,8 +102,9 @@ struct UndoStep {
 }
 
 impl UndoStep {
-    fn new(kind: EditKind, caret: PageCaret) -> Self {
+    fn new(actor: Actor, kind: EditKind, caret: PageCaret) -> Self {
         Self {
+            actor,
             kind,
             caret_to_restore: caret,
             latest_caret: caret,
@@ -139,14 +164,37 @@ impl Workspace {
     /// assert_eq!(workspace.page(page_id).unwrap().blocks[1].text, "");
     /// ```
     pub fn start_undo_step(&mut self, caret: PageCaret, kind: EditKind) {
-        if self.joins_open_step(caret, kind) {
+        self.start_undo_step_as(Actor::User, caret, kind);
+    }
+
+    /// Starts the undo step of an action made by `actor` (see
+    /// [`Workspace::start_undo_step`], which is this for [`Actor::User`]).
+    ///
+    /// An action never joins the open step of another actor, even for
+    /// typing in the same block: each actor's work stays in steps of its own.
+    pub fn start_undo_step_as(&mut self, actor: Actor, caret: PageCaret, kind: EditKind) {
+        if self.joins_open_step(&actor, caret, kind) {
             if let Some(open_step) = &mut self.history.open_step {
                 open_step.latest_caret = caret;
             }
             return;
         }
         self.close_undo_step();
-        self.history.open_step = Some(UndoStep::new(kind, caret));
+        self.history.open_step = Some(UndoStep::new(actor, kind, caret));
+    }
+
+    /// Who made the step that undo would undo now: the open step once it has
+    /// changed something, else the latest closed one. `None` if there is
+    /// nothing to undo.
+    pub fn undo_actor(&self) -> Option<&Actor> {
+        let open_step = self
+            .history
+            .open_step
+            .as_ref()
+            .filter(|step| !step.changes_nothing());
+        open_step
+            .or_else(|| self.history.undo_steps.last())
+            .map(|step| &step.actor)
     }
 
     /// Undoes the latest step and returns where to put the cursor, or `None`
@@ -212,13 +260,14 @@ impl Workspace {
     }
 
     /// Whether an action joins the open step instead of starting its own
-    /// (the grouping rules of [`EditKind`]).
-    fn joins_open_step(&self, caret: PageCaret, kind: EditKind) -> bool {
+    /// (the grouping rules of [`EditKind`], and the same actor).
+    fn joins_open_step(&self, actor: &Actor, caret: PageCaret, kind: EditKind) -> bool {
         let Some(open_step) = &self.history.open_step else {
             return false;
         };
         let latest = open_step.latest_caret;
-        let same_block = open_step.kind == kind
+        let same_block = open_step.actor == *actor
+            && open_step.kind == kind
             && latest.page == caret.page
             && latest.caret.block == caret.caret.block;
         if !same_block {
@@ -317,7 +366,8 @@ impl Workspace {
     /// the versions they replaced, with `current_caret`. Undo and redo are
     /// the same operation in opposite directions.
     fn put_back(&mut self, step: UndoStep, current_caret: PageCaret) -> UndoStep {
-        let mut opposite_step = UndoStep::new(EditKind::Other, current_caret);
+        // Redoing is still the work of whoever made the step.
+        let mut opposite_step = UndoStep::new(step.actor.clone(), EditKind::Other, current_caret);
         if let Some(root_documents) = step.root_documents {
             opposite_step.root_documents =
                 Some(std::mem::replace(&mut self.root_documents, root_documents));
@@ -528,5 +578,74 @@ mod tests {
         assert_eq!(workspace.root_documents(), [first]);
         assert_eq!(workspace.document_count(), 1);
         assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    // --- Who made the change (ADR 0063) ---
+
+    fn an_agent() -> Actor {
+        Actor::Agent {
+            name: "Helper".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_step_started_without_an_actor_belongs_to_the_user() {
+        let (mut workspace, page_id) = workspace_with_page();
+        assert_eq!(workspace.undo_actor(), None);
+
+        workspace.start_undo_step(caret_at(page_id, 1, 0), EditKind::Other);
+        workspace.edit_page(page_id, |page| page.replace_text(1, 0..0, "Hi"));
+
+        assert_eq!(workspace.undo_actor(), Some(&Actor::User));
+    }
+
+    #[test]
+    fn a_step_remembers_the_actor_that_started_it() {
+        let (mut workspace, page_id) = workspace_with_page();
+
+        workspace.start_undo_step_as(an_agent(), caret_at(page_id, 1, 0), EditKind::Other);
+        workspace.edit_page(page_id, |page| page.replace_text(1, 0..0, "Hi"));
+
+        assert_eq!(workspace.undo_actor(), Some(&an_agent()));
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_actor_of_the_step() {
+        let (mut workspace, page_id) = workspace_with_page();
+        workspace.start_undo_step_as(an_agent(), caret_at(page_id, 1, 0), EditKind::Other);
+        workspace.edit_page(page_id, |page| page.replace_text(1, 0..0, "Hi"));
+        let caret = caret_at(page_id, 1, 2);
+
+        workspace.undo(caret);
+        assert_eq!(workspace.undo_actor(), None);
+        workspace.redo(caret);
+        assert_eq!(workspace.undo_actor(), Some(&an_agent()));
+    }
+
+    #[test]
+    fn typing_by_two_actors_never_shares_a_step() {
+        let (mut workspace, page_id) = workspace_with_page();
+        workspace.start_undo_step(caret_at(page_id, 1, 0), EditKind::Typing);
+        workspace.edit_page(page_id, |page| page.replace_text(1, 0..0, "a"));
+        // Same block, same kind, the cursor moved on: for the same actor this
+        // would join the step.
+        workspace.start_undo_step_as(an_agent(), caret_at(page_id, 1, 1), EditKind::Typing);
+        workspace.edit_page(page_id, |page| page.replace_text(1, 1..1, "b"));
+
+        workspace.undo(caret_at(page_id, 1, 2));
+        assert_eq!(block_text(&workspace, page_id), "a");
+        assert_eq!(workspace.undo_actor(), Some(&Actor::User));
+    }
+
+    #[test]
+    fn typing_by_the_same_agent_still_joins_its_step() {
+        let (mut workspace, page_id) = workspace_with_page();
+        workspace.start_undo_step_as(an_agent(), caret_at(page_id, 1, 0), EditKind::Typing);
+        workspace.edit_page(page_id, |page| page.replace_text(1, 0..0, "a"));
+        workspace.start_undo_step_as(an_agent(), caret_at(page_id, 1, 1), EditKind::Typing);
+        workspace.edit_page(page_id, |page| page.replace_text(1, 1..1, "b"));
+
+        workspace.undo(caret_at(page_id, 1, 2));
+        assert_eq!(block_text(&workspace, page_id), "");
     }
 }

@@ -6,6 +6,7 @@
 #   2. lints        (cargo clippy, warnings are errors)
 #   3. tests        (unit, integration, property and doc tests)
 #   4. boundary     (the core must never depend on a UI library, see ADR 0002)
+#   5. modules      (which module of the core may use which, scripts/module-boundaries.txt)
 #
 # Usage, from anywhere in the repository:
 #
@@ -40,5 +41,10 @@ if cargo tree --edges normal,build --prefix none | grep -qE '^(gpui|gtk4?|winit)
     exit 1
 fi
 echo "ok: no UI dependency"
+
+step "Modules: no new dependency between the core's modules"
+# The table is scripts/module-boundaries.txt; the tests are for the check itself.
+python3 scripts/test-check-boundaries.py
+python3 scripts/check-boundaries.py
 
 step "All checks passed"

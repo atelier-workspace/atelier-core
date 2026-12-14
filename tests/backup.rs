@@ -14,7 +14,11 @@ use atelier_core::{
 /// A new workspace in `folder`: returns it with its recovery phrase.
 fn create(folder: &Path, vault: &mut dyn KeyVault) -> (Workspace, RecoveryPhrase) {
     match open_workspace_folder(folder, vault).unwrap() {
-        OpenedFolder::Created { workspace, phrase } => (workspace, phrase),
+        OpenedFolder::New(mut new) => {
+            let workspace = new.create(vault).unwrap();
+            let phrase = RecoveryPhrase::parse(&new.phrase().to_text()).unwrap();
+            (workspace, phrase)
+        }
         other => panic!("expected a new workspace, got {other:?}"),
     }
 }

@@ -22,7 +22,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use atelier_core::{MemoryKeyVault, OpenedFolder, open_workspace_folder};
+use atelier_core::{
+    MemoryKeyVault, OpenedFolder, RecoveryPhrase, StoreError, open_workspace_folder,
+};
 
 /// The command that writes the transcripts (`expected.txt`).
 const BLESS_COMMAND: &str = "ATELIER_BLESS=1 cargo test --test golden";
@@ -47,14 +49,22 @@ fn main() -> ExitCode {
     }
     // The key is kept nowhere but in the phrase: the test opens it the way
     // a new computer would.
-    let opened = open_workspace_folder(&folder, &mut MemoryKeyVault::default());
-    let Ok(OpenedFolder::Created {
-        mut workspace,
-        phrase,
-    }) = opened
-    else {
+    let mut vault = MemoryKeyVault::default();
+    let opened = open_workspace_folder(&folder, &mut vault);
+    let Ok(OpenedFolder::New(mut new)) = opened else {
         eprintln!("{} could not be created: {opened:?}", folder.display());
         return ExitCode::FAILURE;
+    };
+    let made = new.create(&mut vault).and_then(|workspace| {
+        let phrase = RecoveryPhrase::parse(&new.phrase().to_text()).map_err(StoreError::Key)?;
+        Ok((workspace, phrase))
+    });
+    let (mut workspace, phrase) = match made {
+        Ok(made) => made,
+        Err(error) => {
+            eprintln!("{} could not be created: {error}", folder.display());
+            return ExitCode::FAILURE;
+        }
     };
     golden_content::fill_every_kind(&mut workspace);
     if let Err(error) = workspace.close(Duration::from_secs(30)) {

@@ -9,6 +9,12 @@
 //! - a page's icon, its cover and, for a row of a database, its property
 //!   values go in a YAML front matter, which Obsidian shows as the note's
 //!   properties;
+//! - a single day in a row's property is a plain YAML date (`Due: 2026-12-25`),
+//!   which Obsidian sorts and filters as a date; a period stays text;
+//! - the page of a database embeds its `.base` file (`![[Books/Books.base]]`),
+//!   which Obsidian draws as the live views, above the table other readers see;
+//! - a callout is `> [!note] its first line`, then its other lines quoted,
+//!   which Obsidian draws as a boxed note (other readers show a quote);
 //! - equations are `$…$` and `$$…$$`, which Obsidian draws as formulas;
 //! - a line break inside a block (Shift+Enter) is `<br>`, so a block stays
 //!   one line of Markdown.
@@ -21,6 +27,7 @@ use crate::markdown::{MarkdownLinks, ObjectLine, blocks_to_markdown_with};
 use crate::page::{PageCover, PageIcon};
 use crate::workspace::Workspace;
 
+use super::base_file;
 use super::plan::ExportPlan;
 use super::values::{ValueStyle, csv_file, is_exported, value_text};
 use super::{DocumentContent, FileLinks};
@@ -92,6 +99,14 @@ fn database_page(
     let mut front_matter = FrontMatter::default();
     front_matter.icon(icon);
     let mut lines = vec![heading(title), String::new()];
+    // In Obsidian the page shows the database's live views; the table below
+    // stays for every other reader.
+    if let Some(planned) = plan.document(database_id)
+        && let Some(embed) = base_embed(&base_file::base_path(&planned.stem))
+    {
+        lines.push(embed);
+        lines.push(String::new());
+    }
     let table = view_table(workspace, database_id, database);
     let header = table
         .header
@@ -113,6 +128,16 @@ fn database_page(
         ));
     }
     format!("{}{}\n", front_matter.finish(), lines.join("\n"))
+}
+
+/// `![[Books/Books.base]]`: Obsidian shows a `.base` file where it is
+/// embedded. `None` when the path holds a character a wikilink can't
+/// (`[`, `]`, `#`, `^`, `|`).
+fn base_embed(base_path: &str) -> Option<String> {
+    if base_path.contains(['[', ']', '#', '^', '|']) {
+        return None;
+    }
+    Some(format!("![[{base_path}]]"))
 }
 
 /// A database's first view as rows of text: the title column's name and
@@ -288,6 +313,10 @@ impl MarkdownLinks for ExportLinks<'_> {
     fn separates_blocks(&self) -> bool {
         true
     }
+
+    fn callout_header(&self) -> Option<&str> {
+        Some("[!note]")
+    }
 }
 
 /// A YAML front matter (`---` lines around `key: value` lines), written
@@ -337,6 +366,11 @@ impl FrontMatter {
             let written = match value {
                 PropertyValue::Number(number) if number.is_finite() => number.to_string(),
                 PropertyValue::Checkbox(checked) => checked.to_string(),
+                // A single day is a YAML date, which Obsidian sorts and
+                // filters as one. A period has no such type: it stays text.
+                PropertyValue::Date {
+                    start, end: None, ..
+                } => start.to_string(),
                 PropertyValue::MultiSelect(options) => {
                     let names: Vec<String> = options
                         .iter()
@@ -378,7 +412,7 @@ fn yaml_key(key: &str) -> String {
 
 /// A YAML double-quoted string: backslashes, quotes and control
 /// characters escaped.
-fn yaml_string(text: &str) -> String {
+pub(super) fn yaml_string(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
     quoted.push('"');
     for character in text.chars() {

@@ -35,7 +35,7 @@
 //! | `dates` | [`CalendarDate`], [`TimeOfDay`]: dates in the text, typed with `@` |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
 //! | `whiteboard` | [`Whiteboard`]: an infinite canvas holding cards ([`WhiteboardCard`]) for its sub-documents (ADR 0025) |
-//! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`]); the settings ([`WorkspaceSettings`]); the versions behind it ([`WorkspaceVersions`]) |
+//! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`], [`Actor`]); the settings ([`WorkspaceSettings`]); the versions behind it ([`WorkspaceVersions`]) |
 //! | `storage` | Saving documents: [`encode_page`], [`decode_page`], [`encode_whiteboard`], [`decode_whiteboard`] (versioned formats), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk), [`BackupFolder`] and [`restore_backup`] (backups, ADR 0032) |
 //! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
 //! | `export` | Exporting documents to Markdown (databases also as CSV) or HTML, images and files decrypted (ADR 0032): [`ExportJob`] |
@@ -114,9 +114,9 @@ pub use storage::{
     AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
     BackupSource, BackupSummary, DATABASE_FILE_NAME, FIRST_RELEASED_SCHEMA_VERSION, FailedUpgrade,
     KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder,
-    MissingDatabase, NewerWorkspace, OpenedFolder, OpenedWorkspace, PAGE_FORMAT_VERSION,
-    PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade, SCHEMA_VERSION,
-    SqlitePageStore, UpgradedWorkspace, WHITEBOARD_FORMAT_VERSION, decode_page,
+    MissingDatabase, NewWorkspace, NewerWorkspace, OpenedFolder, OpenedWorkspace,
+    PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade,
+    SCHEMA_VERSION, SqlitePageStore, UpgradedWorkspace, WHITEBOARD_FORMAT_VERSION, decode_page,
     decode_property_values, decode_whiteboard, encode_page, encode_property_values,
     encode_whiteboard, inspect_backup, open_workspace_folder, restore_backup,
 };
@@ -126,10 +126,11 @@ pub use whiteboard::{
     WhiteboardError,
 };
 pub use workspace::{
-    AssetError, AssetReader, CloseError, DataSourceState, DocumentInfo, DocumentKind, EditKind,
-    ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes,
-    MANY_ROWS_TO_COPY, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion,
-    PagePlace, PageStore, PastedRows, PendingAsset, ReportedNote, StoreChanges, StoreError,
-    StoredDocument, TidyUp, UpcomingReminder, ViewSource, ViewStart, ViewsOwner, Workspace,
-    WorkspaceError, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
+    Actor, AssetError, AssetReader, CloseError, DataSourceState, DocumentInfo, DocumentKind,
+    EditKind, ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport,
+    ImportedPageNotes, MANY_ROWS_TO_COPY, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore,
+    PageCaret, PageDeletion, PagePlace, PageStore, PastedRows, PendingAsset, ReportedNote,
+    StoreChanges, StoreError, StoredDocument, TidyUp, UpcomingReminder, ViewSource, ViewStart,
+    ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
+    image_size,
 };
