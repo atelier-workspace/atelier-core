@@ -1,0 +1,42 @@
+# Which top-level module of atelier-core may use which other module.
+#
+# One line per module: `module: modules it uses`. `scripts/check-boundaries.py`
+# (run by `scripts/check.sh`) compares this table with the code and fails when:
+#   - a module starts using a module not listed on its line (a new dependency:
+#     avoid it, or add it here and say why in the commit);
+#   - a line lists a module that is no longer used (delete it, so the table
+#     stays true).
+#
+# The table was written from what the code did on 2026-12-14, so it forbids
+# NEW dependencies without asking to fix old ones first. Untangling one of the
+# cycles below means removing a name from a line: that is progress.
+#
+# Cycles that already exist (debt, not a model):
+#   - page <-> database
+#   - block -> database -> page -> block
+#   - storage <-> workspace
+#
+# The intended direction, bottom to top:
+#   ids, dates, text, caret, crypto, internal_link   (no dependencies, or only ids)
+#   block, page, database, whiteboard                (the content)
+#   markdown, clipboard, search, storage             (what is done with the content)
+#   import, export                                   (leave and enter the workspace)
+#   workspace                                        (the top: uses everything)
+
+block: database dates ids
+caret:
+clipboard: block
+crypto: ids
+database: dates ids page
+dates:
+export: block database dates ids markdown page whiteboard workspace
+ids:
+import: block database dates ids page whiteboard
+internal_link: ids
+markdown: block ids internal_link page
+page: block caret database dates ids
+search: block database ids page whiteboard
+storage: crypto database dates ids page search whiteboard workspace
+text:
+whiteboard: ids page
+workspace: block caret crypto database dates ids import internal_link page search storage whiteboard
