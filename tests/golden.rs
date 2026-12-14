@@ -204,11 +204,11 @@ fn every_golden_workspace_opens_with_all_it_held() {
 fn a_workspace_reopened_has_the_same_transcript() {
     let folder = tempfile::tempdir().unwrap();
     let mut vault = MemoryKeyVault::default();
-    let OpenedFolder::Created { mut workspace, .. } =
-        open_workspace_folder(folder.path(), &mut vault).unwrap()
+    let OpenedFolder::New(mut new) = open_workspace_folder(folder.path(), &mut vault).unwrap()
     else {
         panic!("a new folder creates a workspace");
     };
+    let mut workspace = new.create(&mut vault).unwrap();
     golden_content::fill_every_kind(&mut workspace);
     let before = transcript(&mut workspace);
     workspace.close(Duration::from_secs(5)).unwrap();
@@ -246,13 +246,12 @@ fn the_checksum_sees_a_changed_byte() {
 fn a_golden_folder_opens_with_its_phrase_alone() {
     let temporary = tempfile::tempdir().unwrap();
     let golden = temporary.path().join("v0.0.0");
-    let OpenedFolder::Created {
-        mut workspace,
-        phrase,
-    } = open_workspace_folder(&golden, &mut MemoryKeyVault::default()).unwrap()
-    else {
+    let mut vault = MemoryKeyVault::default();
+    let OpenedFolder::New(mut new) = open_workspace_folder(&golden, &mut vault).unwrap() else {
         panic!("a new folder creates a workspace");
     };
+    let mut workspace = new.create(&mut vault).unwrap();
+    let phrase = RecoveryPhrase::parse(&new.phrase().to_text()).unwrap();
     golden_content::fill_every_kind(&mut workspace);
     let made = transcript(&mut workspace);
     workspace.close(Duration::from_secs(5)).unwrap();

@@ -16,11 +16,10 @@ fn an_encrypted_workspace_exports_its_images_decrypted() {
     let root = tempfile::tempdir().unwrap();
     let folder = root.path().join("workspace");
     let mut vault = MemoryKeyVault::default();
-    let OpenedFolder::Created { mut workspace, .. } =
-        open_workspace_folder(&folder, &mut vault).unwrap()
-    else {
+    let OpenedFolder::New(mut new) = open_workspace_folder(&folder, &mut vault).unwrap() else {
         panic!("a new workspace");
     };
+    let mut workspace = new.create(&mut vault).unwrap();
     let page = workspace.create_page("Holiday");
     let image = workspace.add_image(IMAGE.to_vec()).unwrap();
     workspace.edit_page(page, |holiday| {
