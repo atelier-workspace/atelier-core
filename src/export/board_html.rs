@@ -8,8 +8,8 @@
 use crate::block::BlockFont;
 use crate::database::OptionColor;
 use crate::whiteboard::{
-    BoardTable, CanvasPoint, CanvasRect, Drawn, ElementKind, SECTION_TITLE_HEIGHT, Stroke,
-    StrokeTool, Whiteboard, WhiteboardElement, arrowhead, path_middle,
+    BoardTable, CanvasPoint, CanvasRect, CanvasSize, Drawn, ElementKind, SECTION_TITLE_HEIGHT,
+    Stroke, StrokeTool, Whiteboard, WhiteboardElement, arrowhead, path_middle,
 };
 
 use super::FileLinks;
@@ -97,7 +97,11 @@ fn element(whiteboard: &Whiteboard, element: &WhiteboardElement, links: &FileLin
             svg
         }
         ElementKind::Text(board_text) => html_at(
-            frame,
+            // Its box follows the app's letters: the browser's may be wider.
+            CanvasRect::new(
+                frame.origin,
+                CanvasSize::new(frame.size.width * 1.1, frame.size.height),
+            ),
             &format!(
                 "<div class=\"board-text{}\" style=\"font-size: {}px; color: {}\">{}</div>",
                 font_class(board_text.font),
