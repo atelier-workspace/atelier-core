@@ -21,7 +21,7 @@ pub enum WorkspaceError {
     /// A loaded whiteboard breaks one of its own rules.
     InvalidWhiteboard(DocumentId, WhiteboardError),
     /// A loaded page or whiteboard disagrees with its index entry (id,
-    /// kind, parent, title, icon or sub-documents).
+    /// kind, parent, title, icon, sub-documents…).
     PageOutOfSync(DocumentId),
     /// This id is listed (as a top-level document, a parent or a child) or
     /// mentioned, but isn't in the index: a page deleted for good takes its
@@ -202,7 +202,10 @@ impl Workspace {
                 && whiteboard.title == info.title
                 && whiteboard.icon == info.icon
                 && whiteboard.trashed_at == info.trashed_at
-                && info.mentions.is_empty()
+                && whiteboard.linked_documents() == info.mentions
+                && whiteboard.assets() == info.block_assets
+                && whiteboard.document_connections() == info.connections
+                && whiteboard.scene_names() == info.scenes
                 && whiteboard.sub_documents() == info.children
                 && !self.loaded_pages.contains_key(whiteboard_id);
             if !agrees_with_index {

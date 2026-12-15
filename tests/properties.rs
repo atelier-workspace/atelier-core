@@ -10,12 +10,16 @@
 
 use atelier_core::{
     AssetId, BackupFolder, BackupKind, Block, BlockFont, BlockKind, BlockPlace,
-    CONTENT_SEARCH_MIN_CHARACTERS, CalendarDate, CanvasOffset, CanvasPoint, Caret, DocumentId,
-    DocumentInfo, DocumentKind, EditKind, ExportFormat, ExportJob, INLINE_OBJECT_CHARACTER, Page,
-    PageCaret, PageIcon, PagePlace, SearchFilter, SqlitePageStore, TextStyle, TimeOfDay,
-    Whiteboard, Workspace, WorkspaceId, blocks_from_markdown, blocks_to_markdown, decode_blocks,
-    decode_page, decode_whiteboard, encode_blocks, encode_page, encode_whiteboard, next_boundary,
-    next_word_end, previous_boundary, previous_word_start, restore_backup, search_words,
+    CONTENT_SEARCH_MIN_CHARACTERS, CalendarDate, CanvasOffset, CanvasPoint, CanvasRect, Caret,
+    Connector, ConnectorEnd, ConnectorRoute, DocumentDisplay, DocumentId, DocumentInfo,
+    DocumentKind, EditKind, ElementId, ElementKind, ExportFormat, ExportJob,
+    INLINE_OBJECT_CHARACTER, LayerMove, OptionColor, Page, PageCaret, PageIcon, PagePlace,
+    SECTION_SIZE, SHAPE_SIZE, SearchFilter, Shape, ShapeForm, SqlitePageStore, Stroke, StrokePoint,
+    StrokeTool, TextStyle, TimeOfDay, Whiteboard, WhiteboardElement, Workspace, WorkspaceId,
+    blocks_from_markdown, blocks_to_markdown, decode_blocks, decode_board_clip, decode_page,
+    decode_whiteboard, encode_blocks, encode_board_clip, encode_page, encode_whiteboard,
+    next_boundary, next_word_end, previous_boundary, previous_word_start, restore_backup,
+    search_words,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -52,6 +56,7 @@ fn any_kind() -> impl Strategy<Value = BlockKind> {
         Just(BlockKind::Code),
         any::<bool>().prop_map(|open| BlockKind::ToggleHeading1 { open }),
         any::<bool>().prop_map(|open| BlockKind::ToggleHeading4 { open }),
+        Just(BlockKind::Table),
     ]
 }
 
@@ -313,6 +318,9 @@ enum WorkspaceOperation {
     /// from one card, taking every card of a given step, moved by an
     /// offset.
     MoveCards(Index, Index, u8, i16, i16),
+    /// Changes what a board holds besides its cards (see
+    /// `run_board_operation`): which change, on which elements, where.
+    ChangeBoard(Index, u8, Index, Index, i16, i16),
     /// "Move to" on several documents: a run of documents, from one,
     /// taking every one of a given step, moved before, after or inside a
     /// target.
@@ -320,6 +328,26 @@ enum WorkspaceOperation {
 }
 
 fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
+    prop_oneof![4 => document_operation(), 1 => board_operation()]
+}
+
+/// Any change to what a whiteboard holds besides its cards.
+fn board_operation() -> impl Strategy<Value = WorkspaceOperation> {
+    (
+        any::<Index>(),
+        0..11u8,
+        any::<Index>(),
+        any::<Index>(),
+        any::<i16>(),
+        any::<i16>(),
+    )
+        .prop_map(|(board, change, first, second, x, y)| {
+            WorkspaceOperation::ChangeBoard(board, change, first, second, x, y)
+        })
+}
+
+/// Any operation on the documents themselves.
+fn document_operation() -> impl Strategy<Value = WorkspaceOperation> {
     prop_oneof![
         Just(WorkspaceOperation::AddPage),
         (any::<Index>(), any::<Index>())
@@ -596,6 +624,119 @@ fn follow_link(from: &str, link: &str) -> String {
     parts.join("/")
 }
 
+/// One change to what the whiteboard `board_id` holds besides its cards:
+/// `change` says which, `picked` the two elements it is about, `place`
+/// where. Refused changes are fine: the workspace must stay valid.
+fn run_board_operation(
+    workspace: &mut Workspace,
+    board_id: DocumentId,
+    linked: DocumentId,
+    change: u8,
+    picked: (&Index, &Index),
+    place: (i16, i16),
+) {
+    let corner = CanvasPoint::new(f32::from(place.0), f32::from(place.1));
+    let offset = CanvasOffset::new(corner.x, corner.y);
+    let ids: Vec<ElementId> = workspace
+        .open_whiteboard(board_id)
+        .unwrap()
+        .drawing_order()
+        .iter()
+        .map(|drawn| drawn.id())
+        .collect();
+    if change == 0 || ids.is_empty() {
+        workspace.edit_whiteboard(board_id, |board| {
+            board.add_element(WhiteboardElement::new(
+                ElementKind::Shape(Shape::new(ShapeForm::Diamond)),
+                CanvasRect::new(corner, SHAPE_SIZE),
+            ))
+        });
+        return;
+    }
+    let (first, second) = (*picked.0.get(&ids), *picked.1.get(&ids));
+    let edit = |workspace: &mut Workspace, edit: &dyn Fn(&mut Whiteboard)| {
+        workspace.edit_whiteboard(board_id, edit);
+    };
+    match change {
+        1 => edit(workspace, &|board| {
+            let holds = |id| {
+                board
+                    .element(id)
+                    .is_some_and(|element| element.connector().is_none())
+            };
+            let held = |id| match holds(id) {
+                true => ConnectorEnd::Attached {
+                    element: id,
+                    side: None,
+                },
+                false => ConnectorEnd::Free(corner),
+            };
+            let arrow = Connector::new(held(first), held(second), ConnectorRoute::Elbow, true);
+            board.add_element(WhiteboardElement::new(
+                ElementKind::Connector(arrow),
+                CanvasRect::default(),
+            ));
+        }),
+        2 => edit(workspace, &|board| {
+            let section = ElementKind::Section {
+                title: "Section".to_string(),
+                color: OptionColor::Default,
+            };
+            let frame = CanvasRect::new(corner, SECTION_SIZE);
+            board.add_element(WhiteboardElement::new(section, frame));
+        }),
+        3 => edit(workspace, &|board| {
+            board.add_stroke(Stroke {
+                id: ElementId::new(),
+                layer: 0,
+                tool: StrokeTool::Pen,
+                color: OptionColor::Default,
+                width: 32,
+                started_at: 0,
+                points: vec![
+                    StrokePoint::new(corner, 0),
+                    StrokePoint::new(corner.moved_by(CanvasOffset::new(30.5, -7.0)), 12),
+                ],
+            });
+        }),
+        4 => {
+            workspace.place_link_on_whiteboard(board_id, linked, corner);
+        }
+        5 => {
+            workspace.remove_from_whiteboard(board_id, &[first, second]);
+        }
+        6 => {
+            let clip = workspace
+                .whiteboard(board_id)
+                .unwrap()
+                .copy(&[first, second]);
+            let text = encode_board_clip(&clip);
+            assert_eq!(decode_board_clip(&text).as_ref(), Some(&clip));
+            // Small clips only, or the copies of copies never end.
+            if ids.len() < 12 {
+                workspace.paste_on_whiteboard(board_id, &clip, offset);
+            }
+        }
+        7 => {
+            workspace.show_on_whiteboard(board_id, first, DocumentDisplay::Content);
+        }
+        8 => edit(workspace, &|board| {
+            board.move_by(&[first, second], offset);
+        }),
+        9 => edit(workspace, &|board| {
+            let layer_move = if corner.x > 0.0 {
+                LayerMove::ToFront
+            } else {
+                LayerMove::ToBack
+            };
+            board.reorder(&[first, second], layer_move);
+        }),
+        _ => edit(workspace, &|board| {
+            board.create_scene(&[first, second]);
+        }),
+    }
+}
+
 /// Runs one operation the way the app does: an undo step first, then the
 /// change. The cursor given to the undo step is at the start of the page.
 fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOperation) {
@@ -752,8 +893,31 @@ fn run_workspace_operation(workspace: &mut Workspace, operation: &WorkspaceOpera
                 let selected = every_step(&cards, *first, *step);
                 let offset = CanvasOffset::new(f32::from(*x), f32::from(*y));
                 workspace.start_undo_step(caret_in(board_id), EditKind::Other);
-                assert!(workspace.move_whiteboard_cards(board_id, &selected, offset));
+                workspace.edit_whiteboard(board_id, |board| {
+                    let dragged: Vec<ElementId> = board
+                        .elements
+                        .iter()
+                        .filter(|card| card.document().is_some_and(|id| selected.contains(&id)))
+                        .map(|card| card.id)
+                        .collect();
+                    assert!(board.move_by(&dragged, offset));
+                });
             }
+        }
+        WorkspaceOperation::ChangeBoard(board, change, first, second, x, y)
+            if !whiteboards.is_empty() =>
+        {
+            let board_id = *board.get(&whiteboards);
+            workspace.start_undo_step(caret_in(board_id), EditKind::Other);
+            let linked = *first.get(&all);
+            run_board_operation(
+                workspace,
+                board_id,
+                linked,
+                *change,
+                (first, second),
+                (*x, *y),
+            );
         }
         WorkspaceOperation::MovePages(first, step, target, side) if !all.is_empty() => {
             let moved = every_step(&all, *first, *step);
@@ -1428,7 +1592,7 @@ proptest! {
                     prop_assert_eq!(decode_page(&encode_page(&page)), Ok(page));
                 }
                 Content::Whiteboard(board) => {
-                    prop_assert_eq!(decode_whiteboard(&encode_whiteboard(&board)), Ok(board));
+                    prop_assert_eq!(decode_whiteboard(&encode_whiteboard(&board), board.strokes.clone()), Ok(board));
                 }
             }
         }
@@ -1750,23 +1914,29 @@ proptest! {
             return Ok(());
         }
         let selected = every_step(&children, first, step);
-        let cards_before = workspace.whiteboard(board_id).unwrap().cards.clone();
+        let cards_before = workspace.whiteboard(board_id).unwrap().elements.clone();
+        let dragged: Vec<ElementId> = cards_before
+            .iter()
+            .filter(|card| card.document().is_some_and(|document| selected.contains(&document)))
+            .map(|card| card.id)
+            .collect();
         let offset = CanvasOffset::new(f32::from(x), f32::from(y));
 
-        prop_assert!(workspace.move_whiteboard_cards(board_id, &selected, offset));
-        let cards_moved = workspace.whiteboard(board_id).unwrap().cards.clone();
+        prop_assert_eq!(workspace.edit_whiteboard(board_id, |board| board.move_by(&dragged, offset)), Some(true));
+        let cards_moved = workspace.whiteboard(board_id).unwrap().elements.clone();
         prop_assert_eq!(cards_moved.len(), cards_before.len());
         for (before, moved) in cards_before.iter().zip(&cards_moved) {
             prop_assert_eq!(before.document(), moved.document());
             let is_selected = before.document().is_some_and(|document| selected.contains(&document));
-            let expected = if is_selected { before.position.moved_by(offset) } else { before.position };
-            prop_assert_eq!(moved.position, expected);
+            let origin = before.frame.origin;
+            let expected = if is_selected { origin.moved_by(offset) } else { origin };
+            prop_assert_eq!(moved.frame.origin, expected);
         }
         prop_assert_eq!(&workspace.info(board_id).unwrap().children, &children);
 
         let back = CanvasOffset::new(-offset.x, -offset.y);
-        prop_assert!(workspace.move_whiteboard_cards(board_id, &selected, back));
-        prop_assert_eq!(&workspace.whiteboard(board_id).unwrap().cards, &cards_before);
+        prop_assert_eq!(workspace.edit_whiteboard(board_id, |board| board.move_by(&dragged, back)), Some(true));
+        prop_assert_eq!(&workspace.whiteboard(board_id).unwrap().elements, &cards_before);
         prop_assert_eq!(workspace.validate(), Ok(()));
     }
 

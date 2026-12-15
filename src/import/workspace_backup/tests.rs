@@ -267,7 +267,7 @@ fn an_embedded_block_of_an_unknown_type_becomes_a_link() {
 }
 
 #[test]
-fn a_simple_table_becomes_a_line_per_row() {
+fn a_simple_table_keeps_its_cells_and_its_heading() {
     let cell = |text| Part {
         children: vec![written("paragraph", text)],
         ..part("simple_table_cell", json!({}))
@@ -276,11 +276,16 @@ fn a_simple_table_becomes_a_line_per_row() {
     row.children = vec![cell("a"), cell("b")];
     let mut table = part("simple_table", json!({}));
     table.children = vec![row];
+    table.data = json!({ "enable_header_row": true });
     let (workspace, report) = import_page(vec![table], &[]);
     assert_eq!(
         blocks(&workspace, &report),
-        [(BlockKind::Bulleted, "a | b".into(), 0)]
+        [(BlockKind::Table, String::new(), 0)]
     );
+    let page = workspace.page(report.created[0]).unwrap();
+    let table = page.blocks[1].table.as_ref().unwrap();
+    assert_eq!(table.rows(), [["a", "b"]]);
+    assert!(table.has_header);
 }
 
 /// A cell of a database file.

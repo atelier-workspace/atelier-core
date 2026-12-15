@@ -90,6 +90,7 @@ pub(super) fn excerpt(block: &Block) -> String {
             BlockKind::Image { .. } => "an image",
             BlockKind::DatabaseView { .. } => "a database",
             BlockKind::Divider => "a divider",
+            BlockKind::Table => "a table",
             BlockKind::Page { .. } => "a sub-page",
             _ => "this block",
         }

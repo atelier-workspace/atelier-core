@@ -109,6 +109,45 @@ impl Default for AssetId {
     }
 }
 
+/// Stable identifier of something placed on a whiteboard: an element (a
+/// shape, a card, an arrow…) or a stroke.
+///
+/// A UUIDv7, like a block's: two devices can draw on the same board offline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ElementId(pub Uuid);
+
+impl ElementId {
+    /// Creates a new, unique identifier.
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for ElementId {
+    /// Same as [`ElementId::new`]: a default id is a fresh, unique one.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Stable identifier of a scene of a whiteboard, so renaming it keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SceneId(pub Uuid);
+
+impl SceneId {
+    /// Creates a new, unique identifier.
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for SceneId {
+    /// Same as [`SceneId::new`]: a default id is a fresh, unique one.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Stable identifier of a document: a page, a whiteboard or a database.
 ///
 /// Same format as [`BlockId`] (a UUIDv7), but a separate type so a block id

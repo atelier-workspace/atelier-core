@@ -31,6 +31,9 @@
 
 mod layout_12;
 mod layout_13;
+mod layout_14;
+mod layout_15;
+mod layout_16;
 
 use std::time::SystemTime;
 
@@ -92,6 +95,21 @@ pub(crate) const STEPS: &[MigrationStep] = &[
         from: 12,
         keeps_older_readers: true,
         run: layout_13::run,
+    },
+    MigrationStep {
+        from: 13,
+        keeps_older_readers: false,
+        run: layout_14::run,
+    },
+    MigrationStep {
+        from: 14,
+        keeps_older_readers: false,
+        run: layout_15::run,
+    },
+    MigrationStep {
+        from: 15,
+        keeps_older_readers: false,
+        run: layout_16::run,
     },
 ];
 
@@ -255,7 +273,10 @@ fn read_every_document(connection: &Connection) -> Result<(), StoreError> {
             StoreError::DamagedIndex(format!("unknown kind of document `{kind_name}`"))
         })?;
         let decoded = match kind {
-            DocumentKind::Whiteboard => decode_whiteboard(&content).map(|_| ()),
+            DocumentKind::Whiteboard => {
+                let strokes = super::sqlite::load_strokes(connection, document_id)?;
+                decode_whiteboard(&content, strokes).map(|_| ())
+            }
             DocumentKind::Page | DocumentKind::Database => decode_page(&content).map(|_| ()),
         };
         decoded.map_err(|error| StoreError::DamagedPage(document_id, error))?;
@@ -818,6 +839,14 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("workspace.db");
         let mut connection = database_at_layout(&path, 11);
+        // The helper makes the current tables: without what layouts 14
+        // and 15 add.
+        connection
+            .execute_batch(
+                "DROP TABLE whiteboard_strokes; ALTER TABLE pages DROP COLUMN connections;
+                 ALTER TABLE pages DROP COLUMN scenes;",
+            )
+            .unwrap();
         // The values of a row without any, in format 2: no entry, then the
         // next edit order.
         connection
@@ -825,6 +854,19 @@ mod tests {
                 "INSERT INTO page_properties_values (id, property_values)
                  SELECT id, ?1 FROM pages",
                 [vec![2u8, 0, 0, 0]],
+            )
+            .unwrap();
+        // The page, in format 16.
+        let content = |connection: &Connection| -> Vec<u8> {
+            connection
+                .query_row("SELECT content FROM page_content", [], |row| row.get(0))
+                .unwrap()
+        };
+        let page = decode_page(&content(&connection)).unwrap();
+        connection
+            .execute(
+                "UPDATE page_content SET content = ?1",
+                [layout_16::tests::old_bytes(&page)],
             )
             .unwrap();
 
@@ -841,6 +883,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decode_property_values(&bytes), Ok(Default::default()));
+        assert_eq!(decode_page(&content(&connection)), Ok(page));
     }
 
     #[test]

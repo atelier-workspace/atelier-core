@@ -1,139 +1,78 @@
-//! Whiteboards: an infinite canvas holding cards (ADR 0025).
+//! Whiteboards: an infinite canvas holding cards, shapes, text, arrows,
+//! sections, tables, images and strokes (ADR 0025, ADR 0067, ADR 0068).
 //!
 //! A whiteboard is a document of its own, next to pages and databases: it
 //! has a title, an icon and a place in the workspace's tree. Its children
 //! are the sub-pages, sub-databases and sub-whiteboards placed on it as
 //! cards, the way a page's children are its page blocks.
 //!
-//! This first version only holds cards for sub-documents. Text cards,
-//! links to any document and strokes drawn with a stylus come later; the
-//! strokes will be saved in tiles, apart from the cards.
+//! - `element`: everything placed on it ([`WhiteboardElement`]);
+//! - `connector`: arrows, and the path they take;
+//! - `outline`: the lines shapes and arrowheads are drawn with;
+//! - `strokes`: what is drawn by hand, kept in tiles;
+//! - `editing`: moving, resizing, ordering, copying, scenes;
+//! - `geometry`: points, sizes and rectangles of the canvas.
 
-use std::collections::HashMap;
+mod connector;
+mod editing;
+mod element;
+mod geometry;
+mod outline;
+mod strokes;
+
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::DocumentId;
+pub use connector::{Connector, ConnectorEnd, ConnectorRoute, ElementSide};
+pub use editing::{
+    BoardClip, Drawn, LayerMove, NearbyAnchor, ResizeHandle, SECTION_TITLE_HEIGHT, Scene,
+};
+pub use element::{
+    BoardText, BoardTextSize, DATABASE_PREVIEW_SIZE, DOCUMENT_CARD_SIZE, DOCUMENT_PREVIEW_SIZE,
+    DocumentCard, DocumentDisplay, ElementKind, FILE_CARD_SIZE, MIN_ELEMENT_SIZE, SECTION_SIZE,
+    SHAPE_SIZE, Shape, ShapeForm, TABLE_CELL_SIZE, TEXT_SIZE, WhiteboardElement,
+};
+pub use geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, GRID_STEP};
+pub use outline::{ShapeOutline, arrowhead, path_middle};
+pub use strokes::{
+    PenTilt, Stroke, StrokePoint, StrokeTool, Strokes, TILE_SIZE, Tile, TileId,
+    UNITS_PER_CANVAS_UNIT,
+};
+
+use crate::ids::{AssetId, DocumentId, ElementId, SceneId};
 use crate::page::PageIcon;
 
 /// How far apart, in canvas units, cards are placed when no place on the
 /// canvas was chosen (a document moved onto the board from the sidebar,
 /// or restored from the Bin): each new card goes this far to the right of
 /// the frontmost one.
-pub const CARD_SPACING: f32 = 280.0;
+pub const CARD_SPACING: f32 = 288.0;
 
 /// Size, in canvas units, of the patches a whiteboard is cut into to find
 /// its centre (see [`Whiteboard::centre`]): four of them, two by two, make
 /// about a window at 100 %.
 pub const CENTRE_PATCH_SIZE: CanvasOffset = CanvasOffset { x: 600.0, y: 400.0 };
 
-/// A point on a whiteboard's canvas, in canvas units: the board's own
-/// coordinates, whatever the zoom. `x` grows to the right, `y` downwards.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct CanvasPoint {
-    /// Distance from the canvas's origin, to the right.
-    pub x: f32,
-    /// Distance from the canvas's origin, downwards.
-    pub y: f32,
-}
-
-impl CanvasPoint {
-    /// The point at `x`, `y`.
-    pub fn new(x: f32, y: f32) -> Self {
-        Self { x, y }
-    }
-
-    /// Whether both coordinates are ordinary numbers (neither infinite nor
-    /// "not a number"): a card can only be drawn at such a point.
-    pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite()
-    }
-
-    /// This point moved by `offset`: where a card goes when the selected
-    /// cards are dragged together.
-    ///
-    /// ```
-    /// use atelier_core::{CanvasOffset, CanvasPoint};
-    ///
-    /// let corner = CanvasPoint::new(10.0, 20.0);
-    /// assert_eq!(
-    ///     corner.moved_by(CanvasOffset::new(5.0, -20.0)),
-    ///     CanvasPoint::new(15.0, 0.0)
-    /// );
-    /// ```
-    pub fn moved_by(self, offset: CanvasOffset) -> Self {
-        Self::new(self.x + offset.x, self.y + offset.y)
-    }
-}
-
-/// A distance on a whiteboard's canvas, in canvas units: how far cards move
-/// when they are dragged. Apart from [`CanvasPoint`], since a distance is
-/// not a place: it can't be drawn, only added to a place.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct CanvasOffset {
-    /// Distance to the right (to the left when negative).
-    pub x: f32,
-    /// Distance downwards (upwards when negative).
-    pub y: f32,
-}
-
-impl CanvasOffset {
-    /// The distance of `x` to the right and `y` downwards.
-    pub fn new(x: f32, y: f32) -> Self {
-        Self { x, y }
-    }
-
-    /// Whether both distances are ordinary numbers (neither infinite nor
-    /// "not a number").
-    pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite()
-    }
-}
-
-/// What a card on a whiteboard shows.
-///
-/// Saved by its variant number: a new kind of card goes **last** (see the
-/// `storage::format` module).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum WhiteboardCardKind {
-    /// A sub-page, sub-database or sub-whiteboard: a card that opens it
-    /// when clicked. This card is what makes the document a child of the
-    /// whiteboard.
-    Document {
-        /// The document the card opens.
-        document: DocumentId,
-    },
-}
-
-/// One thing placed on a whiteboard.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WhiteboardCard {
-    /// Where the card's top-left corner is, on the canvas.
-    pub position: CanvasPoint,
-    /// What the card shows.
-    pub kind: WhiteboardCardKind,
-}
-
-impl WhiteboardCard {
-    /// The document this card opens, if it opens one.
-    pub fn document(&self) -> Option<DocumentId> {
-        match self.kind {
-            WhiteboardCardKind::Document { document } => Some(document),
-        }
-    }
-}
-
-/// A whiteboard: a title, and cards placed on an infinite canvas.
+/// A whiteboard: a title, and what is placed and drawn on an infinite
+/// canvas.
 ///
 /// # Invariants
 ///
 /// Checked by [`Whiteboard::validate`]:
 ///
 /// - the title holds no line break;
-/// - a document has at most one card on the board (it has one place in
-///   the tree), and the board has no card of its own;
-/// - every card is at a finite position.
+/// - a sub-document has at most one card on the board (it has one place in
+///   the tree), and the board shows neither its own card nor a link to
+///   itself;
+/// - every element has an id of its own, a finite place and size, and every
+///   table is whole;
+/// - every arrow's end held by an element names one of the board that isn't
+///   an arrow;
+/// - every scene holds elements or strokes of the board, each once, and at
+///   least one;
+/// - the strokes are in their tiles (see `strokes`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Whiteboard {
     /// Stable identifier of this whiteboard in its workspace.
@@ -147,9 +86,15 @@ pub struct Whiteboard {
     /// When it was moved to the Bin (seconds since 1970, UTC), `None` if
     /// it isn't there (ADR 0011).
     pub trashed_at: Option<u64>,
-    /// The cards on the canvas, back to front: a card drawn later covers
-    /// the ones before it.
-    pub cards: Vec<WhiteboardCard>,
+    /// What is placed on the canvas. Their order is the one of the board's
+    /// sub-documents in the sidebar; what covers what is in their layers.
+    pub elements: Vec<WhiteboardElement>,
+    /// The scenes, in the order of their list.
+    pub scenes: Vec<Scene>,
+    /// What is drawn by hand. Saved apart, tile by tile: the whiteboard's
+    /// own saved bytes leave it out (ADR 0068).
+    #[serde(skip)]
+    pub strokes: Strokes,
 }
 
 impl Whiteboard {
@@ -161,72 +106,174 @@ impl Whiteboard {
             title: title.into(),
             icon: None,
             trashed_at: None,
-            cards: Vec::new(),
+            elements: Vec::new(),
+            scenes: Vec::new(),
+            strokes: Strokes::default(),
         }
     }
 
-    /// The documents placed on the board, back to front: the whiteboard's
-    /// children in the workspace's tree.
+    /// The documents placed on the board, in the order of their elements:
+    /// the whiteboard's children in the workspace's tree.
     pub fn sub_documents(&self) -> Vec<DocumentId> {
-        self.cards
+        self.elements
             .iter()
-            .filter_map(WhiteboardCard::document)
+            .filter_map(WhiteboardElement::document)
             .collect()
     }
 
-    /// The index of the card opening `document`, `None` if the board has
-    /// none.
-    pub fn card_of(&self, document: DocumentId) -> Option<usize> {
-        self.cards
-            .iter()
-            .position(|card| card.document() == Some(document))
-    }
-
-    /// Places a card for `document` at `position`, in front of the other
-    /// cards, and returns its index. A document already on the board keeps
-    /// its card, which moves there and comes to the front.
-    pub fn place_document_card(&mut self, document: DocumentId, position: CanvasPoint) -> usize {
-        if let Some(index) = self.card_of(document) {
-            self.cards.remove(index);
-        }
-        self.cards.push(WhiteboardCard {
-            position,
-            kind: WhiteboardCardKind::Document { document },
-        });
-        self.cards.len() - 1
-    }
-
-    /// Where a card goes when no place was chosen: to the right of the
-    /// frontmost card, or at the canvas's origin on an empty board.
-    pub fn free_position(&self) -> CanvasPoint {
-        match self.cards.last() {
-            Some(front_card) => {
-                CanvasPoint::new(front_card.position.x + CARD_SPACING, front_card.position.y)
+    /// The documents the board links to without holding them, once each:
+    /// its part in the backlinks.
+    pub fn linked_documents(&self) -> Vec<DocumentId> {
+        let mut linked = Vec::new();
+        for element in &self.elements {
+            if let ElementKind::Link(card) = &element.kind
+                && !linked.contains(&card.document)
+            {
+                linked.push(card.document);
             }
+        }
+        linked
+    }
+
+    /// Takes out the links to the documents of `deleted`, gone for good.
+    pub(crate) fn remove_links_to(&mut self, deleted: &[DocumentId]) {
+        let links: Vec<ElementId> = self
+            .elements
+            .iter()
+            .filter(|element| {
+                matches!(&element.kind, ElementKind::Link(card) if deleted.contains(&card.document))
+            })
+            .map(|element| element.id)
+            .collect();
+        self.remove(&links);
+    }
+
+    /// The images and files the board shows, once each: what must be kept
+    /// when unused ones are deleted.
+    pub fn assets(&self) -> Vec<AssetId> {
+        let mut assets = Vec::new();
+        for element in &self.elements {
+            if let ElementKind::Image { image: asset } | ElementKind::File { file: asset, .. } =
+                &element.kind
+                && !assets.contains(asset)
+            {
+                assets.push(*asset);
+            }
+        }
+        assets
+    }
+
+    /// The arrows joining two different documents shown on the board: what
+    /// the pages list as "Linked pages". An arrow without an arrowhead at
+    /// its end but with one at its start goes the other way.
+    pub fn document_connections(&self) -> Vec<DocumentConnection> {
+        let shown_by: HashMap<ElementId, DocumentId> = self
+            .elements
+            .iter()
+            .filter_map(|element| Some((element.id, element.shown_document()?)))
+            .collect();
+        self.elements
+            .iter()
+            .filter_map(|element| {
+                let connector = element.connector()?;
+                let start = *shown_by.get(&connector.start.element()?)?;
+                let end = *shown_by.get(&connector.end.element()?)?;
+                let goes_back = connector.start_arrow && !connector.end_arrow;
+                let goes_both_ways = connector.start_arrow == connector.end_arrow;
+                let (from, to) = if goes_back {
+                    (end, start)
+                } else {
+                    (start, end)
+                };
+                (from != to).then_some(DocumentConnection {
+                    connector: element.id,
+                    from,
+                    to,
+                    goes_both_ways,
+                    label: connector.label.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// The scenes by name, in the order of their list: what the workspace
+    /// keeps in its index, so a page can name a scene without loading the
+    /// board.
+    pub fn scene_names(&self) -> Vec<SceneName> {
+        self.scenes
+            .iter()
+            .map(|scene| SceneName {
+                id: scene.id,
+                name: scene.name.clone(),
+            })
+            .collect()
+    }
+
+    /// The element `id`, if the board has it. A stroke is none.
+    pub fn element(&self, id: ElementId) -> Option<&WhiteboardElement> {
+        self.elements.iter().find(|element| element.id == id)
+    }
+
+    /// The index of the card placing `document`, `None` if the board has
+    /// none. Links don't count.
+    pub fn card_of(&self, document: DocumentId) -> Option<usize> {
+        self.elements
+            .iter()
+            .position(|element| element.document() == Some(document))
+    }
+
+    /// Places a card for `document` at `position`, in front of everything,
+    /// and returns its index. A document already on the board keeps its
+    /// element, which moves there, to the front and last in the order.
+    pub fn place_document_card(&mut self, document: DocumentId, position: CanvasPoint) -> usize {
+        let layer = self.front_layer() + 1;
+        let mut element = match self.card_of(document) {
+            Some(index) => self.elements.remove(index),
+            None => new_card(document),
+        };
+        element.frame.origin = position;
+        element.layer = layer;
+        self.elements.push(element);
+        self.elements.len() - 1
+    }
+
+    /// Where a card goes when no place was chosen: to the right of the last
+    /// card, or at the canvas's origin on a board without any.
+    pub fn free_position(&self) -> CanvasPoint {
+        let last_card = self
+            .elements
+            .iter()
+            .rev()
+            .find(|element| element.document().is_some());
+        match last_card {
+            Some(card) => CanvasPoint::new(
+                card.frame.origin.x
+                    + card.frame.size.width.max(DOCUMENT_CARD_SIZE.width)
+                    + (CARD_SPACING - DOCUMENT_CARD_SIZE.width),
+                card.frame.origin.y,
+            ),
             None => CanvasPoint::default(),
         }
     }
 
     /// The board's centre: the middle of the part of the canvas holding the
-    /// most cards, where the apps bring the view back so nobody gets lost.
-    /// Cards are `card_size` (it depends on how the app draws them); their
-    /// middles count.
+    /// most elements, where the apps bring the view back so nobody gets
+    /// lost. Their middles count, and the strokes' too.
     ///
     /// The canvas is cut into patches of [`CENTRE_PATCH_SIZE`]; the square
-    /// of two by two patches holding the most cards wins (on a tie, the one
-    /// found first, going through the cards back to front), and its centre
-    /// is the average of the middles of its cards. A few cards far away
-    /// don't pull it into the void, unlike an average of every card. An
-    /// empty board's centre is the canvas's origin. Each card is looked at
+    /// of two by two patches holding the most of them wins (on a tie, the one
+    /// found first, going through the elements in order), and its centre
+    /// is the average of their middles. A few elements far away
+    /// don't pull it into the void, unlike an average of everything. An
+    /// empty board's centre is the canvas's origin. Each one is looked at
     /// a few times only, so a busy board costs little.
-    pub fn centre(&self, card_size: CanvasOffset) -> CanvasPoint {
+    pub fn centre(&self) -> CanvasPoint {
         let middles: Vec<CanvasPoint> = self
-            .cards
+            .elements
             .iter()
-            .map(|card| {
-                card.position
-                    .moved_by(CanvasOffset::new(card_size.x / 2.0, card_size.y / 2.0))
-            })
+            .filter(|element| element.connector().is_none())
+            .map(|element| element.frame.centre())
+            .chain(self.strokes.iter().map(|stroke| stroke.bounds().centre()))
             .filter(|middle| middle.is_finite())
             .collect();
         let patch_of = |middle: CanvasPoint| {
@@ -290,7 +337,23 @@ impl Whiteboard {
         position: CanvasPoint,
         neighbor: Option<(DocumentId, bool)>,
     ) {
-        self.remove_document_card(document);
+        let layer = self.front_layer() + 1;
+        let mut element = match self.card_of(document) {
+            Some(index) => self.elements.remove(index),
+            None => new_card(document),
+        };
+        element.frame.origin = position;
+        element.layer = layer;
+        self.insert_element_beside(element, neighbor);
+    }
+
+    /// Puts `element` in the order of the elements, next to the card of
+    /// `neighbor` (see [`insert_document_card`](Self::insert_document_card)).
+    pub(crate) fn insert_element_beside(
+        &mut self,
+        element: WhiteboardElement,
+        neighbor: Option<(DocumentId, bool)>,
+    ) {
         let index = neighbor
             .and_then(|(neighbor_document, goes_after)| {
                 let neighbor_index = self.card_of(neighbor_document)?;
@@ -300,22 +363,35 @@ impl Whiteboard {
                     neighbor_index
                 })
             })
-            .unwrap_or(self.cards.len());
-        self.cards.insert(
-            index,
-            WhiteboardCard {
-                position,
-                kind: WhiteboardCardKind::Document { document },
-            },
-        );
+            .unwrap_or(self.elements.len());
+        self.elements.insert(index, element);
     }
 
-    /// Removes the card opening `document`, and returns the index it had,
-    /// `None` if the board had none.
-    pub fn remove_document_card(&mut self, document: DocumentId) -> Option<usize> {
-        let index = self.card_of(document)?;
-        self.cards.remove(index);
-        Some(index)
+    /// Moves the card of `document` next to the one of `neighbor` in the
+    /// order of the elements (last without one): reordering the sidebar.
+    /// It keeps its place on the canvas, its arrows and its scenes.
+    pub(crate) fn reorder_document_card(
+        &mut self,
+        document: DocumentId,
+        neighbor: Option<(DocumentId, bool)>,
+    ) {
+        if let Some(index) = self.card_of(document) {
+            let card = self.elements.remove(index);
+            self.insert_element_beside(card, neighbor);
+        }
+    }
+
+    /// Takes out the card placing `document`, with what depends on it (see
+    /// [`remove`](Self::remove)). Returns whether there was one.
+    pub fn remove_document_card(&mut self, document: DocumentId) -> bool {
+        let Some(card) = self
+            .card_of(document)
+            .and_then(|index| self.elements.get(index))
+        else {
+            return false;
+        };
+        self.remove(&[card.id]);
+        true
     }
 
     /// Checks every rule of a whiteboard (see [`Whiteboard`]) and returns
@@ -324,23 +400,110 @@ impl Whiteboard {
         if self.title.contains(['\n', '\r']) {
             return Err(WhiteboardError::LineBreakInTitle);
         }
-        let mut documents_seen = Vec::with_capacity(self.cards.len());
-        for (index, card) in self.cards.iter().enumerate() {
-            if !card.position.is_finite() {
-                return Err(WhiteboardError::CardOutOfTheCanvas(index));
+        let mut documents_seen = HashSet::new();
+        let mut ids_seen = HashSet::new();
+        let mut holders = HashSet::new();
+        for (index, element) in self.elements.iter().enumerate() {
+            let is_whole =
+                match &element.kind {
+                    ElementKind::Table(table) => table.is_valid(),
+                    ElementKind::Connector(connector) => [connector.start, connector.end]
+                        .iter()
+                        .all(|end| match end {
+                            ConnectorEnd::Free(point) => point.is_finite(),
+                            ConnectorEnd::Attached { .. } => true,
+                        }),
+                    _ => true,
+                };
+            if !element.frame.is_drawable() || !is_whole {
+                return Err(WhiteboardError::ElementOutOfTheCanvas(index));
             }
-            if let Some(document) = card.document() {
-                if document == self.id {
-                    return Err(WhiteboardError::CardOfItself(index));
+            if !ids_seen.insert(element.id) {
+                return Err(WhiteboardError::IdUsedTwice(element.id));
+            }
+            if element.connector().is_none() {
+                holders.insert(element.id);
+            }
+            if element.shown_document() == Some(self.id) {
+                return Err(WhiteboardError::CardOfItself(index));
+            }
+            if let Some(document) = element.document()
+                && !documents_seen.insert(document)
+            {
+                return Err(WhiteboardError::DocumentPlacedTwice(document));
+            }
+        }
+        for connector in self
+            .elements
+            .iter()
+            .filter_map(WhiteboardElement::connector)
+        {
+            for end in [connector.start, connector.end] {
+                if let Some(holder) = end.element()
+                    && !holders.contains(&holder)
+                {
+                    return Err(WhiteboardError::MissingElement(holder));
                 }
-                if documents_seen.contains(&document) {
-                    return Err(WhiteboardError::DocumentPlacedTwice(document));
+            }
+        }
+        if !self.strokes.is_valid() {
+            return Err(WhiteboardError::MisplacedStroke);
+        }
+        for stroke in self.strokes.iter() {
+            if !ids_seen.insert(stroke.id) {
+                return Err(WhiteboardError::IdUsedTwice(stroke.id));
+            }
+        }
+        for scene in &self.scenes {
+            let mut seen_in_scene = HashSet::new();
+            if scene.elements.is_empty() {
+                return Err(WhiteboardError::EmptyScene);
+            }
+            for &element in &scene.elements {
+                if !ids_seen.contains(&element) {
+                    return Err(WhiteboardError::MissingElement(element));
                 }
-                documents_seen.push(document);
+                if !seen_in_scene.insert(element) {
+                    return Err(WhiteboardError::IdUsedTwice(element));
+                }
             }
         }
         Ok(())
     }
+}
+
+/// An arrow of a board joining two documents: each page lists the other
+/// under "Linked pages", and a click shows the arrow on the board.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentConnection {
+    /// The arrow.
+    pub connector: ElementId,
+    /// The document it leaves.
+    pub from: DocumentId,
+    /// The document it points to.
+    pub to: DocumentId,
+    /// Whether it has no single direction: an arrowhead at both ends, or at
+    /// none.
+    pub goes_both_ways: bool,
+    /// Its label (may be empty).
+    pub label: String,
+}
+
+/// A scene of a board by its name: what a page needs to name it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneName {
+    /// The scene.
+    pub id: SceneId,
+    /// Its name.
+    pub name: String,
+}
+
+/// A card for `document`, at the canvas's origin.
+fn new_card(document: DocumentId) -> WhiteboardElement {
+    WhiteboardElement::new(
+        ElementKind::Document(DocumentCard::new(document)),
+        CanvasRect::new(CanvasPoint::default(), DOCUMENT_CARD_SIZE),
+    )
 }
 
 /// A broken whiteboard rule, reported by [`Whiteboard::validate`]. Outside
@@ -353,8 +516,18 @@ pub enum WhiteboardError {
     DocumentPlacedTwice(DocumentId),
     /// The card at this index opens the whiteboard itself.
     CardOfItself(usize),
-    /// The card at this index is at an infinite or undefined position.
-    CardOutOfTheCanvas(usize),
+    /// The element at this index can't be drawn: an infinite or undefined
+    /// place or size, or a table with uneven rows.
+    ElementOutOfTheCanvas(usize),
+    /// Two elements or strokes share this id, or a scene holds it twice.
+    IdUsedTwice(ElementId),
+    /// An arrow or a scene names this element, which isn't on the board (or
+    /// can't hold an arrow).
+    MissingElement(ElementId),
+    /// A stroke is in another tile than its own, or has no point.
+    MisplacedStroke,
+    /// A scene holds nothing.
+    EmptyScene,
 }
 
 impl fmt::Display for WhiteboardError {
@@ -371,9 +544,19 @@ impl fmt::Display for WhiteboardError {
             WhiteboardError::CardOfItself(index) => {
                 write!(formatter, "card {index} opens the whiteboard itself")
             }
-            WhiteboardError::CardOutOfTheCanvas(index) => {
-                write!(formatter, "card {index} is at no position on the canvas")
+            WhiteboardError::ElementOutOfTheCanvas(index) => {
+                write!(formatter, "element {index} can't be drawn on the canvas")
             }
+            WhiteboardError::IdUsedTwice(id) => {
+                write!(formatter, "the id {} is used twice on the board", id.0)
+            }
+            WhiteboardError::MissingElement(id) => {
+                write!(formatter, "element {} is named but not on the board", id.0)
+            }
+            WhiteboardError::MisplacedStroke => {
+                write!(formatter, "a stroke is not in its tile")
+            }
+            WhiteboardError::EmptyScene => write!(formatter, "a scene holds nothing"),
         }
     }
 }
@@ -388,7 +571,7 @@ mod tests {
     fn a_new_whiteboard_is_empty_and_valid() {
         let board = Whiteboard::new("Trip ideas");
         assert_eq!(board.title, "Trip ideas");
-        assert!(board.cards.is_empty());
+        assert!(board.elements.is_empty());
         assert!(board.sub_documents().is_empty());
         assert_eq!(board.validate(), Ok(()));
     }
@@ -402,26 +585,21 @@ mod tests {
         board
     }
 
-    const CARD: CanvasOffset = CanvasOffset { x: 240.0, y: 56.0 };
-
     #[test]
     fn an_empty_board_is_centred_on_the_origin() {
-        assert_eq!(
-            Whiteboard::new("Empty").centre(CARD),
-            CanvasPoint::default()
-        );
+        assert_eq!(Whiteboard::new("Empty").centre(), CanvasPoint::default());
     }
 
     #[test]
     fn a_single_card_is_the_centre() {
         let board = board_with_cards_at(&[(1000.0, -500.0)]);
-        assert_eq!(board.centre(CARD), CanvasPoint::new(1120.0, -472.0));
+        assert_eq!(board.centre(), CanvasPoint::new(1126.0, -473.0));
     }
 
     #[test]
     fn a_group_of_cards_is_centred_on_its_middle() {
         let board = board_with_cards_at(&[(0.0, 0.0), (300.0, 0.0), (0.0, 100.0), (300.0, 100.0)]);
-        assert_eq!(board.centre(CARD), CanvasPoint::new(270.0, 78.0));
+        assert_eq!(board.centre(), CanvasPoint::new(276.0, 77.0));
     }
 
     #[test]
@@ -433,7 +611,7 @@ mod tests {
             (300.0, 100.0),
             (50_000.0, 30_000.0),
         ]);
-        assert_eq!(board.centre(CARD), CanvasPoint::new(270.0, 78.0));
+        assert_eq!(board.centre(), CanvasPoint::new(276.0, 77.0));
     }
 
     #[test]
@@ -447,18 +625,36 @@ mod tests {
             (5300.0, 0.0),
             (5000.0, 100.0),
         ]);
-        let centre = board.centre(CARD);
+        let centre = board.centre();
         assert!(centre.x > 5000.0, "{centre:?}");
     }
 
     #[test]
     fn a_group_split_across_patches_still_counts_as_one() {
         // Cards on both sides of a patch's edge, on negative coordinates.
-        let board = board_with_cards_at(&[(-150.0, -30.0), (40.0, -30.0), (-150.0, 30.0)]);
-        let centre = board.centre(CARD);
-        // Middles at (-30, -2), (160, -2) and (-30, 58).
-        assert!((centre.x - 100.0 / 3.0).abs() < 0.01, "{centre:?}");
-        assert!((centre.y - 18.0).abs() < 0.01, "{centre:?}");
+        let board = board_with_cards_at(&[(-150.0, -27.0), (40.0, -27.0), (-150.0, 33.0)]);
+        let centre = board.centre();
+        // Middles at (-24, 0), (166, 0) and (-24, 60).
+        assert!((centre.x - 118.0 / 3.0).abs() < 0.01, "{centre:?}");
+        assert!((centre.y - 20.0).abs() < 0.01, "{centre:?}");
+    }
+
+    #[test]
+    fn the_default_sizes_fall_on_the_grid() {
+        for size in [
+            DOCUMENT_CARD_SIZE,
+            DOCUMENT_PREVIEW_SIZE,
+            SHAPE_SIZE,
+            DATABASE_PREVIEW_SIZE,
+            TEXT_SIZE,
+            SECTION_SIZE,
+            FILE_CARD_SIZE,
+            TABLE_CELL_SIZE,
+            CanvasSize::new(MIN_ELEMENT_SIZE, SECTION_TITLE_HEIGHT),
+        ] {
+            let corner = CanvasPoint::new(size.width, size.height);
+            assert_eq!(corner.on_grid(), corner);
+        }
     }
 
     #[test]
@@ -485,18 +681,21 @@ mod tests {
 
         assert_eq!(index, 1);
         assert_eq!(board.sub_documents(), [budget, kyoto]);
-        assert_eq!(board.cards[1].position, CanvasPoint::new(-50.0, 120.0));
+        assert_eq!(
+            board.elements[1].frame.origin,
+            CanvasPoint::new(-50.0, 120.0)
+        );
         assert_eq!(board.validate(), Ok(()));
     }
 
     #[test]
-    fn removing_a_card_gives_its_index() {
+    fn a_card_is_removed_once() {
         let mut board = Whiteboard::new("Trip ideas");
         let kyoto = DocumentId::new();
         board.place_document_card(kyoto, CanvasPoint::default());
-        assert_eq!(board.remove_document_card(kyoto), Some(0));
-        assert_eq!(board.remove_document_card(kyoto), None);
-        assert!(board.cards.is_empty());
+        assert!(board.remove_document_card(kyoto));
+        assert!(!board.remove_document_card(kyoto));
+        assert!(board.elements.is_empty());
     }
 
     #[test]
@@ -532,11 +731,7 @@ mod tests {
     fn validate_refuses_a_document_placed_twice() {
         let mut board = Whiteboard::new("Trip ideas");
         let kyoto = DocumentId::new();
-        let card = WhiteboardCard {
-            position: CanvasPoint::default(),
-            kind: WhiteboardCardKind::Document { document: kyoto },
-        };
-        board.cards = vec![card.clone(), card];
+        board.elements = vec![new_card(kyoto), new_card(kyoto)];
         assert_eq!(
             board.validate(),
             Err(WhiteboardError::DocumentPlacedTwice(kyoto))
@@ -546,10 +741,7 @@ mod tests {
     #[test]
     fn validate_refuses_a_card_of_the_board_itself() {
         let mut board = Whiteboard::new("Trip ideas");
-        board.cards.push(WhiteboardCard {
-            position: CanvasPoint::default(),
-            kind: WhiteboardCardKind::Document { document: board.id },
-        });
+        board.elements.push(new_card(board.id));
         assert_eq!(board.validate(), Err(WhiteboardError::CardOfItself(0)));
     }
 
@@ -559,7 +751,7 @@ mod tests {
         board.place_document_card(DocumentId::new(), CanvasPoint::new(f32::NAN, 0.0));
         assert_eq!(
             board.validate(),
-            Err(WhiteboardError::CardOutOfTheCanvas(0))
+            Err(WhiteboardError::ElementOutOfTheCanvas(0))
         );
     }
 
@@ -567,5 +759,66 @@ mod tests {
     fn validate_refuses_a_line_break_in_the_title() {
         let board = Whiteboard::new("Trip\nideas");
         assert_eq!(board.validate(), Err(WhiteboardError::LineBreakInTitle));
+    }
+
+    #[test]
+    fn an_arrow_between_two_documents_connects_them_its_way() {
+        let mut board = Whiteboard::new("Trip ideas");
+        let [kyoto, osaka] = [DocumentId::new(), DocumentId::new()];
+        for document in [kyoto, osaka] {
+            board.place_document_card(document, CanvasPoint::default());
+        }
+        let held = |index: usize| ConnectorEnd::Attached {
+            element: board.elements[index].id,
+            side: None,
+        };
+        let mut arrow = Connector::new(held(0), held(1), ConnectorRoute::Elbow, true);
+        let connector = board.add_element(WhiteboardElement::new(
+            ElementKind::Connector(arrow.clone()),
+            CanvasRect::default(),
+        ));
+        let joined = |from, to| DocumentConnection {
+            connector,
+            from,
+            to,
+            goes_both_ways: false,
+            label: String::new(),
+        };
+        assert_eq!(board.document_connections(), [joined(kyoto, osaka)]);
+
+        arrow.start_arrow = true;
+        arrow.end_arrow = false;
+        board.elements[2].kind = ElementKind::Connector(arrow);
+        assert_eq!(board.document_connections(), [joined(osaka, kyoto)]);
+        assert_eq!(board.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_refuses_an_arrow_held_by_nothing_and_an_empty_scene() {
+        let mut board = Whiteboard::new("Trip ideas");
+        let missing = ElementId::new();
+        board.add_element(WhiteboardElement::new(
+            ElementKind::Connector(Connector::new(
+                ConnectorEnd::Free(CanvasPoint::default()),
+                ConnectorEnd::Attached {
+                    element: missing,
+                    side: None,
+                },
+                ConnectorRoute::Straight,
+                true,
+            )),
+            CanvasRect::default(),
+        ));
+        assert_eq!(
+            board.validate(),
+            Err(WhiteboardError::MissingElement(missing))
+        );
+        board.elements.clear();
+        board.scenes.push(Scene {
+            id: crate::ids::SceneId::new(),
+            name: "Scene 1".to_string(),
+            elements: Vec::new(),
+        });
+        assert_eq!(board.validate(), Err(WhiteboardError::EmptyScene));
     }
 }

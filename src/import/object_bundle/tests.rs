@@ -403,3 +403,18 @@ proptest! {
         prop_assert!(fits);
     }
 }
+
+#[test]
+fn a_table_keeps_its_cells() {
+    let blocks = json!([
+        {"type": "table", "rows": [
+            {"is_header": true, "cells": ["Place", "Day"]},
+            {"cells": ["**Kyoto**", {"text": "1"}]},
+        ]},
+    ]);
+    let (workspace, report) = import(vec![object("o1", "Trip", blocks)]);
+    let page = page_titled(&workspace, &report, "Trip");
+    let table = page.blocks[1].table.as_ref().unwrap();
+    assert_eq!(table.rows(), [["Place", "Day"], ["Kyoto", "1"]]);
+    assert!(table.has_header);
+}

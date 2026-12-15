@@ -402,6 +402,7 @@ impl Workspace {
         self.unloaded_property_values.remove(&document_id);
         self.loaded_pages.remove(&document_id);
         self.loaded_whiteboards.remove(&document_id);
+        self.saved_strokes.remove(&document_id);
         self.mark_deleted(document_id);
         version
     }

@@ -915,6 +915,7 @@ fn markdown_kind() -> impl proptest::strategy::Strategy<Value = BlockKind> {
         Just(BlockKind::Divider),
         Just(BlockKind::Code),
         Just(BlockKind::Equation),
+        Just(BlockKind::Table),
     ]
 }
 
@@ -932,7 +933,7 @@ proptest::proptest! {
         let mut blocks: Vec<Block> = lines
             .into_iter()
             .map(|(kind, text, depth)| {
-                let text = if kind == BlockKind::Divider { String::new() } else { text };
+                let text = if kind.has_text() { text } else { String::new() };
                 Block::new(kind, text).at_depth(depth)
             })
             .collect();
@@ -964,4 +965,154 @@ proptest::proptest! {
         proptest::prop_assert_eq!(read_back[0].text.as_str(), "Exported");
         proptest::prop_assert_eq!(shape(&read_back[1..]), shape(&blocks));
     }
+}
+
+/// A board with everything that has text, an arrow between its two pages
+/// and a stroke, exported.
+#[test]
+fn a_boards_elements_are_exported_with_their_text_and_their_drawing() {
+    use crate::ids::ElementId;
+    use crate::text_table::TextTable;
+    use crate::whiteboard::{
+        CanvasRect, Connector, ConnectorEnd, ConnectorRoute, ElementKind, SHAPE_SIZE, Shape,
+        ShapeForm, Stroke, StrokePoint, StrokeTool, WhiteboardElement,
+    };
+    let mut workspace = Workspace::new();
+    let board = workspace.create_whiteboard("Ideas");
+    for (title, x) in [("Kyoto", 0.0), ("Osaka", 400.0)] {
+        workspace
+            .create_on_whiteboard(
+                board,
+                crate::workspace::DocumentKind::Page,
+                title,
+                CanvasPoint::new(x, 0.0),
+            )
+            .unwrap();
+    }
+    workspace.edit_whiteboard(board, |board| {
+        let held = |index: usize| ConnectorEnd::Attached {
+            element: board.elements[index].id,
+            side: None,
+        };
+        let mut arrow = Connector::new(held(0), held(1), ConnectorRoute::Straight, true);
+        arrow.label = "by train".to_string();
+        let mut shape = Shape::new(ShapeForm::Ellipse);
+        shape.text = "Eat <here>".to_string();
+        shape.font = crate::block::BlockFont::Serif;
+        let mut table = TextTable::new(2, 2);
+        table.set_cell(0, 0, "City");
+        table.set_cell(1, 1, "3 | 4");
+        table.has_header = true;
+        let below = CanvasRect::new(CanvasPoint::new(0.0, 200.0), SHAPE_SIZE);
+        for kind in [
+            ElementKind::Connector(arrow),
+            ElementKind::Shape(shape),
+            ElementKind::Table(table),
+        ] {
+            board.add_element(WhiteboardElement::new(kind, below));
+        }
+        board.add_stroke(Stroke {
+            id: ElementId::new(),
+            layer: 0,
+            tool: StrokeTool::Pen,
+            color: crate::database::OptionColor::Default,
+            width: 32,
+            started_at: 0,
+            points: vec![StrokePoint::new(CanvasPoint::new(5.0, 400.0), 0)],
+        });
+    });
+
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[board],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    assert_eq!(
+        read(folder.path(), "Ideas.md"),
+        "# Ideas\n\n- [Kyoto](Ideas/Kyoto.md)\n- [Osaka](Ideas/Osaka.md)\n\nEat <here>\n\n\
+         | City |  |\n| --- | --- |\n|  | 3 \\| 4 |\n\n\
+         - [Kyoto](Ideas/Kyoto.md) → [Osaka](Ideas/Osaka.md): by train\n"
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    export(&mut workspace, &[board], ExportFormat::Html, folder.path());
+    let html = read(folder.path(), "Ideas.html");
+    assert!(html.contains("<div class=\"shape-text serif\">Eat &lt;here&gt;"));
+    assert!(html.contains("by train"));
+    assert!(html.contains("<polygon "), "the shape");
+    assert!(html.contains("5,400 5,400"), "the dot");
+    assert!(html.contains("<th>City</th>"));
+}
+
+#[test]
+fn a_scene_in_a_page_is_exported_as_a_link_to_its_board() {
+    use crate::caret::Caret;
+    let mut workspace = Workspace::new();
+    let board = workspace.create_whiteboard("Ideas");
+    workspace
+        .create_on_whiteboard(
+            board,
+            crate::workspace::DocumentKind::Page,
+            "Kyoto",
+            CanvasPoint::default(),
+        )
+        .unwrap();
+    let scene = workspace
+        .edit_whiteboard(board, |board| {
+            let card = board.elements[0].id;
+            board.create_scene(&[card])
+        })
+        .flatten()
+        .unwrap();
+    let page = workspace.create_page("Trip");
+    workspace.edit_page(page, |page| {
+        page.insert_block_after(0, crate::block::BlockKind::Paragraph);
+        page.insert_scene(Caret::new(1, 0), board, scene);
+    });
+
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[page, board],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let text = read(folder.path(), "Trip.md");
+    assert!(text.contains("[Ideas - Scene 1](Ideas.md)"), "{text}");
+
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[page, board],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let html = read(folder.path(), "Trip.html");
+    assert!(html.contains("href=\"Ideas.html\">Ideas - Scene 1</a>"));
+}
+
+#[test]
+fn a_table_in_a_page_is_exported_with_its_heading() {
+    let mut block = Block::new(BlockKind::Table, "");
+    let table = block.table.as_mut().unwrap();
+    table.remove_row(2);
+    table.remove_column(2);
+    table.set_cell(0, 0, "City");
+    table.set_cell(1, 1, "<3>\nnights");
+    let after = Block::new(BlockKind::Paragraph, "After");
+    assert_eq!(
+        exported_page(vec![block.clone(), after]),
+        "# Notes\n\n| City |  |\n| --- | --- |\n|  | <3><br>nights |\n\nAfter\n"
+    );
+
+    let mut workspace = Workspace::new();
+    let page = workspace.create_page("Notes");
+    workspace.edit_page(page, |exported| exported.blocks.push(block));
+    let folder = tempfile::tempdir().unwrap();
+    export(&mut workspace, &[page], ExportFormat::Html, folder.path());
+    let html = read(folder.path(), "Notes.html");
+    assert!(html.contains("<th>City</th>"), "{html}");
+    assert!(html.contains("<td>&lt;3&gt;<br>nights</td>"), "{html}");
 }

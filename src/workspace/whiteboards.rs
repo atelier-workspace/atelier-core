@@ -248,6 +248,8 @@ impl Workspace {
                 return false;
             }
         };
+        self.saved_strokes
+            .insert(whiteboard_id, whiteboard.strokes.clone());
         self.loaded_whiteboards.insert(whiteboard_id, whiteboard);
         true
     }
@@ -275,7 +277,8 @@ mod tests {
     use crate::caret::Caret;
     use crate::whiteboard::{CARD_SPACING, CanvasOffset, CanvasPoint};
     use crate::{
-        DocumentId, DocumentKind, EditKind, PageCaret, PagePlace, SqlitePageStore, Workspace,
+        DocumentId, DocumentKind, EditKind, ElementId, PageCaret, PagePlace, SqlitePageStore,
+        Workspace,
     };
 
     /// A top-level whiteboard "Board" holding a page "Kyoto" at (0, 0) and
@@ -299,7 +302,15 @@ mod tests {
 
     fn position_on(workspace: &Workspace, board: DocumentId, document: DocumentId) -> CanvasPoint {
         let whiteboard = workspace.whiteboard(board).unwrap();
-        whiteboard.cards[whiteboard.card_of(document).unwrap()].position
+        whiteboard.elements[whiteboard.card_of(document).unwrap()]
+            .frame
+            .origin
+    }
+
+    /// The element placing `document` on `board`.
+    fn card_of(workspace: &Workspace, board: DocumentId, document: DocumentId) -> ElementId {
+        let whiteboard = workspace.whiteboard(board).unwrap();
+        whiteboard.elements[whiteboard.card_of(document).unwrap()].id
     }
 
     /// Where the cursor "is" for undo: whiteboards have no cursor yet, so
@@ -321,7 +332,7 @@ mod tests {
         let info = workspace.info(board).unwrap();
         assert_eq!(info.kind, DocumentKind::Whiteboard);
         assert_eq!(info.title, "Trip ideas");
-        assert!(workspace.whiteboard(board).unwrap().cards.is_empty());
+        assert!(workspace.whiteboard(board).unwrap().elements.is_empty());
         assert_eq!(workspace.validate(), Ok(()));
     }
 
@@ -522,7 +533,12 @@ mod tests {
         let (mut workspace, board, kyoto, books) = board_with_cards();
         workspace.start_undo_step(caret_in(board), EditKind::Other);
         let offset = CanvasOffset::new(-20.0, 35.0);
-        assert!(workspace.move_whiteboard_cards(board, &[books, kyoto], offset));
+        let cards = [
+            card_of(&workspace, board, books),
+            card_of(&workspace, board, kyoto),
+        ];
+        let moved = workspace.edit_whiteboard(board, |board| board.move_by(&cards, offset));
+        assert_eq!(moved, Some(true));
 
         assert_eq!(
             position_on(&workspace, board, kyoto),
@@ -544,39 +560,6 @@ mod tests {
             position_on(&workspace, board, books),
             CanvasPoint::new(300.0, 100.0)
         );
-    }
-
-    #[test]
-    fn a_card_listed_twice_moves_once() {
-        let (mut workspace, board, kyoto, _) = board_with_cards();
-        let offset = CanvasOffset::new(10.0, 10.0);
-        assert!(workspace.move_whiteboard_cards(board, &[kyoto, kyoto], offset));
-        assert_eq!(
-            position_on(&workspace, board, kyoto),
-            CanvasPoint::new(10.0, 10.0)
-        );
-    }
-
-    #[test]
-    fn moving_cards_changes_nothing_when_one_of_them_cannot_move() {
-        let (mut workspace, board, kyoto, books) = board_with_cards();
-        let elsewhere = workspace.create_page("Elsewhere");
-        let offset = CanvasOffset::new(10.0, 10.0);
-
-        assert!(!workspace.move_whiteboard_cards(board, &[kyoto, elsewhere], offset));
-        assert!(!workspace.move_whiteboard_cards(board, &[], offset));
-        let not_a_number = CanvasOffset::new(f32::NAN, 0.0);
-        assert!(!workspace.move_whiteboard_cards(board, &[kyoto], not_a_number));
-        // Fine for Kyoto, but Books would land beyond the largest number.
-        workspace.move_whiteboard_card(board, books, CanvasPoint::new(f32::MAX, 0.0));
-        let huge = CanvasOffset::new(f32::MAX, 0.0);
-        assert!(!workspace.move_whiteboard_cards(board, &[kyoto, books], huge));
-
-        assert_eq!(
-            position_on(&workspace, board, kyoto),
-            CanvasPoint::default()
-        );
-        assert_eq!(workspace.validate(), Ok(()));
     }
 
     #[test]
@@ -624,7 +607,13 @@ mod tests {
 
         assert!(workspace.move_page(kyoto, PagePlace::Inside(notes)));
         assert_eq!(workspace.info(notes).unwrap().children, [kyoto]);
-        assert!(workspace.whiteboard(other_board).unwrap().cards.is_empty());
+        assert!(
+            workspace
+                .whiteboard(other_board)
+                .unwrap()
+                .elements
+                .is_empty()
+        );
 
         assert!(workspace.move_page(board, PagePlace::Inside(notes)));
         assert_eq!(workspace.info(notes).unwrap().children, [kyoto, board]);

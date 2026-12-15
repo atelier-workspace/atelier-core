@@ -58,6 +58,18 @@ impl FolderIndex {
         self.pages.insert(path.to_lowercase(), id);
     }
 
+    /// The title of the page `id`: its file's name, for a mention written
+    /// as text.
+    pub fn title_of(&self, id: DocumentId) -> Option<String> {
+        let (path, _) = self.pages.iter().find(|&(_, &page)| page == id)?;
+        let written = self.paths.get(path).unwrap_or(path);
+        let name = written.rsplit('/').next().unwrap_or(written);
+        Some(match name.rsplit_once('.') {
+            Some((stem, _)) => stem.to_string(),
+            None => name.to_string(),
+        })
+    }
+
     /// A path of the export as a path in the folder.
     pub fn relative<'path>(&self, export_path: &'path str) -> &'path str {
         export_path.strip_prefix(&self.root).unwrap_or(export_path)

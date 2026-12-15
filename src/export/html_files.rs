@@ -12,9 +12,10 @@ use crate::database::{Database, PagePropertiesValues};
 use crate::ids::DocumentId;
 use crate::markdown::styled_text_with;
 use crate::page::{PageCover, PageIcon, is_openable_address};
-use crate::whiteboard::Whiteboard;
+use crate::text_table::TextTable;
 use crate::workspace::Workspace;
 
+use super::board_html::board;
 use super::markdown_files::view_table;
 use super::plan::ExportPlan;
 use super::values::{ValueStyle, is_exported, value_text};
@@ -53,15 +54,23 @@ th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; ver
 th { color: var(--muted); font-weight: 500; }
 table.properties th { width: 30%; border: none; padding-left: 0; }
 table.properties td { border: none; }
-.board { position: relative; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: #faf9f5; }
-.card { position: absolute; width: 220px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: white; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+.board { overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: #faf9f5; }
+.board svg { display: block; }
+.in-board { width: 100%; height: 100%; font-size: 14px; line-height: 1.4; }
+.card { height: 100%; overflow: hidden; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: white; }
+.serif { font-family: "Source Serif 4", Georgia, serif; }
+.mono { font-family: "Lilex", ui-monospace, Menlo, monospace; }
+.shape-text { display: flex; align-items: center; justify-content: center; text-align: center; height: 100%; overflow: hidden; }
+.board-text { line-height: 1.4; }
+.section-title { font-size: 14px; font-weight: 600; fill: var(--text); }
+.arrow-label { display: flex; align-items: center; justify-content: center; height: 100%; }
+.arrow-label span { background: #faf9f5; padding: 0 6px; border-radius: 4px; }
+.board-image { width: 100%; height: 100%; object-fit: contain; }
+table.text-table { table-layout: fixed; }
+table.board-table { height: 100%; margin: 0; background: white; font-size: 14px; table-layout: fixed; }
 ul.tree { list-style: none; padding-left: 0; }
 ul.tree li { margin: 4px 0 4px calc(var(--depth, 0) * 24px); }
 "#;
-
-/// The height of a card on an exported whiteboard, in pixels: the board
-/// leaves room for the lowest one.
-const CARD_HEIGHT: f32 = 80.0;
 
 /// The page of a document.
 pub(super) fn document(
@@ -261,47 +270,6 @@ fn database_table(
     html
 }
 
-/// A whiteboard's cards where they are on the canvas, each a link to its
-/// document.
-fn board(whiteboard: &Whiteboard, links: &FileLinks) -> String {
-    let positions: Vec<_> = whiteboard
-        .cards
-        .iter()
-        .filter(|card| card.position.is_finite())
-        .collect();
-    if positions.is_empty() {
-        return String::new();
-    }
-    let left = positions
-        .iter()
-        .map(|card| card.position.x)
-        .fold(f32::MAX, f32::min);
-    let top = positions
-        .iter()
-        .map(|card| card.position.y)
-        .fold(f32::MAX, f32::min);
-    let bottom = positions
-        .iter()
-        .map(|card| card.position.y)
-        .fold(f32::MIN, f32::max);
-    let mut html = format!(
-        "<div class=\"board\" style=\"height: {}px\">\n",
-        (bottom - top + CARD_HEIGHT + 32.0).round()
-    );
-    for card in positions {
-        if let Some(document) = card.document() {
-            html.push_str(&format!(
-                "<div class=\"card\" style=\"left: {}px; top: {}px\">{}</div>\n",
-                (card.position.x - left + 16.0).round(),
-                (card.position.y - top + 16.0).round(),
-                document_link(links, document)
-            ));
-        }
-    }
-    html.push_str("</div>\n");
-    html
-}
-
 /// The blocks of a page, one element each.
 fn blocks_html(blocks: &[Block], links: &FileLinks) -> String {
     let mut html = String::new();
@@ -364,6 +332,13 @@ fn blocks_html(blocks: &[Block], links: &FileLinks) -> String {
                 "<p class=\"block database-view\"{style}>{}</p>",
                 document_link(links, database)
             ),
+            BlockKind::Table => match &block.table {
+                Some(table) => format!(
+                    "<table class=\"block text-table\"{style}>\n{}</table>",
+                    text_table_rows(table)
+                ),
+                None => continue,
+            },
             BlockKind::Image { image } => match links.attachment(image) {
                 Some(link) => format!(
                     "<figure class=\"block\"{style}><img src=\"{}\" alt=\"\"></figure>",
@@ -390,6 +365,25 @@ fn blocks_html(blocks: &[Block], links: &FileLinks) -> String {
     html
 }
 
+/// The rows of a simple table, its heading in `<th>` cells.
+pub(super) fn text_table_rows(table: &TextTable) -> String {
+    let mut html = String::new();
+    for (index, row) in table.rows().iter().enumerate() {
+        let cell = if index == 0 && table.has_header {
+            "th"
+        } else {
+            "td"
+        };
+        html.push_str("<tr>");
+        for content in row {
+            let content = escape(content).replace('\n', "<br>");
+            html.push_str(&format!("<{cell}>{content}</{cell}>"));
+        }
+        html.push_str("</tr>\n");
+    }
+    html
+}
+
 /// A block's text as HTML: escaped, its styles as elements, its objects
 /// (mentions, equations, dates) in place, line breaks as `<br>`.
 fn inline_text(block: &Block, links: &FileLinks) -> String {
@@ -405,6 +399,17 @@ fn inline_text(block: &Block, links: &FileLinks) -> String {
         }),
         TextStyle::Equation { latex } => {
             Some(format!("<code class=\"equation\">{}</code>", escape(latex)))
+        }
+        TextStyle::Scene { whiteboard, scene } => {
+            let (title, link) = links.scene(*whiteboard, *scene);
+            Some(match link {
+                Some(link) => format!(
+                    "<a class=\"mention\" href=\"{}\">{}</a>",
+                    escape(link),
+                    escape(&title)
+                ),
+                None => escape(&title),
+            })
         }
         TextStyle::Date { date } => Some(format!(
             "<time datetime=\"{}\">{}</time>",
@@ -440,12 +445,13 @@ fn style_elements(style: &TextStyle) -> Option<(String, String)> {
         TextStyle::Link { .. }
         | TextStyle::Mention { .. }
         | TextStyle::Equation { .. }
-        | TextStyle::Date { .. } => None,
+        | TextStyle::Date { .. }
+        | TextStyle::Scene { .. } => None,
     }
 }
 
 /// A link to `document`, or its title alone when it isn't exported.
-fn document_link(links: &FileLinks, document: DocumentId) -> String {
+pub(super) fn document_link(links: &FileLinks, document: DocumentId) -> String {
     let (title, link) = links.document(document);
     match link {
         Some(link) => format!(
@@ -458,7 +464,7 @@ fn document_link(links: &FileLinks, document: DocumentId) -> String {
 }
 
 /// "Untitled" for an empty title, as the apps show it.
-fn shown_title(title: &str) -> &str {
+pub(super) fn shown_title(title: &str) -> &str {
     if title.trim().is_empty() {
         "Untitled"
     } else {
@@ -467,7 +473,7 @@ fn shown_title(title: &str) -> &str {
 }
 
 /// `12 KB`, `3.4 MB`: a file's size for a reader.
-fn file_size(size: u64) -> String {
+pub(super) fn file_size(size: u64) -> String {
     const KILOBYTE: f64 = 1000.0;
     let bytes = size as f64;
     if bytes < KILOBYTE {

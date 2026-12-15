@@ -13,18 +13,14 @@ use super::{DocumentKind, Workspace};
 use crate::block::{Block, BlockKind};
 use crate::ids::DocumentId;
 use crate::page::PageIcon;
-use crate::whiteboard::{CanvasOffset, CanvasPoint, WhiteboardCard};
+use crate::whiteboard::CanvasPoint;
 
-/// What lists a document in its parent, taken out when the document
-/// moves: put back where it lands, it keeps what can be kept (a page
-/// block's id, a card's place on the canvas).
+/// The page block that listed a document in its parent, taken out when the
+/// document moves: put back where it lands, it keeps its id. The card of a
+/// document leaving a whiteboard is never kept: the coordinates of another
+/// board mean nothing there.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum ParentLink {
-    /// The page block of a sub-document, in a page.
-    PageBlock(Block),
-    /// The card of a sub-document, on a whiteboard.
-    Card(WhiteboardCard),
-}
+pub(super) struct ParentLink(Block);
 
 /// Where a document goes among its new siblings: next to one of them (the
 /// id, and whether it goes after it), or last.
@@ -102,8 +98,9 @@ impl Workspace {
     }
 
     /// Takes `child` out of its parent `parent_id`'s content and returns
-    /// what listed it there: a page block, a card, or nothing for a
-    /// database row (its row goes; its values stay with the page).
+    /// the page block that listed it there. Nothing for a card (which goes,
+    /// with what depends on it, see `Whiteboard::remove`) and for a database
+    /// row (its row goes; its values stay with the page).
     pub(super) fn take_link(
         &mut self,
         parent_id: DocumentId,
@@ -113,7 +110,7 @@ impl Workspace {
             DocumentKind::Page => self
                 .edit_page(parent_id, |parent| parent.take_page_block(child))
                 .flatten()
-                .map(ParentLink::PageBlock),
+                .map(ParentLink),
             DocumentKind::Database => {
                 self.edit_page(parent_id, |parent| {
                     if let Some(database) = &mut parent.database {
@@ -122,20 +119,18 @@ impl Workspace {
                 });
                 None
             }
-            DocumentKind::Whiteboard => self
-                .edit_whiteboard(parent_id, |whiteboard| {
-                    let index = whiteboard.card_of(child)?;
-                    Some(whiteboard.cards.remove(index))
-                })
-                .flatten()
-                .map(ParentLink::Card),
+            DocumentKind::Whiteboard => {
+                self.edit_whiteboard(parent_id, |whiteboard| {
+                    whiteboard.remove_document_card(child);
+                });
+                None
+            }
         }
     }
 
     /// Lists `child` in the page or whiteboard `parent_id`, next to
-    /// `neighbor` (or last), with the link it had (`link`) when it can be
-    /// kept: a page block keeps its id, a card its place on the canvas.
-    /// Otherwise a new page block, or a new card at the board's free
+    /// `neighbor` (or last), with the page block it had (`link`) if it had
+    /// one. Otherwise a new page block, or a new card at the board's free
     /// position (see [`Whiteboard::free_position`]).
     ///
     /// Databases are left out: a database lists its rows by itself (see
@@ -152,18 +147,15 @@ impl Workspace {
         match self.kind_of(parent_id)? {
             DocumentKind::Page => {
                 let page_block = match link {
-                    Some(ParentLink::PageBlock(page_block)) => page_block,
-                    _ => Block::new(BlockKind::Page { page: child }, ""),
+                    Some(ParentLink(page_block)) => page_block,
+                    None => Block::new(BlockKind::Page { page: child }, ""),
                 };
                 self.edit_page(parent_id, |parent| {
                     parent.insert_page_block(page_block, neighbor);
                 })
             }
             DocumentKind::Whiteboard => self.edit_whiteboard(parent_id, |whiteboard| {
-                let position = match link {
-                    Some(ParentLink::Card(card)) => card.position,
-                    _ => whiteboard.free_position(),
-                };
+                let position = whiteboard.free_position();
                 whiteboard.insert_document_card(child, position, neighbor);
             }),
             DocumentKind::Database => None,
@@ -202,8 +194,8 @@ impl Workspace {
     ///     .unwrap();
     ///
     /// assert!(workspace.move_whiteboard_card(board, kyoto, CanvasPoint::new(120.0, 40.0)));
-    /// let card = &workspace.whiteboard(board).unwrap().cards[0];
-    /// assert_eq!(card.position, CanvasPoint::new(120.0, 40.0));
+    /// let card = &workspace.whiteboard(board).unwrap().elements[0];
+    /// assert_eq!(card.frame.origin, CanvasPoint::new(120.0, 40.0));
     /// ```
     pub fn move_whiteboard_card(
         &mut self,
@@ -225,77 +217,10 @@ impl Workspace {
         }
         self.edit_whiteboard(whiteboard_id, |whiteboard| {
             let index = whiteboard.card_of(document)?;
-            whiteboard.cards[index].position = position;
+            whiteboard.elements[index].frame.origin = position;
             Some(())
         })
         .flatten()
-        .is_some()
-    }
-
-    /// Moves the cards of `documents` on the whiteboard `whiteboard_id`, all
-    /// by the same `offset`: dragging the selected cards together. Like
-    /// [`Workspace::move_whiteboard_card`], the cards keep their places in
-    /// the order of the cards, so the sidebar's order never changes. A
-    /// document listed twice moves once.
-    ///
-    /// All or nothing: returns `false`, with nothing changed, when the list
-    /// is empty, a document has no card there, or a card would land at a
-    /// position that isn't finite.
-    ///
-    /// ```
-    /// use atelier_core::{CanvasOffset, CanvasPoint, DocumentKind, Workspace};
-    ///
-    /// let mut workspace = Workspace::new();
-    /// let board = workspace.create_whiteboard("Trip ideas");
-    /// let mut place = |title, x| {
-    ///     workspace
-    ///         .create_on_whiteboard(board, DocumentKind::Page, title, CanvasPoint::new(x, 0.0))
-    ///         .unwrap()
-    /// };
-    /// let kyoto = place("Kyoto", 0.0);
-    /// let osaka = place("Osaka", 300.0);
-    ///
-    /// let offset = CanvasOffset::new(10.0, 50.0);
-    /// assert!(workspace.move_whiteboard_cards(board, &[kyoto, osaka], offset));
-    /// let cards = &workspace.whiteboard(board).unwrap().cards;
-    /// assert_eq!(cards[0].position, CanvasPoint::new(10.0, 50.0));
-    /// assert_eq!(cards[1].position, CanvasPoint::new(310.0, 50.0));
-    /// ```
-    pub fn move_whiteboard_cards(
-        &mut self,
-        whiteboard_id: DocumentId,
-        documents: &[DocumentId],
-        offset: CanvasOffset,
-    ) -> bool {
-        if self.is_read_only() {
-            return false;
-        }
-        if documents.is_empty() || !offset.is_finite() {
-            return false;
-        }
-        let Some(board) = self.open_whiteboard(whiteboard_id) else {
-            return false;
-        };
-        // Every document needs a card here, and every card a finite place
-        // after the move, before anything changes.
-        let mut moved_cards: Vec<usize> = Vec::with_capacity(documents.len());
-        for &document in documents {
-            let Some(index) = board.card_of(document) else {
-                return false;
-            };
-            if !board.cards[index].position.moved_by(offset).is_finite() {
-                return false;
-            }
-            if !moved_cards.contains(&index) {
-                moved_cards.push(index);
-            }
-        }
-        self.edit_whiteboard(whiteboard_id, |board| {
-            for index in moved_cards {
-                let card = &mut board.cards[index];
-                card.position = card.position.moved_by(offset);
-            }
-        })
         .is_some()
     }
 }

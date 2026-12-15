@@ -11,7 +11,7 @@
 use super::Page;
 use crate::block::TextStyle;
 use crate::caret::Caret;
-use crate::ids::DocumentId;
+use crate::ids::{DocumentId, SceneId};
 
 impl Page {
     /// Puts a mention of `page` at the cursor (the `@` menu), and returns
@@ -19,6 +19,18 @@ impl Page {
     /// block whose text can't have styles (the title, code).
     pub fn insert_mention(&mut self, caret: Caret, page: DocumentId) -> Option<Caret> {
         self.insert_inline_object(caret, TextStyle::Mention { page })
+    }
+
+    /// Puts a scene of a whiteboard at the cursor (`/scene`), and returns
+    /// the cursor right after it. Returns `None`, and changes nothing, in a
+    /// block whose text can't have styles (the title, code).
+    pub fn insert_scene(
+        &mut self,
+        caret: Caret,
+        whiteboard: DocumentId,
+        scene: SceneId,
+    ) -> Option<Caret> {
+        self.insert_inline_object(caret, TextStyle::Scene { whiteboard, scene })
     }
 
     /// Removes every mention of the `deleted` pages from the text: the
@@ -104,6 +116,24 @@ mod tests {
         assert_eq!(page.blocks[1].text, "ab");
         assert!(page.blocks[1].marks.is_empty());
         assert!(page.mentioned_pages().is_empty());
+    }
+
+    #[test]
+    fn a_scene_mentions_its_board_and_goes_with_it() {
+        let (board, scene) = (DocumentId::new(), SceneId::new());
+        let mut page = page_with_text("see ");
+        page.insert_scene(Caret::new(1, 4), board, scene).unwrap();
+        assert_eq!(
+            page.blocks[1].marks[0].style,
+            TextStyle::Scene {
+                whiteboard: board,
+                scene
+            }
+        );
+        assert_eq!(page.mentioned_pages(), [board]);
+        assert_eq!(page.validate(), Ok(()));
+        page.remove_mentions_of(&[board]);
+        assert_eq!(page.blocks[1].text, "see ");
     }
 
     #[test]

@@ -3,8 +3,9 @@
 //! One file per workspace, with these tables:
 //!
 //! ```sql
-//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders)  -- the index, read at startup
-//! page_content           (id, content)          -- a page's blocks or a whiteboard's cards, read when opened
+//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders, connections)  -- the index, read at startup
+//! page_content           (id, content)          -- a page's blocks or a whiteboard's elements, read when opened
+//! whiteboard_strokes     (whiteboard, tile_column, tile_row, content)  -- what is drawn by hand, by tile (ADR 0068)
 //! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
 //! assets                 (id, content)          -- binary files, such as cover images
 //! meta                   (name, value)          -- the workspace's id and settings
@@ -63,13 +64,13 @@ use crate::storage::migrations::{
     APP_VERSION, READABLE_FROM_LAYOUT_ROW, STEPS, readable_from_layout,
 };
 use crate::storage::{
-    decode_page, decode_page_repairing, decode_property_values, decode_whiteboard, encode_page,
-    encode_property_values, encode_whiteboard,
+    decode_page, decode_page_repairing, decode_property_values, decode_strokes, decode_whiteboard,
+    encode_page, encode_property_values, encode_strokes, encode_whiteboard,
 };
-use crate::whiteboard::Whiteboard;
+use crate::whiteboard::{DocumentConnection, SceneName, Strokes, TileId, Whiteboard};
 use crate::workspace::{
-    AssetReader, DocumentKind, PageStore, ReadStoredAssets, StoreChanges, StoreError,
-    StoredDocument, TidyUp, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
+    AssetReader, DocumentKind, PageStore, ReadStoredAssets, SavedWhiteboard, StoreChanges,
+    StoreError, StoredDocument, TidyUp, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
     settings_from_bytes, time_from_text,
 };
 
@@ -103,8 +104,14 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 ///   (ADR 0054);
 /// - 12: property values format 3: a date value can have a reminder (ADR
 ///   0055);
-/// - 13: the `meta` row `favourites` (ADR 0061).
-pub const SCHEMA_VERSION: u32 = 13;
+/// - 13: the `meta` row `favourites` (ADR 0061);
+/// - 14: whiteboard format 2 (elements, ADR 0067), `whiteboard_strokes`
+///   (ADR 0068) and `pages.connections` (the documents joined by a
+///   whiteboard's arrows, with postcard) added;
+/// - 15: whiteboard format 3 (the font of a text) and `pages.scenes` (the
+///   names of a whiteboard's scenes, with postcard) added (ADR 0069);
+/// - 16: page format 17: the cells of a table block (ADR 0074).
+pub const SCHEMA_VERSION: u32 = 16;
 
 /// The version of the `favourites` row's format, its first two bytes
 /// (little-endian). Raised, with the layout, if the row's shape changes.
@@ -142,7 +149,26 @@ fn decode_favourites(bytes: &[u8]) -> Result<Vec<DocumentId>, StoreError> {
         .collect()
 }
 
-/// The tables of the current layout.
+/// The `connections` column of a document without any: an empty list, with
+/// postcard.
+pub(super) const NO_CONNECTIONS: &str = "x'00'";
+
+/// The `scenes` column of a document without any.
+pub(super) const NO_SCENES: &str = "x'00'";
+
+/// The table of the strokes, apart from [`CREATE_TABLES`] so the upgrade to
+/// layout 14 creates the same one.
+pub(super) const CREATE_WHITEBOARD_STROKES: &str = "
+    CREATE TABLE whiteboard_strokes (
+        whiteboard BLOB NOT NULL,
+        tile_column INTEGER NOT NULL,
+        tile_row INTEGER NOT NULL,
+        content BLOB NOT NULL,
+        PRIMARY KEY (whiteboard, tile_column, tile_row)
+    ) WITHOUT ROWID;
+";
+
+/// The other tables of the current layout.
 const CREATE_TABLES: &str = "
     CREATE TABLE pages (
         id BLOB PRIMARY KEY,
@@ -157,7 +183,9 @@ const CREATE_TABLES: &str = "
         block_assets BLOB NOT NULL,
         view_blocks BLOB NOT NULL,
         made_in_a_page INTEGER NOT NULL,
-        reminders BLOB NOT NULL
+        reminders BLOB NOT NULL,
+        connections BLOB NOT NULL DEFAULT x'00',
+        scenes BLOB NOT NULL DEFAULT x'00'
     ) WITHOUT ROWID;
     CREATE INDEX pages_by_parent ON pages (parent, position);
     CREATE TABLE page_content (
@@ -549,7 +577,7 @@ impl SqlitePageStore {
             let readable_from = readable_from_layout(STEPS, SCHEMA_VERSION);
             connection
                 .execute_batch(&format!(
-                    "BEGIN; {CREATE_TABLES} \
+                    "BEGIN; {CREATE_TABLES} {CREATE_WHITEBOARD_STROKES} \
                      INSERT INTO meta (name, value) \
                          VALUES ('created_by_version', CAST('{APP_VERSION}' AS BLOB)), \
                                 ('{READABLE_FROM_LAYOUT_ROW}', CAST('{readable_from}' AS BLOB)); \
@@ -777,7 +805,7 @@ impl PageStore for SqlitePageStore {
             .connection
             .prepare(
                 "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets, \
-                 view_blocks, made_in_a_page, reminders FROM pages \
+                 view_blocks, made_in_a_page, reminders, connections, scenes FROM pages \
                  ORDER BY parent, position",
             )
             .map_err(database_error)?;
@@ -796,6 +824,8 @@ impl PageStore for SqlitePageStore {
                     row.get::<_, Vec<u8>>(9)?,
                     row.get::<_, bool>(10)?,
                     row.get::<_, Vec<u8>>(11)?,
+                    row.get::<_, Vec<u8>>(12)?,
+                    row.get::<_, Vec<u8>>(13)?,
                 ))
             })
             .map_err(database_error)?;
@@ -814,6 +844,8 @@ impl PageStore for SqlitePageStore {
                 view_blocks,
                 made_in_a_page,
                 reminders,
+                connections,
+                scenes,
             ) = row.map_err(database_error)?;
             let Some(kind) = kind_from_name(&kind) else {
                 return Err(StoreError::DamagedIndex(format!(
@@ -862,6 +894,12 @@ impl PageStore for SqlitePageStore {
                 reminders: postcard::from_bytes(&reminders).map_err(|error| {
                     StoreError::DamagedIndex(format!("unreadable reminders: {error}"))
                 })?,
+                connections: postcard::from_bytes(&connections).map_err(|error| {
+                    StoreError::DamagedIndex(format!("unreadable connections: {error}"))
+                })?,
+                scenes: postcard::from_bytes(&scenes).map_err(|error| {
+                    StoreError::DamagedIndex(format!("unreadable scenes: {error}"))
+                })?,
             });
         }
         Ok(documents)
@@ -895,7 +933,8 @@ impl PageStore for SqlitePageStore {
         let Some(content) = self.load_content(whiteboard_id)? else {
             return Ok(None);
         };
-        decode_whiteboard(&content)
+        let strokes = load_strokes(&self.connection, whiteboard_id)?;
+        decode_whiteboard(&content, strokes)
             .map(Some)
             .map_err(|error| StoreError::DamagedPage(whiteboard_id, error))
     }
@@ -1174,6 +1213,9 @@ impl PageStore for SqlitePageStore {
             let mut delete_property_values = transaction
                 .prepare_cached("DELETE FROM page_properties_values WHERE id = ?1")
                 .map_err(database_error)?;
+            let mut delete_strokes = transaction
+                .prepare_cached("DELETE FROM whiteboard_strokes WHERE whiteboard = ?1")
+                .map_err(database_error)?;
             for removed_id in &changes.removed_documents {
                 let id = removed_id.0.as_bytes();
                 remove_from_search(&transaction, id)?;
@@ -1184,21 +1226,25 @@ impl PageStore for SqlitePageStore {
                 delete_property_values
                     .execute(params![id])
                     .map_err(database_error)?;
+                delete_strokes
+                    .execute(params![id])
+                    .map_err(database_error)?;
             }
 
             // A page keeps its position when saved again; new pages get 0
             // until their parent's order is written below.
             let mut save_page = transaction
                 .prepare_cached(
-                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders)
-                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders, connections, scenes)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                      ON CONFLICT (id) DO UPDATE SET
                         kind = excluded.kind, parent = excluded.parent,
                         title = excluded.title, icon = excluded.icon,
                         trashed_at = excluded.trashed_at, mentions = excluded.mentions,
                         cover = excluded.cover, block_assets = excluded.block_assets,
                         view_blocks = excluded.view_blocks, made_in_a_page = excluded.made_in_a_page,
-                        reminders = excluded.reminders",
+                        reminders = excluded.reminders, connections = excluded.connections,
+                        scenes = excluded.scenes",
                 )
                 .map_err(database_error)?;
             let mut save_content = transaction
@@ -1239,6 +1285,10 @@ impl PageStore for SqlitePageStore {
                             .expect("view blocks hold only ids and text"),
                         crate::workspace::made_in_a_page(page),
                         postcard::to_allocvec(&page.reminders()).expect("dates hold only numbers"),
+                        postcard::to_allocvec(&Vec::<DocumentConnection>::new())
+                            .expect("an empty list can be encoded"),
+                        postcard::to_allocvec(&Vec::<SceneName>::new())
+                            .expect("an empty list can be encoded"),
                     ])
                     .map_err(database_error)?;
                 save_content
@@ -1256,7 +1306,25 @@ impl PageStore for SqlitePageStore {
                 }
             }
 
-            for whiteboard in &changes.saved_whiteboards {
+            let mut save_strokes = transaction
+                .prepare_cached(
+                    "INSERT INTO whiteboard_strokes (whiteboard, tile_column, tile_row, content)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (whiteboard, tile_column, tile_row)
+                     DO UPDATE SET content = excluded.content",
+                )
+                .map_err(database_error)?;
+            let mut delete_tile = transaction
+                .prepare_cached(
+                    "DELETE FROM whiteboard_strokes
+                     WHERE whiteboard = ?1 AND tile_column = ?2 AND tile_row = ?3",
+                )
+                .map_err(database_error)?;
+            for SavedWhiteboard {
+                whiteboard,
+                strokes_before,
+            } in &changes.saved_whiteboards
+            {
                 let id = whiteboard.id.0.as_bytes();
                 save_page
                     .execute(params![
@@ -1268,20 +1336,54 @@ impl PageStore for SqlitePageStore {
                         whiteboard
                             .trashed_at
                             .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
-                        Vec::<u8>::new(),
+                        whiteboard
+                            .linked_documents()
+                            .iter()
+                            .flat_map(|linked| *linked.0.as_bytes())
+                            .collect::<Vec<u8>>(),
                         None::<Vec<u8>>,
-                        Vec::<u8>::new(),
+                        whiteboard
+                            .assets()
+                            .iter()
+                            .flat_map(|asset| *asset.0.as_bytes())
+                            .collect::<Vec<u8>>(),
                         postcard::to_allocvec(&Vec::<crate::page::ViewBlock>::new())
                             .expect("an empty list can be encoded"),
                         false,
                         postcard::to_allocvec(&Vec::<TextDate>::new())
                             .expect("an empty list can be encoded"),
+                        postcard::to_allocvec(&whiteboard.document_connections())
+                            .expect("connections hold only ids and text"),
+                        postcard::to_allocvec(&whiteboard.scene_names())
+                            .expect("scene names hold only ids and text"),
                     ])
                     .map_err(database_error)?;
                 save_content
                     .execute(params![id, encode_whiteboard(whiteboard)])
                     .map_err(database_error)?;
                 index_for_search(&transaction, id, &SearchableText::of_whiteboard(whiteboard))?;
+                let nothing_saved = Strokes::default();
+                let strokes_before = match strokes_before {
+                    Some(strokes) => strokes,
+                    None => {
+                        delete_strokes
+                            .execute(params![id])
+                            .map_err(database_error)?;
+                        &nothing_saved
+                    }
+                };
+                for (tile_id, tile) in whiteboard.strokes.changes_since(strokes_before) {
+                    match tile {
+                        Some(strokes) => save_strokes.execute(params![
+                            id,
+                            tile_id.column,
+                            tile_id.row,
+                            encode_strokes(&strokes)
+                        ]),
+                        None => delete_tile.execute(params![id, tile_id.column, tile_id.row]),
+                    }
+                    .map_err(database_error)?;
+                }
             }
 
             let mut set_position = transaction
@@ -1298,6 +1400,33 @@ impl PageStore for SqlitePageStore {
         }
         transaction.commit().map_err(database_error)
     }
+}
+
+/// The strokes of a whiteboard: every tile it has.
+pub(super) fn load_strokes(
+    connection: &Connection,
+    whiteboard_id: DocumentId,
+) -> Result<Strokes, StoreError> {
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT tile_column, tile_row, content FROM whiteboard_strokes WHERE whiteboard = ?1",
+        )
+        .map_err(database_error)?;
+    let mut rows = statement
+        .query(params![whiteboard_id.0.as_bytes()])
+        .map_err(database_error)?;
+    let mut tiles = Vec::new();
+    while let Some(row) = rows.next().map_err(database_error)? {
+        let tile_id = TileId {
+            column: row.get(0).map_err(database_error)?,
+            row: row.get(1).map_err(database_error)?,
+        };
+        let content: Vec<u8> = row.get(2).map_err(database_error)?;
+        let strokes = decode_strokes(&content)
+            .map_err(|error| StoreError::DamagedPage(whiteboard_id, error))?;
+        tiles.push((tile_id, strokes));
+    }
+    Ok(Strokes::from_tiles(tiles))
 }
 
 /// The FTS5 query for `words` (from `search_words`): each word, quoted so
@@ -1536,6 +1665,8 @@ pub(super) fn document_id_from_bytes(bytes: &[u8]) -> Result<DocumentId, StoreEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::ElementId;
+    use crate::whiteboard::{Stroke, StrokePoint, StrokeTool};
 
     #[test]
     fn favourites_come_back_from_their_bytes_in_order() {
@@ -1797,7 +1928,7 @@ mod tests {
         save(&mut store, &[&page]);
         store
             .save_changes(&StoreChanges {
-                saved_whiteboards: vec![&whiteboard],
+                saved_whiteboards: vec![whole(&whiteboard)],
                 ..StoreChanges::default()
             })
             .unwrap();
@@ -1857,7 +1988,7 @@ mod tests {
         store
             .save_changes(&StoreChanges {
                 saved_pages: vec![&notes],
-                saved_whiteboards: vec![&board],
+                saved_whiteboards: vec![whole(&board)],
                 ..StoreChanges::default()
             })
             .unwrap();
@@ -1870,6 +2001,92 @@ mod tests {
             Err(StoreError::DamagedPage(id, _)) if id == board.id
         ));
         assert!(store.load_whiteboard(notes.id).is_err());
+    }
+
+    /// `whiteboard` to save whole, its strokes included.
+    fn whole(whiteboard: &Whiteboard) -> SavedWhiteboard<'_> {
+        SavedWhiteboard {
+            whiteboard,
+            strokes_before: None,
+        }
+    }
+
+    /// A stroke starting at `x`, in the tile of `x`.
+    fn stroke_at(x: f32) -> Stroke {
+        Stroke {
+            id: ElementId::new(),
+            layer: 0,
+            tool: StrokeTool::Pen,
+            color: crate::database::OptionColor::Blue,
+            width: 40,
+            started_at: 1_800_000_000_000,
+            points: vec![
+                StrokePoint::new(crate::CanvasPoint::new(x, 0.0), 0),
+                StrokePoint::new(crate::CanvasPoint::new(x + 5.5, 3.0), 9),
+            ],
+        }
+    }
+
+    #[test]
+    fn strokes_are_saved_by_tile_and_only_the_changed_tiles_are_written() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let mut board = Whiteboard::new("Sketches");
+        let near = board.add_stroke(stroke_at(10.0));
+        let far = board.add_stroke(stroke_at(9000.0));
+        board.create_scene(&[near]);
+        let save = |store: &mut SqlitePageStore, board: &Whiteboard, before: Option<&Strokes>| {
+            store
+                .save_changes(&StoreChanges {
+                    saved_whiteboards: vec![SavedWhiteboard {
+                        whiteboard: board,
+                        strokes_before: before,
+                    }],
+                    ..StoreChanges::default()
+                })
+                .unwrap();
+        };
+        save(&mut store, &board, None);
+        assert_eq!(store.load_whiteboard(board.id), Ok(Some(board.clone())));
+
+        // The far tile is damaged on purpose: saving a change of the near
+        // one must not write it.
+        store
+            .connection
+            .execute(
+                "UPDATE whiteboard_strokes SET content = x'00' WHERE tile_column > 0",
+                [],
+            )
+            .unwrap();
+        let before = board.strokes.clone();
+        board.add_stroke(stroke_at(20.0));
+        save(&mut store, &board, Some(&before));
+        assert!(store.load_whiteboard(board.id).is_err());
+
+        // Without knowing what the store holds, every tile is replaced.
+        save(&mut store, &board, None);
+        assert_eq!(store.load_whiteboard(board.id), Ok(Some(board.clone())));
+
+        // An emptied tile leaves the table, and a deleted board takes its
+        // strokes with it.
+        let before = board.strokes.clone();
+        board.remove(&[far]);
+        save(&mut store, &board, Some(&before));
+        let tiles = |store: &SqlitePageStore| -> i64 {
+            store
+                .connection
+                .query_row("SELECT count(*) FROM whiteboard_strokes", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(tiles(&store), 1);
+        store
+            .save_changes(&StoreChanges {
+                removed_documents: vec![board.id],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(tiles(&store), 0);
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::storage::{
     PageFormatError, decode_page, decode_page_repairing, decode_property_values, decode_settings,
     decode_whiteboard, encode_page, encode_property_values, encode_settings, encode_whiteboard,
 };
-use crate::whiteboard::Whiteboard;
+use crate::whiteboard::{DocumentConnection, SceneName, Strokes, Whiteboard};
 use uuid::Uuid;
 
 /// One document as the store lists it at startup: what the sidebar needs,
@@ -59,6 +59,13 @@ pub struct StoredDocument {
     pub view_blocks: Vec<ViewBlock>,
     /// For a database: whether it was made by a view block in a page.
     pub made_in_a_page: bool,
+    /// For a whiteboard: the documents its arrows join (see
+    /// [`Whiteboard::document_connections`]).
+    pub connections: Vec<DocumentConnection>,
+    /// For a whiteboard: its scenes by name (see
+    /// [`Whiteboard::scene_names`]), which pages name without loading any
+    /// board.
+    pub scenes: Vec<SceneName>,
 }
 
 impl StoredDocument {
@@ -77,11 +84,14 @@ impl StoredDocument {
             block_assets: page.block_assets(),
             view_blocks: page.view_blocks(),
             made_in_a_page: super::made_in_a_page(page),
+            connections: Vec::new(),
+            scenes: Vec::new(),
         }
     }
 
-    /// The index entry of `whiteboard`, as the store keeps it. A whiteboard
-    /// mentions nothing and has no cover, assets or view blocks yet.
+    /// The index entry of `whiteboard`, as the store keeps it. The
+    /// documents it links to are its mentions, the images and files it
+    /// shows its assets.
     pub fn of_whiteboard(whiteboard: &Whiteboard) -> Self {
         Self {
             id: whiteboard.id,
@@ -90,12 +100,14 @@ impl StoredDocument {
             title: whiteboard.title.clone(),
             icon: whiteboard.icon.clone(),
             trashed_at: whiteboard.trashed_at,
-            mentions: Vec::new(),
+            mentions: whiteboard.linked_documents(),
             reminders: Vec::new(),
             cover: None,
-            block_assets: Vec::new(),
+            block_assets: whiteboard.assets(),
             view_blocks: Vec::new(),
             made_in_a_page: false,
+            connections: whiteboard.document_connections(),
+            scenes: whiteboard.scene_names(),
         }
     }
 }
@@ -107,9 +119,9 @@ pub struct StoreChanges<'workspace> {
     /// Pages created or changed: saved whole (index entry, content and
     /// property values).
     pub saved_pages: Vec<&'workspace Page>,
-    /// Whiteboards created or changed: saved whole (index entry and
-    /// cards).
-    pub saved_whiteboards: Vec<&'workspace Whiteboard>,
+    /// Whiteboards created or changed: their index entry and their
+    /// elements are saved whole, their strokes by tile.
+    pub saved_whiteboards: Vec<SavedWhiteboard<'workspace>>,
     /// Documents deleted (with their content). Ids the store doesn't hold
     /// are ignored.
     pub removed_documents: Vec<DocumentId>,
@@ -126,6 +138,16 @@ pub struct StoreChanges<'workspace> {
     /// Images added: their id and bytes. Images never change, so an id
     /// already stored keeps its bytes.
     pub saved_assets: Vec<(AssetId, &'workspace [u8])>,
+}
+
+/// A whiteboard to save.
+#[derive(Clone, Copy, Debug)]
+pub struct SavedWhiteboard<'workspace> {
+    /// The whiteboard.
+    pub whiteboard: &'workspace Whiteboard,
+    /// Its strokes as the store holds them: only the tiles that differ are
+    /// written. `None` when that isn't known: every tile is replaced.
+    pub strokes_before: Option<&'workspace Strokes>,
 }
 
 /// Why the store could not read or write.
@@ -467,6 +489,8 @@ struct MemoryRow {
     content: Vec<u8>,
     /// `None` when the page has no property values (no row in the table).
     property_values: Option<Vec<u8>>,
+    /// A whiteboard's strokes.
+    strokes: Strokes,
     /// What the search looks at, like the `search` table.
     searchable: SearchableText,
 }
@@ -561,7 +585,7 @@ impl PageStore for MemoryPageStore {
         let Some(row) = self.rows.get(&whiteboard_id) else {
             return Ok(None);
         };
-        decode_whiteboard(&row.content)
+        decode_whiteboard(&row.content, row.strokes.clone())
             .map(Some)
             .map_err(|error| StoreError::DamagedPage(whiteboard_id, error))
     }
@@ -679,11 +703,12 @@ impl PageStore for MemoryPageStore {
                     content: encode_page(page),
                     property_values: (!page.properties.entries().is_empty())
                         .then(|| encode_property_values(&page.properties)),
+                    strokes: Strokes::default(),
                     searchable: SearchableText::of_page(page),
                 },
             );
         }
-        for whiteboard in &changes.saved_whiteboards {
+        for SavedWhiteboard { whiteboard, .. } in &changes.saved_whiteboards {
             let position = self.rows.get(&whiteboard.id).map_or(0, |row| row.position);
             self.rows.insert(
                 whiteboard.id,
@@ -692,6 +717,7 @@ impl PageStore for MemoryPageStore {
                     position,
                     content: encode_whiteboard(whiteboard),
                     property_values: None,
+                    strokes: whiteboard.strokes.clone(),
                     searchable: SearchableText::of_whiteboard(whiteboard),
                 },
             );
@@ -738,7 +764,10 @@ mod tests {
         board.place_document_card(DocumentId::new(), crate::CanvasPoint::new(10.0, 20.0));
         store
             .save_changes(&StoreChanges {
-                saved_whiteboards: vec![&board],
+                saved_whiteboards: vec![SavedWhiteboard {
+                    whiteboard: &board,
+                    strokes_before: None,
+                }],
                 ..StoreChanges::default()
             })
             .unwrap();

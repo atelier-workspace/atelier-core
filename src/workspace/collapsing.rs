@@ -21,9 +21,11 @@ use std::ops::Range;
 
 use super::{DocumentKind, Workspace};
 use crate::block::{Block, BlockKind};
-use crate::ids::DocumentId;
+use crate::ids::{DocumentId, ElementId};
 use crate::page::Page;
-use crate::whiteboard::{WhiteboardCard, WhiteboardCardKind};
+use crate::whiteboard::{
+    CanvasRect, DOCUMENT_CARD_SIZE, DocumentCard, ElementKind, WhiteboardElement,
+};
 
 impl Workspace {
     /// "Collapse to page" on selected blocks of `page_id`: the group of
@@ -131,8 +133,8 @@ impl Workspace {
     ///
     /// assert_eq!(workspace.info(board).unwrap().children, [cities]);
     /// assert_eq!(workspace.info(cities).unwrap().children, [kyoto, osaka]);
-    /// let card = &workspace.whiteboard(board).unwrap().cards[0];
-    /// assert_eq!(card.position, CanvasPoint::new(40.0, 0.0));
+    /// let card = &workspace.whiteboard(board).unwrap().elements[0];
+    /// assert_eq!(card.frame.origin, CanvasPoint::new(40.0, 0.0));
     /// ```
     pub fn collapse_cards_to_page(
         &mut self,
@@ -160,7 +162,7 @@ impl Workspace {
             return None;
         }
         let first_index = board.card_of(in_card_order[0])?;
-        let first_position = board.cards[first_index].position;
+        let first_position = board.elements[first_index].frame.origin;
         if !in_card_order
             .iter()
             .all(|&document_id| self.load(document_id))
@@ -178,22 +180,23 @@ impl Workspace {
                 .map(|&document| Block::new(BlockKind::Page { page: document }, "")),
         );
         self.edit_whiteboard(whiteboard_id, |board| {
-            board.cards.retain(|card| {
-                card.document()
-                    .is_none_or(|document| !in_card_order.contains(&document))
-            });
-            // The cards before the first one are all still there: it keeps
-            // its rank.
-            let rank = first_index.min(board.cards.len());
-            board.cards.insert(
-                rank,
-                WhiteboardCard {
-                    position: first_position,
-                    kind: WhiteboardCardKind::Document {
-                        document: new_page_id,
-                    },
-                },
+            let collapsed: Vec<ElementId> = board
+                .elements
+                .iter()
+                .filter(|element| {
+                    element
+                        .document()
+                        .is_some_and(|document| in_card_order.contains(&document))
+                })
+                .map(|element| element.id)
+                .collect();
+            let mut card = WhiteboardElement::new(
+                ElementKind::Document(DocumentCard::new(new_page_id)),
+                CanvasRect::new(first_position, DOCUMENT_CARD_SIZE),
             );
+            card.layer = board.elements[first_index].layer;
+            board.elements.insert(first_index, card);
+            board.remove(&collapsed);
         })?;
         self.remember_before_change(new_page_id);
         self.add_loaded_page(new_page);
@@ -376,8 +379,8 @@ mod tests {
         assert_eq!(workspace.info(new_page).unwrap().children, [osaka, nara]);
         assert_eq!(workspace.info(osaka).unwrap().parent, Some(new_page));
         assert_eq!(workspace.info(board).unwrap().children, [kyoto, new_page]);
-        let card = &workspace.whiteboard(board).unwrap().cards[1];
-        assert_eq!(card.position, CanvasPoint::new(300.0, 0.0));
+        let card = &workspace.whiteboard(board).unwrap().elements[1];
+        assert_eq!(card.frame.origin, CanvasPoint::new(300.0, 0.0));
         assert_eq!(workspace.validate(), Ok(()));
     }
 

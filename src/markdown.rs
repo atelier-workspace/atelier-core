@@ -15,6 +15,7 @@
 //! | To-do | `- [ ] text`, `- [x] text` |
 //! | Quote | `> text` |
 //! | Divider | `---` (`***` and `___` are read too) |
+//! | Table | `\| a \| b \|` lines, the second one `\|---\|---\|`; a table without a heading has an empty one |
 //! | Code | lines between two ```` ``` ```` fences (a language after the first one is ignored for now) |
 //!
 //! Markdown has no toggle nor callout: a toggle is written as a bulleted
@@ -22,6 +23,10 @@
 //! inside Atelier loses nothing: the clipboard also carries the blocks
 //! themselves (see the `clipboard` module). Page blocks are left out: a
 //! sub-page has one place.
+//!
+//! The cells of a table are plain text: a `|` is escaped and a line break
+//! is written `<br>`. Styles read in a cell are left out, the address of a
+//! link kept after its text.
 //!
 //! Text styles are written inline (ADR 0013): `**bold**`, `*italic*`,
 //! `~~struck~~`, `` `code` ``, `[link](https://…)`, and read back the same
@@ -39,9 +44,10 @@
 //! dates, only that text.
 
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
-use crate::ids::DocumentId;
+use crate::ids::{DocumentId, SceneId};
 use crate::internal_link::is_internal_address;
 use crate::page::Page;
+use crate::text_table::TextTable;
 
 /// Writes blocks as Markdown, one line per block. The shallowest blocks
 /// are not indented.
@@ -86,6 +92,11 @@ pub(crate) enum ObjectLine {
 pub(crate) trait MarkdownLinks {
     /// A mention of `page`, in the text.
     fn mention(&self, page: DocumentId) -> String;
+    /// A scene of `whiteboard`, in the text: by default, a mention of the
+    /// board.
+    fn scene(&self, whiteboard: DocumentId, _scene: SceneId) -> String {
+        self.mention(whiteboard)
+    }
     /// The line of a block showing something else.
     fn object_line(&self, block: &Block) -> ObjectLine;
     /// What a line break inside a block's text (Shift+Enter) becomes.
@@ -142,7 +153,13 @@ pub(crate) fn blocks_to_markdown_with(blocks: &[Block], links: &dyn MarkdownLink
     // Where each written block's lines start, and whether it is a list
     // item.
     let mut block_starts: Vec<(usize, bool)> = Vec::with_capacity(blocks.len());
+    let mut follows_table = false;
     for block in blocks {
+        // Only an empty line ends a table: two of them would be read as one.
+        if std::mem::replace(&mut follows_table, block.table.is_some()) && !links.separates_blocks()
+        {
+            lines.push(String::new());
+        }
         let depth = block.depth - shallowest;
         let is_list_item = matches!(
             block.kind,
@@ -176,6 +193,15 @@ pub(crate) fn blocks_to_markdown_with(blocks: &[Block], links: &dyn MarkdownLink
         next_numbers.resize(depth + 1, 1);
         let indentation = "  ".repeat(depth);
         block_starts.push((lines.len(), is_list_item));
+        if let Some(table) = &block.table {
+            next_numbers[depth] = 1;
+            lines.extend(
+                table_lines(table)
+                    .into_iter()
+                    .map(|line| format!("{indentation}{line}")),
+            );
+            continue;
+        }
         if block.kind == BlockKind::Equation {
             next_numbers[depth] = 1;
             lines.push(format!("{indentation}$$"));
@@ -247,6 +273,7 @@ pub(crate) fn blocks_to_markdown_with(blocks: &[Block], links: &dyn MarkdownLink
             | BlockKind::Image { .. }
             | BlockKind::File { .. }
             | BlockKind::Equation
+            | BlockKind::Table
             | BlockKind::Code => String::new(),
         };
         if block.kind != BlockKind::Numbered {
@@ -336,6 +363,26 @@ pub fn blocks_from_markdown(markdown: &str) -> Vec<Block> {
             blocks.push(Block::new(BlockKind::Equation, latex_lines.join("\n")).at_depth(depth));
             continue;
         }
+        if content.contains('|') && lines.clone().next().is_some_and(is_table_rule) {
+            lines.next();
+            let mut rows = vec![table_row_cells(content)];
+            while let Some(row) = lines.clone().next().filter(|row| row.contains('|')) {
+                rows.push(table_row_cells(&row.replace(INLINE_OBJECT_CHARACTER, "")));
+                lines.next();
+            }
+            for row in &mut rows {
+                for cell in row {
+                    let (text, marks) = text_and_styles(cell);
+                    *cell = plain_text_of_cell(&text, &marks, &|_| None);
+                }
+            }
+            blocks.extend(
+                tables_from_markdown_rows(rows)
+                    .into_iter()
+                    .map(|table| Block::of_table(table).at_depth(depth)),
+            );
+            continue;
+        }
         let (kind, marked_text) = kind_and_text(content);
         let (text, marks) = if kind.holds_styles() {
             text_and_styles(&marked_text)
@@ -354,6 +401,109 @@ pub fn blocks_from_markdown(markdown: &str) -> Vec<Block> {
     page.blocks.split_off(1)
 }
 
+/// A table's lines in Markdown. Markdown tables always have a heading: a
+/// table without one gets an empty one.
+pub(crate) fn table_lines(table: &TextTable) -> Vec<String> {
+    let line = |cells: &[String]| {
+        let cells: Vec<String> = cells.iter().map(|cell| table_cell(cell)).collect();
+        format!("| {} |", cells.join(" | "))
+    };
+    let column_count = table.column_count();
+    let mut rows = table.rows().iter();
+    let heading = if table.has_header {
+        rows.next().map(|cells| line(cells)).unwrap_or_default()
+    } else {
+        line(&vec![String::new(); column_count])
+    };
+    let mut lines = vec![heading, format!("|{}", " --- |".repeat(column_count))];
+    lines.extend(rows.map(|cells| line(cells)));
+    lines
+}
+
+/// A cell of a Markdown table: `|` escaped, line breaks as `<br>`.
+pub(crate) fn table_cell(text: &str) -> String {
+    text.replace('|', "\\|").replace('\n', "<br>")
+}
+
+/// The cells of a line of a Markdown table, what [`table_cell`] wrote put
+/// back.
+pub(crate) fn table_row_cells(line: &str) -> Vec<String> {
+    /// Stands for an escaped `|` while the line is cut at the others.
+    const ESCAPED_BAR: &str = "\u{1}";
+    let line = line.trim().replace("\\|", ESCAPED_BAR);
+    let line = line.strip_prefix('|').unwrap_or(&line);
+    let line = line.strip_suffix('|').unwrap_or(line);
+    line.split('|')
+        .map(|cell| {
+            cell.trim()
+                .replace(ESCAPED_BAR, "|")
+                .replace("<br/>", "\n")
+                .replace("<br />", "\n")
+                .replace("<br>", "\n")
+        })
+        .collect()
+}
+
+/// Whether a line separates the heading of a Markdown table from its rows
+/// (`|---|:---:|`).
+pub(crate) fn is_table_rule(line: &str) -> bool {
+    line.contains('-')
+        && line.contains('|')
+        && line
+            .chars()
+            .all(|character| matches!(character, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+/// The tables made of the rows of a Markdown table, its heading first: an
+/// empty heading is how a table without one is written.
+pub(crate) fn tables_from_markdown_rows(mut rows: Vec<Vec<String>>) -> Vec<TextTable> {
+    let has_header = rows
+        .first()
+        .is_some_and(|heading| heading.iter().any(|cell| !cell.is_empty()));
+    if !has_header && rows.len() > 1 {
+        rows.remove(0);
+    }
+    TextTable::from_rows(rows, has_header)
+}
+
+/// A styled text as the plain text of a table's cell: its styles go, the
+/// address of a web link follows its text, an equation becomes its source, a
+/// date its ISO form and a mention the title `title_of` gives.
+pub(crate) fn plain_text_of_cell(
+    text: &str,
+    marks: &[TextMark],
+    title_of: &dyn Fn(DocumentId) -> Option<String>,
+) -> String {
+    let mut plain = text.to_string();
+    // From the end, so the marks still to read don't move.
+    let mut from_the_end: Vec<&TextMark> = marks.iter().collect();
+    from_the_end.sort_by_key(|mark| {
+        let end = std::cmp::Reverse(mark.range.end);
+        (end, mark.style.is_inline_object())
+    });
+    for mark in from_the_end {
+        if plain.get(mark.range.clone()).is_none() {
+            continue;
+        }
+        match &mark.style {
+            TextStyle::Link { url }
+                if !is_internal_address(url) && text.get(mark.range.clone()) != Some(url) =>
+            {
+                plain.insert_str(mark.range.end, &format!(" ({url})"));
+            }
+            style if style.is_inline_object() => {
+                let written = match style.mentioned_page() {
+                    Some(document) => title_of(document),
+                    None => style.text_without_object(),
+                };
+                plain.replace_range(mark.range.clone(), &written.unwrap_or_default());
+            }
+            _ => {}
+        }
+    }
+    plain
+}
+
 /// The Markdown markers that open and close a style: `None` for underline
 /// (Markdown has none).
 fn style_markers(style: &TextStyle) -> Option<(String, String)> {
@@ -370,7 +520,8 @@ fn style_markers(style: &TextStyle) -> Option<(String, String)> {
         TextStyle::Underline
         | TextStyle::Mention { .. }
         | TextStyle::Equation { .. }
-        | TextStyle::Date { .. } => None,
+        | TextStyle::Date { .. }
+        | TextStyle::Scene { .. } => None,
     }
 }
 
@@ -382,6 +533,7 @@ fn with_inline_objects(line: &str, marks: &[TextMark], links: &dyn MarkdownLinks
         TextStyle::Mention { page } => Some(links.mention(*page)),
         TextStyle::Equation { latex } => Some(format!("${latex}$")),
         TextStyle::Date { date } => Some(date.to_string()),
+        TextStyle::Scene { whiteboard, scene } => Some(links.scene(*whiteboard, *scene)),
         _ => None,
     });
     line.chars()
@@ -1212,5 +1364,62 @@ mod tests {
                 (BlockKind::Equation, "e^{i\\pi} + 1 = 0\n\\text{again}", 0),
             ]
         );
+    }
+
+    /// A 2 by 2 table holding `cells`, row after row.
+    fn table_of(cells: [&str; 4], has_header: bool) -> Block {
+        let rows = cells
+            .chunks(2)
+            .map(|row| row.iter().map(ToString::to_string).collect());
+        let mut tables = TextTable::from_rows(rows.collect(), has_header);
+        Block::of_table(tables.remove(0))
+    }
+
+    #[test]
+    fn a_table_is_written_and_read_back_with_its_heading_or_without() {
+        let with_heading = table_of(["Place", "Day", "a | b", "1\n2"], true);
+        let written = blocks_to_markdown(std::slice::from_ref(&with_heading));
+        assert_eq!(
+            written,
+            "| Place | Day |\n| --- | --- |\n| a \\| b | 1<br>2 |"
+        );
+        let without_heading = table_of(["a", "b", "c", ""], false);
+        for table in [with_heading, without_heading] {
+            let written = blocks_to_markdown(std::slice::from_ref(&table));
+            let read = blocks_from_markdown(&written);
+            assert_eq!(read.len(), 1, "{written}");
+            assert_eq!(read[0].table, table.table);
+        }
+    }
+
+    #[test]
+    fn two_tables_in_a_row_and_the_text_after_stay_apart() {
+        let blocks = [
+            table_of(["a", "b", "c", "d"], true),
+            table_of(["e", "f", "g", "h"], false).at_depth(0),
+            Block::new(BlockKind::Paragraph, "this | that"),
+        ];
+        let read = blocks_from_markdown(&blocks_to_markdown(&blocks));
+        assert_eq!(read.len(), 3);
+        for (read, block) in read.iter().zip(&blocks) {
+            assert_eq!((read.kind, &read.table), (block.kind, &block.table));
+        }
+    }
+
+    #[test]
+    fn a_table_pasted_under_a_list_item_is_its_child_and_loses_its_styles() {
+        let read =
+            blocks_from_markdown("- Trip\n  a | b\n  ---|---\n  **c** | [d](https://example.org)");
+        assert_eq!((read[1].kind, read[1].depth), (BlockKind::Table, 1));
+        let table = read[1].table.as_ref().unwrap();
+        assert_eq!(table.rows(), [["a", "b"], ["c", "d (https://example.org)"]]);
+    }
+
+    #[test]
+    fn a_line_with_a_bar_is_not_a_table() {
+        for text in ["this | that", "this | that\nand | then", "|---|"] {
+            let read = blocks_from_markdown(text);
+            assert!(read.iter().all(|block| block.table.is_none()), "{text}");
+        }
     }
 }

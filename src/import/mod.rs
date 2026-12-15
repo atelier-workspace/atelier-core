@@ -119,6 +119,15 @@ impl ImportedTree {
             .iter()
             .find(|document| document.source_id == source_id)
     }
+
+    /// The title of the document that becomes `id`, for a mention written
+    /// as text.
+    pub(crate) fn title_of(&self, id: DocumentId) -> Option<String> {
+        self.documents
+            .iter()
+            .find(|document| document.id == id)
+            .map(|document| document.title.clone())
+    }
 }
 
 /// Why an import can't go on. Shown to the user: each reads as a sentence.

@@ -887,7 +887,7 @@ fn excerpt_of(workspace: &Workspace, page: DocumentId, block: BlockId) -> Option
 /// Puts a card for each of `documents` on the board, in rows under the cards
 /// it already has.
 fn place_cards(board: &mut Whiteboard, documents: &[DocumentId]) {
-    let positions = board.cards.iter().map(|card| card.position);
+    let positions = board.elements.iter().map(|element| element.frame.origin);
     let start = positions
         .reduce(|corner, position| {
             CanvasPoint::new(corner.x.min(position.x), corner.y.max(position.y))

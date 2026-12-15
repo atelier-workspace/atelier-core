@@ -131,7 +131,7 @@ impl Workspace {
     /// let kyoto = workspace.create_page("Kyoto");
     /// let spot = CanvasPoint::new(200.0, 80.0);
     /// assert!(workspace.move_page_onto_whiteboard(kyoto, board, spot));
-    /// assert_eq!(workspace.whiteboard(board).unwrap().cards[0].position, spot);
+    /// assert_eq!(workspace.whiteboard(board).unwrap().elements[0].frame.origin, spot);
     /// ```
     pub fn move_page_onto_whiteboard(
         &mut self,
@@ -352,7 +352,12 @@ mod tests {
         let board = workspace.create_whiteboard("Ideas");
         let spot = CanvasPoint::new(300., 120.);
         assert!(workspace.move_page_onto_whiteboard(kyoto, board, spot));
-        assert_eq!(workspace.whiteboard(board).unwrap().cards[0].position, spot);
+        assert_eq!(
+            workspace.whiteboard(board).unwrap().elements[0]
+                .frame
+                .origin,
+            spot
+        );
         assert_eq!(texts_and_links(&workspace, trip), ["a", "b"]);
         assert_eq!(workspace.validate(), Ok(()));
     }

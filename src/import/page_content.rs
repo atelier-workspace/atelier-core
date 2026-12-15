@@ -24,6 +24,8 @@ use super::{
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::dates::{CalendarDate, TimeOfDay};
 use crate::ids::DocumentId;
+use crate::markdown::plain_text_of_cell;
+use crate::text_table::TextTable;
 
 /// The content of one page of an export, ready for the writer.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +80,10 @@ pub enum ImportedBlock {
         views: Vec<ImportedView>,
     },
 }
+
+/// The report's note for a table whose cells had styles, links or
+/// mentions: Atelier's cells are plain text (ADR 0074).
+pub(crate) const TABLE_STYLES_NOTE: &str = "the cells of tables became plain text";
 
 /// The report's note for a page with comments.
 pub(crate) const COMMENTS_NOTE: &str = "comments were not imported";
@@ -451,15 +457,32 @@ impl PageReader<'_> {
         }
     }
 
-    /// A simple table: a bulleted line per row, its cells separated by
-    /// " | ", until Atelier has tables.
+    /// A simple table, with a heading when its first row is made of
+    /// heading cells only (one heading cell a row is a heading column).
     fn read_simple_table(&mut self, table: ElementRef, depth: usize) {
-        self.note("simple tables became bulleted lists, a line per row");
+        let mut has_header = false;
+        let mut has_styles = false;
+        let mut rows = Vec::new();
         for row in descendants(table).filter(|row| row.value().name() == "tr") {
-            let cells: Vec<String> = child_elements(row)
-                .map(|cell| text_of(cell).trim().to_string())
-                .collect();
-            self.push_text_block(BlockKind::Bulleted, cells.join(" | "), Vec::new(), depth);
+            if rows.is_empty() {
+                let mut cells = child_elements(row).peekable();
+                has_header =
+                    cells.peek().is_some() && cells.all(|cell| cell.value().name() == "th");
+            }
+            let mut cells = Vec::new();
+            for cell in child_elements(row) {
+                let (text, marks) = self.inline_content(cell, BlockKind::Paragraph);
+                has_styles |= !marks.is_empty();
+                let text = plain_text_of_cell(&text, &marks, &|id| self.tree.title_of(id));
+                cells.push(text.trim().to_string());
+            }
+            rows.push(cells);
+        }
+        for table in TextTable::from_rows(rows, has_header) {
+            self.push_ready(Block::of_table(table).at_depth(depth));
+        }
+        if has_styles {
+            self.note_on_last(TABLE_STYLES_NOTE);
         }
     }
 
@@ -996,5 +1019,26 @@ mod tests {
         assert_eq!(percent_decode("d%20e%C3%A9.png"), "d eé.png");
         assert_eq!(date_of("2025-03-24"), CalendarDate::new(2025, 3, 24));
         assert_eq!(date_of("not a date"), None);
+    }
+
+    #[test]
+    fn a_simple_table_keeps_its_cells_and_its_heading() {
+        let (page, _) = read_body(
+            r#"<table class="simple-table"><thead class="simple-table-header"><tr><th>Place</th><th>Day</th></tr></thead><tbody><tr><td>Kyoto<br/>Gion</td><td><strong>1</strong></td></tr></tbody></table><table class="simple-table"><tbody><tr><th>a</th><td>b</td></tr></tbody></table>"#,
+        );
+        let tables: Vec<&TextTable> = page
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                ImportedBlock::Ready(block) => block.table.as_ref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].rows(), [["Place", "Day"], ["Kyoto\nGion", "1"]]);
+        assert!(tables[0].has_header);
+        assert!(!tables[1].has_header, "a heading column only");
+        assert_eq!(page.notes.len(), 1);
+        assert_eq!(page.notes[0].message, TABLE_STYLES_NOTE);
     }
 }
