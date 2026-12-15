@@ -75,7 +75,10 @@ mod workspace;
 #[cfg(test)]
 mod test_support;
 
-pub use block::{Block, BlockFont, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
+pub use block::{
+    Block, BlockFont, BlockKind, EmbedAlign, EmbedFrame, INLINE_OBJECT_CHARACTER, TextMark,
+    TextStyle,
+};
 pub use caret::Caret;
 pub use clipboard::{decode_blocks, decode_board_clip, encode_blocks, encode_board_clip};
 pub use crypto::{

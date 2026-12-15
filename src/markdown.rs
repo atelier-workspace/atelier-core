@@ -174,6 +174,7 @@ pub(crate) fn blocks_to_markdown_with(blocks: &[Block], links: &dyn MarkdownLink
                 | BlockKind::DatabaseView { .. }
                 | BlockKind::Image { .. }
                 | BlockKind::File { .. }
+                | BlockKind::WhiteboardEmbed { .. }
         );
         if shows_object {
             match links.object_line(block) {
@@ -274,6 +275,7 @@ pub(crate) fn blocks_to_markdown_with(blocks: &[Block], links: &dyn MarkdownLink
             | BlockKind::File { .. }
             | BlockKind::Equation
             | BlockKind::Table
+            | BlockKind::WhiteboardEmbed { .. }
             | BlockKind::Code => String::new(),
         };
         if block.kind != BlockKind::Numbered {

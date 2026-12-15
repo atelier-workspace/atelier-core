@@ -14,6 +14,7 @@
 //! - `groups`: several selected blocks at once (delete, duplicate, move,
 //!   indent, "Turn into…");
 //! - `appearance`: the page's icon and cover;
+//! - `whiteboard_embeds`: previews of whiteboards and scenes (ADR 0078);
 //! - `invariants`: the rules a page always respects, and how to check them.
 
 mod appearance;
@@ -29,6 +30,7 @@ mod mentions;
 mod styles;
 mod tables;
 mod tree;
+mod whiteboard_embeds;
 
 pub use appearance::{COVER_POSITION_MAX, CoverPattern, PageCover, PageIcon};
 pub use database_views::ViewBlock;

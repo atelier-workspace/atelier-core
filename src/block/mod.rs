@@ -7,9 +7,11 @@
 //! `kind`; how styles follow the text lives in `marks`; rules that involve
 //! several blocks (splitting, merging) belong to the page.
 
+mod embed;
 mod kind;
 pub(crate) mod marks;
 
+pub use embed::{EmbedAlign, EmbedFrame};
 pub use kind::BlockKind;
 pub use marks::{INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 

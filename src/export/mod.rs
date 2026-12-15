@@ -343,6 +343,7 @@ impl ExportJob {
             match block.kind {
                 BlockKind::Page { page } => mentioned.push(page),
                 BlockKind::DatabaseView { database } => mentioned.push(database),
+                BlockKind::WhiteboardEmbed { whiteboard, .. } => mentioned.push(whiteboard),
                 BlockKind::Image { image } => attachments.push((image, None)),
                 BlockKind::File { file, .. } => attachments.push((file, Some(block.text.clone()))),
                 _ => {}

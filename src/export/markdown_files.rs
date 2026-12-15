@@ -353,9 +353,11 @@ impl MarkdownLinks for ExportLinks<'_> {
     fn object_line(&self, block: &Block) -> ObjectLine {
         use crate::block::BlockKind;
         match block.kind {
-            BlockKind::Page { page } | BlockKind::DatabaseView { database: page } => {
-                ObjectLine::Line(document_link(self.links, page))
-            }
+            BlockKind::Page { page }
+            | BlockKind::DatabaseView { database: page }
+            | BlockKind::WhiteboardEmbed {
+                whiteboard: page, ..
+            } => ObjectLine::Line(document_link(self.links, page)),
             BlockKind::Image { image } => match self.links.attachment(image) {
                 Some(link) => ObjectLine::Line(format!("![]({link})")),
                 None => ObjectLine::LeftOut,
