@@ -176,6 +176,7 @@ impl Page {
             | BlockKind::DatabaseView { .. }
             | BlockKind::Image { .. }
             | BlockKind::File { .. }
+            | BlockKind::WhiteboardEmbed { .. }
             | BlockKind::Table => None,
             // Lines of code can't go into a paragraph: only an empty code
             // block turns back into text.

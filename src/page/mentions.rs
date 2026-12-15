@@ -9,7 +9,7 @@
 //! workspace's index ([`Page::mentioned_pages`]), for the backlinks.
 
 use super::Page;
-use crate::block::TextStyle;
+use crate::block::{BlockKind, TextStyle};
 use crate::caret::Caret;
 use crate::ids::{DocumentId, SceneId};
 
@@ -35,8 +35,10 @@ impl Page {
 
     /// Removes every mention of the `deleted` pages from the text: the
     /// workspace calls it when pages are deleted for good. The text around
-    /// each mention stays as it was.
+    /// each mention stays as it was. The previews of the deleted whiteboards
+    /// go too.
     pub fn remove_mentions_of(&mut self, deleted: &[DocumentId]) {
+        self.remove_embeds_of(deleted);
         for block_index in 0..self.blocks.len() {
             let removed: Vec<_> = self.blocks[block_index]
                 .marks
@@ -60,6 +62,12 @@ impl Page {
     pub fn mentioned_pages(&self) -> Vec<DocumentId> {
         let mut mentioned = Vec::new();
         for block in &self.blocks {
+            // A whiteboard preview counts as a mention of its board.
+            if let BlockKind::WhiteboardEmbed { whiteboard, .. } = block.kind
+                && !mentioned.contains(&whiteboard)
+            {
+                mentioned.push(whiteboard);
+            }
             for mark in &block.marks {
                 if let Some(page) = mark.style.mentioned_page()
                     && !mentioned.contains(&page)

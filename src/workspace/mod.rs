@@ -60,6 +60,7 @@ mod settings;
 mod store;
 mod trash;
 mod versions;
+mod whiteboard_embeds;
 mod whiteboards;
 
 pub(crate) use assets::ReadStoredAssets;

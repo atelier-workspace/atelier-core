@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AssetId, DocumentId};
+use super::EmbedFrame;
+use crate::ids::{AssetId, DocumentId, SceneId};
 
 /// The type of a block.
 ///
@@ -124,6 +125,20 @@ pub enum BlockKind {
     /// its own: its cells are typed in one by one. Added last: saved pages
     /// keep the other types' numbers.
     Table,
+    /// A live preview of a whiteboard, or of one of its scenes, in a frame
+    /// of the page (ADR 0078). Like a view block it is not the board's
+    /// link: deleting the block never touches the board. It counts as a
+    /// mention of its board, for the backlinks. Holds no text. Added last:
+    /// saved pages keep the other types' numbers.
+    WhiteboardEmbed {
+        /// The whiteboard shown.
+        whiteboard: DocumentId,
+        /// The scene framed, or `None` for the whole board. A scene that
+        /// is gone shows the whole board.
+        scene: Option<SceneId>,
+        /// Where the frame sits and how big it is.
+        frame: EmbedFrame,
+    },
 }
 
 impl BlockKind {
@@ -184,6 +199,7 @@ impl BlockKind {
             BlockKind::ToggleHeading3 { .. } => "Toggle heading 3",
             BlockKind::ToggleHeading4 { .. } => "Toggle heading 4",
             BlockKind::Table => "Table",
+            BlockKind::WhiteboardEmbed { .. } => "Whiteboard preview",
         }
     }
 
@@ -215,6 +231,7 @@ impl BlockKind {
             BlockKind::ToggleHeading3 { .. } => "toggle h3 heading collapse fold",
             BlockKind::ToggleHeading4 { .. } => "toggle h4 heading collapse fold",
             BlockKind::Table => "simple table grid cells rows columns",
+            BlockKind::WhiteboardEmbed { .. } => "whiteboard preview embed scene canvas",
         }
     }
 
@@ -246,7 +263,8 @@ impl BlockKind {
             | BlockKind::ToggleHeading2 { .. }
             | BlockKind::ToggleHeading3 { .. }
             | BlockKind::ToggleHeading4 { .. }
-            | BlockKind::Table => None,
+            | BlockKind::Table
+            | BlockKind::WhiteboardEmbed { .. } => None,
         }
     }
 
@@ -284,6 +302,7 @@ impl BlockKind {
                 | BlockKind::Image { .. }
                 | BlockKind::File { .. }
                 | BlockKind::Table
+                | BlockKind::WhiteboardEmbed { .. }
         )
     }
 
@@ -392,13 +411,15 @@ impl BlockKind {
     }
 
     /// Whether only the [`Workspace`](crate::Workspace) makes blocks of this
-    /// type, as they need a document: a page block (its sub-page) and a
-    /// database view (its database). The page never turns a block into
-    /// one, nor inserts one.
+    /// type, as they need a document: a page block (its sub-page), a
+    /// database view (its database) and a whiteboard preview (its board).
+    /// The page never turns a block into one, nor inserts one.
     pub fn needs_a_document(self) -> bool {
         matches!(
             self,
-            BlockKind::Page { .. } | BlockKind::DatabaseView { .. }
+            BlockKind::Page { .. }
+                | BlockKind::DatabaseView { .. }
+                | BlockKind::WhiteboardEmbed { .. }
         )
     }
 

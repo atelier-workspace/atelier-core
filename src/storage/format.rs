@@ -988,6 +988,11 @@ mod tests {
             BlockKind::ToggleHeading3 { open: true },
             BlockKind::ToggleHeading4 { open: false },
             BlockKind::Table,
+            BlockKind::WhiteboardEmbed {
+                whiteboard: crate::ids::DocumentId::new(),
+                scene: Some(crate::ids::SceneId::new()),
+                frame: crate::block::EmbedFrame::default(),
+            },
         ];
         kinds
             .into_iter()
@@ -1017,6 +1022,7 @@ mod tests {
                     BlockKind::ToggleHeading3 { .. } => 21,
                     BlockKind::ToggleHeading4 { .. } => 22,
                     BlockKind::Table => 23,
+                    BlockKind::WhiteboardEmbed { .. } => 24,
                 };
                 (kind, saved_number)
             })

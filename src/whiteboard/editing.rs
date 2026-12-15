@@ -312,6 +312,21 @@ impl Whiteboard {
             .reduce(CanvasRect::union)
     }
 
+    /// The rectangle holding everything on the board (elements and
+    /// strokes), `None` for an empty board: what a preview of the whole
+    /// board frames.
+    pub fn content_bounds(&self) -> Option<CanvasRect> {
+        let everything: HashSet<ElementId> = self
+            .elements
+            .iter()
+            .map(|element| element.id)
+            .chain(self.strokes.iter().map(|stroke| stroke.id))
+            .collect();
+        self.all_bounds_of(&everything)
+            .flatten()
+            .reduce(CanvasRect::union)
+    }
+
     /// The bounds of each thing of `ids` the board has (`None` for an
     /// arrow without a path). Goes over the board once, whatever the number
     /// of ids: a board may have thousands of strokes, all selected.
@@ -1015,6 +1030,17 @@ mod tests {
         board.remove(&[left, other]);
         assert!(board.element(lost).is_none());
         assert_eq!(board.validate(), Ok(()));
+    }
+
+    #[test]
+    fn the_content_bounds_hold_elements_and_strokes_and_nothing_for_an_empty_board() {
+        let mut board = Whiteboard::new("Plan");
+        assert_eq!(board.content_bounds(), None);
+        add_square(&mut board, 0.0, 0.0);
+        let stroke = add_stroke(&mut board, 500.0, 500.0);
+        let bounds = board.content_bounds().unwrap();
+        assert!(bounds.contains_rect(board.bounds_of(stroke).unwrap()));
+        assert!(bounds.contains_rect(rect(0.0, 0.0, 100.0, 100.0)));
     }
 
     #[test]

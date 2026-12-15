@@ -58,6 +58,9 @@ pub enum InvariantError {
     /// The block at this index is a table without its cells (or with
     /// broken ones), or another block holding a table (ADR 0074).
     InvalidTable(usize),
+    /// The block at this index is a whiteboard preview whose frame is
+    /// outside the limits (ADR 0078).
+    InvalidEmbedFrame(usize),
 }
 
 impl fmt::Display for InvariantError {
@@ -102,6 +105,10 @@ impl fmt::Display for InvariantError {
             InvariantError::MisplacedViews(index) => write!(
                 formatter,
                 "block {index} has views but is not a database view, or is one without views"
+            ),
+            InvariantError::InvalidEmbedFrame(index) => write!(
+                formatter,
+                "block {index} is a whiteboard preview with a frame outside the limits"
             ),
             InvariantError::InvalidTable(index) => write!(
                 formatter,
@@ -168,6 +175,11 @@ impl Page {
             };
             if !table_is_valid {
                 return Err(InvariantError::InvalidTable(index));
+            }
+            if let BlockKind::WhiteboardEmbed { frame, .. } = block.kind
+                && !frame.is_valid()
+            {
+                return Err(InvariantError::InvalidEmbedFrame(index));
             }
             let deepest_allowed = match index.checked_sub(1).map(|above| &self.blocks[above]) {
                 None => 0,

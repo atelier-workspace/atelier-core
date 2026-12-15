@@ -92,6 +92,7 @@ pub(super) fn excerpt(block: &Block) -> String {
             BlockKind::Divider => "a divider",
             BlockKind::Table => "a table",
             BlockKind::Page { .. } => "a sub-page",
+            BlockKind::WhiteboardEmbed { .. } => "a whiteboard preview",
             _ => "this block",
         }
         .to_string();

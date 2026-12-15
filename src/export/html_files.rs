@@ -332,6 +332,10 @@ fn blocks_html(blocks: &[Block], links: &FileLinks) -> String {
                 "<p class=\"block database-view\"{style}>{}</p>",
                 document_link(links, database)
             ),
+            BlockKind::WhiteboardEmbed { whiteboard, .. } => format!(
+                "<p class=\"block whiteboard-preview\"{style}>{}</p>",
+                document_link(links, whiteboard)
+            ),
             BlockKind::Table => match &block.table {
                 Some(table) => format!(
                     "<table class=\"block text-table\"{style}>\n{}</table>",
