@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::page::InvariantError;
+use crate::whiteboard::WhiteboardError;
 
 /// Why a document could not be read from, or written to, its Loro copy.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +27,8 @@ pub(crate) enum CrdtError {
     Damaged(String),
     /// The merged page breaks a rule that reading can't repair.
     InvalidPage(InvariantError),
+    /// The merged whiteboard breaks a rule that reading can't repair.
+    InvalidWhiteboard(WhiteboardError),
 }
 
 impl fmt::Display for CrdtError {
@@ -42,6 +45,12 @@ impl fmt::Display for CrdtError {
             CrdtError::Damaged(reason) => write!(formatter, "the sync data is damaged: {reason}"),
             CrdtError::InvalidPage(broken_rule) => {
                 write!(formatter, "the merged page breaks a rule: {broken_rule:?}")
+            }
+            CrdtError::InvalidWhiteboard(broken_rule) => {
+                write!(
+                    formatter,
+                    "the merged whiteboard breaks a rule: {broken_rule}"
+                )
             }
         }
     }
