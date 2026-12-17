@@ -7,6 +7,7 @@ use std::fmt;
 use loro::{ExportMode, LoroDoc, LoroValue, ValueOrContainer};
 
 use crate::block::{Block, BlockKind};
+use crate::database::PagePropertiesValues;
 use crate::page::{InvariantError, Page};
 
 /// The Loro list holding the ids of the page's blocks, in order.
@@ -17,12 +18,17 @@ const BLOCK_VALUES: &str = "values";
 const PAGE: &str = "page";
 /// The key of the page's own fields in [`PAGE`].
 const PAGE_FIELDS: &str = "fields";
+/// The key of the page's property values in [`PAGE`] (a row of a
+/// database): one value for all of them, for now.
+const PROPERTY_VALUES: &str = "properties";
 
 /// The version written in front of every block value. Raised whenever the
 /// saved shape of a block changes, like the page format.
 const BLOCK_VALUE_FORMAT_VERSION: u16 = 1;
 /// The version written in front of the page's own fields.
 const PAGE_FIELDS_FORMAT_VERSION: u16 = 1;
+/// The version written in front of the page's property values.
+const PROPERTY_VALUES_FORMAT_VERSION: u16 = 1;
 
 /// Why a page could not be read from, or written to, its Loro document.
 #[derive(Clone, Debug, PartialEq)]
@@ -111,25 +117,40 @@ impl PageCrdt {
 
     /// Writes `page` into the document, as the changes from what the
     /// document holds: the blocks removed, added and moved, the values of
-    /// the blocks that changed, and the page's own fields if they changed.
-    /// Writing the same page twice adds nothing.
-    pub(crate) fn write_page(&mut self, page: &Page) -> Result<(), CrdtError> {
-        let fields = encode_page_fields(page);
+    /// the blocks that changed, and the page's own fields and property
+    /// values if they changed.
+    ///
+    /// Returns those changes, to save or send ([`PageCrdt::merge`] adds
+    /// them to another copy), or `None` when the document already held
+    /// `page`: writing the same page twice adds nothing.
+    pub(crate) fn write_page(&mut self, page: &Page) -> Result<Option<Vec<u8>>, CrdtError> {
+        let version_before = self.document.oplog_vv();
         let page_map = self.document.get_map(PAGE);
-        if binary_value(page_map.get(PAGE_FIELDS)).as_deref() != Some(fields.as_slice()) {
-            page_map.insert(PAGE_FIELDS, fields).map_err(loro_error)?;
+        for (key, value) in [
+            (PAGE_FIELDS, encode_page_fields(page)),
+            (PROPERTY_VALUES, encode_property_values(&page.properties)),
+        ] {
+            if !holds_bytes(page_map.get(key), &value) {
+                page_map.insert(key, value).map_err(loro_error)?;
+            }
         }
         let target_order: Vec<String> = page.blocks.iter().map(key_of).collect();
         self.write_order(&target_order)?;
         let values = self.document.get_map(BLOCK_VALUES);
         for (block, key) in page.blocks.iter().zip(&target_order) {
             let value = encode_block(block);
-            if binary_value(values.get(key)).as_deref() != Some(value.as_slice()) {
+            if !holds_bytes(values.get(key), &value) {
                 values.insert(key, value).map_err(loro_error)?;
             }
         }
         self.document.commit();
-        Ok(())
+        if self.document.oplog_vv() == version_before {
+            return Ok(None);
+        }
+        self.document
+            .export(ExportMode::updates(&version_before))
+            .map(Some)
+            .map_err(loro_error)
     }
 
     /// Changes the document's order of blocks into `target_order`, with as
@@ -142,6 +163,10 @@ impl PageCrdt {
     fn write_order(&mut self, target_order: &[String]) -> Result<(), CrdtError> {
         let list = self.document.get_movable_list(BLOCK_ORDER);
         let mut current_order = self.block_order();
+        if current_order == target_order {
+            // The usual save: text typed, no block added, removed or moved.
+            return Ok(());
+        }
 
         let kept: HashSet<&String> = target_order.iter().collect();
         for index in (0..current_order.len()).rev() {
@@ -223,6 +248,11 @@ impl PageCrdt {
         let fields =
             binary_value(self.document.get_map(PAGE).get(PAGE_FIELDS)).ok_or(CrdtError::NoPage)?;
         let mut page = decode_page_fields(&fields)?;
+        if let Some(property_values) =
+            binary_value(self.document.get_map(PAGE).get(PROPERTY_VALUES))
+        {
+            page.properties = decode_property_values(&property_values)?;
+        }
         let values = self.document.get_map(BLOCK_VALUES);
         let mut blocks = Vec::new();
         for key in self.block_order() {
@@ -303,6 +333,14 @@ fn longest_kept_run<'a>(
     staying
 }
 
+/// Whether a Loro value holds exactly `bytes`, without copying them.
+fn holds_bytes(value: Option<ValueOrContainer>, bytes: &[u8]) -> bool {
+    match value {
+        Some(ValueOrContainer::Value(LoroValue::Binary(held))) => held.as_slice() == bytes,
+        _ => false,
+    }
+}
+
 /// The bytes of a Loro value, if it holds bytes.
 fn binary_value(value: Option<ValueOrContainer>) -> Option<Vec<u8>> {
     match value {
@@ -322,8 +360,9 @@ fn decode_block(bytes: &[u8]) -> Result<Block, CrdtError> {
     postcard::from_bytes(encoded).map_err(|error| CrdtError::Damaged(error.to_string()))
 }
 
-/// The page's own fields: the page without its blocks (and without its
-/// property values, saved apart, as in the page format).
+/// The page's own fields: the page without its blocks. Its property values
+/// are left out by the page's own encoding (`serde(skip)`) and written
+/// apart ([`PROPERTY_VALUES`]).
 fn encode_page_fields(page: &Page) -> Vec<u8> {
     let fields = Page {
         blocks: Vec::new(),
@@ -336,6 +375,19 @@ fn encode_page_fields(page: &Page) -> Vec<u8> {
 
 fn decode_page_fields(bytes: &[u8]) -> Result<Page, CrdtError> {
     let encoded = versioned(bytes, PAGE_FIELDS_FORMAT_VERSION)?;
+    postcard::from_bytes(encoded).map_err(|error| CrdtError::Damaged(error.to_string()))
+}
+
+fn encode_property_values(property_values: &PagePropertiesValues) -> Vec<u8> {
+    let mut bytes = PROPERTY_VALUES_FORMAT_VERSION.to_le_bytes().to_vec();
+    bytes.extend(
+        postcard::to_allocvec(property_values).expect("every property value can be encoded"),
+    );
+    bytes
+}
+
+fn decode_property_values(bytes: &[u8]) -> Result<PagePropertiesValues, CrdtError> {
+    let encoded = versioned(bytes, PROPERTY_VALUES_FORMAT_VERSION)?;
     postcard::from_bytes(encoded).map_err(|error| CrdtError::Damaged(error.to_string()))
 }
 

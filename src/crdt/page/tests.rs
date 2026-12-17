@@ -2,6 +2,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::block::{Block, BlockKind};
+use crate::database::{Property, PropertyType, PropertyValue};
 
 const LAPTOP: u64 = 1;
 const TABLET: u64 = 2;
@@ -52,6 +53,42 @@ fn texts(page: &Page) -> Vec<&str> {
 fn a_written_page_is_read_back_the_same() {
     let page = page_with(&["Tomatoes", "Basil"]);
     assert_eq!(written(&page, LAPTOP).read_page(), Ok(page));
+}
+
+#[test]
+fn the_property_values_of_a_row_are_read_back() {
+    let mut row = page_with(&["Sow in March"]);
+    let status = Property::new("Status", PropertyType::Text);
+    row.properties
+        .set(&status, PropertyValue::Text("Sown".into()));
+    let mut crdt = written(&row, LAPTOP);
+    assert_eq!(crdt.read_page(), Ok(row.clone()));
+
+    row.properties
+        .set(&status, PropertyValue::Text("Harvested".into()));
+    crdt.write_page(&row).unwrap();
+    assert_eq!(crdt.read_page(), Ok(row));
+}
+
+#[test]
+fn writing_returns_only_the_changes_it_made() {
+    let mut page = page_with(&["Tomatoes"]);
+    let mut laptop = PageCrdt::new(LAPTOP).unwrap();
+    let first = laptop
+        .write_page(&page)
+        .unwrap()
+        .expect("a new page is written");
+    assert_eq!(laptop.write_page(&page).unwrap(), None, "nothing changed");
+
+    page.blocks[1].text = "Cherry tomatoes".into();
+    let second = laptop
+        .write_page(&page)
+        .unwrap()
+        .expect("the edit is written");
+    let mut tablet = PageCrdt::new(TABLET).unwrap();
+    tablet.merge(&first).unwrap();
+    tablet.merge(&second).unwrap();
+    assert_eq!(tablet.read_page(), Ok(page));
 }
 
 #[test]
