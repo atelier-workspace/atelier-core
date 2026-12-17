@@ -74,8 +74,8 @@ use crate::storage::{
 use crate::whiteboard::{DocumentConnection, SceneName, Strokes, TileId, Whiteboard};
 use crate::workspace::{
     Actor, AssetReader, DocumentKind, PageStore, ReadStoredAssets, SavedWhiteboard, StoreChanges,
-    StoreError, StoredDocument, TidyUp, VersionId, VersionSummary, WorkspaceSettings,
-    WorkspaceUpgrade, WorkspaceVersions, settings_from_bytes, time_from_text,
+    StoreError, StoredDocument, SyncCopyCheck, TidyUp, VersionId, VersionSummary,
+    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, settings_from_bytes, time_from_text,
 };
 
 /// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
@@ -1134,6 +1134,12 @@ impl PageStore for SqlitePageStore {
         Ok(TidyUp {
             removed_assets,
             finished,
+        })
+    }
+
+    fn check_sync_copies(&self, deadline: Instant) -> Result<SyncCopyCheck, StoreError> {
+        page_crdts::check_copies(&self.connection, deadline, |page_id| {
+            self.load_page(page_id)
         })
     }
 

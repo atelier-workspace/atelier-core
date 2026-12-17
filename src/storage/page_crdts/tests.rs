@@ -5,6 +5,7 @@ use crate::block::{Block, BlockKind};
 use crate::database::{Property, PropertyType, PropertyValue};
 use crate::storage::SqlitePageStore;
 use crate::workspace::{PageStore, StoreChanges};
+use std::time::Instant;
 
 /// A page with a title and one paragraph per text.
 fn page_with(texts: &[&str]) -> Page {
@@ -192,4 +193,70 @@ proptest! {
             prop_assert_eq!(loro_copy(&store, &page), Some(page.clone()));
         }
     }
+}
+
+/// Long enough for the few pages of a test.
+fn plenty_of_time() -> Instant {
+    Instant::now() + std::time::Duration::from_secs(10)
+}
+
+#[test]
+fn a_check_of_saved_pages_finds_nothing() {
+    let mut store = SqlitePageStore::open_in_memory().unwrap();
+    for text in ["Tomatoes", "Basil", "Mint"] {
+        save(&mut store, &page_with(&[text]));
+    }
+    assert_eq!(
+        store.check_sync_copies(plenty_of_time()),
+        Ok(SyncCopyCheck {
+            checked: 3,
+            differences: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn a_check_finds_a_copy_that_differs_from_the_saved_page() {
+    let mut store = SqlitePageStore::open_in_memory().unwrap();
+    let page = page_with(&["Tomatoes"]);
+    save(&mut store, &page);
+    let mut other = page.clone();
+    other.blocks[1].text = "Basil".into();
+    write_page(store.connection(), &other, opening_peer_id()).unwrap();
+
+    let check = store.check_sync_copies(plenty_of_time()).unwrap();
+
+    assert_eq!(
+        check.differences,
+        vec![SyncCopyDifference {
+            document: page.id,
+            difference: CopyDifference::Blocks {
+                only_saved: 0,
+                only_in_copy: 0,
+                changed: 1,
+            },
+        }]
+    );
+}
+
+#[test]
+fn a_check_finds_a_missing_copy() {
+    let mut store = SqlitePageStore::open_in_memory().unwrap();
+    let page = page_with(&["Tomatoes"]);
+    save(&mut store, &page);
+    remove(store.connection(), page.id).unwrap();
+
+    let check = store.check_sync_copies(plenty_of_time()).unwrap();
+
+    assert_eq!(check.differences[0].difference, CopyDifference::Missing);
+}
+
+#[test]
+fn a_check_with_no_time_left_checks_nothing() {
+    let mut store = SqlitePageStore::open_in_memory().unwrap();
+    save(&mut store, &page_with(&["Tomatoes"]));
+    assert_eq!(
+        store.check_sync_copies(Instant::now()),
+        Ok(SyncCopyCheck::default())
+    );
 }

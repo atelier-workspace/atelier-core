@@ -17,6 +17,8 @@
 //! [`UPDATES_BEFORE_COMPACTING`] of them, they are folded into the
 //! snapshot.
 
+use std::time::Instant;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
@@ -24,8 +26,10 @@ use crate::crdt::{CrdtError, PageCrdt};
 use crate::ids::DocumentId;
 use crate::page::Page;
 use crate::storage::PageFormatError;
-use crate::storage::sqlite::database_error;
-use crate::workspace::StoreError;
+use crate::storage::sqlite::{database_error, document_id_from_bytes};
+use crate::workspace::{
+    CopyDifference, StoreError, SyncCopyCheck, SyncCopyDifference, compare_copy,
+};
 
 /// The tables of the Loro copies, apart so the upgrade to layout 19
 /// creates the same ones.
@@ -178,11 +182,10 @@ fn open_copy(
 }
 
 /// The page held by the Loro copy of `document_id`, `None` if it has no
-/// copy. Not read by the app yet: the tests compare it with the saved
-/// page.
+/// copy. Not opened by the app yet: [`check_copies`] compares it with the
+/// saved page.
 ///
 /// Fails with [`StoreError::DamagedPage`] if the copy can't be read.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_page(
     connection: &Connection,
     document_id: DocumentId,
@@ -196,6 +199,56 @@ pub(crate) fn load_page(
         .and_then(|crdt| crdt.read_page())
         .map(Some)
         .map_err(|error| damaged(document_id, &error))
+}
+
+/// Compares the saved pages and databases with their Loro copies until
+/// `deadline`, starting at one drawn at random and going round. The saved
+/// page comes from `load_saved`; one that can't be read is skipped (the
+/// app reports it when it opens it).
+pub(crate) fn check_copies(
+    connection: &Connection,
+    deadline: Instant,
+    load_saved: impl Fn(DocumentId) -> Result<Option<Page>, StoreError>,
+) -> Result<SyncCopyCheck, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT id FROM pages WHERE kind <> 'whiteboard' ORDER BY id")
+        .map_err(database_error)?;
+    let ids: Vec<DocumentId> = statement
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .map_err(database_error)?
+        .map(|id| {
+            id.map_err(database_error)
+                .and_then(|id| document_id_from_bytes(&id))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut check = SyncCopyCheck::default();
+    if ids.is_empty() {
+        return Ok(check);
+    }
+    // Each check starts elsewhere, so short checks cover every page in time.
+    let start = usize::try_from(Uuid::new_v4().as_u128() % ids.len() as u128)
+        .expect("smaller than the number of pages");
+    for &page_id in ids[start..].iter().chain(&ids[..start]) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Ok(Some(saved)) = load_saved(page_id) else {
+            continue;
+        };
+        check.checked += 1;
+        let difference = match load_page(connection, page_id) {
+            Ok(None) => Some(CopyDifference::Missing),
+            Err(error) => Some(CopyDifference::Unreadable(error.to_string())),
+            Ok(Some(copy)) => compare_copy(&saved, &copy),
+        };
+        if let Some(difference) = difference {
+            check.differences.push(SyncCopyDifference {
+                document: page_id,
+                difference,
+            });
+        }
+    }
+    Ok(check)
 }
 
 /// Deletes the Loro copy of a deleted document.
