@@ -55,6 +55,11 @@ scraper = { version = "0.29.0", default-features = false }
 # Reads the JSON of canvas files, for the import (ADR 0024). MIT OR
 # Apache-2.0.
 serde_json = "1.0"
+# The CRDT that sync merges documents with (ADR 0082): a movable list for
+# the order of blocks and a map with one winner per key for their values.
+# Chosen over Automerge with a prototype. Used only by the `crdt` module.
+# MIT.
+loro = "1.21"
 
 # Dev-dependencies are only compiled for tests, examples and benchmarks:
 # they never end up in the apps.

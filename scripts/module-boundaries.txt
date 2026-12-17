@@ -26,6 +26,7 @@
 block: database dates ids text_table
 caret:
 clipboard: block whiteboard
+crdt: block page
 crypto: ids
 database: dates ids page
 dates:

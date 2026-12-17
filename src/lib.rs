@@ -37,6 +37,7 @@
 //! | `whiteboard` | [`Whiteboard`]: an infinite canvas holding elements ([`WhiteboardElement`]: cards of documents, shapes, arrows…) and strokes (ADR 0025, 0067, 0068) |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`], [`Actor`]); the settings ([`WorkspaceSettings`]); the versions behind it ([`WorkspaceVersions`]) |
 //! | `storage` | Saving documents: [`encode_page`], [`decode_page`], [`encode_whiteboard`], [`decode_whiteboard`] (versioned formats), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk), [`BackupFolder`] and [`restore_backup`] (backups, ADR 0032) |
+//! | `crdt` | Documents as Loro documents, for sync (ADR 0082): pages written and read back, merged by block. Not used by the store yet |
 //! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
 //! | `export` | Exporting documents to Markdown (databases also as CSV) or HTML, images and files decrypted (ADR 0032): [`ExportJob`] |
 //! | `import` | Importing other apps' exports (ADR 0024): [`ExportFiles`] (the archives), [`read_page_export`] (HTML page exports) into an [`ImportedTree`] |
@@ -56,6 +57,7 @@
 mod block;
 mod caret;
 mod clipboard;
+mod crdt;
 mod crypto;
 mod database;
 mod dates;

@@ -1,0 +1,337 @@
+use proptest::prelude::*;
+
+use super::*;
+use crate::block::{Block, BlockKind};
+
+const LAPTOP: u64 = 1;
+const TABLET: u64 = 2;
+
+/// A page with a title and one paragraph per text, all at the top level.
+fn page_with(texts: &[&str]) -> Page {
+    let mut blocks = vec![Block::new(BlockKind::Title, "Garden")];
+    blocks.extend(
+        texts
+            .iter()
+            .map(|text| Block::new(BlockKind::Paragraph, *text)),
+    );
+    Page::from_blocks(blocks)
+}
+
+fn written(page: &Page, device: u64) -> PageCrdt {
+    let mut crdt = PageCrdt::new(device).unwrap();
+    crdt.write_page(page).unwrap();
+    crdt
+}
+
+/// The same page on a second device, from the first device's snapshot.
+fn copied_to(crdt: &PageCrdt, device: u64) -> PageCrdt {
+    PageCrdt::from_snapshot(&crdt.snapshot().unwrap(), device).unwrap()
+}
+
+/// Both devices receive each other's changes.
+fn exchange(first: &mut PageCrdt, second: &mut PageCrdt) {
+    let from_first = first.snapshot().unwrap();
+    let from_second = second.snapshot().unwrap();
+    first.merge(&from_second).unwrap();
+    second.merge(&from_first).unwrap();
+}
+
+/// How many changes the device `device` has written into the document.
+fn changes_written(crdt: &PageCrdt, device: u64) -> i32 {
+    crdt.document.oplog_vv().get(&device).copied().unwrap_or(0)
+}
+
+fn texts(page: &Page) -> Vec<&str> {
+    page.blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect()
+}
+
+#[test]
+fn a_written_page_is_read_back_the_same() {
+    let page = page_with(&["Tomatoes", "Basil"]);
+    assert_eq!(written(&page, LAPTOP).read_page(), Ok(page));
+}
+
+#[test]
+fn an_empty_document_holds_no_page() {
+    assert_eq!(
+        PageCrdt::new(LAPTOP).unwrap().read_page(),
+        Err(CrdtError::NoPage)
+    );
+}
+
+#[test]
+fn writing_the_same_page_twice_writes_nothing_more() {
+    let page = page_with(&["Tomatoes", "Basil"]);
+    let mut crdt = written(&page, LAPTOP);
+    let before = changes_written(&crdt, LAPTOP);
+    crdt.write_page(&page).unwrap();
+    assert_eq!(changes_written(&crdt, LAPTOP), before);
+}
+
+#[test]
+fn editing_one_block_writes_only_that_block() {
+    let mut page = page_with(&["Tomatoes", "Basil", "Mint"]);
+    let mut crdt = written(&page, LAPTOP);
+    let before = changes_written(&crdt, LAPTOP);
+    page.blocks[2].text = "Sweet basil".into();
+    crdt.write_page(&page).unwrap();
+    assert_eq!(changes_written(&crdt, LAPTOP), before + 1);
+    assert_eq!(crdt.read_page(), Ok(page));
+}
+
+#[test]
+fn moving_the_first_block_to_the_end_is_one_move() {
+    let texts_in_order: Vec<String> = (0..20).map(|number| format!("Row {number}")).collect();
+    let text_refs: Vec<&str> = texts_in_order.iter().map(String::as_str).collect();
+    let mut page = page_with(&text_refs);
+    let mut crdt = written(&page, LAPTOP);
+    let before = changes_written(&crdt, LAPTOP);
+    let first = page.blocks.remove(1);
+    page.blocks.push(first);
+    crdt.write_page(&page).unwrap();
+    assert_eq!(changes_written(&crdt, LAPTOP), before + 1);
+    assert_eq!(crdt.read_page(), Ok(page));
+}
+
+#[test]
+fn a_snapshot_opens_on_another_device() {
+    let page = page_with(&["Tomatoes"]);
+    let laptop = written(&page, LAPTOP);
+    assert_eq!(copied_to(&laptop, TABLET).read_page(), Ok(page));
+}
+
+#[test]
+fn merging_the_same_changes_twice_changes_nothing() {
+    let page = page_with(&["Tomatoes"]);
+    let laptop = written(&page, LAPTOP);
+    let mut tablet = copied_to(&laptop, TABLET);
+    let snapshot = laptop.snapshot().unwrap();
+    tablet.merge(&snapshot).unwrap();
+    tablet.merge(&snapshot).unwrap();
+    assert_eq!(tablet.read_page(), Ok(page));
+}
+
+#[test]
+fn two_devices_editing_different_blocks_keep_both_changes() {
+    let page = page_with(&["Tomatoes", "Basil"]);
+    let mut laptop = written(&page, LAPTOP);
+    let mut tablet = copied_to(&laptop, TABLET);
+
+    let mut on_laptop = page.clone();
+    on_laptop.blocks[1].text = "Cherry tomatoes".into();
+    laptop.write_page(&on_laptop).unwrap();
+    let mut on_tablet = page.clone();
+    on_tablet.blocks[2].text = "Thai basil".into();
+    tablet.write_page(&on_tablet).unwrap();
+
+    exchange(&mut laptop, &mut tablet);
+    let merged = laptop.read_page().unwrap();
+    assert_eq!(texts(&merged), ["Garden", "Cherry tomatoes", "Thai basil"]);
+    assert_eq!(tablet.read_page(), Ok(merged));
+}
+
+#[test]
+fn two_devices_editing_the_same_block_keep_the_same_whole_version() {
+    let page = page_with(&["Tomatoes"]);
+    let mut laptop = written(&page, LAPTOP);
+    let mut tablet = copied_to(&laptop, TABLET);
+
+    let mut on_laptop = page.clone();
+    on_laptop.blocks[1].text = "Written on the laptop".into();
+    laptop.write_page(&on_laptop).unwrap();
+    let mut on_tablet = page.clone();
+    on_tablet.blocks[1].text = "Written on the tablet".into();
+    tablet.write_page(&on_tablet).unwrap();
+
+    exchange(&mut laptop, &mut tablet);
+    let merged = laptop.read_page().unwrap();
+    assert!(
+        ["Written on the laptop", "Written on the tablet"]
+            .contains(&merged.blocks[1].text.as_str())
+    );
+    assert_eq!(tablet.read_page(), Ok(merged));
+}
+
+#[test]
+fn two_devices_adding_blocks_at_the_same_place_keep_both() {
+    let page = page_with(&["Tomatoes"]);
+    let mut laptop = written(&page, LAPTOP);
+    let mut tablet = copied_to(&laptop, TABLET);
+
+    let mut on_laptop = page.clone();
+    on_laptop
+        .blocks
+        .push(Block::new(BlockKind::Paragraph, "Mint"));
+    laptop.write_page(&on_laptop).unwrap();
+    let mut on_tablet = page.clone();
+    on_tablet
+        .blocks
+        .push(Block::new(BlockKind::Paragraph, "Thyme"));
+    tablet.write_page(&on_tablet).unwrap();
+
+    exchange(&mut laptop, &mut tablet);
+    let merged = laptop.read_page().unwrap();
+    assert_eq!(merged.blocks.len(), 4);
+    assert!(texts(&merged).contains(&"Mint") && texts(&merged).contains(&"Thyme"));
+    assert_eq!(tablet.read_page(), Ok(merged));
+}
+
+#[test]
+fn a_block_deleted_on_one_device_and_edited_on_another_stays_deleted() {
+    let page = page_with(&["Tomatoes", "Basil"]);
+    let mut laptop = written(&page, LAPTOP);
+    let mut tablet = copied_to(&laptop, TABLET);
+
+    let mut on_laptop = page.clone();
+    on_laptop.blocks.remove(2);
+    laptop.write_page(&on_laptop).unwrap();
+    let mut on_tablet = page.clone();
+    on_tablet.blocks[2].text = "Thai basil".into();
+    tablet.write_page(&on_tablet).unwrap();
+
+    exchange(&mut laptop, &mut tablet);
+    let merged = laptop.read_page().unwrap();
+    assert_eq!(texts(&merged), ["Garden", "Tomatoes"]);
+    assert_eq!(tablet.read_page(), Ok(merged));
+}
+
+#[test]
+fn a_block_left_too_deep_by_a_merge_is_brought_up_when_read() {
+    let mut page = page_with(&["Vegetables", "Tomatoes", "Cherry tomatoes"]);
+    page.blocks[2].depth = 1;
+    page.blocks[3].depth = 2;
+    let mut laptop = written(&page, LAPTOP);
+    let mut tablet = copied_to(&laptop, TABLET);
+
+    // The laptop removes "Tomatoes" alone; the tablet, unaware, edits its
+    // child. Merged, the child is two levels below "Vegetables".
+    let mut on_laptop = page.clone();
+    on_laptop.blocks.remove(2);
+    on_laptop.blocks[2].depth = 1;
+    laptop.write_page(&on_laptop).unwrap();
+    let mut on_tablet = page.clone();
+    on_tablet.blocks[3].text = "Cherry tomatoes, red".into();
+    tablet.write_page(&on_tablet).unwrap();
+
+    exchange(&mut laptop, &mut tablet);
+    let merged = laptop.read_page().unwrap();
+    assert_eq!(merged.validate(), Ok(()));
+    assert_eq!(tablet.read_page(), Ok(merged));
+}
+
+#[test]
+fn a_title_moved_away_from_the_top_by_a_merge_comes_back_when_read() {
+    let page = page_with(&["Tomatoes"]);
+    let mut crdt = written(&page, LAPTOP);
+    let mut misplaced = page.clone();
+    misplaced.blocks.swap(0, 1);
+    crdt.write_page(&misplaced).unwrap();
+    assert_eq!(crdt.read_page(), Ok(page));
+}
+
+#[test]
+fn a_block_from_a_newer_format_is_refused() {
+    let crdt = written(&page_with(&["Tomatoes"]), LAPTOP);
+    let key = crdt.block_order()[1].clone();
+    let mut newer = 99u16.to_le_bytes().to_vec();
+    newer.extend_from_slice(b"from a newer Atelier");
+    crdt.document
+        .get_map(BLOCK_VALUES)
+        .insert(&key, newer)
+        .unwrap();
+    assert_eq!(crdt.read_page(), Err(CrdtError::UnknownFormat(99)));
+}
+
+#[test]
+fn foreign_bytes_are_refused() {
+    assert!(matches!(
+        PageCrdt::from_snapshot(b"not a snapshot", LAPTOP),
+        Err(CrdtError::Loro(_))
+    ));
+}
+
+/// One change the user can make to a page's blocks (the title stays).
+#[derive(Clone, Debug)]
+enum Edit {
+    Type { at: usize, text: String },
+    Add { at: usize, text: String },
+    Remove { at: usize },
+    Move { from: usize, to: usize },
+}
+
+fn edit_strategy() -> impl Strategy<Value = Edit> {
+    prop_oneof![
+        (any::<usize>(), "[a-z ]{0,12}").prop_map(|(at, text)| Edit::Type { at, text }),
+        (any::<usize>(), "[a-z ]{0,12}").prop_map(|(at, text)| Edit::Add { at, text }),
+        any::<usize>().prop_map(|at| Edit::Remove { at }),
+        (any::<usize>(), any::<usize>()).prop_map(|(from, to)| Edit::Move { from, to }),
+    ]
+}
+
+/// Applies `edit` to the blocks after the title, all at the top level.
+fn apply(page: &mut Page, edit: &Edit) {
+    let body_length = page.blocks.len() - 1;
+    match edit {
+        Edit::Type { at, text } if body_length > 0 => {
+            page.blocks[1 + at % body_length].text = text.clone();
+        }
+        Edit::Add { at, text } => {
+            let block = Block::new(BlockKind::Paragraph, text.clone());
+            page.blocks.insert(1 + at % (body_length + 1), block);
+        }
+        Edit::Remove { at } if body_length > 0 => {
+            page.blocks.remove(1 + at % body_length);
+        }
+        Edit::Move { from, to } if body_length > 0 => {
+            let moved = page.blocks.remove(1 + from % body_length);
+            page.blocks.insert(1 + to % body_length, moved);
+        }
+        _ => {}
+    }
+}
+
+proptest! {
+    /// Whatever the user does, writing the page then reading it gives it
+    /// back: the order of the blocks and each block.
+    #[test]
+    fn any_edited_page_is_read_back_the_same(
+        edits in prop::collection::vec(edit_strategy(), 0..40),
+    ) {
+        let mut page = page_with(&["one", "two", "three", "four"]);
+        let mut crdt = written(&page, LAPTOP);
+        for edit in &edits {
+            apply(&mut page, edit);
+            crdt.write_page(&page).unwrap();
+            prop_assert_eq!(crdt.read_page(), Ok(page.clone()));
+        }
+    }
+
+    /// Two devices editing the same page apart end up with the same valid
+    /// page once they have exchanged their changes.
+    #[test]
+    fn two_devices_editing_apart_end_up_with_the_same_page(
+        laptop_edits in prop::collection::vec(edit_strategy(), 0..20),
+        tablet_edits in prop::collection::vec(edit_strategy(), 0..20),
+    ) {
+        let page = page_with(&["one", "two", "three", "four"]);
+        let mut laptop = written(&page, LAPTOP);
+        let mut tablet = copied_to(&laptop, TABLET);
+        let mut on_laptop = page.clone();
+        for edit in &laptop_edits {
+            apply(&mut on_laptop, edit);
+            laptop.write_page(&on_laptop).unwrap();
+        }
+        let mut on_tablet = page.clone();
+        for edit in &tablet_edits {
+            apply(&mut on_tablet, edit);
+            tablet.write_page(&on_tablet).unwrap();
+        }
+        exchange(&mut laptop, &mut tablet);
+        let merged = laptop.read_page().unwrap();
+        prop_assert_eq!(merged.validate(), Ok(()));
+        prop_assert_eq!(tablet.read_page(), Ok(merged));
+    }
+}
