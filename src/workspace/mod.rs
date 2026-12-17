@@ -89,8 +89,8 @@ pub(crate) use store::settings_from_bytes;
 pub use store::{
     MemoryPageStore, PageStore, SavedWhiteboard, StoreChanges, StoreError, StoredDocument, TidyUp,
 };
-pub(crate) use sync_copies::compare_copy;
-pub use sync_copies::{CopyDifference, SyncCopyCheck, SyncCopyDifference};
+pub use sync_copies::{CopyDifference, ItemCounts, SyncCopyCheck, SyncCopyDifference};
+pub(crate) use sync_copies::{compare_copy, compare_whiteboard_copy};
 pub use versions::{WorkspaceUpgrade, WorkspaceVersions};
 pub(crate) use versions::{time_from_text, time_to_text};
 

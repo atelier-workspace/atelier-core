@@ -16,7 +16,7 @@
 //!
 //! - `shared`: the Loro document, ordered ids, versioned values, errors;
 //! - `page`: [`PageCrdt`], pages and databases;
-//! - `whiteboard`: `WhiteboardCrdt`, with the repairs a merge may need.
+//! - `whiteboard`: [`WhiteboardCrdt`], with the repairs a merge may need.
 //!
 //! A document's own fields (icon, cover, database, scenes…) and a page's
 //! property values are one value each for now; ADR 0082 moves the tree,
@@ -24,15 +24,13 @@
 //! schema and a row's values to one value per property and per view, in
 //! later steps.
 //!
-//! The store writes a Loro copy of every page it saves
-//! (`storage::page_crdts`), but doesn't read it yet.
+//! The store writes a Loro copy of every document it saves
+//! (`storage::crdt_copies`), but doesn't read it yet.
 
 mod page;
 mod shared;
-// Used only by the tests until the store writes whiteboard copies (the
-// next commit).
-#[cfg_attr(not(test), allow(dead_code))]
 mod whiteboard;
 
 pub(crate) use page::PageCrdt;
 pub(crate) use shared::CrdtError;
+pub(crate) use whiteboard::WhiteboardCrdt;

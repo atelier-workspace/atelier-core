@@ -1,0 +1,517 @@
+//! The Loro copy of every document (ADR 0082): what sync will send and
+//! merge. Pages and databases since layout 19, whiteboards since layout
+//! 20.
+//!
+//! For now it is written **next to** the saved content, in the same
+//! transaction, and nothing reads it but the tests: the app still opens
+//! documents from `page_content`. Once the copy has proven to give back
+//! every document as saved, the app will read it instead, and
+//! `page_content` will go.
+//!
+//! ```sql
+//! crdt_snapshots (document, snapshot)           -- a document's whole Loro state
+//! crdt_updates   (document, sequence, changes)  -- the changes saved since
+//! ```
+//!
+//! A save adds one row of changes, a few hundred bytes for a typed
+//! sentence, instead of rewriting the whole document. After
+//! [`UPDATES_BEFORE_COMPACTING`] of them, they are folded into the
+//! snapshot.
+
+use std::time::Instant;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+
+use crate::crdt::{CrdtError, PageCrdt, WhiteboardCrdt};
+use crate::ids::DocumentId;
+use crate::page::Page;
+use crate::storage::PageFormatError;
+use crate::storage::sqlite::{database_error, document_id_from_bytes};
+use crate::whiteboard::{Strokes, Whiteboard};
+use crate::workspace::{
+    CopyDifference, StoreError, SyncCopyCheck, SyncCopyDifference, compare_copy,
+    compare_whiteboard_copy,
+};
+
+/// The tables of the Loro copies, apart so the upgrade to layout 19
+/// creates the same ones.
+pub(crate) const CREATE_CRDT_COPIES: &str = "
+    CREATE TABLE crdt_snapshots (
+        document BLOB PRIMARY KEY,
+        snapshot BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE crdt_updates (
+        document BLOB NOT NULL,
+        sequence INTEGER NOT NULL,
+        changes BLOB NOT NULL,
+        PRIMARY KEY (document, sequence)
+    ) WITHOUT ROWID;
+";
+
+/// How many rows of changes a document keeps before they are folded into
+/// its snapshot. Opening a document merges each of them: more rows mean a
+/// slower opening, fewer a bigger write more often.
+const UPDATES_BEFORE_COMPACTING: usize = 64;
+
+/// A Loro peer id for this opening of the workspace: random, so two
+/// devices (or two openings) never write under the same one.
+///
+/// ADR 0083 keeps one peer id per device in the keychain; until sync needs
+/// it, a new one per opening is as safe, and only makes each document's
+/// list of writers a little longer.
+pub(crate) fn opening_peer_id() -> u64 {
+    // `u64::MAX` is the one id Loro refuses.
+    Uuid::new_v4().as_u64_pair().1.min(u64::MAX - 1)
+}
+
+/// How many copies a [`CopyWriter`] keeps open: the documents being
+/// edited. A whiteboard of 20,000 strokes takes a few megabytes.
+const OPEN_COPIES: usize = 8;
+
+/// Writes the Loro copies of the documents a store saves, keeping the
+/// last ones written open: opening a big copy from its snapshot takes
+/// longer than writing a change into it (16 ms for a whiteboard of 20,000
+/// strokes), and the same few documents are saved again and again while
+/// the user edits them.
+///
+/// The open copies hold what the saves wrote: if a save fails after
+/// writing into them, the store calls [`CopyWriter::forget_open_copies`],
+/// so the next save opens them again from what the database holds.
+pub(crate) struct CopyWriter {
+    /// The Loro peer id the copies are written with during this opening
+    /// ([`opening_peer_id`]).
+    peer_id: u64,
+    /// The copies kept open, the last written last.
+    open: Vec<(DocumentId, OpenCopy)>,
+}
+
+/// A copy a [`CopyWriter`] keeps open, with how many rows of changes the
+/// database holds for it since its snapshot.
+enum OpenCopy {
+    Page(PageCrdt, usize),
+    Whiteboard(WhiteboardCrdt, usize),
+}
+
+impl CopyWriter {
+    /// A writer with a new peer id, and no copy open.
+    pub(crate) fn new() -> Self {
+        CopyWriter {
+            peer_id: opening_peer_id(),
+            open: Vec::new(),
+        }
+    }
+
+    /// Forgets every open copy: a save failed, and they may hold changes
+    /// the database doesn't.
+    pub(crate) fn forget_open_copies(&mut self) {
+        self.open.clear();
+    }
+
+    /// Takes the open copy of `document_id` out, if there is one.
+    fn take(&mut self, document_id: DocumentId) -> Option<OpenCopy> {
+        let index = self.open.iter().position(|(id, _)| *id == document_id)?;
+        Some(self.open.remove(index).1)
+    }
+
+    /// Keeps `copy` open, closing the one written longest ago if too many
+    /// are.
+    fn keep(&mut self, document_id: DocumentId, copy: OpenCopy) {
+        if self.open.len() >= OPEN_COPIES {
+            self.open.remove(0);
+        }
+        self.open.push((document_id, copy));
+    }
+}
+
+/// A document's Loro copy, as the store keeps it: a page's or a
+/// whiteboard's.
+trait LoroCopy: Sized {
+    /// The copy as the writer keeps it open between saves.
+    fn into_open(self, update_count: usize) -> OpenCopy;
+    /// The copy kept open, if it is of this kind.
+    fn from_open(open: OpenCopy) -> Option<SavedCopy<Self>>;
+    fn new(peer_id: u64) -> Result<Self, CrdtError>;
+    fn from_snapshot(snapshot: &[u8], peer_id: u64) -> Result<Self, CrdtError>;
+    fn merge(&mut self, changes: &[u8]) -> Result<(), CrdtError>;
+    fn snapshot(&self) -> Result<Vec<u8>, CrdtError>;
+}
+
+impl LoroCopy for PageCrdt {
+    fn into_open(self, update_count: usize) -> OpenCopy {
+        OpenCopy::Page(self, update_count)
+    }
+    fn from_open(open: OpenCopy) -> Option<SavedCopy<Self>> {
+        match open {
+            OpenCopy::Page(crdt, update_count) => Some(SavedCopy {
+                crdt: Ok(crdt),
+                update_count,
+            }),
+            OpenCopy::Whiteboard(..) => None,
+        }
+    }
+    fn new(peer_id: u64) -> Result<Self, CrdtError> {
+        PageCrdt::new(peer_id)
+    }
+    fn from_snapshot(snapshot: &[u8], peer_id: u64) -> Result<Self, CrdtError> {
+        PageCrdt::from_snapshot(snapshot, peer_id)
+    }
+    fn merge(&mut self, changes: &[u8]) -> Result<(), CrdtError> {
+        PageCrdt::merge(self, changes)
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, CrdtError> {
+        PageCrdt::snapshot(self)
+    }
+}
+
+impl LoroCopy for WhiteboardCrdt {
+    fn into_open(self, update_count: usize) -> OpenCopy {
+        OpenCopy::Whiteboard(self, update_count)
+    }
+    fn from_open(open: OpenCopy) -> Option<SavedCopy<Self>> {
+        match open {
+            OpenCopy::Whiteboard(crdt, update_count) => Some(SavedCopy {
+                crdt: Ok(crdt),
+                update_count,
+            }),
+            OpenCopy::Page(..) => None,
+        }
+    }
+    fn new(peer_id: u64) -> Result<Self, CrdtError> {
+        WhiteboardCrdt::new(peer_id)
+    }
+    fn from_snapshot(snapshot: &[u8], peer_id: u64) -> Result<Self, CrdtError> {
+        WhiteboardCrdt::from_snapshot(snapshot, peer_id)
+    }
+    fn merge(&mut self, changes: &[u8]) -> Result<(), CrdtError> {
+        WhiteboardCrdt::merge(self, changes)
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, CrdtError> {
+        WhiteboardCrdt::snapshot(self)
+    }
+}
+
+/// Which copy a document is written into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writing {
+    /// A new copy, or one started again: the whole document is written.
+    Whole,
+    /// The copy saved with the document's last save: only what changed
+    /// since is written.
+    SinceLastSave,
+}
+
+/// Writes `page` into its Loro copy, written by `peer_id`: only what
+/// changed since the copy's last save, as one row of changes.
+///
+/// A copy that can't be opened or written (damaged, or written by a newer
+/// format) is started again from `page`: while nothing reads it, losing
+/// its history is better than failing the user's save.
+pub(crate) fn write_page(
+    connection: &Connection,
+    writer: &mut CopyWriter,
+    page: &Page,
+) -> Result<(), StoreError> {
+    write_copy(connection, writer, page.id, |crdt: &mut PageCrdt, _| {
+        crdt.write_page(page)
+    })
+}
+
+/// Writes `whiteboard` into its Loro copy, like [`write_page`].
+/// `strokes_before` are its strokes as last saved, when known: only the
+/// tiles that changed since are compared.
+pub(crate) fn write_whiteboard(
+    connection: &Connection,
+    writer: &mut CopyWriter,
+    whiteboard: &Whiteboard,
+    strokes_before: Option<&Strokes>,
+) -> Result<(), StoreError> {
+    write_copy(
+        connection,
+        writer,
+        whiteboard.id,
+        |crdt: &mut WhiteboardCrdt, writing| {
+            let strokes_before = match writing {
+                Writing::Whole => None,
+                Writing::SinceLastSave => strokes_before,
+            };
+            crdt.write_whiteboard(whiteboard, strokes_before)
+        },
+    )
+}
+
+/// Writes a document into its Loro copy with `write`, which returns the
+/// changes it made: one row of changes, or a new snapshot after
+/// [`UPDATES_BEFORE_COMPACTING`] rows, or a new copy if there is none or
+/// the saved one can't be opened or written. The copy stays open in
+/// `writer`.
+fn write_copy<C: LoroCopy>(
+    connection: &Connection,
+    writer: &mut CopyWriter,
+    document_id: DocumentId,
+    write: impl Fn(&mut C, Writing) -> Result<Option<Vec<u8>>, CrdtError>,
+) -> Result<(), StoreError> {
+    let saved = match writer.take(document_id).and_then(C::from_open) {
+        Some(open) => open,
+        None => match open_copy::<C>(connection, document_id, writer.peer_id)? {
+            Some(saved) => saved,
+            None => return write_new_copy(connection, writer, document_id, write),
+        },
+    };
+    let written = saved.crdt.and_then(|mut crdt| {
+        let changes = write(&mut crdt, Writing::SinceLastSave)?;
+        Ok((crdt, changes))
+    });
+    let id = document_id.0.as_bytes();
+    match written {
+        Err(_unreadable_copy) => {
+            remove(connection, document_id)?;
+            write_new_copy(connection, writer, document_id, write)
+        }
+        Ok((crdt, None)) => {
+            writer.keep(document_id, crdt.into_open(saved.update_count));
+            Ok(())
+        }
+        Ok((crdt, Some(_))) if saved.update_count + 1 >= UPDATES_BEFORE_COMPACTING => {
+            let snapshot = crdt
+                .snapshot()
+                .map_err(|error| damaged(document_id, &error))?;
+            save_snapshot(connection, document_id, &snapshot)?;
+            connection
+                .execute("DELETE FROM crdt_updates WHERE document = ?1", params![id])
+                .map_err(database_error)?;
+            writer.keep(document_id, crdt.into_open(0));
+            Ok(())
+        }
+        Ok((crdt, Some(changes))) => {
+            connection
+                .execute(
+                    "INSERT INTO crdt_updates (document, sequence, changes)
+                     VALUES (?1, (SELECT coalesce(max(sequence), 0) + 1
+                                  FROM crdt_updates WHERE document = ?1), ?2)",
+                    params![id, changes],
+                )
+                .map_err(database_error)?;
+            writer.keep(document_id, crdt.into_open(saved.update_count + 1));
+            Ok(())
+        }
+    }
+}
+
+/// Starts the Loro copy of a document with `write`, saved as a snapshot,
+/// and keeps it open in `writer`.
+fn write_new_copy<C: LoroCopy>(
+    connection: &Connection,
+    writer: &mut CopyWriter,
+    document_id: DocumentId,
+    write: impl Fn(&mut C, Writing) -> Result<Option<Vec<u8>>, CrdtError>,
+) -> Result<(), StoreError> {
+    let (crdt, snapshot) = C::new(writer.peer_id)
+        .and_then(|mut crdt| {
+            write(&mut crdt, Writing::Whole)?;
+            let snapshot = crdt.snapshot()?;
+            Ok((crdt, snapshot))
+        })
+        .map_err(|error| damaged(document_id, &error))?;
+    save_snapshot(connection, document_id, &snapshot)?;
+    writer.keep(document_id, crdt.into_open(0));
+    Ok(())
+}
+
+fn save_snapshot(
+    connection: &Connection,
+    document_id: DocumentId,
+    snapshot: &[u8],
+) -> Result<(), StoreError> {
+    connection
+        .execute(
+            "INSERT INTO crdt_snapshots (document, snapshot) VALUES (?1, ?2)
+             ON CONFLICT (document) DO UPDATE SET snapshot = excluded.snapshot",
+            params![document_id.0.as_bytes(), snapshot],
+        )
+        .map(|_| ())
+        .map_err(database_error)
+}
+
+/// The saved Loro copy of a document.
+struct SavedCopy<C> {
+    /// The copy, with its rows of changes merged; an error if the saved
+    /// bytes can't be opened.
+    crdt: Result<C, CrdtError>,
+    /// How many rows of changes it was rebuilt from.
+    update_count: usize,
+}
+
+/// The saved copy of a document, opened by `peer_id`; `None` if the
+/// document has none.
+fn open_copy<C: LoroCopy>(
+    connection: &Connection,
+    document_id: DocumentId,
+    peer_id: u64,
+) -> Result<Option<SavedCopy<C>>, StoreError> {
+    let id = document_id.0.as_bytes();
+    let snapshot: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT snapshot FROM crdt_snapshots WHERE document = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    let Some(snapshot) = snapshot else {
+        return Ok(None);
+    };
+    let mut statement = connection
+        .prepare_cached("SELECT changes FROM crdt_updates WHERE document = ?1 ORDER BY sequence")
+        .map_err(database_error)?;
+    let updates: Vec<Vec<u8>> = statement
+        .query_map(params![id], |row| row.get(0))
+        .map_err(database_error)?
+        .collect::<Result<_, _>>()
+        .map_err(database_error)?;
+    let crdt = C::from_snapshot(&snapshot, peer_id).and_then(|mut crdt| {
+        for changes in &updates {
+            crdt.merge(changes)?;
+        }
+        Ok(crdt)
+    });
+    Ok(Some(SavedCopy {
+        crdt,
+        update_count: updates.len(),
+    }))
+}
+
+/// The page held by the Loro copy of `document_id`, `None` if it has no
+/// copy. Not opened by the app yet: [`check_copies`] compares it with the
+/// saved page.
+///
+/// Fails with [`StoreError::DamagedPage`] if the copy can't be read.
+pub(crate) fn load_page(
+    connection: &Connection,
+    document_id: DocumentId,
+) -> Result<Option<Page>, StoreError> {
+    // Reading writes nothing: any peer id will do.
+    let Some(saved) = open_copy::<PageCrdt>(connection, document_id, opening_peer_id())? else {
+        return Ok(None);
+    };
+    saved
+        .crdt
+        .and_then(|crdt| crdt.read_page())
+        .map(Some)
+        .map_err(|error| damaged(document_id, &error))
+}
+
+/// The whiteboard held by the Loro copy of `document_id`, like
+/// [`load_page`].
+pub(crate) fn load_whiteboard(
+    connection: &Connection,
+    document_id: DocumentId,
+) -> Result<Option<Whiteboard>, StoreError> {
+    let Some(saved) = open_copy::<WhiteboardCrdt>(connection, document_id, opening_peer_id())?
+    else {
+        return Ok(None);
+    };
+    saved
+        .crdt
+        .and_then(|crdt| crdt.read_whiteboard())
+        .map(Some)
+        .map_err(|error| damaged(document_id, &error))
+}
+
+/// Compares the saved documents with their Loro copies until `deadline`,
+/// starting at one drawn at random and going round. The saved documents
+/// come from `load_saved_page` and `load_saved_whiteboard`; one that can't
+/// be read is skipped (the app reports it when it opens it).
+pub(crate) fn check_copies(
+    connection: &Connection,
+    deadline: Instant,
+    load_saved_page: impl Fn(DocumentId) -> Result<Option<Page>, StoreError>,
+    load_saved_whiteboard: impl Fn(DocumentId) -> Result<Option<Whiteboard>, StoreError>,
+) -> Result<SyncCopyCheck, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT id, kind FROM pages ORDER BY id")
+        .map_err(database_error)?;
+    let documents: Vec<(DocumentId, bool)> = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(database_error)?
+        .map(|row| {
+            let (id, kind) = row.map_err(database_error)?;
+            Ok((document_id_from_bytes(&id)?, kind == "whiteboard"))
+        })
+        .collect::<Result<_, StoreError>>()?;
+    let mut check = SyncCopyCheck::default();
+    if documents.is_empty() {
+        return Ok(check);
+    }
+    // Each check starts elsewhere, so short checks cover every document in
+    // time.
+    let start = usize::try_from(Uuid::new_v4().as_u128() % documents.len() as u128)
+        .expect("smaller than the number of documents");
+    for &(document_id, is_whiteboard) in documents[start..].iter().chain(&documents[..start]) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let difference = if is_whiteboard {
+            let Ok(Some(saved)) = load_saved_whiteboard(document_id) else {
+                continue;
+            };
+            match load_whiteboard(connection, document_id) {
+                Ok(None) => Some(CopyDifference::Missing),
+                Err(error) => Some(CopyDifference::Unreadable(error.to_string())),
+                Ok(Some(copy)) => compare_whiteboard_copy(&saved, &copy),
+            }
+        } else {
+            let Ok(Some(saved)) = load_saved_page(document_id) else {
+                continue;
+            };
+            match load_page(connection, document_id) {
+                Ok(None) => Some(CopyDifference::Missing),
+                Err(error) => Some(CopyDifference::Unreadable(error.to_string())),
+                Ok(Some(copy)) => compare_copy(&saved, &copy),
+            }
+        };
+        check.checked += 1;
+        if let Some(difference) = difference {
+            check.differences.push(SyncCopyDifference {
+                document: document_id,
+                difference,
+            });
+        }
+    }
+    Ok(check)
+}
+
+/// Deletes the Loro copy of a deleted document, and closes it in
+/// `writer`.
+pub(crate) fn remove_document(
+    connection: &Connection,
+    writer: &mut CopyWriter,
+    document_id: DocumentId,
+) -> Result<(), StoreError> {
+    writer.take(document_id);
+    remove(connection, document_id)
+}
+
+/// Deletes the Loro copy of a document from the database.
+fn remove(connection: &Connection, document_id: DocumentId) -> Result<(), StoreError> {
+    let id = document_id.0.as_bytes();
+    connection
+        .execute(
+            "DELETE FROM crdt_snapshots WHERE document = ?1",
+            params![id],
+        )
+        .map_err(database_error)?;
+    connection
+        .execute("DELETE FROM crdt_updates WHERE document = ?1", params![id])
+        .map(|_| ())
+        .map_err(database_error)
+}
+
+fn damaged(document_id: DocumentId, error: &CrdtError) -> StoreError {
+    StoreError::DamagedPage(document_id, PageFormatError::Damaged(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests;

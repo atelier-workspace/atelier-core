@@ -13,7 +13,7 @@
 
 use rusqlite::{Transaction, params};
 
-use crate::storage::page_crdts::{self, CREATE_PAGE_CRDTS};
+use crate::storage::crdt_copies::{self, CREATE_CRDT_COPIES, CopyWriter};
 use crate::storage::sqlite::{database_error, document_id_from_bytes};
 use crate::storage::{decode_page, decode_property_values};
 use crate::workspace::StoreError;
@@ -21,7 +21,7 @@ use crate::workspace::StoreError;
 /// Runs the step.
 pub(super) fn run(transaction: &Transaction<'_>) -> Result<(), StoreError> {
     transaction
-        .execute_batch(CREATE_PAGE_CRDTS)
+        .execute_batch(CREATE_CRDT_COPIES)
         .map_err(database_error)?;
     write_copies(transaction)
 }
@@ -38,7 +38,7 @@ fn write_copies(transaction: &Transaction<'_>) -> Result<(), StoreError> {
     let mut read_property_values = transaction
         .prepare("SELECT property_values FROM page_properties_values WHERE id = ?1")
         .map_err(database_error)?;
-    let peer_id = page_crdts::opening_peer_id();
+    let mut writer = CopyWriter::new();
     // One page at a time: a workspace's text never sits whole in memory.
     for id in ids {
         let page_id = document_id_from_bytes(&id)?;
@@ -58,7 +58,7 @@ fn write_copies(transaction: &Transaction<'_>) -> Result<(), StoreError> {
             page.properties = decode_property_values(&property_values)
                 .map_err(|error| StoreError::DamagedPage(page_id, error))?;
         }
-        page_crdts::write_page(transaction, &page, peer_id)?;
+        crdt_copies::write_page(transaction, &mut writer, &page)?;
     }
     Ok(())
 }
@@ -103,7 +103,7 @@ mod tests {
 
         for saved in [page, row] {
             assert_eq!(
-                page_crdts::load_page(&transaction, saved.id),
+                crdt_copies::load_page(&transaction, saved.id),
                 Ok(Some(saved))
             );
         }
