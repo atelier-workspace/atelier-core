@@ -228,7 +228,7 @@ fn index_of(order: &[String], key: &String, hint: Option<usize>) -> usize {
 /// The ids of `target_order` already in the list whose positions there
 /// increase along the target order, the longest such run: they can all
 /// stay where they are.
-fn longest_kept_run<'a>(
+pub(super) fn longest_kept_run<'a>(
     target_order: &'a [String],
     current_index: &HashMap<&String, usize>,
 ) -> HashSet<&'a String> {

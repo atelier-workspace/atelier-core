@@ -16,13 +16,15 @@
 //!
 //! - `shared`: the Loro document, ordered ids, versioned values, errors;
 //! - `page`: [`PageCrdt`], pages and databases;
-//! - `whiteboard`: [`WhiteboardCrdt`], with the repairs a merge may need.
+//! - `whiteboard`: [`WhiteboardCrdt`], with the repairs a merge may need;
+//! - `workspace`: [`WorkspaceCrdt`], the tree of the documents (a Loro
+//!   movable tree), what the sidebar shows of each, the workspace's name,
+//!   settings and favourites.
 //!
 //! A document's own fields (icon, cover, database, scenes…) and a page's
-//! property values are one value each for now; ADR 0082 moves the tree,
-//! the title and the icon to the workspace's document, and the database's
-//! schema and a row's values to one value per property and per view, in
-//! later steps.
+//! property values are one value each for now; ADR 0082 moves the
+//! database's schema and a row's values to one value per property and per
+//! view in a later step.
 //!
 //! The store writes a Loro copy of every document it saves
 //! (`storage::crdt_copies`), but doesn't read it yet.
@@ -30,7 +32,9 @@
 mod page;
 mod shared;
 mod whiteboard;
+mod workspace;
 
 pub(crate) use page::PageCrdt;
 pub(crate) use shared::CrdtError;
 pub(crate) use whiteboard::WhiteboardCrdt;
+pub(crate) use workspace::{TreeDocument, WorkspaceChanges, WorkspaceCrdt, WorkspaceTree};

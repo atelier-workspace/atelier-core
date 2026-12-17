@@ -249,6 +249,7 @@ fn a_check_of_saved_pages_finds_nothing() {
         store.check_sync_copies(plenty_of_time()),
         Ok(SyncCopyCheck {
             checked: 3,
+            workspace: None,
             differences: Vec::new(),
         })
     );
@@ -381,6 +382,7 @@ fn drawing_on_a_saved_whiteboard_adds_one_row_of_changes() {
         store.check_sync_copies(plenty_of_time()),
         Ok(SyncCopyCheck {
             checked: 1,
+            workspace: None,
             differences: Vec::new(),
         })
     );
@@ -405,5 +407,78 @@ fn a_check_finds_a_whiteboard_copy_missing_a_stroke() {
             only_in_copy: 0,
             changed: 0,
         })
+    );
+}
+
+// --- The workspace's copy -----------------------------------------------------
+
+/// What the check finds of the workspace's copy, in a workspace saved by
+/// `workspace`'s own saves.
+fn workspace_difference(workspace: &crate::workspace::Workspace) -> Option<CopyDifference> {
+    workspace
+        .check_sync_copies(std::time::Duration::from_secs(10))
+        .unwrap()
+        .workspace
+}
+
+#[test]
+fn the_workspaces_copy_follows_every_change_of_the_sidebar() {
+    use crate::workspace::{PagePlace, Workspace, WorkspaceSettings};
+
+    let mut workspace = Workspace::open(SqlitePageStore::open_in_memory().unwrap()).unwrap();
+    let step = |workspace: &mut Workspace, what: &str| {
+        workspace.save_changes_at(1_800_000_000).unwrap();
+        assert_eq!(workspace_difference(workspace), None, "after: {what}");
+    };
+
+    let garden = workspace.create_page("Garden");
+    let travel = workspace.create_page("Travel");
+    let tomatoes = workspace.create_sub_page(garden, 1, "Tomatoes").unwrap();
+    let board = workspace.create_whiteboard("Plans");
+    step(&mut workspace, "creating pages and a whiteboard");
+
+    workspace.move_page(travel, PagePlace::Before(garden));
+    workspace.move_page(tomatoes, PagePlace::Inside(travel));
+    step(&mut workspace, "moving pages");
+
+    workspace.add_to_favourites(garden);
+    workspace.add_to_favourites(board);
+    workspace.rename_workspace("Home");
+    workspace.set_settings(WorkspaceSettings::default());
+    step(&mut workspace, "favourites, name and settings");
+
+    workspace.move_to_trash(garden);
+    step(&mut workspace, "moving a page to the Bin");
+    workspace.restore(garden);
+    step(&mut workspace, "restoring it");
+    workspace.move_to_trash(travel);
+    workspace.empty_trash();
+    step(&mut workspace, "emptying the Bin");
+}
+
+#[test]
+fn a_check_finds_a_workspace_copy_with_another_title() {
+    use crate::workspace::Workspace;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let mut workspace = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
+    workspace.create_page("Garden");
+    workspace.save_changes_at(1_800_000_000).unwrap();
+    drop(workspace);
+    // The title changed in the index behind the copy's back.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE pages SET title = 'Orchard'", [])
+        .unwrap();
+    let workspace = Workspace::open(SqlitePageStore::open(&path).unwrap()).unwrap();
+
+    assert_eq!(
+        workspace_difference(&workspace),
+        Some(CopyDifference::Documents(ItemCounts {
+            only_saved: 0,
+            only_in_copy: 0,
+            changed: 1,
+        }))
     );
 }
