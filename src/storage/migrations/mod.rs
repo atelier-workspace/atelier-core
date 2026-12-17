@@ -35,6 +35,7 @@ mod layout_14;
 mod layout_15;
 mod layout_16;
 mod layout_17;
+mod layout_18;
 
 use std::time::SystemTime;
 
@@ -114,8 +115,13 @@ pub(crate) const STEPS: &[MigrationStep] = &[
     },
     MigrationStep {
         from: 16,
-        keeps_older_readers: false,
+        keeps_older_readers: true,
         run: layout_17::run,
+    },
+    MigrationStep {
+        from: 17,
+        keeps_older_readers: false,
+        run: layout_18::run,
     },
 ];
 
@@ -892,6 +898,64 @@ mod tests {
             .unwrap();
         assert_eq!(decode_property_values(&bytes), Ok(Default::default()));
         assert_eq!(decode_page(&content(&connection)), Ok(page));
+    }
+
+    /// The page in the database's one row of `page_content`.
+    fn the_page_content(connection: &Connection) -> Vec<u8> {
+        connection
+            .query_row("SELECT content FROM page_content", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_layout_17_without_the_page_history_gets_it() {
+        // Made by a development build of the linked images before they
+        // met the page history: pages in the current format, no history.
+        let folder = tempfile::tempdir().unwrap();
+        let mut connection = database_at_layout(&folder.path().join("workspace.db"), 17);
+        connection
+            .execute_batch(
+                "DROP TABLE page_versions; ALTER TABLE pages DROP COLUMN saved_at;
+                 ALTER TABLE pages DROP COLUMN saved_by;",
+            )
+            .unwrap();
+        let page = the_page_content(&connection);
+
+        assert_eq!(
+            upgrade(&mut connection, STEPS, SCHEMA_VERSION, SystemTime::now()),
+            Ok(17)
+        );
+        assert_eq!(layout_version(&connection), Ok(SCHEMA_VERSION));
+        let saved_at: i64 = connection
+            .query_row("SELECT saved_at FROM pages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(saved_at, 0, "unknown: nothing archived");
+        let versions: i64 = connection
+            .query_row("SELECT count(*) FROM page_versions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(versions, 0);
+        assert_eq!(the_page_content(&connection), page, "left alone");
+    }
+
+    #[test]
+    fn a_layout_17_with_the_page_history_gets_its_pages_rewritten() {
+        // Made by the page history before the linked images: pages in
+        // format 17.
+        let folder = tempfile::tempdir().unwrap();
+        let mut connection = database_at_layout(&folder.path().join("workspace.db"), 17);
+        let page = decode_page(&the_page_content(&connection)).unwrap();
+        connection
+            .execute(
+                "UPDATE page_content SET content = ?1",
+                [layout_18::tests::old_bytes(&page)],
+            )
+            .unwrap();
+
+        assert_eq!(
+            upgrade(&mut connection, STEPS, SCHEMA_VERSION, SystemTime::now()),
+            Ok(17)
+        );
+        assert_eq!(decode_page(&the_page_content(&connection)), Ok(page));
     }
 
     #[test]
