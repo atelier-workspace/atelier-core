@@ -28,6 +28,11 @@ use super::{StoreError, Workspace};
 pub struct SyncCopyCheck {
     /// How many documents were compared with their copy.
     pub checked: usize,
+    /// How the workspace's own copy (its tree of documents, what the
+    /// sidebar shows of each, its name, settings and favourites) differs
+    /// from the saved index; `None` if it gives it back. Checked first,
+    /// at every check.
+    pub workspace: Option<CopyDifference>,
     /// The documents whose copy doesn't give them back, in the order
     /// checked.
     pub differences: Vec<SyncCopyDifference>,
@@ -59,10 +64,15 @@ pub enum CopyDifference {
     /// A whiteboard's strokes differ (their order within a tile doesn't
     /// count: it isn't seen).
     Strokes(ItemCounts),
+    /// The workspace's documents differ (kind, title, icon, cover, Bin
+    /// date, parent); the order under each parent is [`CopyDifference::Order`].
+    Documents(ItemCounts),
+    /// The workspace's favourites differ.
+    Favourites,
     /// The property values differ (a row of a database).
     PropertyValues,
     /// The document's own fields differ (title, icon, cover, database,
-    /// scenes, place…).
+    /// scenes, place…), or the workspace's name or settings.
     Fields,
 }
 
@@ -81,7 +91,7 @@ pub struct ItemCounts {
 impl ItemCounts {
     /// How `copy` differs from `saved`, items matched by `id_of`; `None`
     /// if they hold the same items (in any order).
-    fn between<Item: PartialEq, Id: Eq + Hash>(
+    pub(crate) fn between<Item: PartialEq, Id: Eq + Hash>(
         saved: &[Item],
         copy: &[Item],
         id_of: impl Fn(&Item) -> Id,

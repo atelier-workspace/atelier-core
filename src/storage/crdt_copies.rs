@@ -1,6 +1,7 @@
 //! The Loro copy of every document (ADR 0082): what sync will send and
 //! merge. Pages and databases since layout 19, whiteboards since layout
-//! 20.
+//! 20, the workspace's own document (its tree of documents, name,
+//! settings and favourites) since layout 21, under [`WORKSPACE_COPY`].
 //!
 //! For now it is written **next to** the saved content, in the same
 //! transaction, and nothing reads it but the tests: the app still opens
@@ -23,15 +24,23 @@ use std::time::Instant;
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use crate::crdt::{CrdtError, PageCrdt, WhiteboardCrdt};
+use std::collections::HashMap;
+
+use crate::crdt::{
+    CrdtError, PageCrdt, TreeDocument, WhiteboardCrdt, WorkspaceChanges, WorkspaceCrdt,
+    WorkspaceTree,
+};
 use crate::ids::DocumentId;
 use crate::page::Page;
 use crate::storage::PageFormatError;
-use crate::storage::sqlite::{database_error, document_id_from_bytes};
+use crate::storage::sqlite::{
+    database_error, document_id_from_bytes, load_favourites_from, load_index_from,
+    load_settings_from, load_workspace_name_from,
+};
 use crate::whiteboard::{Strokes, Whiteboard};
 use crate::workspace::{
-    CopyDifference, StoreError, SyncCopyCheck, SyncCopyDifference, compare_copy,
-    compare_whiteboard_copy,
+    CopyDifference, ItemCounts, StoreChanges, StoreError, SyncCopyCheck, SyncCopyDifference,
+    compare_copy, compare_whiteboard_copy,
 };
 
 /// The tables of the Loro copies, apart so the upgrade to layout 19
@@ -91,6 +100,7 @@ pub(crate) struct CopyWriter {
 enum OpenCopy {
     Page(PageCrdt, usize),
     Whiteboard(WhiteboardCrdt, usize),
+    Workspace(WorkspaceCrdt, usize),
 }
 
 impl CopyWriter {
@@ -147,7 +157,7 @@ impl LoroCopy for PageCrdt {
                 crdt: Ok(crdt),
                 update_count,
             }),
-            OpenCopy::Whiteboard(..) => None,
+            _ => None,
         }
     }
     fn new(peer_id: u64) -> Result<Self, CrdtError> {
@@ -174,7 +184,7 @@ impl LoroCopy for WhiteboardCrdt {
                 crdt: Ok(crdt),
                 update_count,
             }),
-            OpenCopy::Page(..) => None,
+            _ => None,
         }
     }
     fn new(peer_id: u64) -> Result<Self, CrdtError> {
@@ -188,6 +198,33 @@ impl LoroCopy for WhiteboardCrdt {
     }
     fn snapshot(&self) -> Result<Vec<u8>, CrdtError> {
         WhiteboardCrdt::snapshot(self)
+    }
+}
+
+impl LoroCopy for WorkspaceCrdt {
+    fn into_open(self, update_count: usize) -> OpenCopy {
+        OpenCopy::Workspace(self, update_count)
+    }
+    fn from_open(open: OpenCopy) -> Option<SavedCopy<Self>> {
+        match open {
+            OpenCopy::Workspace(crdt, update_count) => Some(SavedCopy {
+                crdt: Ok(crdt),
+                update_count,
+            }),
+            _ => None,
+        }
+    }
+    fn new(peer_id: u64) -> Result<Self, CrdtError> {
+        WorkspaceCrdt::new(peer_id)
+    }
+    fn from_snapshot(snapshot: &[u8], peer_id: u64) -> Result<Self, CrdtError> {
+        WorkspaceCrdt::from_snapshot(snapshot, peer_id)
+    }
+    fn merge(&mut self, changes: &[u8]) -> Result<(), CrdtError> {
+        WorkspaceCrdt::merge(self, changes)
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, CrdtError> {
+        WorkspaceCrdt::snapshot(self)
     }
 }
 
@@ -238,6 +275,148 @@ pub(crate) fn write_whiteboard(
             crdt.write_whiteboard(whiteboard, strokes_before)
         },
     )
+}
+
+/// The key the workspace's own copy is saved under in the copies' tables:
+/// the nil id, which no document has (theirs are drawn at random or from
+/// the time, never all zeros).
+pub(crate) const WORKSPACE_COPY: DocumentId = DocumentId(Uuid::nil());
+
+/// Writes one save's `changes` into the workspace's own copy: the tree of
+/// the documents, what the sidebar shows of each, the workspace's name,
+/// settings and favourites. Called last in a save, so that a new copy,
+/// written whole, reads the index as this save leaves it.
+pub(crate) fn write_workspace(
+    connection: &Connection,
+    writer: &mut CopyWriter,
+    changes: &StoreChanges<'_>,
+) -> Result<(), StoreError> {
+    let saved_documents: Vec<TreeDocument> = changes
+        .saved_pages
+        .iter()
+        .map(|page| TreeDocument::of_page(page))
+        .chain(
+            changes
+                .saved_whiteboards
+                .iter()
+                .map(|saved| TreeDocument::of_whiteboard(saved.whiteboard)),
+        )
+        .collect();
+    write_copy(
+        connection,
+        writer,
+        WORKSPACE_COPY,
+        |crdt: &mut WorkspaceCrdt, writing| match writing {
+            Writing::SinceLastSave => crdt.write_changes(&WorkspaceChanges {
+                documents: saved_documents.clone(),
+                removed: &changes.removed_documents,
+                orders: &changes.orders,
+                name: changes.workspace_name,
+                settings: changes.settings,
+                favourites: changes.favourites,
+            }),
+            Writing::Whole => {
+                let saved = saved_workspace(connection)
+                    .map_err(|error| CrdtError::Damaged(error.to_string()))?;
+                write_whole_workspace(crdt, &saved)
+            }
+        },
+    )
+}
+
+/// Writes all of `saved` into `crdt`.
+fn write_whole_workspace(
+    crdt: &mut WorkspaceCrdt,
+    saved: &WorkspaceTree,
+) -> Result<Option<Vec<u8>>, CrdtError> {
+    let mut orders: Vec<(Option<DocumentId>, Vec<DocumentId>)> = vec![(None, Vec::new())];
+    orders.extend(
+        saved
+            .documents
+            .iter()
+            .map(|document| (Some(document.id), Vec::new())),
+    );
+    // Where each parent's order is in `orders`.
+    let place: HashMap<Option<DocumentId>, usize> = orders
+        .iter()
+        .enumerate()
+        .map(|(index, (parent, _))| (*parent, index))
+        .collect();
+    for document in &saved.documents {
+        if document.trashed_at.is_none()
+            && let Some(&index) = place.get(&document.parent)
+        {
+            orders[index].1.push(document.id);
+        }
+    }
+    let orders: Vec<(Option<DocumentId>, &[DocumentId])> = orders
+        .iter()
+        .filter(|(_, order)| !order.is_empty())
+        .map(|(parent, order)| (*parent, order.as_slice()))
+        .collect();
+    crdt.write_changes(&WorkspaceChanges {
+        documents: saved.documents.clone(),
+        removed: &[],
+        orders: &orders,
+        name: saved.name.as_deref(),
+        settings: saved.settings.as_ref(),
+        favourites: Some(&saved.favourites),
+    })
+}
+
+/// The workspace as the store saved it, in the shape of its copy: the
+/// index, the name, settings and favourites.
+pub(crate) fn saved_workspace(connection: &Connection) -> Result<WorkspaceTree, StoreError> {
+    Ok(WorkspaceTree {
+        documents: load_index_from(connection)?
+            .iter()
+            .map(TreeDocument::from)
+            .collect(),
+        name: load_workspace_name_from(connection)?,
+        settings: load_settings_from(connection)?,
+        favourites: load_favourites_from(connection)?,
+    })
+}
+
+/// The workspace held by its Loro copy, `None` if it has none yet.
+pub(crate) fn load_workspace(connection: &Connection) -> Result<Option<WorkspaceTree>, StoreError> {
+    let Some(saved) = open_copy::<WorkspaceCrdt>(connection, WORKSPACE_COPY, opening_peer_id())?
+    else {
+        return Ok(None);
+    };
+    saved
+        .crdt
+        .and_then(|crdt| crdt.read_workspace())
+        .map(Some)
+        .map_err(|error| damaged(WORKSPACE_COPY, &error))
+}
+
+/// How the workspace's `copy` differs from what is `saved`, `None` if it
+/// gives it back: its documents, then the order under each parent, then
+/// the favourites, then the name and settings.
+pub(crate) fn compare_workspace_copy(
+    saved: &WorkspaceTree,
+    copy: &WorkspaceTree,
+) -> Option<CopyDifference> {
+    if let Some(counts) =
+        ItemCounts::between(&saved.documents, &copy.documents, |document| document.id)
+    {
+        return Some(CopyDifference::Documents(counts));
+    }
+    let parents =
+        std::iter::once(None).chain(saved.documents.iter().map(|document| Some(document.id)));
+    for parent in parents {
+        if saved.listed_under(parent) != copy.listed_under(parent) {
+            return Some(CopyDifference::Order);
+        }
+    }
+    if saved.favourites != copy.favourites {
+        return Some(CopyDifference::Favourites);
+    }
+    if saved.name != copy.name || saved.settings != copy.settings {
+        return Some(CopyDifference::Fields);
+    }
+    None
 }
 
 /// Writes a document into its Loro copy with `write`, which returns the
@@ -441,7 +620,10 @@ pub(crate) fn check_copies(
             Ok((document_id_from_bytes(&id)?, kind == "whiteboard"))
         })
         .collect::<Result<_, StoreError>>()?;
-    let mut check = SyncCopyCheck::default();
+    let mut check = SyncCopyCheck {
+        workspace: check_workspace_copy(connection),
+        ..SyncCopyCheck::default()
+    };
     if documents.is_empty() {
         return Ok(check);
     }
@@ -481,6 +663,18 @@ pub(crate) fn check_copies(
         }
     }
     Ok(check)
+}
+
+/// How the workspace's copy differs from the saved index, `None` if it
+/// gives it back. An index that can't be read is not checked (the app
+/// reports it when it opens the workspace).
+fn check_workspace_copy(connection: &Connection) -> Option<CopyDifference> {
+    let saved = saved_workspace(connection).ok()?;
+    match load_workspace(connection) {
+        Ok(None) => Some(CopyDifference::Missing),
+        Err(error) => Some(CopyDifference::Unreadable(error.to_string())),
+        Ok(Some(copy)) => compare_workspace_copy(&saved, &copy),
+    }
 }
 
 /// Deletes the Loro copy of a deleted document, and closes it in

@@ -27,7 +27,8 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::ids::{AssetId, DocumentId};
-use crate::page::PageIcon;
+use crate::page::{Page, PageCover, PageIcon};
+use crate::whiteboard::Whiteboard;
 use crate::workspace::{DocumentKind, StoredDocument, WorkspaceSettings};
 
 use super::shared::{
@@ -72,6 +73,34 @@ pub(crate) struct TreeDocument {
     pub(crate) cover: Option<AssetId>,
     /// When it went to the Bin; `None` if it isn't there.
     pub(crate) trashed_at: Option<u64>,
+}
+
+impl TreeDocument {
+    /// What the workspace's copy holds of `page`.
+    pub(crate) fn of_page(page: &Page) -> Self {
+        TreeDocument {
+            id: page.id,
+            kind: DocumentKind::of_page(page),
+            parent: page.parent,
+            title: page.title().to_string(),
+            icon: page.icon.clone(),
+            cover: page.cover.and_then(PageCover::image),
+            trashed_at: page.trashed_at,
+        }
+    }
+
+    /// What the workspace's copy holds of `whiteboard`.
+    pub(crate) fn of_whiteboard(whiteboard: &Whiteboard) -> Self {
+        TreeDocument {
+            id: whiteboard.id,
+            kind: DocumentKind::Whiteboard,
+            parent: whiteboard.parent,
+            title: whiteboard.title.clone(),
+            icon: whiteboard.icon.clone(),
+            cover: None,
+            trashed_at: whiteboard.trashed_at,
+        }
+    }
 }
 
 impl From<&StoredDocument> for TreeDocument {
@@ -134,9 +163,12 @@ impl WorkspaceTree {
 /// One device's copy of the workspace's own document, as a Loro document.
 pub(crate) struct WorkspaceCrdt {
     sync: SyncDocument,
-    /// The tree node of each document (by its id as text), found again
-    /// whenever other changes come in.
+    /// The tree node of each document (by its id as text).
     nodes: HashMap<String, TreeID>,
+    /// Whether changes came in since `nodes` was found: they are found
+    /// again before the next write, once however many changes came in
+    /// (opening a copy merges each of its rows of changes).
+    nodes_are_stale: bool,
 }
 
 impl WorkspaceCrdt {
@@ -152,12 +184,11 @@ impl WorkspaceCrdt {
     }
 
     fn opened(sync: SyncDocument) -> Result<Self, CrdtError> {
-        let mut crdt = WorkspaceCrdt {
+        Ok(WorkspaceCrdt {
             sync,
             nodes: HashMap::new(),
-        };
-        crdt.find_nodes()?;
-        Ok(crdt)
+            nodes_are_stale: true,
+        })
     }
 
     /// The whole document, with its history.
@@ -168,7 +199,8 @@ impl WorkspaceCrdt {
     /// Adds the changes of another device's snapshot (or update).
     pub(crate) fn merge(&mut self, changes: &[u8]) -> Result<(), CrdtError> {
         self.sync.merge(changes)?;
-        self.find_nodes()
+        self.nodes_are_stale = true;
+        Ok(())
     }
 
     /// The tree, with sibling order kept by Loro's fractional index (what
@@ -182,7 +214,7 @@ impl WorkspaceCrdt {
     /// Finds the node of every document. Should two nodes hold the same
     /// document (two devices that both wrote it before they first synced),
     /// the one with the lowest id is used, the same on every device.
-    fn find_nodes(&mut self) -> Result<(), CrdtError> {
+    fn find_nodes(&self) -> Result<HashMap<String, TreeID>, CrdtError> {
         let tree = self.tree();
         let mut nodes: HashMap<String, TreeID> = HashMap::new();
         for node in tree.nodes() {
@@ -197,8 +229,7 @@ impl WorkspaceCrdt {
                 .and_modify(|kept| *kept = (*kept).min(node))
                 .or_insert(node);
         }
-        self.nodes = nodes;
-        Ok(())
+        Ok(nodes)
     }
 
     /// Writes one save's `changes` into the document. Returns the Loro
@@ -207,6 +238,10 @@ impl WorkspaceCrdt {
         &mut self,
         changes: &WorkspaceChanges<'_>,
     ) -> Result<Option<Vec<u8>>, CrdtError> {
+        if self.nodes_are_stale {
+            self.nodes = self.find_nodes()?;
+            self.nodes_are_stale = false;
+        }
         let version_before = self.sync.version();
         let tree = self.tree();
 
@@ -268,7 +303,12 @@ impl WorkspaceCrdt {
         let mut waiting: Vec<(TreeID, TreeParentId)> = Vec::new();
         for document in documents {
             let node = self.nodes[&key_of(document.id)];
-            let parent = self.parent_node(document.parent)?;
+            // A parent the copy doesn't hold (the saved index is damaged):
+            // at the top, rather than failing the save; the check of the
+            // copies reports it.
+            let parent = self
+                .parent_node(document.parent)
+                .unwrap_or(TreeParentId::Root);
             if tree.parent(node) != Some(parent) {
                 waiting.push((node, parent));
             }
@@ -304,8 +344,17 @@ impl WorkspaceCrdt {
         parent: Option<DocumentId>,
         order: &[DocumentId],
     ) -> Result<(), CrdtError> {
-        let parent_node = self.parent_node(parent)?;
-        let target: Vec<String> = order.iter().map(|id| key_of(*id)).collect();
+        let Some(parent_node) = self.parent_node(parent) else {
+            // Its documents went to the top (see `place_under_parents`).
+            return Ok(());
+        };
+        // A document the copy doesn't hold (the saved index is damaged)
+        // is left out, rather than failing the save.
+        let target: Vec<String> = order
+            .iter()
+            .map(|id| key_of(*id))
+            .filter(|key| self.nodes.contains_key(key))
+            .collect();
         let wanted: HashSet<&String> = target.iter().collect();
         let current: Vec<String> = self
             .children_keys(tree, parent_node)?
@@ -324,10 +373,7 @@ impl WorkspaceCrdt {
 
         let mut previous: Option<TreeID> = None;
         for key in &target {
-            let node = *self
-                .nodes
-                .get(key)
-                .ok_or_else(|| CrdtError::Damaged(format!("the document {key} has no node")))?;
+            let node = self.nodes[key];
             if !staying.contains(key) {
                 match previous {
                     Some(previous_node) => tree.mov_after(node, previous_node),
@@ -340,17 +386,15 @@ impl WorkspaceCrdt {
         Ok(())
     }
 
-    /// The node to put a document under: the tree's root at the top level.
-    fn parent_node(&self, parent: Option<DocumentId>) -> Result<TreeParentId, CrdtError> {
+    /// The node to put a document under: the tree's root at the top
+    /// level; `None` if the copy holds no such parent.
+    fn parent_node(&self, parent: Option<DocumentId>) -> Option<TreeParentId> {
         match parent {
-            None => Ok(TreeParentId::Root),
+            None => Some(TreeParentId::Root),
             Some(parent_id) => self
                 .nodes
                 .get(&key_of(parent_id))
-                .map(|node| TreeParentId::Node(*node))
-                .ok_or_else(|| {
-                    CrdtError::Damaged(format!("the parent {} has no node", parent_id.0))
-                }),
+                .map(|node| TreeParentId::Node(*node)),
         }
     }
 
@@ -382,6 +426,13 @@ impl WorkspaceCrdt {
     ///   made a favourite twice, is listed once, at its first place.
     pub(crate) fn read_workspace(&self) -> Result<WorkspaceTree, CrdtError> {
         let tree = self.tree();
+        let found_now;
+        let nodes = if self.nodes_are_stale {
+            found_now = self.find_nodes()?;
+            &found_now
+        } else {
+            &self.nodes
+        };
         let mut workspace = WorkspaceTree::default();
         let mut seen: HashSet<DocumentId> = HashSet::new();
         let mut to_visit: Vec<(TreeParentId, Option<DocumentId>)> =
@@ -390,7 +441,7 @@ impl WorkspaceCrdt {
             for node in tree.children(parent_node).unwrap_or_default() {
                 let document = read_node(&tree, node, parent_id)?;
                 to_visit.push((TreeParentId::Node(node), Some(document.id)));
-                if self.nodes.get(&key_of(document.id)) == Some(&node) {
+                if nodes.get(&key_of(document.id)) == Some(&node) {
                     seen.insert(document.id);
                     workspace.documents.push(document);
                 }

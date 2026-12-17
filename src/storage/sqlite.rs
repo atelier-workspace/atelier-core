@@ -121,8 +121,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 ///   origin of images and files (ADR 0080);
 /// - 19: `crdt_snapshots` and `crdt_updates`: the Loro copy of every page
 ///   and database, for sync (ADR 0082);
-/// - 20: the Loro copy of every whiteboard, in the same tables.
-pub const SCHEMA_VERSION: u32 = 20;
+/// - 20: the Loro copy of every whiteboard, in the same tables;
+/// - 21: the Loro copy of the workspace's own document (its tree of
+///   documents, name, settings and favourites), in the same tables.
+pub const SCHEMA_VERSION: u32 = 21;
 
 /// The version of the `favourites` row's format, its first two bytes
 /// (little-endian). Raised, with the layout, if the row's shape changes.
@@ -820,108 +822,7 @@ impl SqlitePageStore {
 
 impl PageStore for SqlitePageStore {
     fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets, \
-                 view_blocks, made_in_a_page, reminders, connections, scenes FROM pages \
-                 ORDER BY parent, position",
-            )
-            .map_err(database_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<Vec<u8>>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
-                    row.get::<_, Vec<u8>>(6)?,
-                    row.get::<_, Option<Vec<u8>>>(7)?,
-                    row.get::<_, Vec<u8>>(8)?,
-                    row.get::<_, Vec<u8>>(9)?,
-                    row.get::<_, bool>(10)?,
-                    row.get::<_, Vec<u8>>(11)?,
-                    row.get::<_, Vec<u8>>(12)?,
-                    row.get::<_, Vec<u8>>(13)?,
-                ))
-            })
-            .map_err(database_error)?;
-        let mut documents = Vec::new();
-        for row in rows {
-            let (
-                id,
-                kind,
-                parent,
-                title,
-                icon,
-                trashed_at,
-                mentions,
-                cover,
-                block_assets,
-                view_blocks,
-                made_in_a_page,
-                reminders,
-                connections,
-                scenes,
-            ) = row.map_err(database_error)?;
-            let Some(kind) = kind_from_name(&kind) else {
-                return Err(StoreError::DamagedIndex(format!(
-                    "unknown kind of document \"{kind}\""
-                )));
-            };
-            documents.push(StoredDocument {
-                id: document_id_from_bytes(&id)?,
-                kind,
-                parent: parent
-                    .map(|parent| document_id_from_bytes(&parent))
-                    .transpose()?,
-                title,
-                icon: icon
-                    .map(|stored_text| {
-                        PageIcon::from_stored_text(&stored_text).ok_or_else(|| {
-                            StoreError::DamagedIndex(format!("unknown icon \"{stored_text}\""))
-                        })
-                    })
-                    .transpose()?,
-                // A date before 1970 would be damage: read as 1970.
-                trashed_at: trashed_at.map(|seconds| u64::try_from(seconds).unwrap_or(0)),
-                mentions: mentions
-                    .chunks(16)
-                    .map(document_id_from_bytes)
-                    .collect::<Result<_, _>>()?,
-                cover: cover
-                    .map(|bytes| {
-                        Uuid::from_slice(&bytes).map(AssetId).map_err(|_| {
-                            StoreError::DamagedIndex("a cover id has the wrong size".to_string())
-                        })
-                    })
-                    .transpose()?,
-                block_assets: block_assets
-                    .chunks(16)
-                    .map(|bytes| {
-                        Uuid::from_slice(bytes).map(AssetId).map_err(|_| {
-                            StoreError::DamagedIndex("an asset id has the wrong size".to_string())
-                        })
-                    })
-                    .collect::<Result<_, _>>()?,
-                view_blocks: postcard::from_bytes(&view_blocks).map_err(|_| {
-                    StoreError::DamagedIndex("the view blocks of a page can't be read".to_string())
-                })?,
-                made_in_a_page,
-                reminders: postcard::from_bytes(&reminders).map_err(|error| {
-                    StoreError::DamagedIndex(format!("unreadable reminders: {error}"))
-                })?,
-                connections: postcard::from_bytes(&connections).map_err(|error| {
-                    StoreError::DamagedIndex(format!("unreadable connections: {error}"))
-                })?,
-                scenes: postcard::from_bytes(&scenes).map_err(|error| {
-                    StoreError::DamagedIndex(format!("unreadable scenes: {error}"))
-                })?,
-            });
-        }
-        Ok(documents)
+        load_index_from(&self.connection)
     }
 
     fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError> {
@@ -982,16 +883,7 @@ impl PageStore for SqlitePageStore {
     }
 
     fn load_settings(&self) -> Result<Option<WorkspaceSettings>, StoreError> {
-        let bytes: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'settings'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database_error)?;
-        bytes.as_deref().map(settings_from_bytes).transpose()
+        load_settings_from(&self.connection)
     }
 
     fn load_versions(&self) -> Result<WorkspaceVersions, StoreError> {
@@ -1012,35 +904,11 @@ impl PageStore for SqlitePageStore {
     }
 
     fn load_workspace_name(&self) -> Result<Option<String>, StoreError> {
-        let bytes: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'workspace_name'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database_error)?;
-        bytes
-            .map(|bytes| {
-                String::from_utf8(bytes).map_err(|_| {
-                    StoreError::DamagedIndex("the workspace's name isn't UTF-8 text".to_string())
-                })
-            })
-            .transpose()
+        load_workspace_name_from(&self.connection)
     }
 
     fn load_favourites(&self) -> Result<Vec<DocumentId>, StoreError> {
-        let bytes: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'favourites'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database_error)?;
-        bytes.map_or(Ok(Vec::new()), |bytes| decode_favourites(&bytes))
+        load_favourites_from(&self.connection)
     }
 
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
@@ -1514,8 +1382,164 @@ impl SqlitePageStore {
                 }
             }
         }
+        // Last: a new copy of the workspace reads the index as this save
+        // leaves it.
+        crdt_copies::write_workspace(&transaction, &mut self.copies, changes)?;
         transaction.commit().map_err(database_error)
     }
+}
+
+/// The index of every document, by parent then place among its siblings.
+pub(crate) fn load_index_from(connection: &Connection) -> Result<Vec<StoredDocument>, StoreError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets, \
+             view_blocks, made_in_a_page, reminders, connections, scenes FROM pages \
+             ORDER BY parent, position",
+        )
+        .map_err(database_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Vec<u8>>(6)?,
+                row.get::<_, Option<Vec<u8>>>(7)?,
+                row.get::<_, Vec<u8>>(8)?,
+                row.get::<_, Vec<u8>>(9)?,
+                row.get::<_, bool>(10)?,
+                row.get::<_, Vec<u8>>(11)?,
+                row.get::<_, Vec<u8>>(12)?,
+                row.get::<_, Vec<u8>>(13)?,
+            ))
+        })
+        .map_err(database_error)?;
+    let mut documents = Vec::new();
+    for row in rows {
+        let (
+            id,
+            kind,
+            parent,
+            title,
+            icon,
+            trashed_at,
+            mentions,
+            cover,
+            block_assets,
+            view_blocks,
+            made_in_a_page,
+            reminders,
+            connections,
+            scenes,
+        ) = row.map_err(database_error)?;
+        let Some(kind) = kind_from_name(&kind) else {
+            return Err(StoreError::DamagedIndex(format!(
+                "unknown kind of document \"{kind}\""
+            )));
+        };
+        documents.push(StoredDocument {
+            id: document_id_from_bytes(&id)?,
+            kind,
+            parent: parent
+                .map(|parent| document_id_from_bytes(&parent))
+                .transpose()?,
+            title,
+            icon: icon
+                .map(|stored_text| {
+                    PageIcon::from_stored_text(&stored_text).ok_or_else(|| {
+                        StoreError::DamagedIndex(format!("unknown icon \"{stored_text}\""))
+                    })
+                })
+                .transpose()?,
+            // A date before 1970 would be damage: read as 1970.
+            trashed_at: trashed_at.map(|seconds| u64::try_from(seconds).unwrap_or(0)),
+            mentions: mentions
+                .chunks(16)
+                .map(document_id_from_bytes)
+                .collect::<Result<_, _>>()?,
+            cover: cover
+                .map(|bytes| {
+                    Uuid::from_slice(&bytes).map(AssetId).map_err(|_| {
+                        StoreError::DamagedIndex("a cover id has the wrong size".to_string())
+                    })
+                })
+                .transpose()?,
+            block_assets: block_assets
+                .chunks(16)
+                .map(|bytes| {
+                    Uuid::from_slice(bytes).map(AssetId).map_err(|_| {
+                        StoreError::DamagedIndex("an asset id has the wrong size".to_string())
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+            view_blocks: postcard::from_bytes(&view_blocks).map_err(|_| {
+                StoreError::DamagedIndex("the view blocks of a page can't be read".to_string())
+            })?,
+            made_in_a_page,
+            reminders: postcard::from_bytes(&reminders).map_err(|error| {
+                StoreError::DamagedIndex(format!("unreadable reminders: {error}"))
+            })?,
+            connections: postcard::from_bytes(&connections).map_err(|error| {
+                StoreError::DamagedIndex(format!("unreadable connections: {error}"))
+            })?,
+            scenes: postcard::from_bytes(&scenes)
+                .map_err(|error| StoreError::DamagedIndex(format!("unreadable scenes: {error}")))?,
+        });
+    }
+    Ok(documents)
+}
+
+/// The workspace's settings, if they were ever saved.
+pub(crate) fn load_settings_from(
+    connection: &Connection,
+) -> Result<Option<WorkspaceSettings>, StoreError> {
+    let bytes: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM meta WHERE name = 'settings'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    bytes.as_deref().map(settings_from_bytes).transpose()
+}
+
+/// The workspace's name, if it was ever saved.
+pub(crate) fn load_workspace_name_from(
+    connection: &Connection,
+) -> Result<Option<String>, StoreError> {
+    let bytes: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM meta WHERE name = 'workspace_name'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    bytes
+        .map(|bytes| {
+            String::from_utf8(bytes).map_err(|_| {
+                StoreError::DamagedIndex("the workspace's name isn't UTF-8 text".to_string())
+            })
+        })
+        .transpose()
+}
+
+/// The favourite documents, in order.
+pub(crate) fn load_favourites_from(connection: &Connection) -> Result<Vec<DocumentId>, StoreError> {
+    let bytes: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM meta WHERE name = 'favourites'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    bytes.map_or(Ok(Vec::new()), |bytes| decode_favourites(&bytes))
 }
 
 /// The strokes of a whiteboard: every tile it has.

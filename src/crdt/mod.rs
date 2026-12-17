@@ -32,11 +32,9 @@
 mod page;
 mod shared;
 mod whiteboard;
-#[cfg_attr(not(test), allow(dead_code))]
 mod workspace;
 
 pub(crate) use page::PageCrdt;
 pub(crate) use shared::CrdtError;
 pub(crate) use whiteboard::WhiteboardCrdt;
-#[allow(unused_imports)]
 pub(crate) use workspace::{TreeDocument, WorkspaceChanges, WorkspaceCrdt, WorkspaceTree};
