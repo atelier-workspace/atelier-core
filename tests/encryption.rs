@@ -4,9 +4,9 @@
 use std::path::Path;
 
 use atelier_core::{
-    DATABASE_FILE_NAME, DocumentId, KEYS_FILE_NAME, KeyError, KeyVault, KeysFile, LockReason,
-    MemoryKeyVault, OpenedFolder, RecoveryPhrase, SqlitePageStore, StoreError, Workspace,
-    WorkspaceId, WorkspaceKey, open_workspace_folder,
+    DATABASE_FILE_NAME, DevicePeerId, DocumentId, KEYS_FILE_NAME, KeyError, KeyVault, KeysFile,
+    LockReason, MemoryKeyVault, OpenedFolder, RecoveryPhrase, SqlitePageStore, StoreError,
+    Workspace, WorkspaceId, WorkspaceKey, open_workspace_folder,
 };
 
 /// A new workspace in `folder`: returns it with its recovery phrase.
@@ -369,6 +369,14 @@ impl KeyVault for RefusingVault {
     fn store(&mut self, _: WorkspaceId, _: &WorkspaceKey) -> Result<(), KeyError> {
         Err(KeyError::Vault("access denied".to_string()))
     }
+
+    fn load_peer_id(&self, _: WorkspaceId) -> Result<Option<DevicePeerId>, KeyError> {
+        Err(KeyError::Vault("access denied".to_string()))
+    }
+
+    fn store_peer_id(&mut self, _: WorkspaceId, _: DevicePeerId) -> Result<(), KeyError> {
+        Err(KeyError::Vault("access denied".to_string()))
+    }
 }
 
 #[test]
@@ -460,4 +468,89 @@ fn a_new_workspace_stays_locked_and_is_created_only_once() {
     let workspace = new.create(&mut vault).unwrap();
     assert!(new.create(&mut vault).is_err());
     drop(workspace);
+}
+
+/// The workspace in `folder`, opened with the key `vault` keeps.
+fn reopen(folder: &Path, vault: &mut dyn KeyVault) -> Workspace {
+    match open_workspace_folder(folder, vault).unwrap() {
+        OpenedFolder::Unlocked(workspace) => workspace,
+        other => panic!("this computer has the key: {other:?}"),
+    }
+}
+
+#[test]
+fn this_device_keeps_its_peer_id_across_openings() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("workspace");
+    let mut vault = MemoryKeyVault::default();
+    let first = {
+        let (mut workspace, _) = create(&folder, &mut vault);
+        workspace.use_this_device_peer_id(&mut vault).unwrap()
+    };
+    assert!(first.is_some());
+    let mut workspace = reopen(&folder, &mut vault);
+    assert_eq!(
+        workspace.use_this_device_peer_id(&mut vault).unwrap(),
+        first
+    );
+}
+
+#[test]
+fn another_workspace_gets_another_peer_id() {
+    let root = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (mut first, _) = create(&root.path().join("first"), &mut vault);
+    let (mut second, _) = create(&root.path().join("second"), &mut vault);
+    assert_ne!(
+        first.use_this_device_peer_id(&mut vault).unwrap(),
+        second.use_this_device_peer_id(&mut vault).unwrap()
+    );
+}
+
+#[test]
+fn a_copied_folder_on_another_device_gets_another_peer_id() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("workspace");
+    let mut this_computer = MemoryKeyVault::default();
+    let (mut workspace, _) = create(&folder, &mut this_computer);
+    let here = workspace
+        .use_this_device_peer_id(&mut this_computer)
+        .unwrap();
+    drop(workspace);
+    // The other computer has the key (from the phrase), not the peer id.
+    let copy = root.path().join("copy");
+    copy_folder(&folder, &copy);
+    let keys_file = KeysFile::decode(&std::fs::read(folder.join(KEYS_FILE_NAME)).unwrap()).unwrap();
+    let key = this_computer
+        .load(keys_file.workspace_id())
+        .unwrap()
+        .unwrap();
+    let mut other_computer = MemoryKeyVault::default();
+    other_computer
+        .store(keys_file.workspace_id(), &key)
+        .unwrap();
+    let mut copied = reopen(&copy, &mut other_computer);
+    assert_ne!(
+        copied.use_this_device_peer_id(&mut other_computer).unwrap(),
+        here
+    );
+}
+
+#[test]
+fn without_a_keychain_the_workspace_still_saves() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("workspace");
+    let mut vault = MemoryKeyVault::default();
+    let (mut workspace, _) = create(&folder, &mut vault);
+    assert!(matches!(
+        workspace.use_this_device_peer_id(&mut RefusingVault),
+        Err(StoreError::Key(KeyError::Vault(_)))
+    ));
+    // Written with the peer id drawn for this opening.
+    let page_id = write_page(&mut workspace, "Kyoto");
+    drop(workspace);
+    assert_eq!(
+        reopen(&folder, &mut vault).info(page_id).unwrap().title,
+        "Kyoto"
+    );
 }

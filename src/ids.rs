@@ -198,9 +198,67 @@ impl Default for WorkspaceId {
     }
 }
 
+/// The Loro peer id this device writes a workspace's sync copies with
+/// (ADR 0083 §3): one per device and per workspace, kept in the keychain
+/// next to the workspace key ([`KeyVault`](crate::KeyVault)), never in the
+/// workspace's database, so a backup or a copied folder never brings it to
+/// a second device.
+///
+/// Never `u64::MAX`, the one id Loro refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DevicePeerId(u64);
+
+impl DevicePeerId {
+    /// The peer id `value`, `None` for `u64::MAX`, which Loro refuses.
+    pub fn new(value: u64) -> Option<Self> {
+        (value != u64::MAX).then_some(Self(value))
+    }
+
+    /// A new peer id drawn at random: two devices never draw the same.
+    pub fn random() -> Self {
+        Self(Uuid::new_v4().as_u64_pair().1.min(u64::MAX - 1))
+    }
+
+    /// The number Loro writes with.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The 8 bytes the keychain keeps.
+    pub fn to_bytes(self) -> [u8; 8] {
+        self.0.to_be_bytes()
+    }
+
+    /// The peer id kept as [`DevicePeerId::to_bytes`] wrote it, `None` if
+    /// the bytes aren't 8 or are `u64::MAX`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let bytes: [u8; 8] = bytes.try_into().ok()?;
+        Self::new(u64::from_be_bytes(bytes))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_peer_id_loro_refuses_is_refused() {
+        assert_eq!(DevicePeerId::new(u64::MAX), None);
+        assert_eq!(DevicePeerId::new(0).map(DevicePeerId::get), Some(0));
+    }
+
+    #[test]
+    fn a_peer_id_comes_back_from_its_bytes() {
+        let peer_id = DevicePeerId::random();
+        assert_eq!(DevicePeerId::from_bytes(&peer_id.to_bytes()), Some(peer_id));
+        assert_eq!(DevicePeerId::from_bytes(&[1, 2, 3]), None);
+        assert_eq!(DevicePeerId::from_bytes(&[0xff; 8]), None);
+    }
+
+    #[test]
+    fn two_random_peer_ids_differ() {
+        assert_ne!(DevicePeerId::random(), DevicePeerId::random());
+    }
 
     #[test]
     fn new_block_ids_are_unique() {

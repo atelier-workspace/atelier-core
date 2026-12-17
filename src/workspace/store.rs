@@ -25,7 +25,7 @@ use super::page_history::{
 use super::sync_copies::SyncCopyCheck;
 use super::versions::WorkspaceVersions;
 use crate::database::PagePropertiesValues;
-use crate::ids::{AssetId, DocumentId};
+use crate::ids::{AssetId, DevicePeerId, DocumentId, WorkspaceId};
 use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
 use crate::search::{SearchableText, title_holds_words};
 use crate::storage::{
@@ -378,6 +378,19 @@ pub trait PageStore {
     fn check_sync_copies(&self, deadline: Instant) -> Result<SyncCopyCheck, StoreError> {
         let _ = deadline;
         Ok(SyncCopyCheck::default())
+    }
+
+    /// The id of the workspace the store belongs to, `Ok(None)` if it
+    /// doesn't say (a store in memory, a database from before ids were
+    /// kept).
+    fn stored_workspace_id(&self) -> Result<Option<WorkspaceId>, StoreError> {
+        Ok(None)
+    }
+
+    /// Writes the sync copies with `peer_id`, this device's own (ADR 0083),
+    /// from now on. A store that keeps no copies ignores it.
+    fn write_copies_as(&mut self, peer_id: DevicePeerId) {
+        let _ = peer_id;
     }
 
     /// The documents whose searchable text holds every one of `words` (from

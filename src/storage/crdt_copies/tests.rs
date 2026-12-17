@@ -508,3 +508,45 @@ fn a_database_and_its_rows_pass_the_check() {
     assert_eq!(check.checked, 4);
     assert_eq!(check.differences, Vec::new());
 }
+
+/// The peer ids that wrote the saved copy of `document_id`.
+fn writers(store: &SqlitePageStore, document_id: DocumentId) -> Vec<u64> {
+    let id = document_id.0.as_bytes().to_vec();
+    let document = loro::LoroDoc::new();
+    let snapshot: Vec<u8> = store
+        .connection()
+        .query_row(
+            "SELECT snapshot FROM crdt_snapshots WHERE document = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    document.import(&snapshot).unwrap();
+    let mut statement = store
+        .connection()
+        .prepare("SELECT changes FROM crdt_updates WHERE document = ?1")
+        .unwrap();
+    let updates: Vec<Vec<u8>> = statement
+        .query_map(params![id], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for changes in updates {
+        document.import(&changes).unwrap();
+    }
+    document.oplog_vv().keys().copied().collect()
+}
+
+#[test]
+fn the_copies_are_written_with_this_devices_peer_id() {
+    let mut store = SqlitePageStore::open_in_memory().unwrap();
+    let mut page = page_with(&["Tomatoes"]);
+    save(&mut store, &page);
+    let device = DevicePeerId::new(42).unwrap();
+    store.write_copies_as(device);
+    // An open copy too: it opens again with the device's id.
+    page.blocks[1].text = "Basil".into();
+    save(&mut store, &page);
+    assert!(writers(&store, page.id).contains(&42));
+    assert_eq!(loro_copy(&store, &page), Some(page));
+}
