@@ -1,4 +1,4 @@
-//! The layout and the origin of images and files (ADR 0079): the editing
+//! The layout and the origin of images and files (ADR 0080): the editing
 //! operations on [`Block::media`](crate::Block::media).
 
 use super::{ImageAddressError, Page, check_image_address};

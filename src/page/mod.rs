@@ -99,7 +99,7 @@ pub struct Page {
     /// The cover image above the title, if any.
     pub cover: Option<PageCover>,
     /// The web address the cover image comes from, when it was added from
-    /// a link (ADR 0079): the cover is then the light copy kept in the
+    /// a link (ADR 0080): the cover is then the light copy kept in the
     /// workspace, shown until the picture from the address arrives.
     /// `None` for any other cover, and never set without an image cover.
     /// Added after `cover`: saved pages keep the order of the other fields.

@@ -50,7 +50,7 @@
 //!   gains its end and its reminder.
 //! - version 17 (simple tables, ADR 0074): each block gains `table` (last),
 //!   the cells of the new table block.
-//! - version 18 (linked images, ADR 0079): the new `BlockKind::LinkedImage`
+//! - version 18 (linked images, ADR 0080): the new `BlockKind::LinkedImage`
 //!   and `BlockKind::Url` (last); no other shape changes.
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
@@ -1165,7 +1165,7 @@ mod tests {
         // Per block: an id (17 bytes), a type and a text length (a few
         // bytes), one byte for its empty list of views (ADR 0023), one for
         // its absent table (ADR 0074) and one for its absent media
-        // (ADR 0079). No hidden bloat on big pages.
+        // (ADR 0080). No hidden bloat on big pages.
         let overhead_per_block = (bytes.len() - text_bytes) / page.blocks.len();
         assert!(
             overhead_per_block <= 25,

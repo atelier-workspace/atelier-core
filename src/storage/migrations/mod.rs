@@ -845,12 +845,14 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("workspace.db");
         let mut connection = database_at_layout(&path, 11);
-        // The helper makes the current tables: without what layouts 14
-        // and 15 add.
+        // The helper makes the current tables: without what layouts 14,
+        // 15 and 17 add.
         connection
             .execute_batch(
                 "DROP TABLE whiteboard_strokes; ALTER TABLE pages DROP COLUMN connections;
-                 ALTER TABLE pages DROP COLUMN scenes;",
+                 ALTER TABLE pages DROP COLUMN scenes;
+                 DROP TABLE page_versions; ALTER TABLE pages DROP COLUMN saved_at;
+                 ALTER TABLE pages DROP COLUMN saved_by;",
             )
             .unwrap();
         // The values of a row without any, in format 2: no entry, then the

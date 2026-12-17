@@ -462,7 +462,7 @@ impl Page {
         }
         let block = &mut self.blocks[block_index];
         block.kind = new_kind;
-        // Only an image or a file keeps a layout and an origin (ADR 0079).
+        // Only an image or a file keeps a layout and an origin (ADR 0080).
         if !matches!(
             new_kind,
             BlockKind::Image { .. } | BlockKind::LinkedImage { .. } | BlockKind::File { .. }

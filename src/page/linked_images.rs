@@ -1,4 +1,4 @@
-//! Images shown from a web address (`BlockKind::LinkedImage`, ADR 0079):
+//! Images shown from a web address (`BlockKind::LinkedImage`, ADR 0080):
 //! the rules for the address, placing the block, and recording its copies.
 //!
 //! The core never goes to the network: the app fetches the image, makes
@@ -48,7 +48,7 @@ impl std::error::Error for ImageAddressError {}
 /// Checks `address` for a linked image and returns it cleaned (spaces
 /// around it removed). The server's real network address is not known
 /// here: an app must check it again where it connects, after redirects
-/// (ADR 0079).
+/// (ADR 0080).
 ///
 /// ```
 /// use atelier_core::check_image_address;

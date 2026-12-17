@@ -60,7 +60,7 @@ pub enum InvariantError {
     InvalidTable(usize),
     /// The block at this index keeps a layout or an origin but isn't an
     /// image or a file, or its width or names are out of range
-    /// (ADR 0079).
+    /// (ADR 0080).
     InvalidMedia(usize),
     /// The block at this index is a whiteboard preview whose frame is
     /// outside the limits (ADR 0078).

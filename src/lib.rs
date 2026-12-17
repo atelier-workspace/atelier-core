@@ -144,10 +144,10 @@ pub use whiteboard::{
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, DataSourceState, DocumentInfo, DocumentKind,
-    EditKind, ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport,
+    EditKind, HistoryError, ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport,
     ImportedPageNotes, LinkDirection, LinkedPage, MANY_ROWS_TO_COPY, MAX_FILE_BYTES,
     MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion, PagePlace, PageStore, PastedRows,
     PendingAsset, ReportedNote, SavedWhiteboard, StoreChanges, StoreError, StoredDocument, TidyUp,
-    UpcomingReminder, ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError,
-    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
+    UpcomingReminder, VersionId, VersionSummary, ViewSource, ViewStart, ViewsOwner, Workspace,
+    WorkspaceError, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
 };

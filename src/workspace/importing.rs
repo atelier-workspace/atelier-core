@@ -59,7 +59,7 @@ pub struct ImportReport {
     /// Documents whose cover the other app kept on the web: each with the
     /// image's address. The core never goes to the web, so the app fetches
     /// them once the import is done, as for a cover chosen by its link
-    /// (ADR 0079).
+    /// (ADR 0080).
     pub web_covers: Vec<(DocumentId, String)>,
 }
 

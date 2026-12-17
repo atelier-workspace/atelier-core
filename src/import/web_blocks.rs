@@ -1,5 +1,5 @@
 //! Addresses on the web that another app showed on their own line: an image
-//! shown from the web becomes a linked image (ADR 0079), a bookmark or an
+//! shown from the web becomes a linked image (ADR 0080), a bookmark or an
 //! embed a URL block. Shared by every reader, so each app's web content
 //! comes in the same way.
 

@@ -54,7 +54,7 @@ pub struct Block {
     /// for every other block, and never for a table.
     pub table: Option<TextTable>,
     /// How an image, a linked image or a file is laid out in the page, and
-    /// where it comes from (ADR 0079). `None` for every other block, and
+    /// where it comes from (ADR 0080). `None` for every other block, and
     /// for a media block left as it was added.
     pub media: Option<BlockMedia>,
 }

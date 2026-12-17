@@ -47,6 +47,7 @@ fn child_process() {
     let folder = PathBuf::from(std::env::var(FOLDER_VARIABLE).unwrap());
     match scenario.as_str() {
         "typing" => keep_typing(&folder),
+        "versioning" => keep_typing_with_history(&folder),
         "closing" => close_after_deleting_files(&folder),
         "importing" => import_then_save(&folder),
         "holding" => hold_the_folder(&folder),
@@ -114,6 +115,47 @@ fn diary(workspace: &mut Workspace) -> DocumentId {
     let page = workspace.create_page(DIARY_TITLE);
     workspace.save_changes().unwrap();
     page
+}
+
+/// Where the clock of the history scenario starts (seconds since 1970): in
+/// the future of any real save, so every save finds its page idle.
+const HISTORY_CLOCK_START: u64 = 1_900_000_000;
+/// How far the history scenario's clock moves at each save (seconds):
+/// more than the idle time after which a save archives the old content.
+const HISTORY_CLOCK_STEP: u64 = 1_000;
+
+/// Save after save, adds a line to the diary, a quarter of an hour later by
+/// the history's clock each time, so every save archives the diary as it
+/// was (ADR 0079), until the parent kills the process.
+fn keep_typing_with_history(folder: &Path) {
+    let mut workspace = open_encrypted(folder);
+    // The diary is made on the scenario's clock too: a version far older
+    // than the others would be pruned.
+    let page = match workspace.root_documents().first() {
+        Some(&page) => page,
+        None => {
+            let page = workspace.create_page(DIARY_TITLE);
+            workspace.save_changes_at(HISTORY_CLOCK_START).unwrap();
+            page
+        }
+    };
+    let mut number = line_count(&mut workspace, page);
+    // Stops at 40 lines, so the versions stay within the 50 of a day.
+    while number < 40 {
+        number += 1;
+        workspace.edit_page(page, |page| {
+            page.blocks
+                .push(Block::new(BlockKind::Paragraph, line_text(number)));
+        });
+        report(&format!("saving {number}"));
+        workspace
+            .save_changes_at(HISTORY_CLOCK_START + u64::from(number) * HISTORY_CLOCK_STEP)
+            .unwrap();
+        report(&format!("saved {number}"));
+        // Slow enough for the parent to choose its moment.
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    std::thread::sleep(Duration::from_secs(60));
 }
 
 /// Save after save, adds a line to the diary, and a file every
@@ -473,6 +515,56 @@ fn a_process_killed_while_saving_always_leaves_its_last_save() {
         last_reported = check_diary(&mut workspace, reported, true);
     }
     assert!(last_reported >= 16, "the child saved along the way");
+}
+
+/// Killed again and again while it saves and archives the old diary: each
+/// save and the version of what it replaced are one transaction, so the
+/// versions that come back are exactly the saves before the last one, each
+/// whole and each one line shorter than the next.
+#[test]
+fn a_process_killed_while_saving_keeps_the_history_in_step_with_the_page() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut random = Random(0x5EED_0007);
+    let mut last_reported = 0;
+    for _ in 0..10 {
+        let mut child = ChildProcess::start("versioning", folder.path());
+        let target = last_reported + 1 + random.below(3) as u32;
+        let step = child.wait_for(|step| step.starts_with("saved") && number_in(step) >= target);
+        std::thread::sleep(Duration::from_micros(random.below(10_000)));
+        child.kill();
+        let mut workspace = reopen_and_check(folder.path());
+        let page = workspace.root_documents()[0];
+        let saved = line_count(&mut workspace, page);
+        assert!(
+            saved >= number_in(&step),
+            "the last reported save came back"
+        );
+        assert!(
+            saved <= 40,
+            "the scenario stays within the 50 versions of a day"
+        );
+
+        let versions = workspace.page_versions(page).unwrap();
+        let mut line_counts = Vec::new();
+        for version in &versions {
+            let old = workspace
+                .page_version(page, version.id)
+                .unwrap()
+                .expect("a listed version loads");
+            line_counts.push(
+                old.blocks
+                    .iter()
+                    .filter(|block| block.kind == BlockKind::Paragraph && !block.text.is_empty())
+                    .count() as u32,
+            );
+        }
+        let expected: Vec<u32> = (0..saved).rev().collect();
+        assert_eq!(
+            line_counts, expected,
+            "one version per save before the last"
+        );
+        last_reported = saved;
+    }
 }
 
 /// Killed while closing deletes unused files and gives their space back

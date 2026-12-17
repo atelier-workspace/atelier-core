@@ -139,7 +139,7 @@ pub enum BlockKind {
         /// Where the frame sits and how big it is.
         frame: EmbedFrame,
     },
-    /// An image shown from a web address (ADR 0079). The address, HTTPS
+    /// An image shown from a web address (ADR 0080). The address, HTTPS
     /// only, is the block's text ([`BlockKind::holds_address`]): shown in
     /// the block's menu, never typed in the page. Holds no editable text.
     /// Added last: saved pages keep the other types' numbers.

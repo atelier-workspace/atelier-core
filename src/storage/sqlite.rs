@@ -63,15 +63,16 @@ use crate::storage::encode_settings;
 use crate::storage::migrations::{
     APP_VERSION, READABLE_FROM_LAYOUT_ROW, STEPS, readable_from_layout,
 };
+use crate::storage::page_versions::{self, CREATE_PAGE_VERSIONS};
 use crate::storage::{
     decode_page, decode_page_repairing, decode_property_values, decode_strokes, decode_whiteboard,
     encode_page, encode_property_values, encode_strokes, encode_whiteboard,
 };
 use crate::whiteboard::{DocumentConnection, SceneName, Strokes, TileId, Whiteboard};
 use crate::workspace::{
-    AssetReader, DocumentKind, PageStore, ReadStoredAssets, SavedWhiteboard, StoreChanges,
-    StoreError, StoredDocument, TidyUp, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
-    settings_from_bytes, time_from_text,
+    Actor, AssetReader, DocumentKind, PageStore, ReadStoredAssets, SavedWhiteboard, StoreChanges,
+    StoreError, StoredDocument, TidyUp, VersionId, VersionSummary, WorkspaceSettings,
+    WorkspaceUpgrade, WorkspaceVersions, settings_from_bytes, time_from_text,
 };
 
 /// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
@@ -111,7 +112,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 15: whiteboard format 3 (the font of a text) and `pages.scenes` (the
 ///   names of a whiteboard's scenes, with postcard) added (ADR 0069);
 /// - 16: page format 17: the cells of a table block (ADR 0074);
-/// - 17: page format 18: the linked image block (ADR 0079).
+/// - 17: page format 18 (the linked image and URL blocks, the layout and
+///   origin of images and files, ADR 0080), and `pages.saved_at`,
+///   `pages.saved_by` and the `page_versions` table: the history of a page
+///   (ADR 0079).
 pub const SCHEMA_VERSION: u32 = 17;
 
 /// The version of the `favourites` row's format, its first two bytes
@@ -186,7 +190,9 @@ const CREATE_TABLES: &str = "
         made_in_a_page INTEGER NOT NULL,
         reminders BLOB NOT NULL,
         connections BLOB NOT NULL DEFAULT x'00',
-        scenes BLOB NOT NULL DEFAULT x'00'
+        scenes BLOB NOT NULL DEFAULT x'00',
+        saved_at INTEGER NOT NULL DEFAULT 0,
+        saved_by TEXT NOT NULL DEFAULT 'user'
     ) WITHOUT ROWID;
     CREATE INDEX pages_by_parent ON pages (parent, position);
     CREATE TABLE page_content (
@@ -578,7 +584,7 @@ impl SqlitePageStore {
             let readable_from = readable_from_layout(STEPS, SCHEMA_VERSION);
             connection
                 .execute_batch(&format!(
-                    "BEGIN; {CREATE_TABLES} {CREATE_WHITEBOARD_STROKES} \
+                    "BEGIN; {CREATE_TABLES} {CREATE_WHITEBOARD_STROKES} {CREATE_PAGE_VERSIONS} \
                      INSERT INTO meta (name, value) \
                          VALUES ('created_by_version', CAST('{APP_VERSION}' AS BLOB)), \
                                 ('{READABLE_FROM_LAYOUT_ROW}', CAST('{readable_from}' AS BLOB)); \
@@ -1163,6 +1169,50 @@ impl PageStore for SqlitePageStore {
             .map_err(database_error)
     }
 
+    fn list_versions(&self, page_id: DocumentId) -> Result<Vec<VersionSummary>, StoreError> {
+        page_versions::list(&self.connection, page_id)
+    }
+
+    fn load_version(
+        &self,
+        page_id: DocumentId,
+        version_id: VersionId,
+    ) -> Result<Option<Page>, StoreError> {
+        let Some(saved) = page_versions::load_bytes(&self.connection, page_id, version_id)? else {
+            return Ok(None);
+        };
+        let mut page =
+            decode_page(&saved.content).map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        if let Some(bytes) = saved.property_values {
+            page.properties = decode_property_values(&bytes)
+                .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        }
+        Ok(Some(page))
+    }
+
+    fn archive_current_version(
+        &mut self,
+        page_id: DocumentId,
+        name: Option<&str>,
+        actor: &Actor,
+        now: u64,
+    ) -> Result<Option<VersionId>, StoreError> {
+        self.check_writable()?;
+        let transaction = self.connection.transaction().map_err(database_error)?;
+        let version = page_versions::archive_current(&transaction, page_id, name, actor, now)?;
+        transaction.commit().map_err(database_error)?;
+        Ok(version)
+    }
+
+    fn delete_version(
+        &mut self,
+        page_id: DocumentId,
+        version_id: VersionId,
+    ) -> Result<(), StoreError> {
+        self.check_writable()?;
+        page_versions::delete(&self.connection, page_id, version_id)
+    }
+
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
         self.check_writable()?;
         // Everything happens in one transaction: if anything fails, nothing
@@ -1230,14 +1280,15 @@ impl PageStore for SqlitePageStore {
                 delete_strokes
                     .execute(params![id])
                     .map_err(database_error)?;
+                page_versions::remove_all(&transaction, *removed_id)?;
             }
 
             // A page keeps its position when saved again; new pages get 0
             // until their parent's order is written below.
             let mut save_page = transaction
                 .prepare_cached(
-                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders, connections, scenes)
-                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders, connections, scenes, saved_at, saved_by)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                      ON CONFLICT (id) DO UPDATE SET
                         kind = excluded.kind, parent = excluded.parent,
                         title = excluded.title, icon = excluded.icon,
@@ -1245,7 +1296,8 @@ impl PageStore for SqlitePageStore {
                         cover = excluded.cover, block_assets = excluded.block_assets,
                         view_blocks = excluded.view_blocks, made_in_a_page = excluded.made_in_a_page,
                         reminders = excluded.reminders, connections = excluded.connections,
-                        scenes = excluded.scenes",
+                        scenes = excluded.scenes, saved_at = excluded.saved_at,
+                        saved_by = excluded.saved_by",
                 )
                 .map_err(database_error)?;
             let mut save_content = transaction
@@ -1260,8 +1312,23 @@ impl PageStore for SqlitePageStore {
                      ON CONFLICT (id) DO UPDATE SET property_values = excluded.property_values",
                 )
                 .map_err(database_error)?;
+            let saved_at = i64::try_from(changes.saved_at).unwrap_or(i64::MAX);
+            let saved_by = changes.saved_by.to_stored_text();
             for page in &changes.saved_pages {
                 let id = page.id.0.as_bytes();
+                let new_content = encode_page(page);
+                let new_property_values = if page.properties.entries().is_empty() {
+                    Vec::new()
+                } else {
+                    encode_property_values(&page.properties)
+                };
+                page_versions::archive_before_overwrite(
+                    &transaction,
+                    page.id,
+                    &new_content,
+                    &new_property_values,
+                    changes.saved_at,
+                )?;
                 save_page
                     .execute(params![
                         id,
@@ -1290,19 +1357,21 @@ impl PageStore for SqlitePageStore {
                             .expect("an empty list can be encoded"),
                         postcard::to_allocvec(&Vec::<SceneName>::new())
                             .expect("an empty list can be encoded"),
+                        saved_at,
+                        saved_by,
                     ])
                     .map_err(database_error)?;
                 save_content
-                    .execute(params![id, encode_page(page)])
+                    .execute(params![id, new_content])
                     .map_err(database_error)?;
                 index_for_search(&transaction, id, &SearchableText::of_page(page))?;
-                if page.properties.entries().is_empty() {
+                if new_property_values.is_empty() {
                     delete_property_values
                         .execute(params![id])
                         .map_err(database_error)?;
                 } else {
                     save_property_values
-                        .execute(params![id, encode_property_values(&page.properties)])
+                        .execute(params![id, new_property_values])
                         .map_err(database_error)?;
                 }
             }
@@ -1357,6 +1426,8 @@ impl PageStore for SqlitePageStore {
                             .expect("connections hold only ids and text"),
                         postcard::to_allocvec(&whiteboard.scene_names())
                             .expect("scene names hold only ids and text"),
+                        saved_at,
+                        saved_by,
                     ])
                     .map_err(database_error)?;
                 save_content
@@ -2183,6 +2254,7 @@ mod tests {
                 workspace_name: None,
                 favourites: None,
                 saved_assets: Vec::new(),
+                ..StoreChanges::default()
             })
             .unwrap();
         let children: Vec<DocumentId> = store
@@ -2441,6 +2513,7 @@ mod tests {
                     workspace_name: None,
                     favourites: None,
                     saved_assets: Vec::new(),
+                    ..StoreChanges::default()
                 })
                 .unwrap();
         }

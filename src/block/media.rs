@@ -1,5 +1,5 @@
 //! What an image, a linked image or a file keeps about how it is shown and
-//! where it comes from (ADR 0079): where it sits in the text, how wide it
+//! where it comes from (ADR 0080): where it sits in the text, how wide it
 //! is, the name of the file it was added from and the computer it was
 //! added on.
 
