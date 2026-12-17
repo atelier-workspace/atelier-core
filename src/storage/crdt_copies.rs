@@ -30,7 +30,7 @@ use crate::crdt::{
     CrdtError, PageCrdt, TreeDocument, WhiteboardCrdt, WorkspaceChanges, WorkspaceCrdt,
     WorkspaceTree,
 };
-use crate::ids::DocumentId;
+use crate::ids::{DevicePeerId, DocumentId};
 use crate::page::Page;
 use crate::storage::PageFormatError;
 use crate::storage::sqlite::{
@@ -66,12 +66,13 @@ const UPDATES_BEFORE_COMPACTING: usize = 64;
 /// A Loro peer id for this opening of the workspace: random, so two
 /// devices (or two openings) never write under the same one.
 ///
-/// ADR 0083 keeps one peer id per device in the keychain; until sync needs
-/// it, a new one per opening is as safe, and only makes each document's
-/// list of writers a little longer.
+/// What the copies are written with until the app gives this device's own
+/// ([`CopyWriter::use_peer_id`], ADR 0083), and what the layout upgrades
+/// write with: each writes a copy once, so a peer id of its own is as safe,
+/// and only makes the document's list of writers a little longer. Reading
+/// a copy writes nothing: any peer id will do.
 pub(crate) fn opening_peer_id() -> u64 {
-    // `u64::MAX` is the one id Loro refuses.
-    Uuid::new_v4().as_u64_pair().1.min(u64::MAX - 1)
+    DevicePeerId::random().get()
 }
 
 /// How many copies a [`CopyWriter`] keeps open: the documents being
@@ -88,7 +89,8 @@ const OPEN_COPIES: usize = 8;
 /// writing into them, the store calls [`CopyWriter::forget_open_copies`],
 /// so the next save opens them again from what the database holds.
 pub(crate) struct CopyWriter {
-    /// The Loro peer id the copies are written with during this opening
+    /// The Loro peer id the copies are written with: this device's
+    /// ([`CopyWriter::use_peer_id`]), or one for this opening
     /// ([`opening_peer_id`]).
     peer_id: u64,
     /// The copies kept open, the last written last.
@@ -109,6 +111,15 @@ impl CopyWriter {
         CopyWriter {
             peer_id: opening_peer_id(),
             open: Vec::new(),
+        }
+    }
+
+    /// Writes with `peer_id` from now on: this device's own (ADR 0083).
+    /// The copies open were opened with the other one: they open again.
+    pub(crate) fn use_peer_id(&mut self, peer_id: DevicePeerId) {
+        if self.peer_id != peer_id.get() {
+            self.peer_id = peer_id.get();
+            self.open.clear();
         }
     }
 

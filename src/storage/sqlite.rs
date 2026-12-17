@@ -56,8 +56,7 @@ use uuid::Uuid;
 
 use crate::crypto::WorkspaceKey;
 use crate::database::PagePropertiesValues;
-use crate::ids::WorkspaceId;
-use crate::ids::{AssetId, DocumentId};
+use crate::ids::{AssetId, DevicePeerId, DocumentId, WorkspaceId};
 use crate::page::{InvariantError, Page, PageCover, PageIcon};
 use crate::search::SearchableText;
 use crate::storage::BackupSource;
@@ -1006,6 +1005,14 @@ impl PageStore for SqlitePageStore {
             removed_assets,
             finished,
         })
+    }
+
+    fn stored_workspace_id(&self) -> Result<Option<WorkspaceId>, StoreError> {
+        self.workspace_id()
+    }
+
+    fn write_copies_as(&mut self, peer_id: DevicePeerId) {
+        self.copies.use_peer_id(peer_id);
     }
 
     fn check_sync_copies(&self, deadline: Instant) -> Result<SyncCopyCheck, StoreError> {

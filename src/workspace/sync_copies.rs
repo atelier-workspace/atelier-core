@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use crate::ids::DocumentId;
+use crate::crypto::KeyVault;
+use crate::ids::{DevicePeerId, DocumentId};
 use crate::page::Page;
 use crate::whiteboard::{Strokes, Whiteboard};
 
@@ -180,6 +181,35 @@ impl Workspace {
     /// only; a store without copies (in memory) checks nothing.
     pub fn check_sync_copies(&self, time_limit: Duration) -> Result<SyncCopyCheck, StoreError> {
         self.store.check_sync_copies(Instant::now() + time_limit)
+    }
+
+    /// Writes the sync copies with this device's peer id from now on (ADR
+    /// 0083 §3): the one `vault` keeps for this workspace, drawn and kept
+    /// there the first time. Called by the app once the workspace is open,
+    /// before the first change is saved; until then, and if this fails,
+    /// the copies are written with a peer id drawn for this opening, which
+    /// is as safe.
+    ///
+    /// Returns the peer id, `Ok(None)` for a workspace that doesn't know
+    /// its id (in memory, nothing to keep).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Key`] if the vault can't read or keep the peer id (no
+    /// keychain, access refused, a damaged entry), and like the store if
+    /// it can't read the workspace's id.
+    pub fn use_this_device_peer_id(
+        &mut self,
+        vault: &mut dyn KeyVault,
+    ) -> Result<Option<DevicePeerId>, StoreError> {
+        let Some(workspace_id) = self.store.stored_workspace_id()? else {
+            return Ok(None);
+        };
+        let peer_id = vault
+            .device_peer_id(workspace_id)
+            .map_err(StoreError::Key)?;
+        self.store.write_copies_as(peer_id);
+        Ok(Some(peer_id))
     }
 }
 

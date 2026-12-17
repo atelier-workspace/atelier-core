@@ -99,8 +99,8 @@ pub use dates::{
 };
 pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport};
 pub use ids::{
-    AssetId, BlockId, DocumentId, ElementId, PropertyId, SceneId, SelectOptionId, ViewId,
-    WorkspaceId,
+    AssetId, BlockId, DevicePeerId, DocumentId, ElementId, PropertyId, SceneId, SelectOptionId,
+    ViewId, WorkspaceId,
 };
 pub use import::{
     ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedColumn, ImportedDatabase,
