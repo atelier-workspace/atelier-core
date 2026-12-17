@@ -50,6 +50,7 @@ mod invariants;
 mod links;
 mod moving;
 mod name;
+mod page_history;
 mod placing;
 #[cfg(test)]
 mod read_only_tests;
@@ -76,6 +77,10 @@ pub use importing::{
 };
 pub use invariants::WorkspaceError;
 pub use moving::{MANY_ROWS_TO_COPY, PagePlace};
+pub use page_history::{HistoryError, VersionId, VersionSummary};
+pub(crate) use page_history::{
+    PrunableVersion, SavedState, archives_old_content, versions_to_prune,
+};
 pub use reminders::UpcomingReminder;
 pub use row_copies::PastedRows;
 pub use settings::WorkspaceSettings;
@@ -521,6 +526,13 @@ impl Workspace {
     /// A read-only workspace saves nothing: a page repaired as it opened
     /// (ADR 0041) stays repaired in memory only.
     pub fn save_changes(&mut self) -> Result<(), StoreError> {
+        self.save_changes_at(trash::seconds_since_1970())
+    }
+
+    /// [`Workspace::save_changes`] as if the clock said `now` (seconds
+    /// since 1970, UTC): the page history's rules measure the time between
+    /// saves (ADR 0079), which tests and benchmarks need to control.
+    pub fn save_changes_at(&mut self, now: u64) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
         }
@@ -559,7 +571,10 @@ impl Workspace {
             .any(|document_id| self.deleted_documents.contains(document_id));
         let favourites =
             (self.favourites_changed || favourite_deleted).then(|| self.favourites_to_save());
+        let saved_by = self.undo_actor().cloned().unwrap_or_default();
         let changes = StoreChanges {
+            saved_at: now,
+            saved_by,
             saved_pages,
             saved_whiteboards,
             removed_documents: self.deleted_documents.iter().copied().collect(),

@@ -10,6 +10,7 @@
 //!   ([`BackupFolder`], [`restore_backup`], ADR 0032);
 //! - `folder`: a workspace on disk, encrypted and locked
 //!   ([`open_workspace_folder`]);
+//! - `page_versions`: the table of a page's versions (ADR 0079);
 //! - `migrations`: upgrading a workspace saved by an older release
 //!   ([`FIRST_RELEASED_SCHEMA_VERSION`], ADR 0037).
 
@@ -17,6 +18,7 @@ mod backup;
 mod folder;
 mod format;
 mod migrations;
+mod page_versions;
 mod sqlite;
 
 pub use backup::{
