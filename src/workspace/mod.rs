@@ -97,6 +97,8 @@ pub(crate) use versions::{time_from_text, time_to_text};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::block::BlockKind;
 use crate::database::PagePropertiesValues;
 use crate::dates::TextDate;
@@ -115,7 +117,7 @@ const LOADED_PAGES_CAPACITY: usize = 16;
 
 /// What kind of document an index entry describes. Every kind lives in
 /// the same tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DocumentKind {
     /// A page of blocks.
     Page,
