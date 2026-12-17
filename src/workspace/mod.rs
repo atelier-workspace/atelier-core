@@ -59,6 +59,7 @@ mod row_copies;
 mod search;
 mod settings;
 mod store;
+mod sync_copies;
 mod trash;
 mod versions;
 mod whiteboard_embeds;
@@ -88,6 +89,8 @@ pub(crate) use store::settings_from_bytes;
 pub use store::{
     MemoryPageStore, PageStore, SavedWhiteboard, StoreChanges, StoreError, StoredDocument, TidyUp,
 };
+pub(crate) use sync_copies::compare_copy;
+pub use sync_copies::{CopyDifference, SyncCopyCheck, SyncCopyDifference};
 pub use versions::{WorkspaceUpgrade, WorkspaceVersions};
 pub(crate) use versions::{time_from_text, time_to_text};
 

@@ -22,6 +22,7 @@ use super::assets::{AssetReader, ReadStoredAssets};
 use super::page_history::{
     PrunableVersion, SavedState, VersionId, VersionSummary, archives_old_content, versions_to_prune,
 };
+use super::sync_copies::SyncCopyCheck;
 use super::versions::WorkspaceVersions;
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DocumentId};
@@ -368,6 +369,15 @@ pub trait PageStore {
             removed_assets: self.remove_assets_except(kept)?,
             finished: true,
         })
+    }
+
+    /// Compares the saved pages and databases with their sync copies until
+    /// `deadline`, starting at a page drawn at random (see
+    /// [`Workspace::check_sync_copies`](crate::Workspace::check_sync_copies)).
+    /// A store that keeps no copies checks nothing.
+    fn check_sync_copies(&self, deadline: Instant) -> Result<SyncCopyCheck, StoreError> {
+        let _ = deadline;
+        Ok(SyncCopyCheck::default())
     }
 
     /// The documents whose searchable text holds every one of `words` (from

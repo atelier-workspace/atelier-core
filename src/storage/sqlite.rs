@@ -11,6 +11,8 @@
 //! meta                   (name, value)          -- the workspace's id and settings
 //! search                 (title, body)          -- FTS5 index of the searchable text (ADR 0027)
 //! search_rows            (row, id)              -- which `search` row holds which document
+//! page_versions          (…)                    -- the history of a page (ADR 0079)
+//! crdt_snapshots, crdt_updates                  -- the Loro copy of each page, for sync (ADR 0082)
 //! ```
 //!
 //! `search` is kept in the same transaction as the documents it describes,
@@ -63,6 +65,7 @@ use crate::storage::encode_settings;
 use crate::storage::migrations::{
     APP_VERSION, READABLE_FROM_LAYOUT_ROW, STEPS, readable_from_layout,
 };
+use crate::storage::page_crdts::{self, CREATE_PAGE_CRDTS};
 use crate::storage::page_versions::{self, CREATE_PAGE_VERSIONS};
 use crate::storage::{
     decode_page, decode_page_repairing, decode_property_values, decode_strokes, decode_whiteboard,
@@ -71,8 +74,8 @@ use crate::storage::{
 use crate::whiteboard::{DocumentConnection, SceneName, Strokes, TileId, Whiteboard};
 use crate::workspace::{
     Actor, AssetReader, DocumentKind, PageStore, ReadStoredAssets, SavedWhiteboard, StoreChanges,
-    StoreError, StoredDocument, TidyUp, VersionId, VersionSummary, WorkspaceSettings,
-    WorkspaceUpgrade, WorkspaceVersions, settings_from_bytes, time_from_text,
+    StoreError, StoredDocument, SyncCopyCheck, TidyUp, VersionId, VersionSummary,
+    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, settings_from_bytes, time_from_text,
 };
 
 /// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
@@ -115,8 +118,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 17: `pages.saved_at` and `pages.saved_by` and the `page_versions`
 ///   table: the history of a page (ADR 0079);
 /// - 18: page format 18: the linked image and URL blocks, the layout and
-///   origin of images and files (ADR 0080).
-pub const SCHEMA_VERSION: u32 = 18;
+///   origin of images and files (ADR 0080);
+/// - 19: `crdt_snapshots` and `crdt_updates`: the Loro copy of every page
+///   and database, for sync (ADR 0082).
+pub const SCHEMA_VERSION: u32 = 19;
 
 /// The version of the `favourites` row's format, its first two bytes
 /// (little-endian). Raised, with the layout, if the row's shape changes.
@@ -264,6 +269,9 @@ pub struct SqlitePageStore {
     /// Opened read-only ([`SqlitePageStore::open_read_only`]): every
     /// write is refused with [`StoreError::ReadOnly`].
     read_only: bool,
+    /// The Loro peer id the Loro copies of the pages are written with
+    /// during this opening (`page_crdts::opening_peer_id`).
+    peer_id: u64,
 }
 
 impl Drop for SqlitePageStore {
@@ -475,6 +483,7 @@ impl SqlitePageStore {
                 connection: Mutex::new(ReaderConnection::NotOpened),
             })),
             read_only: true,
+            peer_id: page_crdts::opening_peer_id(),
         })
     }
 
@@ -585,6 +594,7 @@ impl SqlitePageStore {
             connection
                 .execute_batch(&format!(
                     "BEGIN; {CREATE_TABLES} {CREATE_WHITEBOARD_STROKES} {CREATE_PAGE_VERSIONS} \
+                     {CREATE_PAGE_CRDTS} \
                      INSERT INTO meta (name, value) \
                          VALUES ('created_by_version', CAST('{APP_VERSION}' AS BLOB)), \
                                 ('{READABLE_FROM_LAYOUT_ROW}', CAST('{readable_from}' AS BLOB)); \
@@ -597,6 +607,7 @@ impl SqlitePageStore {
             _folder_lock: None,
             asset_reader: None,
             read_only: false,
+            peer_id: page_crdts::opening_peer_id(),
         })
     }
 
@@ -1126,6 +1137,12 @@ impl PageStore for SqlitePageStore {
         })
     }
 
+    fn check_sync_copies(&self, deadline: Instant) -> Result<SyncCopyCheck, StoreError> {
+        page_crdts::check_copies(&self.connection, deadline, |page_id| {
+            self.load_page(page_id)
+        })
+    }
+
     fn search_content(&self, words: &[String]) -> Result<Vec<DocumentId>, StoreError> {
         if words.is_empty() {
             return Ok(Vec::new());
@@ -1281,6 +1298,7 @@ impl PageStore for SqlitePageStore {
                     .execute(params![id])
                     .map_err(database_error)?;
                 page_versions::remove_all(&transaction, *removed_id)?;
+                page_crdts::remove(&transaction, *removed_id)?;
             }
 
             // A page keeps its position when saved again; new pages get 0
@@ -1365,6 +1383,7 @@ impl PageStore for SqlitePageStore {
                     .execute(params![id, new_content])
                     .map_err(database_error)?;
                 index_for_search(&transaction, id, &SearchableText::of_page(page))?;
+                page_crdts::write_page(&transaction, page, self.peer_id)?;
                 if new_property_values.is_empty() {
                     delete_property_values
                         .execute(params![id])
@@ -1708,6 +1727,13 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<(), StoreError> {
 }
 
 impl SqlitePageStore {
+    /// The database connection, for the tests of the other storage
+    /// modules.
+    #[cfg(test)]
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     /// The saved content of a document (a page or a whiteboard, in its
     /// saved format), `Ok(None)` if the store doesn't hold it.
     fn load_content(&self, document_id: DocumentId) -> Result<Option<Vec<u8>>, StoreError> {

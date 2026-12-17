@@ -40,8 +40,9 @@ unicode-segmentation = "1.12"
 # monday", month lengths, and today's date in the system time zone. By the
 # author of `regex`. Unlicense OR MIT.
 jiff = "1.0.2"
-# `serde`: ids can be saved like the rest of a page.
-uuid = { version = "1.18", features = ["v7", "serde"] }
+# `serde`: ids can be saved like the rest of a page. `v4`: random ids,
+# such as a Loro peer id per opening of a workspace.
+uuid = { version = "1.18", features = ["v4", "v7", "serde"] }
 # Reads the .zip archives other apps export, for the import (ADR 0024).
 # Only deflate, the compression those exports use, through `zlib-rs` (pure
 # Rust, no C library to build). MIT.
@@ -55,6 +56,11 @@ scraper = { version = "0.29.0", default-features = false }
 # Reads the JSON of canvas files, for the import (ADR 0024). MIT OR
 # Apache-2.0.
 serde_json = "1.0"
+# The CRDT that sync merges documents with (ADR 0082): a movable list for
+# the order of blocks and a map with one winner per key for their values.
+# Chosen over Automerge with a prototype. Used only by the `crdt` module.
+# MIT.
+loro = "1.21"
 
 # Dev-dependencies are only compiled for tests, examples and benchmarks:
 # they never end up in the apps.
