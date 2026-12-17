@@ -11,16 +11,15 @@
 //! different blocks keep both changes; two changing the same block keep one
 //! whole version of it, the same on every device.
 //!
-//! This first step holds pages only. The page's own fields (icon, cover,
-//! database…) are one value for now; ADR 0082 moves the tree, the title and
-//! the icon to the workspace's document, and the database's schema to one
-//! value per property and per view, in later steps.
+//! This first step holds pages and databases only. The page's own fields
+//! (icon, cover, database…) and its property values are one value each for
+//! now; ADR 0082 moves the tree, the title and the icon to the workspace's
+//! document, and the database's schema and a row's values to one value per
+//! property and per view, in later steps.
 //!
-//! Nothing in the store uses this module yet: it is tested on its own until
-//! the store writes Loro documents (the next step).
-
-// Used only by the tests until the store writes Loro documents; the store
-// will then use `page::PageCrdt` and this line goes.
-#![cfg_attr(not(test), allow(dead_code))]
+//! The store writes a Loro copy of every page it saves
+//! (`storage::page_crdts`), but doesn't read it yet.
 
 mod page;
+
+pub(crate) use page::{CrdtError, PageCrdt};

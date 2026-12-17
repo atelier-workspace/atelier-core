@@ -36,6 +36,7 @@ mod layout_15;
 mod layout_16;
 mod layout_17;
 mod layout_18;
+mod layout_19;
 
 use std::time::SystemTime;
 
@@ -122,6 +123,11 @@ pub(crate) const STEPS: &[MigrationStep] = &[
         from: 17,
         keeps_older_readers: false,
         run: layout_18::run,
+    },
+    MigrationStep {
+        from: 18,
+        keeps_older_readers: true,
+        run: layout_19::run,
     },
 ];
 
@@ -352,6 +358,18 @@ mod tests {
         connection
             .pragma_update(None, "user_version", layout)
             .unwrap();
+        connection
+    }
+
+    /// [`database_at_layout`], without the tables layout `layout` didn't
+    /// have yet: for the real steps, which create them.
+    fn database_of_release_layout(path: &Path, layout: u32) -> Connection {
+        let connection = database_at_layout(path, layout);
+        if layout < 19 {
+            connection
+                .execute_batch("DROP TABLE crdt_snapshots; DROP TABLE crdt_updates;")
+                .unwrap();
+        }
         connection
     }
 
@@ -850,7 +868,7 @@ mod tests {
     fn a_workspace_of_atelier_0_0_6_is_upgraded() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("workspace.db");
-        let mut connection = database_at_layout(&path, 11);
+        let mut connection = database_of_release_layout(&path, 11);
         // The helper makes the current tables: without what layouts 14,
         // 15 and 17 add.
         connection
@@ -897,7 +915,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decode_property_values(&bytes), Ok(Default::default()));
-        assert_eq!(decode_page(&content(&connection)), Ok(page));
+        assert_eq!(decode_page(&content(&connection)), Ok(page.clone()));
+        assert_eq!(
+            super::super::page_crdts::load_page(&connection, page.id),
+            Ok(Some(page)),
+            "the Loro copy gives back the same page"
+        );
     }
 
     /// The page in the database's one row of `page_content`.
@@ -912,7 +935,7 @@ mod tests {
         // Made by a development build of the linked images before they
         // met the page history: pages in the current format, no history.
         let folder = tempfile::tempdir().unwrap();
-        let mut connection = database_at_layout(&folder.path().join("workspace.db"), 17);
+        let mut connection = database_of_release_layout(&folder.path().join("workspace.db"), 17);
         connection
             .execute_batch(
                 "DROP TABLE page_versions; ALTER TABLE pages DROP COLUMN saved_at;
@@ -942,7 +965,7 @@ mod tests {
         // Made by the page history before the linked images: pages in
         // format 17.
         let folder = tempfile::tempdir().unwrap();
-        let mut connection = database_at_layout(&folder.path().join("workspace.db"), 17);
+        let mut connection = database_of_release_layout(&folder.path().join("workspace.db"), 17);
         let page = decode_page(&the_page_content(&connection)).unwrap();
         connection
             .execute(

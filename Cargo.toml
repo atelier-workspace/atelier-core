@@ -40,8 +40,9 @@ unicode-segmentation = "1.12"
 # monday", month lengths, and today's date in the system time zone. By the
 # author of `regex`. Unlicense OR MIT.
 jiff = "1.0.2"
-# `serde`: ids can be saved like the rest of a page.
-uuid = { version = "1.18", features = ["v7", "serde"] }
+# `serde`: ids can be saved like the rest of a page. `v4`: random ids,
+# such as a Loro peer id per opening of a workspace.
+uuid = { version = "1.18", features = ["v4", "v7", "serde"] }
 # Reads the .zip archives other apps export, for the import (ADR 0024).
 # Only deflate, the compression those exports use, through `zlib-rs` (pure
 # Rust, no C library to build). MIT.
