@@ -54,6 +54,11 @@ impl PagePropertiesValues {
         }
     }
 
+    /// The edit order the next value set gets: higher than every value's.
+    pub(crate) fn next_edit_order(&self) -> u64 {
+        self.next_edit_order
+    }
+
     /// The date values with a reminder, in the order of the entries.
     pub(crate) fn reminders(&self) -> impl Iterator<Item = TextDate> {
         self.entries

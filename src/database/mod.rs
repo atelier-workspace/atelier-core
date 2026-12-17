@@ -41,6 +41,7 @@ mod editing;
 mod filter;
 mod input;
 mod invariants;
+mod merged;
 mod names;
 mod page_properties_values;
 mod property;
@@ -54,6 +55,7 @@ pub use data_source::DataSource;
 pub use date_filter::DateTarget;
 pub use filter::{Filter, FilterCondition};
 pub use invariants::DatabaseError;
+pub(crate) use merged::DatabaseParts;
 pub use names::comparable_text;
 pub use page_properties_values::{PagePropertiesValues, PageProperty};
 pub use property::{

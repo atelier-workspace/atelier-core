@@ -2,7 +2,8 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::block::{Block, BlockKind};
-use crate::database::{Property, PropertyType, PropertyValue};
+use crate::database::{Property, PropertyType, PropertyValue, SortDirection, ViewLayout};
+use crate::ids::DocumentId;
 
 const LAPTOP: u64 = 1;
 const TABLET: u64 = 2;
@@ -377,4 +378,162 @@ proptest! {
         prop_assert_eq!(merged.validate(), Ok(()));
         prop_assert_eq!(tablet.read_page(), Ok(merged));
     }
+}
+
+// --- Databases and rows ------------------------------------------------------
+
+/// A database with a "Status" property and one row, and that property.
+fn sample_database() -> (Page, crate::ids::PropertyId) {
+    let mut page = Page::new_database("Seeds");
+    let database = page.database.as_mut().unwrap();
+    let status = database
+        .source_mut()
+        .add_property("Status", PropertyType::Text)
+        .unwrap();
+    database.views_mut().add_view("Board", ViewLayout::Table);
+    (page, status)
+}
+
+/// `page` as its copy gives it back: a database without its rows.
+fn without_rows(page: &Page) -> Page {
+    let mut page = page.clone();
+    if let Some(database) = page.database.as_mut() {
+        database.source_mut().clear_rows();
+    }
+    page
+}
+
+#[test]
+fn a_database_is_read_back_without_its_rows() {
+    let (mut page, _) = sample_database();
+    page.database
+        .as_mut()
+        .unwrap()
+        .source_mut()
+        .add_row(DocumentId::new());
+    assert_eq!(written(&page, LAPTOP).read_page(), Ok(without_rows(&page)));
+}
+
+#[test]
+fn renaming_a_property_writes_only_that_property() {
+    let (mut page, status) = sample_database();
+    let mut crdt = written(&page, LAPTOP);
+    let before = changes_written(&crdt, LAPTOP);
+
+    page.database
+        .as_mut()
+        .unwrap()
+        .source_mut()
+        .rename_property(status, "Stage", [])
+        .unwrap();
+    crdt.write_page(&page).unwrap();
+
+    assert_eq!(changes_written(&crdt, LAPTOP) - before, 1);
+    assert_eq!(crdt.read_page(), Ok(page));
+}
+
+#[test]
+fn a_property_renamed_on_one_device_and_a_view_sorted_on_another_both_stay() {
+    let (page, status) = sample_database();
+    let mut laptop = written(&page, LAPTOP);
+    let mut tablet = copied_to(&laptop, TABLET);
+    let first_view = page.database.as_ref().unwrap().views()[0].id;
+
+    let mut on_laptop = page.clone();
+    on_laptop
+        .database
+        .as_mut()
+        .unwrap()
+        .source_mut()
+        .rename_property(status, "Stage", [])
+        .unwrap();
+    laptop.write_page(&on_laptop).unwrap();
+    let mut on_tablet = page.clone();
+    on_tablet
+        .database
+        .as_mut()
+        .unwrap()
+        .views_mut()
+        .set_sort(first_view, status, SortDirection::Descending)
+        .unwrap();
+    tablet.write_page(&on_tablet).unwrap();
+    exchange(&mut laptop, &mut tablet);
+
+    let mut both = on_laptop.clone();
+    both.database
+        .as_mut()
+        .unwrap()
+        .views_mut()
+        .set_sort(first_view, status, SortDirection::Descending)
+        .unwrap();
+    assert_eq!(laptop.read_page(), Ok(both));
+    assert_eq!(tablet.read_page(), laptop.read_page());
+}
+
+#[test]
+fn a_view_sorting_by_a_property_deleted_elsewhere_forgets_it() {
+    let (page, status) = sample_database();
+    let mut laptop = written(&page, LAPTOP);
+    let mut tablet = copied_to(&laptop, TABLET);
+    let first_view = page.database.as_ref().unwrap().views()[0].id;
+
+    let mut on_laptop = page.clone();
+    on_laptop
+        .database
+        .as_mut()
+        .unwrap()
+        .remove_property(status, [])
+        .unwrap();
+    laptop.write_page(&on_laptop).unwrap();
+    let mut on_tablet = page.clone();
+    on_tablet
+        .database
+        .as_mut()
+        .unwrap()
+        .views_mut()
+        .set_sort(first_view, status, SortDirection::Ascending)
+        .unwrap();
+    tablet.write_page(&on_tablet).unwrap();
+    exchange(&mut laptop, &mut tablet);
+
+    assert_eq!(laptop.read_page(), Ok(on_laptop));
+    assert_eq!(tablet.read_page(), laptop.read_page());
+}
+
+#[test]
+fn two_devices_filling_two_properties_of_a_row_keep_both_values() {
+    let status = Property::new("Status", PropertyType::Text);
+    let place = Property::new("Place", PropertyType::Text);
+    let row = page_with(&["Sow in March"]);
+    let mut laptop = written(&row, LAPTOP);
+    let mut tablet = copied_to(&laptop, TABLET);
+
+    let mut on_laptop = row.clone();
+    on_laptop
+        .properties
+        .set(&status, PropertyValue::Text("Sown".into()));
+    laptop.write_page(&on_laptop).unwrap();
+    let mut on_tablet = row.clone();
+    on_tablet
+        .properties
+        .set(&place, PropertyValue::Text("Greenhouse".into()));
+    tablet.write_page(&on_tablet).unwrap();
+    exchange(&mut laptop, &mut tablet);
+
+    let merged = laptop.read_page().unwrap();
+    let value_of = |property: &Property| {
+        merged
+            .properties
+            .entry(property.id)
+            .map(|entry| entry.value.clone())
+    };
+    assert_eq!(value_of(&status), Some(PropertyValue::Text("Sown".into())));
+    assert_eq!(
+        value_of(&place),
+        Some(PropertyValue::Text("Greenhouse".into()))
+    );
+    // Both values had edit order 0: the next one set comes after both.
+    assert_eq!(merged.properties.next_edit_order(), 1);
+    assert_eq!(merged.properties.validate(), Ok(()));
+    assert_eq!(tablet.read_page(), Ok(merged));
 }
