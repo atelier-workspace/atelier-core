@@ -264,6 +264,20 @@ impl Strokes {
         }
     }
 
+    /// Every stroke of `strokes`, each in its tile, in a fixed order within
+    /// the tile (by layer, then when it was started, then by id) whatever
+    /// the order given: what a sync copy gives back, where strokes have no
+    /// order. Strokes without points are left out.
+    pub(crate) fn from_strokes(strokes: impl IntoIterator<Item = Stroke>) -> Self {
+        let mut strokes: Vec<Stroke> = strokes.into_iter().collect();
+        strokes.sort_by_key(|stroke| (stroke.layer, stroke.started_at, stroke.id));
+        let mut all = Self::default();
+        for stroke in strokes {
+            all.insert(stroke);
+        }
+        all
+    }
+
     /// The tiles, and what each holds.
     pub fn tiles(&self) -> impl Iterator<Item = (TileId, &Tile)> {
         self.tiles.iter().map(|(tile_id, tile)| (*tile_id, tile))

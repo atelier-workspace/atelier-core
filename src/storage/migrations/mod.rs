@@ -37,6 +37,7 @@ mod layout_16;
 mod layout_17;
 mod layout_18;
 mod layout_19;
+mod layout_20;
 
 use std::time::SystemTime;
 
@@ -128,6 +129,11 @@ pub(crate) const STEPS: &[MigrationStep] = &[
         from: 18,
         keeps_older_readers: true,
         run: layout_19::run,
+    },
+    MigrationStep {
+        from: 19,
+        keeps_older_readers: true,
+        run: layout_20::run,
     },
 ];
 
@@ -917,7 +923,7 @@ mod tests {
         assert_eq!(decode_property_values(&bytes), Ok(Default::default()));
         assert_eq!(decode_page(&content(&connection)), Ok(page.clone()));
         assert_eq!(
-            super::super::page_crdts::load_page(&connection, page.id),
+            super::super::crdt_copies::load_page(&connection, page.id),
             Ok(Some(page)),
             "the Loro copy gives back the same page"
         );

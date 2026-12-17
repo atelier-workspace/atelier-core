@@ -4,7 +4,7 @@ use super::*;
 use crate::block::{Block, BlockKind};
 use crate::database::{Property, PropertyType, PropertyValue};
 use crate::storage::SqlitePageStore;
-use crate::workspace::{PageStore, StoreChanges};
+use crate::workspace::{ItemCounts, PageStore, SavedWhiteboard, StoreChanges};
 use std::time::Instant;
 
 /// A page with a title and one paragraph per text.
@@ -105,9 +105,12 @@ fn a_deleted_document_loses_its_copy() {
 
 #[test]
 fn a_damaged_copy_is_started_again_at_the_next_save() {
-    let mut store = SqlitePageStore::open_in_memory().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
     let mut page = page_with(&["Tomatoes"]);
-    save(&mut store, &page);
+    save(&mut SqlitePageStore::open(&path).unwrap(), &page);
+    // Damaged while the workspace was closed.
+    let mut store = SqlitePageStore::open(&path).unwrap();
     store
         .connection()
         .execute("UPDATE crdt_snapshots SET snapshot = x'0100ff'", [])
@@ -118,6 +121,42 @@ fn a_damaged_copy_is_started_again_at_the_next_save() {
     ));
 
     page.blocks[1].text = "Basil".into();
+    save(&mut store, &page);
+
+    assert_eq!(loro_copy(&store, &page), Some(page));
+}
+
+#[test]
+fn a_failed_save_leaves_no_open_copy_ahead_of_the_database() {
+    let mut store = SqlitePageStore::open_in_memory().unwrap();
+    let mut page = page_with(&["Tomatoes"]);
+    save(&mut store, &page);
+
+    // A save that writes the page's copy, then fails on a whiteboard.
+    page.blocks[1].text = "Cherry tomatoes".into();
+    let board = sample_board();
+    store
+        .connection()
+        .execute_batch("ALTER TABLE whiteboard_strokes RENAME TO elsewhere")
+        .unwrap();
+    assert!(
+        store
+            .save_changes(&StoreChanges {
+                saved_pages: vec![&page],
+                saved_whiteboards: vec![SavedWhiteboard {
+                    whiteboard: &board,
+                    strokes_before: None,
+                }],
+                ..StoreChanges::default()
+            })
+            .is_err()
+    );
+    store
+        .connection()
+        .execute_batch("ALTER TABLE elsewhere RENAME TO whiteboard_strokes")
+        .unwrap();
+
+    page.blocks[1].text = "Cherry tomatoes, in pots".into();
     save(&mut store, &page);
 
     assert_eq!(loro_copy(&store, &page), Some(page));
@@ -222,7 +261,7 @@ fn a_check_finds_a_copy_that_differs_from_the_saved_page() {
     save(&mut store, &page);
     let mut other = page.clone();
     other.blocks[1].text = "Basil".into();
-    write_page(store.connection(), &other, opening_peer_id()).unwrap();
+    write_page(store.connection(), &mut CopyWriter::new(), &other).unwrap();
 
     let check = store.check_sync_copies(plenty_of_time()).unwrap();
 
@@ -230,11 +269,11 @@ fn a_check_finds_a_copy_that_differs_from_the_saved_page() {
         check.differences,
         vec![SyncCopyDifference {
             document: page.id,
-            difference: CopyDifference::Blocks {
+            difference: CopyDifference::Blocks(ItemCounts {
                 only_saved: 0,
                 only_in_copy: 0,
                 changed: 1,
-            },
+            }),
         }]
     );
 }
@@ -258,5 +297,113 @@ fn a_check_with_no_time_left_checks_nothing() {
     assert_eq!(
         store.check_sync_copies(Instant::now()),
         Ok(SyncCopyCheck::default())
+    );
+}
+
+// --- Whiteboards -------------------------------------------------------------
+
+fn stroke_at(x: f32, y: f32) -> crate::whiteboard::Stroke {
+    use crate::whiteboard::{CanvasPoint, StrokePoint, StrokeTool};
+    crate::whiteboard::Stroke {
+        id: crate::ids::ElementId::new(),
+        layer: 0,
+        tool: StrokeTool::Pen,
+        color: crate::database::OptionColor::Default,
+        width: 48,
+        started_at: 1_800_000_000_000,
+        points: vec![
+            StrokePoint::new(CanvasPoint::new(x, y), 0),
+            StrokePoint::new(CanvasPoint::new(x + 20.0, y + 10.0), 10),
+        ],
+    }
+}
+
+/// A board with a document card and two strokes far apart.
+fn sample_board() -> Whiteboard {
+    let mut board = Whiteboard::new("Trip ideas");
+    board.place_document_card(
+        crate::ids::DocumentId::new(),
+        crate::whiteboard::CanvasPoint::new(0.0, 0.0),
+    );
+    board.add_stroke(stroke_at(10.0, 10.0));
+    board.add_stroke(stroke_at(5000.0, 5000.0));
+    board
+}
+
+fn save_board(store: &mut SqlitePageStore, board: &Whiteboard, strokes_before: Option<&Strokes>) {
+    store
+        .save_changes(&StoreChanges {
+            saved_whiteboards: vec![SavedWhiteboard {
+                whiteboard: board,
+                strokes_before,
+            }],
+            ..StoreChanges::default()
+        })
+        .unwrap();
+}
+
+fn board_copy(store: &SqlitePageStore, board: &Whiteboard) -> Option<Whiteboard> {
+    load_whiteboard(store.connection(), board.id).unwrap()
+}
+
+#[test]
+fn a_saved_whiteboard_has_a_loro_copy_equal_to_it() {
+    let mut store = SqlitePageStore::open_in_memory().unwrap();
+    let board = sample_board();
+    save_board(&mut store, &board, None);
+    assert_eq!(
+        crate::workspace::compare_whiteboard_copy(&board, &board_copy(&store, &board).unwrap()),
+        None
+    );
+}
+
+#[test]
+fn drawing_on_a_saved_whiteboard_adds_one_row_of_changes() {
+    let mut store = SqlitePageStore::open_in_memory().unwrap();
+    let mut board = sample_board();
+    save_board(&mut store, &board, None);
+    let strokes_before = board.strokes.clone();
+
+    board.add_stroke(stroke_at(30.0, 30.0));
+    save_board(&mut store, &board, Some(&strokes_before));
+
+    let rows: i64 = store
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM crdt_updates WHERE document = ?1",
+            params![board.id.0.as_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(board_copy(&store, &board).unwrap().strokes.len(), 3);
+    assert_eq!(
+        store.check_sync_copies(plenty_of_time()),
+        Ok(SyncCopyCheck {
+            checked: 1,
+            differences: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn a_check_finds_a_whiteboard_copy_missing_a_stroke() {
+    let mut store = SqlitePageStore::open_in_memory().unwrap();
+    let board = sample_board();
+    save_board(&mut store, &board, None);
+    let mut fewer = board.clone();
+    let erased = fewer.strokes.iter().next().unwrap().id;
+    fewer.remove(&[erased]);
+    write_whiteboard(store.connection(), &mut CopyWriter::new(), &fewer, None).unwrap();
+
+    let check = store.check_sync_copies(plenty_of_time()).unwrap();
+
+    assert_eq!(
+        check.differences[0].difference,
+        CopyDifference::Strokes(ItemCounts {
+            only_saved: 1,
+            only_in_copy: 0,
+            changed: 0,
+        })
     );
 }

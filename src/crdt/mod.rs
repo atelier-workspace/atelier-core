@@ -11,15 +11,26 @@
 //! different blocks keep both changes; two changing the same block keep one
 //! whole version of it, the same on every device.
 //!
-//! This first step holds pages and databases only. The page's own fields
-//! (icon, cover, database…) and its property values are one value each for
-//! now; ADR 0082 moves the tree, the title and the icon to the workspace's
-//! document, and the database's schema and a row's values to one value per
-//! property and per view, in later steps.
+//! A whiteboard is merged **by element and by stroke** the same way: an
+//! ordered list of element ids, one value per element, one per stroke.
 //!
-//! The store writes a Loro copy of every page it saves
-//! (`storage::page_crdts`), but doesn't read it yet.
+//! - `shared`: the Loro document, ordered ids, versioned values, errors;
+//! - `page`: [`PageCrdt`], pages and databases;
+//! - `whiteboard`: [`WhiteboardCrdt`], with the repairs a merge may need.
+//!
+//! A document's own fields (icon, cover, database, scenes…) and a page's
+//! property values are one value each for now; ADR 0082 moves the tree,
+//! the title and the icon to the workspace's document, and the database's
+//! schema and a row's values to one value per property and per view, in
+//! later steps.
+//!
+//! The store writes a Loro copy of every document it saves
+//! (`storage::crdt_copies`), but doesn't read it yet.
 
 mod page;
+mod shared;
+mod whiteboard;
 
-pub(crate) use page::{CrdtError, PageCrdt};
+pub(crate) use page::PageCrdt;
+pub(crate) use shared::CrdtError;
+pub(crate) use whiteboard::WhiteboardCrdt;
