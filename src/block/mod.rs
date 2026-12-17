@@ -10,10 +10,12 @@
 mod embed;
 mod kind;
 pub(crate) mod marks;
+mod media;
 
 pub use embed::{EmbedAlign, EmbedFrame};
 pub use kind::BlockKind;
 pub use marks::{INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
+pub use media::BlockMedia;
 
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +53,10 @@ pub struct Block {
     /// block so copies, moves, the clipboard and undo carry them. `None`
     /// for every other block, and never for a table.
     pub table: Option<TextTable>,
+    /// How an image, a linked image or a file is laid out in the page, and
+    /// where it comes from (ADR 0080). `None` for every other block, and
+    /// for a media block left as it was added.
+    pub media: Option<BlockMedia>,
 }
 
 /// The font family of a block's text. New fonts go last: saved pages store
@@ -96,6 +102,7 @@ impl Block {
             font: BlockFont::Sans,
             views: Vec::new(),
             table: new_table_of(kind),
+            media: None,
         }
     }
 

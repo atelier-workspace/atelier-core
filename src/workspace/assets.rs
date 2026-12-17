@@ -675,6 +675,45 @@ mod tests {
     }
 
     #[test]
+    fn the_copies_of_a_linked_image_are_kept_until_its_block_goes() {
+        let mut workspace = Workspace::new();
+        let page = workspace.create_page("Trip");
+        let [light, original] = [
+            workspace.add_image(PNG.to_vec()).unwrap(),
+            workspace.add_image(PNG.to_vec()).unwrap(),
+        ];
+        workspace.edit_page(page, |page| {
+            let index = page
+                .place_linked_image_block(0, "https://example.com/cat.jpg")
+                .unwrap();
+            page.set_linked_image_preview(index, light);
+            page.set_linked_image_full(index, Some(original));
+        });
+        workspace.save_changes().unwrap();
+        workspace.history = Default::default();
+        assert_eq!(workspace.remove_unused_images(), Ok(0));
+        assert_eq!(
+            workspace.info(page).unwrap().block_assets,
+            [light, original]
+        );
+
+        // Forgetting the full-size copy frees it, and only it.
+        workspace.edit_page(page, |page| {
+            let index = page
+                .blocks
+                .iter()
+                .position(|block| block.kind.holds_address())
+                .unwrap();
+            page.set_linked_image_full(index, None);
+        });
+        workspace.save_changes().unwrap();
+        workspace.history = Default::default();
+        assert_eq!(workspace.remove_unused_images(), Ok(1));
+        assert!(workspace.asset(light).is_some());
+        assert!(workspace.asset(original).is_none());
+    }
+
+    #[test]
     fn any_file_is_accepted_up_to_its_limit_and_kept_while_a_block_shows_it() {
         let mut workspace = Workspace::new();
         let page = workspace.create_page("Trip");

@@ -23,6 +23,18 @@ pub(super) struct NoteReading<'index> {
     footnotes: Vec<(String, String)>,
 }
 
+/// Whether a line is a web address alone, written as it is: its whole
+/// text is one link to that same address.
+fn is_only_its_address(line: &Line) -> bool {
+    match line.marks.as_slice() {
+        [mark] => {
+            mark.range == (0..line.text.len())
+                && matches!(&mark.style, crate::block::TextStyle::Link { url } if *url == line.text)
+        }
+        _ => false,
+    }
+}
+
 /// The columns before a line's first character, a tab counting as four.
 pub(super) fn indentation_width(line: &str) -> usize {
     line.chars()
@@ -374,16 +386,28 @@ impl<'index> NoteReading<'index> {
     }
 
     fn push_line(&mut self, kind: BlockKind, line: Line, depth: usize) {
-        // A paragraph that only embeds files is those files.
-        let only_files =
-            kind == BlockKind::Paragraph && line.text.trim().is_empty() && !line.embeds.is_empty();
-        if !only_files {
+        // A paragraph that only embeds files or web images is those.
+        let only_files = kind == BlockKind::Paragraph
+            && line.text.trim().is_empty()
+            && !(line.embeds.is_empty() && line.web_images.is_empty());
+        // A paragraph that is only a web address is a URL block.
+        let url_block = (kind == BlockKind::Paragraph && is_only_its_address(&line))
+            .then(|| super::super::web_blocks::web_block(&line.text, false, depth))
+            .flatten();
+        if let Some(block) = url_block {
+            self.push(block);
+        } else if !only_files {
             let mut block = Block::new(kind, line.text).at_depth(depth);
             block.marks = line.marks;
             self.push(block);
         }
         for embed in line.embeds {
             self.push_embed(embed, depth);
+        }
+        for address in line.web_images {
+            if let Some(block) = super::super::web_blocks::web_block(&address, true, depth) {
+                self.push(block);
+            }
         }
     }
 

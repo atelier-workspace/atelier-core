@@ -112,8 +112,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 15: whiteboard format 3 (the font of a text) and `pages.scenes` (the
 ///   names of a whiteboard's scenes, with postcard) added (ADR 0069);
 /// - 16: page format 17: the cells of a table block (ADR 0074);
-/// - 17: `pages.saved_at` and `pages.saved_by` and the `page_versions`
-///   table: the history of a page (ADR 0079).
+/// - 17: page format 18 (the linked image and URL blocks, the layout and
+///   origin of images and files, ADR 0080), and `pages.saved_at`,
+///   `pages.saved_by` and the `page_versions` table: the history of a page
+///   (ADR 0079).
 pub const SCHEMA_VERSION: u32 = 17;
 
 /// The version of the `favourites` row's format, its first two bytes

@@ -114,7 +114,7 @@ pub(crate) const STEPS: &[MigrationStep] = &[
     },
     MigrationStep {
         from: 16,
-        keeps_older_readers: true,
+        keeps_older_readers: false,
         run: layout_17::run,
     },
 ];

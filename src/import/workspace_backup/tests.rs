@@ -230,7 +230,7 @@ fn styles_links_and_mentions_are_kept_colours_are_reported() {
 }
 
 #[test]
-fn files_of_the_backup_are_added_and_web_ones_become_links() {
+fn files_of_the_backup_are_added_and_web_images_become_linked_images() {
     let (workspace, report) = import_page(
         vec![
             part("image", json!({"url": "one/abc=.1", "name": "photo.png"})),
@@ -248,7 +248,14 @@ fn files_of_the_backup_are_added_and_web_ones_become_links() {
     assert_eq!(read[1].1, "list.txt");
     assert_eq!(
         read[2],
-        (BlockKind::Paragraph, "https://example.com/a.png".into(), 0)
+        (
+            BlockKind::LinkedImage {
+                preview: None,
+                full: None
+            },
+            "https://example.com/a.png".into(),
+            0
+        )
     );
 }
 

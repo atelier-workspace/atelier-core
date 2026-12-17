@@ -76,8 +76,8 @@ mod workspace;
 mod test_support;
 
 pub use block::{
-    Block, BlockFont, BlockKind, EmbedAlign, EmbedFrame, INLINE_OBJECT_CHARACTER, TextMark,
-    TextStyle,
+    Block, BlockFont, BlockKind, BlockMedia, EmbedAlign, EmbedFrame, INLINE_OBJECT_CHARACTER,
+    TextMark, TextStyle,
 };
 pub use caret::Caret;
 pub use clipboard::{decode_blocks, decode_board_clip, encode_blocks, encode_board_clip};
@@ -111,8 +111,9 @@ pub use internal_link::{
 };
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{
-    BlockPlace, COVER_POSITION_MAX, CoverPattern, InvariantError, Page, PageCover, PageIcon,
-    ViewBlock, is_openable_address,
+    BlockPlace, COVER_POSITION_MAX, CoverPattern, ImageAddressError, InvariantError,
+    MAX_IMAGE_ADDRESS_BYTES, Page, PageCover, PageIcon, ViewBlock, check_image_address,
+    image_address_in_text, is_openable_address,
 };
 pub use search::{
     BlockMatch, CONTENT_SEARCH_MIN_CHARACTERS, Excerpt, SearchFilter, SearchResult, SearchableText,

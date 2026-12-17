@@ -139,6 +139,24 @@ pub enum BlockKind {
         /// Where the frame sits and how big it is.
         frame: EmbedFrame,
     },
+    /// An image shown from a web address (ADR 0080). The address, HTTPS
+    /// only, is the block's text ([`BlockKind::holds_address`]): shown in
+    /// the block's menu, never typed in the page. Holds no editable text.
+    /// Added last: saved pages keep the other types' numbers.
+    LinkedImage {
+        /// The light copy kept in the workspace, made the first time the
+        /// image is loaded, so something is shown offline or once the
+        /// address is dead. `None` until the first load.
+        preview: Option<AssetId>,
+        /// The full-size copy, when the user asked to keep it. The block
+        /// then shows it and never goes to the web.
+        full: Option<AssetId>,
+    },
+    /// A web address on its own line, drawn as a link (`/url`). Its text
+    /// is the address; it is typed like any text but has no styles and one
+    /// line only. A linked image turns into one. Added last: saved pages
+    /// keep the other types' numbers.
+    Url,
 }
 
 impl BlockKind {
@@ -148,7 +166,7 @@ impl BlockKind {
     /// [`Workspace`](crate::Workspace) can create. `Table` is placed by
     /// [`Page::place_table_block`](crate::Page::place_table_block): no
     /// text turns into one.
-    pub const MENU: [BlockKind; 18] = [
+    pub const MENU: [BlockKind; 19] = [
         BlockKind::Paragraph,
         BlockKind::Heading1,
         BlockKind::Heading2,
@@ -166,6 +184,7 @@ impl BlockKind {
         BlockKind::Callout,
         BlockKind::Code,
         BlockKind::Equation,
+        BlockKind::Url,
         BlockKind::Divider,
     ];
 
@@ -200,6 +219,8 @@ impl BlockKind {
             BlockKind::ToggleHeading4 { .. } => "Toggle heading 4",
             BlockKind::Table => "Table",
             BlockKind::WhiteboardEmbed { .. } => "Whiteboard preview",
+            BlockKind::LinkedImage { .. } => "Linked image",
+            BlockKind::Url => "URL",
         }
     }
 
@@ -232,6 +253,8 @@ impl BlockKind {
             BlockKind::ToggleHeading4 { .. } => "toggle h4 heading collapse fold",
             BlockKind::Table => "simple table grid cells rows columns",
             BlockKind::WhiteboardEmbed { .. } => "whiteboard preview embed scene canvas",
+            BlockKind::LinkedImage { .. } => "image picture photo link web address url",
+            BlockKind::Url => "url link web address http",
         }
     }
 
@@ -264,6 +287,8 @@ impl BlockKind {
             | BlockKind::ToggleHeading3 { .. }
             | BlockKind::ToggleHeading4 { .. }
             | BlockKind::Table
+            | BlockKind::LinkedImage { .. }
+            | BlockKind::Url
             | BlockKind::WhiteboardEmbed { .. } => None,
         }
     }
@@ -302,8 +327,17 @@ impl BlockKind {
                 | BlockKind::Image { .. }
                 | BlockKind::File { .. }
                 | BlockKind::Table
+                | BlockKind::LinkedImage { .. }
                 | BlockKind::WhiteboardEmbed { .. }
         )
+    }
+
+    /// Whether blocks of this type keep a web address as their text: a
+    /// linked image (a URL block is plain text, typed in the page). The address is shown in the block's menu, never edited
+    /// in the page (the block has no text for the cursor, see
+    /// [`BlockKind::has_text`]).
+    pub fn holds_address(self) -> bool {
+        matches!(self, BlockKind::LinkedImage { .. })
     }
 
     /// Whether blocks of this type keep a file's name as their text: a file
@@ -331,14 +365,16 @@ impl BlockKind {
     /// Whether the text of this type may have styles (bold, italic…):
     /// every type with text, but the title and code.
     pub fn holds_styles(self) -> bool {
-        self.has_text() && !matches!(self, BlockKind::Title) && !self.holds_source()
+        self.has_text()
+            && !matches!(self, BlockKind::Title | BlockKind::Url)
+            && !self.holds_source()
     }
 
     /// Whether the text of this type may hold line breaks (`\n`): the lines
     /// of code, and the line breaks of Shift+Enter in every other block with
     /// text, except the title (always one line).
     pub fn holds_line_breaks(self) -> bool {
-        self.has_text() && self != BlockKind::Title
+        self.has_text() && !matches!(self, BlockKind::Title | BlockKind::Url)
     }
 
     /// Whether Tab nests blocks of this type under the block above: list
@@ -508,7 +544,7 @@ mod tests {
             .into_iter()
             .filter(|kind| kind.has_text() && !kind.holds_line_breaks())
             .collect();
-        assert!(one_line.is_empty(), "{one_line:?}");
+        assert_eq!(one_line, [BlockKind::Url]);
         assert!(!BlockKind::Title.holds_line_breaks());
         assert!(!BlockKind::Divider.holds_line_breaks());
         assert!(!BlockKind::Code.can_have_children());

@@ -38,6 +38,7 @@ use crate::import::{
     ImportedTree, ImportedView, MarkdownFolderReader, ObjectBundleReader, WorkspaceBackupReader,
     closest_symbol,
 };
+use crate::page::check_image_address;
 use crate::page::{Page, PageCover, PageIcon};
 use crate::whiteboard::{CARD_SPACING, CanvasPoint, Whiteboard};
 
@@ -55,6 +56,11 @@ pub struct ImportReport {
     /// counted in [`ImportReport::created`]; `None` when there was nothing
     /// to report.
     pub report_page: Option<DocumentId>,
+    /// Documents whose cover the other app kept on the web: each with the
+    /// image's address. The core never goes to the web, so the app fetches
+    /// them once the import is done, as for a cover chosen by its link
+    /// (ADR 0080).
+    pub web_covers: Vec<(DocumentId, String)>,
 }
 
 /// The conversions made on one imported page.
@@ -292,6 +298,7 @@ impl ImportJob {
                 pages: Vec::new(),
                 notes: vec!["the workspace is read-only: nothing was imported".to_string()],
                 report_page: None,
+                web_covers: Vec::new(),
             };
         }
         while !self.work(
@@ -455,6 +462,9 @@ impl ImportWriter {
         if let Ok(content) = &content {
             database.icon = page_icon(content, &mut notes);
             database.cover = page_cover(workspace, export, content, &mut notes);
+            if let Some(address) = web_cover(content) {
+                self.report.web_covers.push((database.id, address));
+            }
             // Its other notes are about blocks, which a database has none of.
             if content
                 .notes
@@ -668,6 +678,9 @@ impl ImportWriter {
         let mut on_page = Vec::new();
         page.icon = page_icon(&content, &mut on_page);
         page.cover = page_cover(workspace, export, &content, &mut on_page);
+        if let Some(address) = web_cover(&content) {
+            self.report.web_covers.push((page.id, address));
+        }
         if let Some((database_index, row)) = row {
             self.set_values(database_index, &row.values, &mut page, &mut on_page);
         }
@@ -1061,6 +1074,10 @@ fn page_cover(
     notes: &mut Vec<String>,
 ) -> Option<PageCover> {
     let path = content.cover.as_ref()?;
+    // A cover on the web is fetched by the app afterwards (`web_cover`).
+    if web_cover(content).is_some() {
+        return None;
+    }
     let image = export
         .read(path)
         .ok()
@@ -1069,6 +1086,16 @@ fn page_cover(
         note(notes, "its cover couldn't be added");
     }
     image.map(PageCover::centered)
+}
+
+/// The address of the page's cover when the other app kept it on the web
+/// (readers give an `https` address instead of a path of the export).
+fn web_cover(content: &ImportedPage) -> Option<String> {
+    let cover = content.cover.as_ref()?;
+    cover
+        .starts_with("https://")
+        .then(|| check_image_address(cover).ok())
+        .flatten()
 }
 
 /// Whether a file's name says it is an image Atelier shows.
@@ -1217,6 +1244,27 @@ mod tests {
         ImportJob::new(export, destination)
             .unwrap()
             .finish(workspace)
+    }
+
+    #[test]
+    fn a_cover_kept_on_the_web_is_left_for_the_app_to_fetch() {
+        let mut workspace = Workspace::new();
+        let notes = format!("Notes {NOTES}.html");
+        let html = r#"<article><header><img class="page-cover-image" src="https://images.example.com/sky.jpg"/><h1 class="page-title">Notes</h1></header><div class="page-body"></div></article>"#;
+        let mut export = ExportFiles::new();
+        export
+            .add_zip_bytes(zip_of(&[(notes.as_str(), html.as_bytes())]), "export.zip")
+            .unwrap();
+        let report = ImportJob::new(export, ImportDestination::TopLevel)
+            .unwrap()
+            .finish(&mut workspace);
+        let page = report.created[0];
+        assert_eq!(
+            report.web_covers,
+            [(page, "https://images.example.com/sky.jpg".to_string())]
+        );
+        assert_eq!(workspace.page(page).unwrap().cover, None, "fetched later");
+        assert_eq!(workspace.validate(), Ok(()));
     }
 
     #[test]

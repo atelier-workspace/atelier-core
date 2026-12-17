@@ -41,6 +41,7 @@ mod object_bundle;
 mod page_content;
 mod page_export;
 mod reader;
+mod web_blocks;
 mod workspace_backup;
 
 pub use archive::ExportFiles;
