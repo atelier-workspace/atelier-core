@@ -13,6 +13,7 @@
 
 use rusqlite::{Transaction, params};
 
+use crate::page::Page;
 use crate::storage::crdt_copies::{self, CREATE_CRDT_COPIES, CopyWriter};
 use crate::storage::sqlite::{database_error, document_id_from_bytes};
 use crate::storage::{decode_page, decode_property_values};
@@ -32,35 +33,41 @@ fn write_copies(transaction: &Transaction<'_>) -> Result<(), StoreError> {
         .prepare("SELECT id FROM pages WHERE kind <> 'whiteboard'")
         .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
         .map_err(database_error)?;
-    let mut read_content = transaction
-        .prepare("SELECT content FROM page_content WHERE id = ?1")
-        .map_err(database_error)?;
-    let mut read_property_values = transaction
-        .prepare("SELECT property_values FROM page_properties_values WHERE id = ?1")
-        .map_err(database_error)?;
     let mut writer = CopyWriter::new();
     // One page at a time: a workspace's text never sits whole in memory.
     for id in ids {
-        let page_id = document_id_from_bytes(&id)?;
-        let content: Vec<u8> = read_content
-            .query_row(params![id], |row| row.get(0))
-            .map_err(database_error)?;
-        let mut page =
-            decode_page(&content).map_err(|error| StoreError::DamagedPage(page_id, error))?;
-        let property_values: Option<Vec<u8>> = read_property_values
-            .query_row(params![id], |row| row.get(0))
-            .map(Some)
-            .or_else(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(database_error(other)),
-            })?;
-        if let Some(property_values) = property_values {
-            page.properties = decode_property_values(&property_values)
-                .map_err(|error| StoreError::DamagedPage(page_id, error))?;
-        }
+        let page = read_saved_page(transaction, &id)?;
         crdt_copies::write_page(transaction, &mut writer, &page)?;
     }
     Ok(())
+}
+
+/// The saved page (or database) `id`: its content and property values.
+/// Layout 22 reads them the same way.
+pub(super) fn read_saved_page(
+    transaction: &Transaction<'_>,
+    id: &[u8],
+) -> Result<Page, StoreError> {
+    let page_id = document_id_from_bytes(id)?;
+    let content: Vec<u8> = transaction
+        .prepare_cached("SELECT content FROM page_content WHERE id = ?1")
+        .and_then(|mut statement| statement.query_row(params![id], |row| row.get(0)))
+        .map_err(database_error)?;
+    let mut page =
+        decode_page(&content).map_err(|error| StoreError::DamagedPage(page_id, error))?;
+    let property_values: Option<Vec<u8>> = transaction
+        .prepare_cached("SELECT property_values FROM page_properties_values WHERE id = ?1")
+        .and_then(|mut statement| statement.query_row(params![id], |row| row.get(0)))
+        .map(Some)
+        .or_else(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(database_error(other)),
+        })?;
+    if let Some(property_values) = property_values {
+        page.properties = decode_property_values(&property_values)
+            .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+    }
+    Ok(page)
 }
 
 #[cfg(test)]
