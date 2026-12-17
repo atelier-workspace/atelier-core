@@ -21,5 +21,7 @@
 //! (`storage::page_crdts`), but doesn't read it yet.
 
 mod page;
+mod shared;
 
-pub(crate) use page::{CrdtError, PageCrdt};
+pub(crate) use page::PageCrdt;
+pub(crate) use shared::CrdtError;

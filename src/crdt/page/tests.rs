@@ -39,7 +39,12 @@ fn exchange(first: &mut PageCrdt, second: &mut PageCrdt) {
 
 /// How many changes the device `device` has written into the document.
 fn changes_written(crdt: &PageCrdt, device: u64) -> i32 {
-    crdt.document.oplog_vv().get(&device).copied().unwrap_or(0)
+    crdt.sync
+        .document
+        .oplog_vv()
+        .get(&device)
+        .copied()
+        .unwrap_or(0)
 }
 
 fn texts(page: &Page) -> Vec<&str> {
@@ -95,7 +100,7 @@ fn writing_returns_only_the_changes_it_made() {
 fn an_empty_document_holds_no_page() {
     assert_eq!(
         PageCrdt::new(LAPTOP).unwrap().read_page(),
-        Err(CrdtError::NoPage)
+        Err(CrdtError::NoDocument)
     );
 }
 
@@ -272,10 +277,11 @@ fn a_title_moved_away_from_the_top_by_a_merge_comes_back_when_read() {
 #[test]
 fn a_block_from_a_newer_format_is_refused() {
     let crdt = written(&page_with(&["Tomatoes"]), LAPTOP);
-    let key = crdt.block_order()[1].clone();
+    let key = order_of(&crdt.sync.document.get_movable_list(BLOCK_ORDER))[1].clone();
     let mut newer = 99u16.to_le_bytes().to_vec();
     newer.extend_from_slice(b"from a newer Atelier");
-    crdt.document
+    crdt.sync
+        .document
         .get_map(BLOCK_VALUES)
         .insert(&key, newer)
         .unwrap();
