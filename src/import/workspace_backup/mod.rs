@@ -284,7 +284,9 @@ impl ImportReader for WorkspaceBackupReader {
             add_imported_note(&mut notes, "a colour cover was left out", None);
         }
         let cover = look.cover.and_then(|address| {
-            let file = local_file(export, &self.root, &address);
+            // Kept on the web: the app fetches it after the import.
+            let file = local_file(export, &self.root, &address)
+                .or_else(|| crate::page::check_image_address(&address).ok());
             if file.is_none() {
                 add_imported_note(
                     &mut notes,

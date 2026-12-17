@@ -87,7 +87,7 @@ pub(super) fn excerpt(block: &Block) -> String {
     let text = text.trim();
     if text.is_empty() {
         return match block.kind {
-            BlockKind::Image { .. } => "an image",
+            BlockKind::Image { .. } | BlockKind::LinkedImage { .. } => "an image",
             BlockKind::DatabaseView { .. } => "a database",
             BlockKind::Divider => "a divider",
             BlockKind::Table => "a table",
@@ -181,6 +181,7 @@ mod tests {
             }],
             notes: vec!["files no note uses weren't imported: 2".into()],
             report_page: None,
+            web_covers: Vec::new(),
         };
         let page = report_page(&report, today(), |_, _| None).unwrap();
         assert_eq!(page.validate(), Ok(()));

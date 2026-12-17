@@ -462,3 +462,26 @@ fn a_table_keeps_its_cells_and_its_heading() {
         ]
     );
 }
+
+#[test]
+fn web_images_are_linked_and_a_bare_address_is_a_url_block() {
+    let note = b"See ![](https://example.com/cat.png)\n\nhttps://example.com/post\n\nA [named](https://example.com/x) link";
+    let (workspace, report) = import(&[("Web.md", note)]);
+    let page = page_titled(&workspace, &report, "Web");
+    let blocks = blocks_of(page);
+    assert_eq!(blocks[0], (BlockKind::Paragraph, "See ", 0));
+    assert_eq!(
+        blocks[1],
+        (
+            BlockKind::LinkedImage {
+                preview: None,
+                full: None
+            },
+            "https://example.com/cat.png",
+            0
+        )
+    );
+    assert_eq!(blocks[2], (BlockKind::Url, "https://example.com/post", 0));
+    assert_eq!(blocks[3], (BlockKind::Paragraph, "A named link", 0));
+    assert_eq!(page.validate(), Ok(()));
+}

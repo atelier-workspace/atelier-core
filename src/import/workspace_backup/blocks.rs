@@ -220,6 +220,15 @@ impl<'a> PageReading<'a> {
             // A block of an unknown type: its address or its text is kept.
             unknown => {
                 let address = data["url"].as_str().or_else(|| data["link"].as_str());
+                // A bookmark (a link shown as a card) is a URL block.
+                if matches!(unknown, "link_preview" | "bookmark")
+                    && let Some(block) = address.and_then(|address| {
+                        super::super::web_blocks::web_block(address, false, depth)
+                    })
+                {
+                    self.blocks.push(ImportedBlock::Ready(block));
+                    return Some(depth);
+                }
                 if let Some(address) = address.filter(|address| !address.is_empty()) {
                     let name = data["name"].as_str().or_else(|| data["title"].as_str());
                     text.push_link(name.unwrap_or_default(), address);
@@ -316,6 +325,10 @@ impl<'a> PageReading<'a> {
                 is_image,
                 depth,
             });
+        } else if is_image
+            && let Some(block) = super::super::web_blocks::web_block(address, true, depth)
+        {
+            self.blocks.push(ImportedBlock::Ready(block));
         } else {
             let mut text = Text::default();
             text.push_link(name, address);

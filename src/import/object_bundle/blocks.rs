@@ -172,6 +172,10 @@ impl PageReading<'_> {
         if address.is_empty() {
             return;
         }
+        if let Some(block) = super::super::web_blocks::web_block(address, false, depth) {
+            self.blocks.push(ImportedBlock::Ready(block));
+            return;
+        }
         let mut parsed = Parsed {
             text: address.to_string(),
             ..Parsed::default()

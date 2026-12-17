@@ -25,6 +25,7 @@ use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyl
 use crate::dates::{CalendarDate, TimeOfDay};
 use crate::ids::DocumentId;
 use crate::markdown::plain_text_of_cell;
+use crate::page::check_image_address;
 use crate::text_table::TextTable;
 
 /// The content of one page of an export, ready for the writer.
@@ -34,7 +35,8 @@ pub struct ImportedPage {
     pub title: String,
     /// Its icon, if it has one.
     pub icon: Option<ImportedIcon>,
-    /// The path of its cover image in the export, if it has one.
+    /// The path of its cover image in the export, if it has one, or its
+    /// `https` address when the other app kept it on the web.
     pub cover: Option<String>,
     /// Its blocks, in order, the title left out.
     pub blocks: Vec<ImportedBlock>,
@@ -151,10 +153,10 @@ impl PageReader<'_> {
             } else if has_class(element, "page-title") {
                 self.page.title = text_of(element).trim().to_string();
             } else if tag == "img" && has_class(element, "page-cover-image") {
-                self.page.cover = element
-                    .value()
-                    .attr("src")
-                    .and_then(|source| self.file_in_export(source));
+                self.page.cover = element.value().attr("src").and_then(|source| {
+                    self.file_in_export(source)
+                        .or_else(|| check_image_address(source).ok())
+                });
             } else if has_class(element, "page-description") {
                 let (text, marks) = self.inline_content(element, BlockKind::Paragraph);
                 if !text.trim().is_empty() {
@@ -384,6 +386,12 @@ impl PageReader<'_> {
                     depth,
                 });
             }
+            // On the web: an image is shown from its address; a bookmark, or
+            // an embed shown as its bare address, is a URL block. A named
+            // file stays a link with its name.
+            None if let Some(block) = self.web_figure_block(figure, link, source, depth) => {
+                self.push_ready(block);
+            }
             None => {
                 // Not in the export: kept as a link.
                 let text = link
@@ -401,6 +409,25 @@ impl PageReader<'_> {
                 self.note_on_last("a file outside the export was kept as a link");
             }
         }
+    }
+
+    /// The block of a figure whose source is on the web (see
+    /// `web_blocks`), or `None` when it stays a link: a file with a name.
+    fn web_figure_block(
+        &self,
+        figure: ElementRef,
+        link: Option<ElementRef>,
+        source: &str,
+        depth: usize,
+    ) -> Option<Block> {
+        let is_image = has_class(figure, "image");
+        let is_bookmark =
+            has_class(figure, "bookmark") || link.is_some_and(|link| has_class(link, "bookmark"));
+        let shown = link.map(text_of).unwrap_or_default();
+        let shows_its_address = shown.trim().is_empty() || shown.trim() == source;
+        (is_image || is_bookmark || shows_its_address)
+            .then(|| super::web_blocks::web_block(source, is_image, depth))
+            .flatten()
     }
 
     /// A link to a sub-page: a page block when the page is imported too.
@@ -966,10 +993,13 @@ mod tests {
     }
 
     #[test]
-    fn files_of_the_export_become_files_and_others_links() {
+    fn files_of_the_export_become_files_web_images_linked_and_bookmarks_urls() {
         let (page, _) = read_body(concat!(
             r#"<figure class="image"><a href="Notes/photo%201.png"><img src="Notes/photo%201.png"/></a></figure>"#,
             r#"<figure><div class="source"><a href="https://example.com/a.pdf">a.pdf</a></div></figure>"#,
+            r#"<figure class="image"><img src="https://example.com/cat.png"/></figure>"#,
+            r#"<figure><a class="bookmark source" href="https://example.com/post">A post</a></figure>"#,
+            r#"<figure><div class="source"><a href="https://example.com/v">https://example.com/v</a></div></figure>"#,
         ));
         assert_eq!(
             page.blocks[0],
@@ -982,7 +1012,19 @@ mod tests {
         );
         assert_eq!(
             ready_blocks(&page),
-            [(BlockKind::Paragraph, "a.pdf".into(), 0)]
+            [
+                (BlockKind::Paragraph, "a.pdf".into(), 0),
+                (
+                    BlockKind::LinkedImage {
+                        preview: None,
+                        full: None
+                    },
+                    "https://example.com/cat.png".into(),
+                    0
+                ),
+                (BlockKind::Url, "https://example.com/post".into(), 0),
+                (BlockKind::Url, "https://example.com/v".into(), 0),
+            ]
         );
         assert_eq!(page.notes, ["a file outside the export was kept as a link"]);
     }

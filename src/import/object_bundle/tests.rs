@@ -162,7 +162,7 @@ fn blocks_keep_their_nesting_without_the_columns() {
 }
 
 #[test]
-fn embeds_become_equations_code_or_links() {
+fn embeds_become_equations_code_or_url_blocks() {
     let frame = "<iframe src=\"https://open.spotify.com/embed/1\"></iframe>";
     let blocks = json!([
         {"type": "embed", "text": "x^2 \n"},
@@ -176,7 +176,7 @@ fn embeds_become_equations_code_or_links() {
             (BlockKind::Equation, 0, "x^2".to_string()),
             (BlockKind::Code, 0, "graph TD".to_string()),
             (
-                BlockKind::Paragraph,
+                BlockKind::Url,
                 0,
                 "https://open.spotify.com/embed/1".to_string()
             ),
