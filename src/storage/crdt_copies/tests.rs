@@ -482,3 +482,29 @@ fn a_check_finds_a_workspace_copy_with_another_title() {
         }))
     );
 }
+
+#[test]
+fn a_database_and_its_rows_pass_the_check() {
+    use crate::workspace::Workspace;
+
+    let mut workspace = Workspace::open(SqlitePageStore::open_in_memory().unwrap()).unwrap();
+    let seeds = workspace.create_database("Seeds");
+    let status = workspace
+        .add_property(seeds, "Status", PropertyType::Text)
+        .unwrap();
+    for title in ["Tomatoes", "Basil", "Mint"] {
+        let row = workspace.add_database_row(seeds, title).unwrap();
+        workspace
+            .set_property_value(row, status, PropertyValue::Text("Sown".into()))
+            .unwrap();
+    }
+    workspace.save_changes_at(1_800_000_000).unwrap();
+
+    let check = workspace
+        .check_sync_copies(std::time::Duration::from_secs(10))
+        .unwrap();
+
+    assert_eq!(check.workspace, None);
+    assert_eq!(check.checked, 4);
+    assert_eq!(check.differences, Vec::new());
+}

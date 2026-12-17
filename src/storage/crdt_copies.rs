@@ -562,10 +562,36 @@ fn open_copy<C: LoroCopy>(
 
 /// The page held by the Loro copy of `document_id`, `None` if it has no
 /// copy. Not opened by the app yet: [`check_copies`] compares it with the
-/// saved page.
+/// saved page. A database's rows are those the workspace's copy lists
+/// under it.
 ///
 /// Fails with [`StoreError::DamagedPage`] if the copy can't be read.
+#[cfg(test)]
 pub(crate) fn load_page(
+    connection: &Connection,
+    document_id: DocumentId,
+) -> Result<Option<Page>, StoreError> {
+    let Some(mut page) = load_page_without_rows(connection, document_id)? else {
+        return Ok(None);
+    };
+    if page.database.is_some() {
+        fill_rows(&mut page, load_workspace(connection)?.as_ref());
+    }
+    Ok(Some(page))
+}
+
+/// Gives a database read from its copy the rows `workspace` (the
+/// workspace's copy) lists under it; none without a workspace's copy.
+fn fill_rows(page: &mut Page, workspace: Option<&WorkspaceTree>) {
+    if let (Some(database), Some(workspace)) = (page.database.as_mut(), workspace) {
+        for row in workspace.listed_under(Some(page.id)) {
+            database.source_mut().add_row(row);
+        }
+    }
+}
+
+/// [`load_page`], leaving a database without its rows.
+fn load_page_without_rows(
     connection: &Connection,
     document_id: DocumentId,
 ) -> Result<Option<Page>, StoreError> {
@@ -620,8 +646,10 @@ pub(crate) fn check_copies(
             Ok((document_id_from_bytes(&id)?, kind == "whiteboard"))
         })
         .collect::<Result<_, StoreError>>()?;
+    // Opened once: it gives the databases their rows.
+    let workspace_copy = load_workspace(connection);
     let mut check = SyncCopyCheck {
-        workspace: check_workspace_copy(connection),
+        workspace: check_workspace_copy(connection, &workspace_copy),
         ..SyncCopyCheck::default()
     };
     if documents.is_empty() {
@@ -648,10 +676,16 @@ pub(crate) fn check_copies(
             let Ok(Some(saved)) = load_saved_page(document_id) else {
                 continue;
             };
-            match load_page(connection, document_id) {
+            match load_page_without_rows(connection, document_id) {
                 Ok(None) => Some(CopyDifference::Missing),
                 Err(error) => Some(CopyDifference::Unreadable(error.to_string())),
-                Ok(Some(copy)) => compare_copy(&saved, &copy),
+                Ok(Some(mut copy)) => {
+                    fill_rows(
+                        &mut copy,
+                        workspace_copy.as_ref().ok().and_then(Option::as_ref),
+                    );
+                    compare_copy(&saved, &copy)
+                }
             }
         };
         check.checked += 1;
@@ -668,12 +702,15 @@ pub(crate) fn check_copies(
 /// How the workspace's copy differs from the saved index, `None` if it
 /// gives it back. An index that can't be read is not checked (the app
 /// reports it when it opens the workspace).
-fn check_workspace_copy(connection: &Connection) -> Option<CopyDifference> {
+fn check_workspace_copy(
+    connection: &Connection,
+    workspace_copy: &Result<Option<WorkspaceTree>, StoreError>,
+) -> Option<CopyDifference> {
     let saved = saved_workspace(connection).ok()?;
-    match load_workspace(connection) {
+    match workspace_copy {
         Ok(None) => Some(CopyDifference::Missing),
         Err(error) => Some(CopyDifference::Unreadable(error.to_string())),
-        Ok(Some(copy)) => compare_workspace_copy(&saved, &copy),
+        Ok(Some(copy)) => compare_workspace_copy(&saved, copy),
     }
 }
 
