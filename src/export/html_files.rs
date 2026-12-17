@@ -303,6 +303,17 @@ fn blocks_html(blocks: &[Block], links: &FileLinks) -> String {
                 format!("<h5 class=\"block\"{style}>{text}</h5>")
             }
             BlockKind::Paragraph => format!("<p class=\"block\"{style}>{text}</p>"),
+            BlockKind::Url => {
+                // Only a web address becomes a link: nothing typed here
+                // may run a script.
+                let typed = block.text.trim();
+                let address = escape(typed);
+                if typed.starts_with("https://") || typed.starts_with("http://") {
+                    format!("<p class=\"block\"{style}><a href=\"{address}\">{address}</a></p>")
+                } else {
+                    format!("<p class=\"block\"{style}>{address}</p>")
+                }
+            }
             BlockKind::Bulleted => format!("<p class=\"block bulleted\"{style}>{text}</p>"),
             BlockKind::Toggle { .. } => format!("<p class=\"block toggle\"{style}>{text}</p>"),
             BlockKind::Numbered => format!(
@@ -350,6 +361,16 @@ fn blocks_html(blocks: &[Block], links: &FileLinks) -> String {
                 ),
                 None => continue,
             },
+            BlockKind::LinkedImage { preview, full } => {
+                let source = match full.or(preview).and_then(|copy| links.attachment(copy)) {
+                    Some(link) => link,
+                    None => &block.text,
+                };
+                format!(
+                    "<figure class=\"block\"{style}><img src=\"{}\" alt=\"\"></figure>",
+                    escape(source)
+                )
+            }
             BlockKind::File { file, size } => match links.attachment(file) {
                 Some(link) => format!(
                     "<p class=\"block file\"{style}><a href=\"{}\">📎 {}</a><span class=\"size\">{}</span></p>",

@@ -26,6 +26,8 @@ mod groups;
 mod images;
 mod inline_objects;
 mod invariants;
+mod linked_images;
+mod media;
 mod mentions;
 mod styles;
 mod tables;
@@ -36,6 +38,9 @@ pub use appearance::{COVER_POSITION_MAX, CoverPattern, PageCover, PageIcon};
 pub use database_views::ViewBlock;
 pub use groups::BlockPlace;
 pub use invariants::InvariantError;
+pub use linked_images::{
+    ImageAddressError, MAX_IMAGE_ADDRESS_BYTES, check_image_address, image_address_in_text,
+};
 pub use styles::is_openable_address;
 
 use serde::{Deserialize, Serialize};
@@ -93,6 +98,12 @@ pub struct Page {
     pub trashed_at: Option<u64>,
     /// The cover image above the title, if any.
     pub cover: Option<PageCover>,
+    /// The web address the cover image comes from, when it was added from
+    /// a link (ADR 0079): the cover is then the light copy kept in the
+    /// workspace, shown until the picture from the address arrives.
+    /// `None` for any other cover, and never set without an image cover.
+    /// Added after `cover`: saved pages keep the order of the other fields.
+    pub cover_address: Option<String>,
     /// The values of the page's database properties, visible or hidden
     /// (ADR 0008). Saved apart from the blocks (`page_properties_values`
     /// table), so a database can show its rows without loading their
@@ -123,6 +134,7 @@ impl Page {
             database: None,
             trashed_at: None,
             cover: None,
+            cover_address: None,
             properties: PagePropertiesValues::new(),
         }
     }

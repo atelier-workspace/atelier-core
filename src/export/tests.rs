@@ -1116,3 +1116,37 @@ fn a_table_in_a_page_is_exported_with_its_heading() {
     assert!(html.contains("<th>City</th>"), "{html}");
     assert!(html.contains("<td>&lt;3&gt;<br>nights</td>"), "{html}");
 }
+
+#[test]
+fn a_linked_image_is_exported_as_its_address_until_a_copy_exists() {
+    let address = "https://example.com/cat.jpg";
+    let mut linked = Block::new(
+        BlockKind::LinkedImage {
+            preview: None,
+            full: None,
+        },
+        address,
+    );
+    let markdown = exported_page(vec![linked.clone()]);
+    assert!(markdown.contains(&format!("![]({address})")), "{markdown}");
+
+    // With a copy in the workspace, the export holds the copy.
+    let mut workspace = Workspace::new();
+    let page = workspace.create_page("Notes");
+    let preview = workspace.add_image(IMAGE.to_vec()).unwrap();
+    linked.kind = BlockKind::LinkedImage {
+        preview: Some(preview),
+        full: None,
+    };
+    workspace.edit_page(page, |exported| exported.blocks.push(linked));
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[page],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let markdown = read(folder.path(), "Notes.md");
+    assert!(markdown.contains("![](attachments/image-"), "{markdown}");
+    assert!(!markdown.contains(address), "{markdown}");
+}

@@ -173,6 +173,7 @@ pub(crate) fn blocks_to_markdown_with(blocks: &[Block], links: &dyn MarkdownLink
             BlockKind::Page { .. }
                 | BlockKind::DatabaseView { .. }
                 | BlockKind::Image { .. }
+                | BlockKind::LinkedImage { .. }
                 | BlockKind::File { .. }
                 | BlockKind::WhiteboardEmbed { .. }
         );
@@ -272,10 +273,12 @@ pub(crate) fn blocks_to_markdown_with(blocks: &[Block], links: &dyn MarkdownLink
             | BlockKind::Page { .. }
             | BlockKind::DatabaseView { .. }
             | BlockKind::Image { .. }
+            | BlockKind::LinkedImage { .. }
             | BlockKind::File { .. }
             | BlockKind::Equation
             | BlockKind::Table
             | BlockKind::WhiteboardEmbed { .. }
+            | BlockKind::Url
             | BlockKind::Code => String::new(),
         };
         if block.kind != BlockKind::Numbered {

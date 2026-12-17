@@ -175,6 +175,7 @@ impl Page {
             | BlockKind::Page { .. }
             | BlockKind::DatabaseView { .. }
             | BlockKind::Image { .. }
+            | BlockKind::LinkedImage { .. }
             | BlockKind::File { .. }
             | BlockKind::WhiteboardEmbed { .. }
             | BlockKind::Table => None,
@@ -461,9 +462,20 @@ impl Page {
         }
         let block = &mut self.blocks[block_index];
         block.kind = new_kind;
+        // Only an image or a file keeps a layout and an origin (ADR 0079).
+        if !matches!(
+            new_kind,
+            BlockKind::Image { .. } | BlockKind::LinkedImage { .. } | BlockKind::File { .. }
+        ) {
+            block.media = None;
+        }
         // A title or a code block has no styles.
         if !new_kind.holds_styles() {
             block.clear_styles();
+        }
+        // A URL is one line.
+        if new_kind == BlockKind::Url && !was_code {
+            block.text = block.text.replace('\n', " ");
         }
         self.split_lines_into_blocks(block_index, was_code);
         // A code block can't have children: they move up.

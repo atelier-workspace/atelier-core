@@ -345,6 +345,13 @@ impl ExportJob {
                 BlockKind::DatabaseView { database } => mentioned.push(database),
                 BlockKind::WhiteboardEmbed { whiteboard, .. } => mentioned.push(whiteboard),
                 BlockKind::Image { image } => attachments.push((image, None)),
+                // The copy that is kept, the full-size one first: the
+                // export holds what the page shows (ADR 0079).
+                BlockKind::LinkedImage { preview, full } => {
+                    if let Some(copy) = full.or(preview) {
+                        attachments.push((copy, None));
+                    }
+                }
                 BlockKind::File { file, .. } => attachments.push((file, Some(block.text.clone()))),
                 _ => {}
             }

@@ -362,6 +362,16 @@ impl MarkdownLinks for ExportLinks<'_> {
                 Some(link) => ObjectLine::Line(format!("![]({link})")),
                 None => ObjectLine::LeftOut,
             },
+            // The kept copy when there is one, else the web address.
+            BlockKind::LinkedImage { preview, full } => {
+                match full
+                    .or(preview)
+                    .and_then(|copy| self.links.attachment(copy))
+                {
+                    Some(link) => ObjectLine::Line(format!("![]({link})")),
+                    None => ObjectLine::Line(format!("![]({})", block.text)),
+                }
+            }
             BlockKind::File { file, .. } => match self.links.attachment(file) {
                 Some(link) => ObjectLine::Line(format!("[{}]({link})", link_text(&block.text))),
                 None => ObjectLine::AsText,

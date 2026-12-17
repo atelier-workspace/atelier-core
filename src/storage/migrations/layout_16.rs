@@ -53,6 +53,7 @@ impl From<BlockV16> for Block {
             font: old.font,
             views: old.views,
             table: None,
+            media: None,
         }
     }
 }

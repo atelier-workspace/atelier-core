@@ -13,10 +13,15 @@ impl Page {
     pub fn images(&self) -> Vec<AssetId> {
         let mut images = Vec::new();
         for block in &self.blocks {
-            if let BlockKind::Image { image } = block.kind
-                && !images.contains(&image)
-            {
-                images.push(image);
+            let shown = match block.kind {
+                BlockKind::Image { image } => [Some(image), None],
+                BlockKind::LinkedImage { preview, full } => [preview, full],
+                _ => continue,
+            };
+            for image in shown.into_iter().flatten() {
+                if !images.contains(&image) {
+                    images.push(image);
+                }
             }
         }
         images
@@ -27,13 +32,16 @@ impl Page {
     pub fn block_assets(&self) -> Vec<AssetId> {
         let mut assets = Vec::new();
         for block in &self.blocks {
-            let asset = match block.kind {
-                BlockKind::Image { image } => image,
-                BlockKind::File { file, .. } => file,
+            let used = match block.kind {
+                BlockKind::Image { image } => [Some(image), None],
+                BlockKind::File { file, .. } => [Some(file), None],
+                BlockKind::LinkedImage { preview, full } => [preview, full],
                 _ => continue,
             };
-            if !assets.contains(&asset) {
-                assets.push(asset);
+            for asset in used.into_iter().flatten() {
+                if !assets.contains(&asset) {
+                    assets.push(asset);
+                }
             }
         }
         assets

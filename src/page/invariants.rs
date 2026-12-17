@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use super::Page;
+use super::{Page, PageCover, check_image_address};
 use crate::block::BlockKind;
 use crate::block::marks;
 use crate::caret::Caret;
@@ -58,6 +58,10 @@ pub enum InvariantError {
     /// The block at this index is a table without its cells (or with
     /// broken ones), or another block holding a table (ADR 0074).
     InvalidTable(usize),
+    /// The block at this index keeps a layout or an origin but isn't an
+    /// image or a file, or its width or names are out of range
+    /// (ADR 0079).
+    InvalidMedia(usize),
     /// The block at this index is a whiteboard preview whose frame is
     /// outside the limits (ADR 0078).
     InvalidEmbedFrame(usize),
@@ -110,6 +114,10 @@ impl fmt::Display for InvariantError {
                 formatter,
                 "block {index} is a whiteboard preview with a frame outside the limits"
             ),
+            InvariantError::InvalidMedia(index) => write!(
+                formatter,
+                "block {index} has a layout or an origin that doesn't fit it"
+            ),
             InvariantError::InvalidTable(index) => write!(
                 formatter,
                 "block {index} is a table with broken cells, or holds one without being a table"
@@ -146,6 +154,13 @@ impl Page {
         if self.cover.is_some_and(|cover| !cover.is_valid()) {
             return Err(InvariantError::InvalidCover);
         }
+        if let Some(address) = &self.cover_address {
+            let is_address_of_an_image_cover = matches!(self.cover, Some(PageCover::Image { .. }))
+                && check_image_address(address).is_ok_and(|checked| checked == *address);
+            if !is_address_of_an_image_cover {
+                return Err(InvariantError::InvalidCover);
+            }
+        }
         let mut seen_ids = HashSet::with_capacity(self.blocks.len());
         for (index, block) in self.blocks.iter().enumerate() {
             if !seen_ids.insert(block.id) {
@@ -158,7 +173,11 @@ impl Page {
             if misplaced_line_break || block.text.contains('\r') {
                 return Err(InvariantError::LineBreak(index));
             }
-            if !block.kind.has_text() && !block.kind.holds_file_name() && !block.text.is_empty() {
+            if !block.kind.has_text()
+                && !block.kind.holds_file_name()
+                && !block.kind.holds_address()
+                && !block.text.is_empty()
+            {
                 return Err(InvariantError::UnexpectedText(index));
             }
             let styles_allowed = block.kind.holds_styles() || block.marks.is_empty();
@@ -175,6 +194,21 @@ impl Page {
             };
             if !table_is_valid {
                 return Err(InvariantError::InvalidTable(index));
+            }
+            let media_is_valid = match &block.media {
+                Some(media) => {
+                    matches!(
+                        block.kind,
+                        BlockKind::Image { .. }
+                            | BlockKind::LinkedImage { .. }
+                            | BlockKind::File { .. }
+                    ) && media.is_valid()
+                        && !media.is_default()
+                }
+                None => true,
+            };
+            if !media_is_valid {
+                return Err(InvariantError::InvalidMedia(index));
             }
             if let BlockKind::WhiteboardEmbed { frame, .. } = block.kind
                 && !frame.is_valid()
