@@ -108,3 +108,7 @@ harness = false
 [profile.dev.package."*"]
 opt-level = 2
 
+# The repository holds two crates (ADR 0083 §2): the core, network-free,
+# and `atelier-sync`, the network.
+[workspace]
+members = ["atelier-sync"]

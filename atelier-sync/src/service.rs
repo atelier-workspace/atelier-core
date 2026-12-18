@@ -1,0 +1,481 @@
+//! The sync service: its thread, the devices it connects to, and what it
+//! tells the app.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use atelier_core::{
+    ReceivedChanges, StoreError, SyncChanges, SyncKeys, SyncPacketError, SyncVersions, Workspace,
+};
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
+use n0_future::StreamExt;
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::connection::run_connection;
+use crate::{SERVICE_NAME, SYNC_PROTOCOL};
+
+/// How often the devices found on the network but not connected to are
+/// tried again.
+const RECONNECT_EVERY: Duration = Duration::from_secs(20);
+
+/// What the service needs to start.
+pub struct SyncConfig {
+    /// The workspace's sync keys ([`Workspace::sync_keys`]).
+    pub keys: SyncKeys,
+    /// This device's secret for the workspace: 32 random bytes, kept in
+    /// the keychain, never in the workspace (ADR 0083 §3). Its public half
+    /// is the [`DeviceId`] other devices know this one by.
+    pub device_secret: [u8; 32],
+    /// Whether to announce this device and find the others on the local
+    /// network (mDNS). Off, it only connects to the devices given to
+    /// [`SyncService::connect`]: the tests do so.
+    pub local_network: bool,
+}
+
+/// A device, known by the public half of its secret. Shown short.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeviceId(pub(crate) EndpointId);
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0.fmt_short())
+    }
+}
+
+impl fmt::Debug for DeviceId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "DeviceId({self})")
+    }
+}
+
+/// Where a device can be reached: its id and its addresses.
+#[derive(Clone, Debug)]
+pub struct DeviceAddress(pub(crate) EndpointAddr);
+
+impl DeviceAddress {
+    /// The device it reaches.
+    pub fn device(&self) -> DeviceId {
+        DeviceId(self.0.id)
+    }
+}
+
+/// Why the service could not start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncError(pub String);
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "sync could not start: {}", self.0)
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+/// Why the service stopped exchanging with a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// It could not prove it holds the workspace key: another workspace's
+    /// device, or a stranger.
+    NotThisWorkspace,
+    /// It speaks another version of the exchange.
+    OtherProtocol,
+    /// It sent a packet this device refused: one of a newer Atelier, of
+    /// another layout, or damaged.
+    Packet(SyncPacketError),
+}
+
+/// The answer the service waits for. Dropped without an answer, it tells
+/// the service the app could not answer: that exchange stops there, and
+/// the next one tries again.
+#[derive(Debug)]
+pub struct Reply<T>(oneshot::Sender<T>);
+
+impl<T> Reply<T> {
+    pub(crate) fn new() -> (Self, oneshot::Receiver<T>) {
+        let (sender, receiver) = oneshot::channel();
+        (Reply(sender), receiver)
+    }
+
+    /// Answers the service.
+    pub fn send(self, answer: T) {
+        // The service may have stopped meanwhile: nothing waits any more.
+        let _ = self.0.send(answer);
+    }
+}
+
+/// What the service asks the workspace for (on the app's thread).
+#[derive(Debug)]
+pub enum SyncRequest {
+    /// This device's [`Workspace::sync_versions`].
+    Versions(Reply<SyncVersions>),
+    /// [`Workspace::changes_for`] the versions another device holds.
+    ChangesFor {
+        /// What the other device holds.
+        known: SyncVersions,
+        /// Where the changes go.
+        reply: Reply<SyncChanges>,
+    },
+    /// Changes another device sent, to merge with
+    /// [`Workspace::receive_changes`].
+    Receive {
+        /// The device that sent them.
+        from: DeviceId,
+        /// The changes.
+        changes: SyncChanges,
+        /// Told once they are merged.
+        reply: Reply<()>,
+    },
+}
+
+impl SyncRequest {
+    /// Answers the request with `workspace`. Returns what merged changes
+    /// changed, for the app to show (`None` for the other requests).
+    ///
+    /// # Errors
+    ///
+    /// Like the workspace's methods. The service is then told the app
+    /// could not answer.
+    pub fn answer(self, workspace: &mut Workspace) -> Result<Option<ReceivedChanges>, StoreError> {
+        match self {
+            SyncRequest::Versions(reply) => {
+                reply.send(workspace.sync_versions()?);
+                Ok(None)
+            }
+            SyncRequest::ChangesFor { known, reply } => {
+                reply.send(workspace.changes_for(&known)?);
+                Ok(None)
+            }
+            SyncRequest::Receive { changes, reply, .. } => {
+                let received = workspace.receive_changes(&changes)?;
+                reply.send(());
+                Ok(Some(received))
+            }
+        }
+    }
+}
+
+/// What the service tells the app.
+#[derive(Debug)]
+pub enum SyncEvent {
+    /// The service needs the workspace: answer with
+    /// [`SyncRequest::answer`].
+    Request(SyncRequest),
+    /// A device proved it holds the workspace: the two exchange changes
+    /// from now on.
+    Connected(DeviceId),
+    /// The connection with a device ended.
+    Disconnected(DeviceId),
+    /// A device was refused (see [`Refusal`]).
+    Refused {
+        /// The device.
+        device: DeviceId,
+        /// Why.
+        refusal: Refusal,
+    },
+}
+
+/// What the app asks the service's thread to do.
+enum Command {
+    Connect(EndpointAddr),
+    ChangesSaved,
+    Address(oneshot::Sender<EndpointAddr>),
+    Stop,
+}
+
+/// What the service's tasks share.
+pub(crate) struct Shared {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) keys: SyncKeys,
+    pub(crate) events: std_mpsc::Sender<SyncEvent>,
+    /// Starts a new exchange on every connection: sent after each save.
+    pub(crate) rounds: broadcast::Sender<()>,
+    /// The devices connected to, or being connected to.
+    connected: Mutex<HashSet<EndpointId>>,
+    /// The devices refused since the service started: not tried again.
+    refused: Mutex<HashSet<EndpointId>>,
+    /// The devices found on the network.
+    found: Mutex<HashSet<EndpointId>>,
+}
+
+impl Shared {
+    /// Tells the app, if it still listens.
+    pub(crate) fn tell(&self, event: SyncEvent) {
+        let _ = self.events.send(event);
+    }
+
+    /// Marks `device` as connected to, `false` if it already is (a second
+    /// connection with it is closed) or was refused.
+    fn claim(&self, device: EndpointId) -> bool {
+        if self
+            .refused
+            .lock()
+            .expect("never poisoned")
+            .contains(&device)
+        {
+            return false;
+        }
+        self.connected
+            .lock()
+            .expect("never poisoned")
+            .insert(device)
+    }
+
+    fn release(&self, device: EndpointId) {
+        self.connected
+            .lock()
+            .expect("never poisoned")
+            .remove(&device);
+    }
+
+    pub(crate) fn refuse(&self, device: EndpointId) {
+        self.refused.lock().expect("never poisoned").insert(device);
+    }
+}
+
+/// The sync of one workspace on this device, running on a thread of its
+/// own until it is dropped.
+pub struct SyncService {
+    commands: mpsc::UnboundedSender<Command>,
+    events: std_mpsc::Receiver<SyncEvent>,
+    device: DeviceId,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SyncService {
+    /// Starts the service: binds this device's endpoint (and announces it
+    /// on the local network if [`SyncConfig::local_network`]), then
+    /// connects to the devices it finds.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError`] if the runtime or the endpoint can't start (no
+    /// network interface, a socket refused).
+    pub fn start(config: SyncConfig) -> Result<Self, SyncError> {
+        let (commands, command_receiver) = mpsc::unbounded_channel();
+        let (event_sender, events) = std_mpsc::channel();
+        let (ready_sender, ready) = std_mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("atelier-sync".to_string())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = ready_sender.send(Err(SyncError(error.to_string())));
+                        return;
+                    }
+                };
+                runtime.block_on(run(config, command_receiver, event_sender, ready_sender));
+            })
+            .map_err(|error| SyncError(error.to_string()))?;
+        let device = ready
+            .recv()
+            .map_err(|_| SyncError("the sync thread stopped".to_string()))??;
+        Ok(SyncService {
+            commands,
+            events,
+            device: DeviceId(device),
+            thread: Some(thread),
+        })
+    }
+
+    /// This device, as the others know it.
+    pub fn device(&self) -> DeviceId {
+        self.device
+    }
+
+    /// Where this device can be reached now.
+    pub fn address(&self) -> DeviceAddress {
+        let (sender, receiver) = oneshot::channel();
+        let _ = self.commands.send(Command::Address(sender));
+        let address = receiver
+            .blocking_recv()
+            .unwrap_or_else(|_| EndpointAddr::new(self.device.0));
+        DeviceAddress(address)
+    }
+
+    /// Connects to the device at `address` (the local network finds the
+    /// devices by itself: this is for the tests, and for a device given
+    /// by hand).
+    pub fn connect(&self, address: &DeviceAddress) {
+        let _ = self.commands.send(Command::Connect(address.0.clone()));
+    }
+
+    /// Tells the connected devices this one saved changes: each asks for
+    /// them.
+    pub fn changes_saved(&self) {
+        let _ = self.commands.send(Command::ChangesSaved);
+    }
+
+    /// The next event, if there is one: the app calls it between frames.
+    pub fn try_event(&self) -> Option<SyncEvent> {
+        self.events.try_recv().ok()
+    }
+
+    /// The next event, waiting for it up to `timeout`.
+    pub fn wait_event(&self, timeout: Duration) -> Option<SyncEvent> {
+        self.events.recv_timeout(timeout).ok()
+    }
+}
+
+impl Drop for SyncService {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The service's thread, until [`Command::Stop`].
+async fn run(
+    config: SyncConfig,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    events: std_mpsc::Sender<SyncEvent>,
+    ready: std_mpsc::Sender<Result<EndpointId, SyncError>>,
+) {
+    let endpoint = match bind(&config).await {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let shared = Arc::new(Shared {
+        endpoint: endpoint.clone(),
+        keys: config.keys.clone(),
+        events,
+        rounds: broadcast::channel(16).0,
+        connected: Mutex::new(HashSet::new()),
+        refused: Mutex::new(HashSet::new()),
+        found: Mutex::new(HashSet::new()),
+    });
+    if config.local_network {
+        match MdnsAddressLookup::builder()
+            .service_name(SERVICE_NAME)
+            .build(endpoint.id())
+        {
+            Ok(lookup) => {
+                if let Ok(services) = endpoint.address_lookup() {
+                    services.add(lookup.clone());
+                }
+                tokio::spawn(find_devices(shared.clone(), lookup));
+            }
+            Err(error) => {
+                let _ = ready.send(Err(SyncError(error.to_string())));
+                endpoint.close().await;
+                return;
+            }
+        }
+    }
+    let _ = ready.send(Ok(endpoint.id()));
+    tokio::spawn(accept_connections(shared.clone()));
+
+    while let Some(command) = commands.recv().await {
+        match command {
+            Command::Connect(address) => {
+                tokio::spawn(dial(shared.clone(), address));
+            }
+            Command::ChangesSaved => {
+                // No connection listens: nothing to do.
+                let _ = shared.rounds.send(());
+            }
+            Command::Address(reply) => {
+                let _ = reply.send(endpoint.addr());
+            }
+            Command::Stop => break,
+        }
+    }
+    endpoint.close().await;
+}
+
+/// This device's endpoint: its key, the sync protocol, and no relay
+/// (nothing leaves the local network, ADR 0083 §1).
+async fn bind(config: &SyncConfig) -> Result<Endpoint, SyncError> {
+    Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::from_bytes(&config.device_secret))
+        .alpns(vec![SYNC_PROTOCOL.to_vec()])
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .map_err(|error| SyncError(error.to_string()))
+}
+
+/// Accepts the connections of other devices, each on a task of its own.
+async fn accept_connections(shared: Arc<Shared>) {
+    while let Some(incoming) = shared.endpoint.accept().await {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let Ok(connection) = incoming.await else {
+                return;
+            };
+            let device = connection.remote_id();
+            if !shared.claim(device) {
+                connection.close(0u32.into(), b"already connected");
+                return;
+            }
+            run_connection(&shared, connection, false).await;
+            shared.release(device);
+        });
+    }
+}
+
+/// Connects to the device at `address`, unless already connected.
+async fn dial(shared: Arc<Shared>, address: EndpointAddr) {
+    let device = address.id;
+    if device == shared.endpoint.id() || !shared.claim(device) {
+        return;
+    }
+    if let Ok(connection) = shared.endpoint.connect(address, SYNC_PROTOCOL).await {
+        run_connection(&shared, connection, true).await;
+    }
+    shared.release(device);
+}
+
+/// Connects to the devices the local network announces. Of two devices,
+/// the one with the smaller id dials, so that they don't connect twice;
+/// the other waits for it.
+async fn find_devices(shared: Arc<Shared>, lookup: MdnsAddressLookup) {
+    let mut found = lookup.subscribe().await;
+    let mut retry = tokio::time::interval(RECONNECT_EVERY);
+    loop {
+        tokio::select! {
+            event = found.next() => match event {
+                Some(DiscoveryEvent::Discovered { endpoint_info, .. }) => {
+                    let device = endpoint_info.endpoint_id;
+                    shared.found.lock().expect("never poisoned").insert(device);
+                    if shared.endpoint.id() < device {
+                        tokio::spawn(dial(shared.clone(), EndpointAddr::new(device)));
+                    }
+                }
+                Some(DiscoveryEvent::Expired { endpoint_id }) => {
+                    shared.found.lock().expect("never poisoned").remove(&endpoint_id);
+                }
+                Some(_) => {}
+                None => return,
+            },
+            _ = retry.tick() => {
+                let devices: Vec<EndpointId> = shared
+                    .found
+                    .lock()
+                    .expect("never poisoned")
+                    .iter()
+                    .copied()
+                    .filter(|device| shared.endpoint.id() < *device)
+                    .collect();
+                for device in devices {
+                    tokio::spawn(dial(shared.clone(), EndpointAddr::new(device)));
+                }
+            }
+        }
+    }
+}
