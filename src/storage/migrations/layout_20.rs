@@ -27,7 +27,7 @@ pub(super) fn run(transaction: &Transaction<'_>) -> Result<(), StoreError> {
     let mut read_content = transaction
         .prepare("SELECT content FROM page_content WHERE id = ?1")
         .map_err(database_error)?;
-    let mut writer = CopyWriter::new();
+    let mut writer = CopyWriter::for_upgrade();
     // One whiteboard at a time: a workspace's drawings never sit whole in
     // memory.
     for id in ids {

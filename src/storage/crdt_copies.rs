@@ -27,7 +27,7 @@ use uuid::Uuid;
 use std::collections::HashMap;
 
 use crate::crdt::{
-    CrdtError, PageCrdt, TreeDocument, WhiteboardCrdt, WorkspaceChanges, WorkspaceCrdt,
+    CrdtError, PageCrdt, RawCopy, TreeDocument, WhiteboardCrdt, WorkspaceChanges, WorkspaceCrdt,
     WorkspaceTree,
 };
 use crate::ids::{DevicePeerId, DocumentId};
@@ -48,7 +48,8 @@ use crate::workspace::{
 pub(crate) const CREATE_CRDT_COPIES: &str = "
     CREATE TABLE crdt_snapshots (
         document BLOB PRIMARY KEY,
-        snapshot BLOB NOT NULL
+        snapshot BLOB NOT NULL,
+        writer_draw INTEGER
     ) WITHOUT ROWID;
     CREATE TABLE crdt_updates (
         document BLOB NOT NULL,
@@ -89,12 +90,27 @@ const OPEN_COPIES: usize = 8;
 /// writing into them, the store calls [`CopyWriter::forget_open_copies`],
 /// so the next save opens them again from what the database holds.
 pub(crate) struct CopyWriter {
-    /// The Loro peer id the copies are written with: this device's
-    /// ([`CopyWriter::use_peer_id`]), or one for this opening
-    /// ([`opening_peer_id`]).
+    /// This device's Loro peer id ([`CopyWriter::use_peer_id`]), or one
+    /// for this opening ([`opening_peer_id`]): each copy is written under
+    /// it XOR the copy's draw (see [`writer_peer_id`]).
     peer_id: u64,
+    /// Whether it writes for a layout upgrade before layout 23, whose
+    /// tables have no draws: it writes each copy once, under `peer_id`
+    /// alone, drawn for the upgrade (as safe), and keeps no removed copy,
+    /// since those upgrades start copies again on purpose.
+    upgrading: bool,
     /// The copies kept open, the last written last.
     open: Vec<(DocumentId, OpenCopy)>,
+    /// The copies of the documents deleted for good since the workspace
+    /// was opened, as they were saved (see [`remove_document`]).
+    removed: Vec<(DocumentId, RemovedCopy)>,
+}
+
+/// The saved rows of a copy removed with its document, kept in memory
+/// until the workspace closes.
+struct RemovedCopy {
+    rows: SavedRows,
+    draw: Option<i64>,
 }
 
 /// A copy a [`CopyWriter`] keeps open, with how many rows of changes the
@@ -110,7 +126,18 @@ impl CopyWriter {
     pub(crate) fn new() -> Self {
         CopyWriter {
             peer_id: opening_peer_id(),
+            upgrading: false,
             open: Vec::new(),
+            removed: Vec::new(),
+        }
+    }
+
+    /// A writer for the layout upgrades before layout 23 (see
+    /// `upgrading`).
+    pub(crate) fn for_upgrade() -> Self {
+        CopyWriter {
+            upgrading: true,
+            ..CopyWriter::new()
         }
     }
 
@@ -441,9 +468,14 @@ fn write_copy<C: LoroCopy>(
     document_id: DocumentId,
     write: impl Fn(&mut C, Writing) -> Result<Option<Vec<u8>>, CrdtError>,
 ) -> Result<(), StoreError> {
+    restore_removed_copy(connection, writer, document_id)?;
     let saved = match writer.take(document_id).and_then(C::from_open) {
         Some(open) => open,
-        None => match open_copy::<C>(connection, document_id, writer.peer_id)? {
+        None => match open_copy::<C>(
+            connection,
+            document_id,
+            writer_peer_id(connection, writer, document_id)?,
+        )? {
             Some(saved) => saved,
             None => return write_new_copy(connection, writer, document_id, write),
         },
@@ -474,16 +506,145 @@ fn write_copy<C: LoroCopy>(
             Ok(())
         }
         Ok((crdt, Some(changes))) => {
-            connection
-                .execute(
-                    "INSERT INTO crdt_updates (document, sequence, changes)
-                     VALUES (?1, (SELECT coalesce(max(sequence), 0) + 1
-                                  FROM crdt_updates WHERE document = ?1), ?2)",
-                    params![id, changes],
-                )
-                .map_err(database_error)?;
+            add_update_row(connection, document_id, &changes)?;
             writer.keep(document_id, crdt.into_open(saved.update_count + 1));
             Ok(())
+        }
+    }
+}
+
+/// The peer id this device writes the copy of `document_id` under: its
+/// own XOR the number it drew for that copy, drawn now if the copy has
+/// none yet (one received from another device, or written before layout
+/// 23).
+///
+/// Loro numbers each peer id's changes in a document from zero. A copy
+/// started again (its document deleted for good, then brought back; or
+/// unreadable) would number this device's changes from zero again, and
+/// devices holding the old copy would take the new changes for ones they
+/// have. A new copy draws a new number: its peer id was never used in
+/// this document. The number is saved next to the copy, so the same peer
+/// id writes it until it goes; a backup opened on another device gives
+/// another peer id there, the device's own being in its keychain (ADR
+/// 0083).
+fn writer_peer_id(
+    connection: &Connection,
+    writer: &CopyWriter,
+    document_id: DocumentId,
+) -> Result<u64, StoreError> {
+    if writer.upgrading {
+        return Ok(writer.peer_id);
+    }
+    let usable = saved_draw(connection, document_id)?
+        .map(|draw| u64::from_le_bytes(draw.to_le_bytes()))
+        .filter(|draw| DevicePeerId::new(draw ^ writer.peer_id).is_some());
+    let draw = match usable {
+        Some(draw) => draw,
+        None => {
+            let draw = new_draw(writer.peer_id);
+            save_draw(connection, document_id, draw)?;
+            draw
+        }
+    };
+    Ok(draw ^ writer.peer_id)
+}
+
+/// The draw saved with the copy of `document_id`, if it has one.
+fn saved_draw(connection: &Connection, document_id: DocumentId) -> Result<Option<i64>, StoreError> {
+    connection
+        .query_row(
+            "SELECT writer_draw FROM crdt_snapshots WHERE document = ?1",
+            params![document_id.0.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(Option::flatten)
+        .map_err(database_error)
+}
+
+/// A number at random that gives a valid peer id with `peer_id`.
+fn new_draw(peer_id: u64) -> u64 {
+    loop {
+        let draw = DevicePeerId::random().get();
+        if DevicePeerId::new(draw ^ peer_id).is_some() {
+            return draw;
+        }
+    }
+}
+
+/// Saves the draw of `document_id`'s copy, next to its snapshot.
+fn save_draw(
+    connection: &Connection,
+    document_id: DocumentId,
+    draw: u64,
+) -> Result<(), StoreError> {
+    connection
+        .execute(
+            "UPDATE crdt_snapshots SET writer_draw = ?2 WHERE document = ?1",
+            params![
+                document_id.0.as_bytes(),
+                i64::from_le_bytes(draw.to_le_bytes())
+            ],
+        )
+        .map(|_| ())
+        .map_err(database_error)
+}
+
+/// Saves one more row of changes of `document_id`'s copy.
+fn add_update_row(
+    connection: &Connection,
+    document_id: DocumentId,
+    changes: &[u8],
+) -> Result<(), StoreError> {
+    connection
+        .execute(
+            "INSERT INTO crdt_updates (document, sequence, changes)
+             VALUES (?1, (SELECT coalesce(max(sequence), 0) + 1
+                          FROM crdt_updates WHERE document = ?1), ?2)",
+            params![document_id.0.as_bytes(), changes],
+        )
+        .map(|_| ())
+        .map_err(database_error)
+}
+
+/// Saves what the copy of `document_id` gained by merging another
+/// device's changes: `gained` as one more row of changes after
+/// `update_count` rows, or the whole `copy` as its snapshot when the copy
+/// is new (`update_count` is `None`) or has enough rows. The copy open in
+/// `writer` is closed: it lacks those changes.
+pub(super) fn save_merged_copy(
+    connection: &Connection,
+    writer: &mut CopyWriter,
+    document_id: DocumentId,
+    copy: &RawCopy,
+    gained: &[u8],
+    update_count: Option<usize>,
+) -> Result<(), StoreError> {
+    writer.take(document_id);
+    match update_count {
+        Some(count) if count + 1 < UPDATES_BEFORE_COMPACTING => {
+            add_update_row(connection, document_id, gained)
+        }
+        Some(_) => {
+            // Folded into its snapshot: the copy, and its draw, stay.
+            let snapshot = copy
+                .snapshot()
+                .map_err(|error| damaged(document_id, &error))?;
+            connection
+                .execute(
+                    "DELETE FROM crdt_updates WHERE document = ?1",
+                    params![document_id.0.as_bytes()],
+                )
+                .map_err(database_error)?;
+            save_snapshot(connection, document_id, &snapshot)
+        }
+        None => {
+            // A new copy, or one started again: no draw yet.
+            let snapshot = copy
+                .snapshot()
+                .map_err(|error| damaged(document_id, &error))?;
+            remove(connection, document_id)?;
+            save_snapshot(connection, document_id, &snapshot)
         }
     }
 }
@@ -496,7 +657,11 @@ fn write_new_copy<C: LoroCopy>(
     document_id: DocumentId,
     write: impl Fn(&mut C, Writing) -> Result<Option<Vec<u8>>, CrdtError>,
 ) -> Result<(), StoreError> {
-    let (crdt, snapshot) = C::new(writer.peer_id)
+    // A new copy: a new draw, so its changes are numbered under a peer id
+    // no copy of this document ever used, even one deleted before.
+    let draw = (!writer.upgrading).then(|| new_draw(writer.peer_id));
+    let peer_id = draw.map_or(writer.peer_id, |draw| draw ^ writer.peer_id);
+    let (crdt, snapshot) = C::new(peer_id)
         .and_then(|mut crdt| {
             write(&mut crdt, Writing::Whole)?;
             let snapshot = crdt.snapshot()?;
@@ -504,6 +669,9 @@ fn write_new_copy<C: LoroCopy>(
         })
         .map_err(|error| damaged(document_id, &error))?;
     save_snapshot(connection, document_id, &snapshot)?;
+    if let Some(draw) = draw {
+        save_draw(connection, document_id, draw)?;
+    }
     writer.keep(document_id, crdt.into_open(0));
     Ok(())
 }
@@ -539,6 +707,35 @@ fn open_copy<C: LoroCopy>(
     document_id: DocumentId,
     peer_id: u64,
 ) -> Result<Option<SavedCopy<C>>, StoreError> {
+    let Some(SavedRows { snapshot, updates }) = saved_rows(connection, document_id)? else {
+        return Ok(None);
+    };
+    let crdt = C::from_snapshot(&snapshot, peer_id).and_then(|mut crdt| {
+        for changes in &updates {
+            crdt.merge(changes)?;
+        }
+        Ok(crdt)
+    });
+    Ok(Some(SavedCopy {
+        crdt,
+        update_count: updates.len(),
+    }))
+}
+
+/// A document's copy as saved.
+pub(super) struct SavedRows {
+    /// Its whole Loro state when it was last folded.
+    pub(super) snapshot: Vec<u8>,
+    /// Its rows of changes since, in order.
+    pub(super) updates: Vec<Vec<u8>>,
+}
+
+/// The saved bytes of a document's copy, `None` if the document has no
+/// copy.
+pub(super) fn saved_rows(
+    connection: &Connection,
+    document_id: DocumentId,
+) -> Result<Option<SavedRows>, StoreError> {
     let id = document_id.0.as_bytes();
     let snapshot: Option<Vec<u8>> = connection
         .query_row(
@@ -559,16 +756,7 @@ fn open_copy<C: LoroCopy>(
         .map_err(database_error)?
         .collect::<Result<_, _>>()
         .map_err(database_error)?;
-    let crdt = C::from_snapshot(&snapshot, peer_id).and_then(|mut crdt| {
-        for changes in &updates {
-            crdt.merge(changes)?;
-        }
-        Ok(crdt)
-    });
-    Ok(Some(SavedCopy {
-        crdt,
-        update_count: updates.len(),
-    }))
+    Ok(Some(SavedRows { snapshot, updates }))
 }
 
 /// The page held by the Loro copy of `document_id`, `None` if it has no
@@ -593,7 +781,7 @@ pub(crate) fn load_page(
 
 /// Gives a database read from its copy the rows `workspace` (the
 /// workspace's copy) lists under it; none without a workspace's copy.
-fn fill_rows(page: &mut Page, workspace: Option<&WorkspaceTree>) {
+pub(super) fn fill_rows(page: &mut Page, workspace: Option<&WorkspaceTree>) {
     if let (Some(database), Some(workspace)) = (page.database.as_mut(), workspace) {
         for row in workspace.listed_under(Some(page.id)) {
             database.source_mut().add_row(row);
@@ -602,7 +790,7 @@ fn fill_rows(page: &mut Page, workspace: Option<&WorkspaceTree>) {
 }
 
 /// [`load_page`], leaving a database without its rows.
-fn load_page_without_rows(
+pub(super) fn load_page_without_rows(
     connection: &Connection,
     document_id: DocumentId,
 ) -> Result<Option<Page>, StoreError> {
@@ -727,13 +915,60 @@ fn check_workspace_copy(
 
 /// Deletes the Loro copy of a deleted document, and closes it in
 /// `writer`.
+///
+/// `writer` keeps the copy's saved rows in memory until the workspace
+/// closes: an undo can bring the document back, and its copy must then go
+/// on with the same history. Started again, it would be a history other
+/// devices don't know, whose every value loses to the ones they hold
+/// (each was written earlier in the new history than in the old).
 pub(crate) fn remove_document(
     connection: &Connection,
     writer: &mut CopyWriter,
     document_id: DocumentId,
 ) -> Result<(), StoreError> {
     writer.take(document_id);
+    if !writer.upgrading
+        && let Some(rows) = saved_rows(connection, document_id)?
+    {
+        let draw = saved_draw(connection, document_id)?;
+        writer.removed.retain(|(id, _)| *id != document_id);
+        writer
+            .removed
+            .push((document_id, RemovedCopy { rows, draw }));
+    }
     remove(connection, document_id)
+}
+
+/// Saves again the copy of `document_id` that `writer` keeps since the
+/// document was deleted for good, if the document is back and has no
+/// copy (see [`remove_document`]).
+fn restore_removed_copy(
+    connection: &Connection,
+    writer: &mut CopyWriter,
+    document_id: DocumentId,
+) -> Result<(), StoreError> {
+    let Some(index) = writer.removed.iter().position(|(id, _)| *id == document_id) else {
+        return Ok(());
+    };
+    if saved_rows(connection, document_id)?.is_some() {
+        // A copy came back otherwise (received from another device): the
+        // one kept is out of date.
+        writer.removed.remove(index);
+        return Ok(());
+    }
+    let (_, removed) = writer.removed.remove(index);
+    save_snapshot(connection, document_id, &removed.rows.snapshot)?;
+    for changes in &removed.rows.updates {
+        add_update_row(connection, document_id, changes)?;
+    }
+    if let Some(draw) = removed.draw {
+        save_draw(
+            connection,
+            document_id,
+            u64::from_le_bytes(draw.to_le_bytes()),
+        )?;
+    }
+    Ok(())
 }
 
 /// Deletes the Loro copy of a document from the database.

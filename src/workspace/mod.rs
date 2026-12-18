@@ -60,6 +60,7 @@ mod search;
 mod settings;
 mod store;
 mod sync_copies;
+mod sync_exchange;
 mod trash;
 mod versions;
 mod whiteboard_embeds;
@@ -91,6 +92,7 @@ pub use store::{
 };
 pub use sync_copies::{CopyDifference, ItemCounts, SyncCopyCheck, SyncCopyDifference};
 pub(crate) use sync_copies::{compare_copy, compare_whiteboard_copy};
+pub use sync_exchange::{ReceivedChanges, SyncChanges, SyncVersions};
 pub use versions::{WorkspaceUpgrade, WorkspaceVersions};
 pub(crate) use versions::{time_from_text, time_to_text};
 
@@ -399,16 +401,28 @@ impl Workspace {
 
     /// [`Workspace::open`], for a store that is already boxed.
     fn open_boxed(store: Box<dyn PageStore>) -> Result<Self, StoreError> {
-        let stored_documents = store.load_index()?;
-        let settings = store.load_settings()?.unwrap_or_default();
-        let name = store.load_workspace_name()?.unwrap_or_default();
-        let favourites = store.load_favourites()?;
-        let versions = store.load_versions()?;
         let mut workspace = Self::empty(store);
-        workspace.settings = settings;
-        workspace.versions = versions;
-        workspace.name = name;
-        workspace.favourites = favourites;
+        workspace.read_index()?;
+        workspace
+            .validate()
+            .map_err(StoreError::InconsistentIndex)?;
+        Ok(workspace)
+    }
+
+    /// Reads every document's index entry, the settings, the name, the
+    /// favourites and the versions from the store, in place of those in
+    /// memory: at opening, and after changes from another device were
+    /// saved. Doesn't validate: the caller does.
+    ///
+    /// Fails, changing nothing, if the store can't be read or a document is
+    /// listed under a parent that doesn't exist.
+    fn read_index(&mut self) -> Result<(), StoreError> {
+        let stored_documents = self.store.load_index()?;
+        let settings = self.store.load_settings()?.unwrap_or_default();
+        let name = self.store.load_workspace_name()?.unwrap_or_default();
+        let favourites = self.store.load_favourites()?;
+        let versions = self.store.load_versions()?;
+        let mut root_documents = Vec::new();
         let mut children_by_parent: HashMap<DocumentId, Vec<DocumentId>> = HashMap::new();
         for document in &stored_documents {
             // A trashed document is listed nowhere: the trash finds it by
@@ -417,13 +431,14 @@ impl Workspace {
                 continue;
             }
             match document.parent {
-                None => workspace.root_documents.push(document.id),
+                None => root_documents.push(document.id),
                 Some(parent_id) => children_by_parent
                     .entry(parent_id)
                     .or_default()
                     .push(document.id),
             }
         }
+        let mut index = HashMap::with_capacity(stored_documents.len());
         for document in stored_documents {
             let children = children_by_parent.remove(&document.id).unwrap_or_default();
             let info = DocumentInfo {
@@ -443,7 +458,7 @@ impl Workspace {
                 connections: document.connections,
                 scenes: document.scenes,
             };
-            workspace.index.insert(info.id, info);
+            index.insert(info.id, info);
         }
         // Children listed under a parent that doesn't exist.
         if let Some(orphan) = children_by_parent.values().flatten().next() {
@@ -451,10 +466,13 @@ impl Workspace {
                 WorkspaceError::MisplacedDocument(*orphan),
             ));
         }
-        workspace
-            .validate()
-            .map_err(StoreError::InconsistentIndex)?;
-        Ok(workspace)
+        self.index = index;
+        self.root_documents = root_documents;
+        self.settings = settings;
+        self.versions = versions;
+        self.name = name;
+        self.favourites = favourites;
+        Ok(())
     }
 
     /// A workspace with no documents, saving to `store`.
@@ -907,6 +925,23 @@ impl Workspace {
         for &document_id in &deleted_documents {
             self.remember_before_change(document_id);
             self.take_document(document_id);
+        }
+        // A document in the Bin whose parent goes for good would come back
+        // at the top level: it is there from now on, as the workspace's
+        // sync copy holds no document under one that is gone.
+        let left_in_the_bin: Vec<DocumentId> = self
+            .index
+            .values()
+            .filter(|info| {
+                info.trashed_at.is_some()
+                    && info
+                        .parent
+                        .is_some_and(|parent_id| deleted_documents.contains(&parent_id))
+            })
+            .map(|info| info.id)
+            .collect();
+        for document_id in left_in_the_bin {
+            self.set_parent(document_id, None);
         }
         self.remove_mentions_of(&deleted_documents);
         Some(PageDeletion {

@@ -22,7 +22,7 @@ pub(super) fn run(transaction: &Transaction<'_>) -> Result<(), StoreError> {
     // whole workspace from what is saved.
     crdt_copies::write_workspace(
         transaction,
-        &mut CopyWriter::new(),
+        &mut CopyWriter::for_upgrade(),
         &StoreChanges::default(),
     )
 }

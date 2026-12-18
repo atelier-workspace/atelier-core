@@ -104,10 +104,29 @@ impl SyncDocument {
         Ok(())
     }
 
+    /// Which changes the document holds, to tell another device.
+    pub(super) fn copy_version(&self) -> CopyVersion {
+        self.document.commit();
+        CopyVersion(self.document.oplog_vv())
+    }
+
     /// Where the document is: what [`SyncDocument::changes_since`] starts
     /// from.
     pub(super) fn version(&self) -> VersionVector {
         self.document.oplog_vv()
+    }
+
+    /// The changes this document holds and `known` doesn't: what another
+    /// device that is at `known` lacks. `None` if it lacks nothing.
+    pub(super) fn changes_after(&self, known: &CopyVersion) -> Result<Option<Vec<u8>>, CrdtError> {
+        self.document.commit();
+        if known.0.includes_vv(&self.document.oplog_vv()) {
+            return Ok(None);
+        }
+        self.document
+            .export(ExportMode::updates(&known.0))
+            .map(Some)
+            .map_err(loro_error)
     }
 
     /// Commits what was written, and returns the changes made since
@@ -127,8 +146,129 @@ impl SyncDocument {
     }
 }
 
-/// The ids of `list`, in order.
+/// Which changes a device holds of one document: for each device that
+/// wrote it, how many of its changes. Another device sends what is past it
+/// ([`SyncDocument::changes_after`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CopyVersion(VersionVector);
+
+impl CopyVersion {
+    /// The version of a saved copy, read from its saved bytes (its
+    /// snapshot, then its rows of changes) without opening it: much
+    /// quicker than rebuilding the document.
+    pub(crate) fn of_saved<'a>(
+        saved: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self, CrdtError> {
+        let mut version = VersionVector::new();
+        for bytes in saved {
+            let meta = LoroDoc::decode_import_blob_meta(bytes, false).map_err(loro_error)?;
+            version.merge(&meta.partial_end_vv);
+        }
+        Ok(CopyVersion(version))
+    }
+
+    /// The version as bytes, to send to another device.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        self.0.encode()
+    }
+
+    /// The version sent by another device; fails on bytes that aren't one.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, CrdtError> {
+        VersionVector::decode(bytes)
+            .map(CopyVersion)
+            .map_err(loro_error)
+    }
+
+    /// Whether this version holds every change `other` holds.
+    pub(crate) fn includes(&self, other: &CopyVersion) -> bool {
+        self.0.includes_vv(&other.0)
+    }
+}
+
+/// A document's Loro copy seen only as changes, whatever kind of document
+/// it holds: what is sent to, and merged from, another device. Merging
+/// writes nothing of this device's, so its peer id doesn't matter.
+pub(crate) struct RawCopy(SyncDocument);
+
+impl RawCopy {
+    /// A copy with no changes: a document this device doesn't have yet.
+    pub(crate) fn empty() -> Result<Self, CrdtError> {
+        // Never writes: any valid peer id will do.
+        SyncDocument::new(0).map(RawCopy)
+    }
+
+    /// The saved copy: its snapshot, then its rows of changes in order.
+    pub(crate) fn open<'a>(
+        snapshot: &[u8],
+        updates: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self, CrdtError> {
+        let mut copy = SyncDocument::from_snapshot(snapshot, 0)?;
+        for changes in updates {
+            copy.merge(changes)?;
+        }
+        Ok(RawCopy(copy))
+    }
+
+    /// Which changes the copy holds.
+    #[cfg(test)]
+    pub(crate) fn version(&self) -> CopyVersion {
+        self.0.copy_version()
+    }
+
+    /// The changes another device at `known` lacks, `None` if none.
+    pub(crate) fn changes_after(&self, known: &CopyVersion) -> Result<Option<Vec<u8>>, CrdtError> {
+        self.0.changes_after(known)
+    }
+
+    /// Merges another device's changes, and says what this copy gained.
+    pub(crate) fn merge(&mut self, changes: &[u8]) -> Result<Merged, CrdtError> {
+        let before = self.0.copy_version();
+        let status = self.0.document.import(changes).map_err(loro_error)?;
+        if status.pending.is_some() {
+            return Ok(Merged::MissingEarlierChanges);
+        }
+        Ok(match self.0.changes_after(&before)? {
+            Some(gained) => Merged::Gained(gained),
+            None => Merged::Nothing,
+        })
+    }
+
+    /// The whole copy, to save as its snapshot.
+    pub(crate) fn snapshot(&self) -> Result<Vec<u8>, CrdtError> {
+        self.0.snapshot()
+    }
+}
+
+/// What merging another device's changes into a [`RawCopy`] did.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Merged {
+    /// Every change was already here.
+    Nothing,
+    /// The changes that were new here, to save as one row.
+    Gained(Vec<u8>),
+    /// Some changes build on others this copy lacks: the other device
+    /// read this one's version before this one lost the document (deleted
+    /// for good meanwhile). The copy must not be saved: it would lose them.
+    /// Once this device's version says it lacks them, they are sent again.
+    MissingEarlierChanges,
+}
+
+/// The ids of `list`, in order, each once.
+///
+/// Two devices may place the same id in the list at the same time (both
+/// moved the same block into the same page): the merged list holds it
+/// twice. The first place is kept, the same on every device; the next
+/// [`write_order`] removes the other.
 pub(super) fn order_of(list: &LoroMovableList) -> Vec<String> {
+    let mut seen = HashSet::new();
+    list_items(list)
+        .into_iter()
+        .filter(|key| seen.insert(key.clone()))
+        .collect()
+}
+
+/// The ids of `list` as it holds them, an id placed twice included.
+fn list_items(list: &LoroMovableList) -> Vec<String> {
     match list.get_value() {
         LoroValue::List(keys) => keys
             .iter()
@@ -152,18 +292,24 @@ pub(super) fn write_order(
     list: &LoroMovableList,
     target_order: &[String],
 ) -> Result<(), CrdtError> {
-    let mut current_order = order_of(list);
+    let mut current_order = list_items(list);
     if current_order == target_order {
         // The usual save: nothing added, removed or moved.
         return Ok(());
     }
 
+    // Removed ids go, and an id placed twice keeps its first place.
     let kept: HashSet<&String> = target_order.iter().collect();
-    for index in (0..current_order.len()).rev() {
-        if !kept.contains(&current_order[index]) {
-            list.delete(index, 1).map_err(loro_error)?;
-            current_order.remove(index);
-        }
+    let mut seen: HashSet<String> = HashSet::new();
+    let unwanted: Vec<usize> = current_order
+        .iter()
+        .enumerate()
+        .filter(|(_, key)| !kept.contains(key) || !seen.insert((*key).clone()))
+        .map(|(index, _)| index)
+        .collect();
+    for index in unwanted.into_iter().rev() {
+        list.delete(index, 1).map_err(loro_error)?;
+        current_order.remove(index);
     }
 
     // The ids that keep their order relative to each other (the longest
@@ -305,4 +451,35 @@ pub(super) fn decode_versioned<T: DeserializeOwned>(
         return Err(CrdtError::UnknownFormat(version));
     }
     postcard::from_bytes(encoded).map_err(|error| CrdtError::Damaged(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    #[test]
+    fn an_id_two_devices_placed_at_once_is_read_once_and_written_once() {
+        let mac = LoroDoc::new();
+        mac.set_peer_id(1).unwrap();
+        write_order(&mac.get_movable_list("order"), &keys(&["a", "b"])).unwrap();
+        let tablet = LoroDoc::from_snapshot(&mac.export(ExportMode::Snapshot).unwrap()).unwrap();
+        tablet.set_peer_id(2).unwrap();
+
+        // Both put "c" in the list, in two places.
+        write_order(&mac.get_movable_list("order"), &keys(&["a", "b", "c"])).unwrap();
+        write_order(&tablet.get_movable_list("order"), &keys(&["a", "c", "b"])).unwrap();
+        mac.import(&tablet.export(ExportMode::all_updates()).unwrap())
+            .unwrap();
+        let list = mac.get_movable_list("order");
+        assert_eq!(list_items(&list).len(), 4, "the merged list holds it twice");
+
+        let read = order_of(&list);
+        assert_eq!(read.len(), 3);
+        write_order(&list, &read).unwrap();
+        assert_eq!(list_items(&list), read);
+    }
 }

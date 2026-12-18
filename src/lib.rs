@@ -149,8 +149,9 @@ pub use workspace::{
     DocumentKind, EditKind, HistoryError, ImageKind, ImportDestination, ImportJob, ImportProgress,
     ImportReport, ImportedPageNotes, ItemCounts, LinkDirection, LinkedPage, MANY_ROWS_TO_COPY,
     MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion, PagePlace,
-    PageStore, PastedRows, PendingAsset, ReportedNote, SavedWhiteboard, StoreChanges, StoreError,
-    StoredDocument, SyncCopyCheck, SyncCopyDifference, TidyUp, UpcomingReminder, VersionId,
-    VersionSummary, ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError,
-    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
+    PageStore, PastedRows, PendingAsset, ReceivedChanges, ReportedNote, SavedWhiteboard,
+    StoreChanges, StoreError, StoredDocument, SyncChanges, SyncCopyCheck, SyncCopyDifference,
+    SyncVersions, TidyUp, UpcomingReminder, VersionId, VersionSummary, ViewSource, ViewStart,
+    ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
+    image_size,
 };
