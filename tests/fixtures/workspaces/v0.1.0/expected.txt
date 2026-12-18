@@ -1,0 +1,2453 @@
+Name: "Golden workspace"
+Settings: WorkspaceSettings {
+    default_reminder_time: TimeOfDay {
+        hour: 9,
+        minute: 30,
+    },
+}
+Created by: Some("0.1.0")
+
+=== Page "Every block" (DocumentId(01a289f0-a864-7386-91c0-c229aac4a47b))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c229aac4a47b,
+    ),
+    kind: Page,
+    parent: None,
+    title: "Every block",
+    icon: Some(
+        Emoji(
+            "📚",
+        ),
+    ),
+    children: [
+        DocumentId(
+            01a289f0-a864-7386-91c0-c247b43e8a1b,
+        ),
+    ],
+    trashed_at: None,
+    mentions: [
+        DocumentId(
+            01a289f0-a864-7386-91c0-c247b43e8a1b,
+        ),
+    ],
+    reminders: [],
+    cover: None,
+    block_assets: [
+        AssetId(
+            01a289f0-a864-7386-91c0-c22af9911ccd,
+        ),
+        AssetId(
+            01a289f0-a864-7386-91c0-c22b3b7bd41a,
+        ),
+    ],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c229aac4a47b,
+    ),
+    parent: None,
+    icon: Some(
+        Emoji(
+            "📚",
+        ),
+    ),
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c227168749ea,
+            ),
+            kind: Title,
+            text: "Every block",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c22836734886,
+            ),
+            kind: Page {
+                page: DocumentId(
+                    01a289f0-a864-7386-91c0-c247b43e8a1b,
+                ),
+            },
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c22c454912f0,
+            ),
+            kind: Paragraph,
+            text: "bold italic underline struck code link",
+            depth: 0,
+            marks: [
+                TextMark {
+                    range: 0..4,
+                    style: Bold,
+                },
+                TextMark {
+                    range: 5..11,
+                    style: Italic,
+                },
+                TextMark {
+                    range: 12..21,
+                    style: Underline,
+                },
+                TextMark {
+                    range: 22..28,
+                    style: Strikethrough,
+                },
+                TextMark {
+                    range: 29..33,
+                    style: Code,
+                },
+                TextMark {
+                    range: 34..38,
+                    style: Link {
+                        url: "https://example.com",
+                    },
+                },
+            ],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c22d522ca265,
+            ),
+            kind: Heading1,
+            text: "Heading1",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c22e549cb8bf,
+            ),
+            kind: Heading2,
+            text: "Heading2",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c22fd12689ef,
+            ),
+            kind: Heading3,
+            text: "Heading3",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2301ff5ef05,
+            ),
+            kind: Heading4,
+            text: "Heading4",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2318d56ca7b,
+            ),
+            kind: ToggleHeading1 {
+                open: true,
+            },
+            text: "ToggleHeading1 { open: true }",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c23223caafa6,
+            ),
+            kind: ToggleHeading2 {
+                open: false,
+            },
+            text: "ToggleHeading2 { open: false }",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2333f24c8ce,
+            ),
+            kind: ToggleHeading3 {
+                open: true,
+            },
+            text: "ToggleHeading3 { open: true }",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2345fce2cd4,
+            ),
+            kind: ToggleHeading4 {
+                open: false,
+            },
+            text: "ToggleHeading4 { open: false }",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c235949ce03d,
+            ),
+            kind: Bulleted,
+            text: "Bulleted",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c236043e8346,
+            ),
+            kind: Bulleted,
+            text: "Nested one level",
+            depth: 1,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c237085a997d,
+            ),
+            kind: Numbered,
+            text: "Numbered",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2383e540542,
+            ),
+            kind: Todo {
+                checked: true,
+            },
+            text: "Todo { checked: true }",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c23996810c70,
+            ),
+            kind: Todo {
+                checked: false,
+            },
+            text: "Todo { checked: false }",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c23a4604713c,
+            ),
+            kind: Toggle {
+                open: false,
+            },
+            text: "Toggle { open: false }",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c23bb804b579,
+            ),
+            kind: Quote,
+            text: "Quote",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c23c731b2015,
+            ),
+            kind: Callout,
+            text: "Callout",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c23d9abe133b,
+            ),
+            kind: Divider,
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c23ea75b48b4,
+            ),
+            kind: Code,
+            text: "fn main() {}",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c23f53d7684e,
+            ),
+            kind: Equation,
+            text: "e^{i\\pi} + 1 = 0",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c240906a5a03,
+            ),
+            kind: Image {
+                image: AssetId(
+                    01a289f0-a864-7386-91c0-c22af9911ccd,
+                ),
+            },
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2419cf30aaa,
+            ),
+            kind: File {
+                file: AssetId(
+                    01a289f0-a864-7386-91c0-c22b3b7bd41a,
+                ),
+                size: 30,
+            },
+            text: "notes.txt",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c242f6d2e8dc,
+            ),
+            kind: Paragraph,
+            text: "In Serif",
+            depth: 0,
+            marks: [],
+            font: Serif,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c243dcfee5a5,
+            ),
+            kind: Paragraph,
+            text: "In Mono",
+            depth: 0,
+            marks: [],
+            font: Mono,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2443f6f6165,
+            ),
+            kind: Paragraph,
+            text: "Inline objects: ￼￼￼",
+            depth: 0,
+            marks: [
+                TextMark {
+                    range: 16..19,
+                    style: Mention {
+                        page: DocumentId(
+                            01a289f0-a864-7386-91c0-c247b43e8a1b,
+                        ),
+                    },
+                },
+                TextMark {
+                    range: 19..22,
+                    style: Equation {
+                        latex: "x^2",
+                    },
+                },
+                TextMark {
+                    range: 22..25,
+                    style: Date {
+                        date: TextDate {
+                            start: CalendarDate {
+                                year: 2026,
+                                month: 12,
+                                day: 14,
+                                time: None,
+                            },
+                            end: None,
+                            reminder: None,
+                        },
+                    },
+                },
+            ],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: None,
+    trashed_at: None,
+    cover: Some(
+        Pattern(
+            DotGrid,
+        ),
+    ),
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
+File AssetId(01a289f0-a864-7386-91c0-c22af9911ccd): 43 bytes, checksum 51b300adba147405
+File AssetId(01a289f0-a864-7386-91c0-c22b3b7bd41a): 30 bytes, checksum 4d2313eb3dc5aa9f
+
+=== Page "A sub-page" (DocumentId(01a289f0-a864-7386-91c0-c247b43e8a1b))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c247b43e8a1b,
+    ),
+    kind: Page,
+    parent: Some(
+        DocumentId(
+            01a289f0-a864-7386-91c0-c229aac4a47b,
+        ),
+    ),
+    title: "A sub-page",
+    icon: Some(
+        Symbol(
+            "star",
+        ),
+    ),
+    children: [],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c247b43e8a1b,
+    ),
+    parent: Some(
+        DocumentId(
+            01a289f0-a864-7386-91c0-c229aac4a47b,
+        ),
+    ),
+    icon: Some(
+        Symbol(
+            "star",
+        ),
+    ),
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2452c5e5a06,
+            ),
+            kind: Title,
+            text: "A sub-page",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c246c564bf65,
+            ),
+            kind: Paragraph,
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: None,
+    trashed_at: None,
+    cover: None,
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
+
+=== Database "Every property" (DocumentId(01a289f0-a864-7386-91c0-c2490692ed6f))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c2490692ed6f,
+    ),
+    kind: Database,
+    parent: None,
+    title: "Every property",
+    icon: None,
+    children: [
+        DocumentId(
+            01a289f0-a864-7386-91c0-c26070e4f38e,
+        ),
+        DocumentId(
+            01a289f0-a864-7386-91c0-c263ba9868b0,
+        ),
+    ],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c2490692ed6f,
+    ),
+    parent: None,
+    icon: None,
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2486b483f4b,
+            ),
+            kind: Title,
+            text: "Every property",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: Some(
+        Database {
+            source: DataSource {
+                properties: [
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c24a6b7e1469,
+                        ),
+                        name: "Name",
+                        kind: Title,
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c24c1b5535bb,
+                        ),
+                        name: "Text",
+                        kind: Text,
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c24d80f9babe,
+                        ),
+                        name: "Number",
+                        kind: Number {
+                            format: NumberFormat {
+                                style: Currency(
+                                    Euro,
+                                ),
+                                decimal_places: Some(
+                                    2,
+                                ),
+                            },
+                        },
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c24ee035459c,
+                        ),
+                        name: "Select",
+                        kind: Select {
+                            options: [
+                                SelectOption {
+                                    id: SelectOptionId(
+                                        01a289f0-a864-7386-91c0-c25b2016e479,
+                                    ),
+                                    name: "Urgent",
+                                    color: Red,
+                                },
+                            ],
+                        },
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c24feac54a69,
+                        ),
+                        name: "Tags",
+                        kind: MultiSelect {
+                            options: [
+                                SelectOption {
+                                    id: SelectOptionId(
+                                        01a289f0-a864-7386-91c0-c25c720f65cd,
+                                    ),
+                                    name: "Home",
+                                    color: Green,
+                                },
+                                SelectOption {
+                                    id: SelectOptionId(
+                                        01a289f0-a864-7386-91c0-c25dc4eae2cd,
+                                    ),
+                                    name: "Work",
+                                    color: Blue,
+                                },
+                            ],
+                        },
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c25304511a59,
+                        ),
+                        name: "Status",
+                        kind: Status {
+                            options: [
+                                StatusOption {
+                                    option: SelectOption {
+                                        id: SelectOptionId(
+                                            01a289f0-a864-7386-91c0-c250a74d9812,
+                                        ),
+                                        name: "Not started",
+                                        color: Default,
+                                    },
+                                    group: ToDo,
+                                },
+                                StatusOption {
+                                    option: SelectOption {
+                                        id: SelectOptionId(
+                                            01a289f0-a864-7386-91c0-c251dc80413a,
+                                        ),
+                                        name: "In progress",
+                                        color: Blue,
+                                    },
+                                    group: InProgress,
+                                },
+                                StatusOption {
+                                    option: SelectOption {
+                                        id: SelectOptionId(
+                                            01a289f0-a864-7386-91c0-c25201091611,
+                                        ),
+                                        name: "Done",
+                                        color: Green,
+                                    },
+                                    group: Complete,
+                                },
+                            ],
+                        },
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c2541d61cfb9,
+                        ),
+                        name: "Checkbox",
+                        kind: Checkbox,
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c255b381e868,
+                        ),
+                        name: "URL",
+                        kind: Url,
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c256cd35679b,
+                        ),
+                        name: "Email",
+                        kind: Email,
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c257cfe78430,
+                        ),
+                        name: "Phone",
+                        kind: Phone,
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c2586d3c2de8,
+                        ),
+                        name: "Created",
+                        kind: CreatedTime,
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c259468f114e,
+                        ),
+                        name: "Edited",
+                        kind: LastEditedTime,
+                        icon: None,
+                    },
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c25a09ef19b7,
+                        ),
+                        name: "Date",
+                        kind: Date,
+                        icon: None,
+                    },
+                ],
+                rows: [
+                    DocumentId(
+                        01a289f0-a864-7386-91c0-c26070e4f38e,
+                    ),
+                    DocumentId(
+                        01a289f0-a864-7386-91c0-c263ba9868b0,
+                    ),
+                ],
+            },
+            views: [
+                View {
+                    id: ViewId(
+                        01a289f0-a864-7386-91c0-c24ba9386211,
+                    ),
+                    name: "Table",
+                    layout: Table,
+                    hidden_properties: [
+                        PropertyId(
+                            01a289f0-a864-7386-91c0-c257cfe78430,
+                        ),
+                    ],
+                    icon: None,
+                    column_widths: [],
+                    sorts: [
+                        Sort {
+                            property: PropertyId(
+                                01a289f0-a864-7386-91c0-c24d80f9babe,
+                            ),
+                            direction: Descending,
+                        },
+                    ],
+                    filters: [
+                        Filter {
+                            property: PropertyId(
+                                01a289f0-a864-7386-91c0-c24c1b5535bb,
+                            ),
+                            condition: IsNotEmpty,
+                        },
+                    ],
+                    row_limit: TwentyFive,
+                    property_order: [],
+                    page_opening: SidePanel,
+                    shows_database_name: true,
+                    colours_board_columns: true,
+                    card_size: Medium,
+                },
+                View {
+                    id: ViewId(
+                        01a289f0-a864-7386-91c0-c264a7f25f7f,
+                    ),
+                    name: "Gallery",
+                    layout: Gallery,
+                    hidden_properties: [],
+                    icon: None,
+                    column_widths: [],
+                    sorts: [],
+                    filters: [],
+                    row_limit: TwentyFive,
+                    property_order: [],
+                    page_opening: SidePanel,
+                    shows_database_name: true,
+                    colours_board_columns: true,
+                    card_size: Medium,
+                },
+                View {
+                    id: ViewId(
+                        01a289f0-a864-7386-91c0-c265fa5198d2,
+                    ),
+                    name: "Board",
+                    layout: Board {
+                        group_by: Some(
+                            PropertyId(
+                                01a289f0-a864-7386-91c0-c25304511a59,
+                            ),
+                        ),
+                    },
+                    hidden_properties: [],
+                    icon: None,
+                    column_widths: [],
+                    sorts: [],
+                    filters: [],
+                    row_limit: TwentyFive,
+                    property_order: [],
+                    page_opening: SidePanel,
+                    shows_database_name: true,
+                    colours_board_columns: true,
+                    card_size: Medium,
+                },
+            ],
+            made_in_a_page: false,
+            locked: false,
+        },
+    ),
+    trashed_at: None,
+    cover: None,
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
+
+=== Page "A full row" (DocumentId(01a289f0-a864-7386-91c0-c26070e4f38e))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c26070e4f38e,
+    ),
+    kind: Page,
+    parent: Some(
+        DocumentId(
+            01a289f0-a864-7386-91c0-c2490692ed6f,
+        ),
+    ),
+    title: "A full row",
+    icon: None,
+    children: [],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c26070e4f38e,
+    ),
+    parent: Some(
+        DocumentId(
+            01a289f0-a864-7386-91c0-c2490692ed6f,
+        ),
+    ),
+    icon: None,
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c25e10007dbc,
+            ),
+            kind: Title,
+            text: "A full row",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c25f301dc24a,
+            ),
+            kind: Paragraph,
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: None,
+    trashed_at: None,
+    cover: None,
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [
+            PageProperty {
+                property: Property {
+                    id: PropertyId(
+                        01a289f0-a864-7386-91c0-c24c1b5535bb,
+                    ),
+                    name: "Text",
+                    kind: Text,
+                    icon: None,
+                },
+                value: Text(
+                    "Some text",
+                ),
+                edit_order: 0,
+                copied_from: None,
+            },
+            PageProperty {
+                property: Property {
+                    id: PropertyId(
+                        01a289f0-a864-7386-91c0-c24d80f9babe,
+                    ),
+                    name: "Number",
+                    kind: Number {
+                        format: NumberFormat {
+                            style: Currency(
+                                Euro,
+                            ),
+                            decimal_places: Some(
+                                2,
+                            ),
+                        },
+                    },
+                    icon: None,
+                },
+                value: Number(
+                    12.5,
+                ),
+                edit_order: 1,
+                copied_from: None,
+            },
+            PageProperty {
+                property: Property {
+                    id: PropertyId(
+                        01a289f0-a864-7386-91c0-c24ee035459c,
+                    ),
+                    name: "Select",
+                    kind: Select {
+                        options: [
+                            SelectOption {
+                                id: SelectOptionId(
+                                    01a289f0-a864-7386-91c0-c25b2016e479,
+                                ),
+                                name: "Urgent",
+                                color: Red,
+                            },
+                        ],
+                    },
+                    icon: None,
+                },
+                value: Select(
+                    SelectOptionId(
+                        01a289f0-a864-7386-91c0-c25b2016e479,
+                    ),
+                ),
+                edit_order: 2,
+                copied_from: None,
+            },
+            PageProperty {
+                property: Property {
+                    id: PropertyId(
+                        01a289f0-a864-7386-91c0-c24feac54a69,
+                    ),
+                    name: "Tags",
+                    kind: MultiSelect {
+                        options: [
+                            SelectOption {
+                                id: SelectOptionId(
+                                    01a289f0-a864-7386-91c0-c25c720f65cd,
+                                ),
+                                name: "Home",
+                                color: Green,
+                            },
+                            SelectOption {
+                                id: SelectOptionId(
+                                    01a289f0-a864-7386-91c0-c25dc4eae2cd,
+                                ),
+                                name: "Work",
+                                color: Blue,
+                            },
+                        ],
+                    },
+                    icon: None,
+                },
+                value: MultiSelect(
+                    [
+                        SelectOptionId(
+                            01a289f0-a864-7386-91c0-c25c720f65cd,
+                        ),
+                        SelectOptionId(
+                            01a289f0-a864-7386-91c0-c25dc4eae2cd,
+                        ),
+                    ],
+                ),
+                edit_order: 3,
+                copied_from: None,
+            },
+            PageProperty {
+                property: Property {
+                    id: PropertyId(
+                        01a289f0-a864-7386-91c0-c25304511a59,
+                    ),
+                    name: "Status",
+                    kind: Status {
+                        options: [
+                            StatusOption {
+                                option: SelectOption {
+                                    id: SelectOptionId(
+                                        01a289f0-a864-7386-91c0-c251dc80413a,
+                                    ),
+                                    name: "In progress",
+                                    color: Blue,
+                                },
+                                group: InProgress,
+                            },
+                        ],
+                    },
+                    icon: None,
+                },
+                value: Status(
+                    SelectOptionId(
+                        01a289f0-a864-7386-91c0-c251dc80413a,
+                    ),
+                ),
+                edit_order: 4,
+                copied_from: None,
+            },
+            PageProperty {
+                property: Property {
+                    id: PropertyId(
+                        01a289f0-a864-7386-91c0-c2541d61cfb9,
+                    ),
+                    name: "Checkbox",
+                    kind: Checkbox,
+                    icon: None,
+                },
+                value: Checkbox(
+                    true,
+                ),
+                edit_order: 5,
+                copied_from: None,
+            },
+            PageProperty {
+                property: Property {
+                    id: PropertyId(
+                        01a289f0-a864-7386-91c0-c255b381e868,
+                    ),
+                    name: "URL",
+                    kind: Url,
+                    icon: None,
+                },
+                value: Url(
+                    "https://example.com",
+                ),
+                edit_order: 6,
+                copied_from: None,
+            },
+            PageProperty {
+                property: Property {
+                    id: PropertyId(
+                        01a289f0-a864-7386-91c0-c256cd35679b,
+                    ),
+                    name: "Email",
+                    kind: Email,
+                    icon: None,
+                },
+                value: Email(
+                    "someone@example.com",
+                ),
+                edit_order: 7,
+                copied_from: None,
+            },
+            PageProperty {
+                property: Property {
+                    id: PropertyId(
+                        01a289f0-a864-7386-91c0-c257cfe78430,
+                    ),
+                    name: "Phone",
+                    kind: Phone,
+                    icon: None,
+                },
+                value: Phone(
+                    "+33 1 23 45 67 89",
+                ),
+                edit_order: 8,
+                copied_from: None,
+            },
+            PageProperty {
+                property: Property {
+                    id: PropertyId(
+                        01a289f0-a864-7386-91c0-c25a09ef19b7,
+                    ),
+                    name: "Date",
+                    kind: Date,
+                    icon: None,
+                },
+                value: Date {
+                    start: CalendarDate {
+                        year: 2026,
+                        month: 12,
+                        day: 14,
+                        time: None,
+                    },
+                    end: Some(
+                        CalendarDate {
+                            year: 2026,
+                            month: 12,
+                            day: 18,
+                            time: None,
+                        },
+                    ),
+                    reminder: None,
+                },
+                edit_order: 9,
+                copied_from: None,
+            },
+        ],
+        next_edit_order: 10,
+    },
+}
+
+=== Page "An empty row" (DocumentId(01a289f0-a864-7386-91c0-c263ba9868b0))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c263ba9868b0,
+    ),
+    kind: Page,
+    parent: Some(
+        DocumentId(
+            01a289f0-a864-7386-91c0-c2490692ed6f,
+        ),
+    ),
+    title: "An empty row",
+    icon: None,
+    children: [],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c263ba9868b0,
+    ),
+    parent: Some(
+        DocumentId(
+            01a289f0-a864-7386-91c0-c2490692ed6f,
+        ),
+    ),
+    icon: None,
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c261792f2631,
+            ),
+            kind: Title,
+            text: "An empty row",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c262da69933d,
+            ),
+            kind: Paragraph,
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: None,
+    trashed_at: None,
+    cover: None,
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
+
+=== Page "Views in a page" (DocumentId(01a289f0-a864-7386-91c0-c2683c31d743))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c2683c31d743,
+    ),
+    kind: Page,
+    parent: None,
+    title: "Views in a page",
+    icon: None,
+    children: [
+        DocumentId(
+            01a289f0-a864-7386-91c0-c2710070695b,
+        ),
+    ],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [
+        ViewBlock {
+            block: BlockId(
+                01a289f0-a864-7386-91c0-c2678fe2e624,
+            ),
+            database: DocumentId(
+                01a289f0-a864-7386-91c0-c2490692ed6f,
+            ),
+            view_name: "Table",
+        },
+        ViewBlock {
+            block: BlockId(
+                01a289f0-a864-7386-91c0-c26f073c2b7e,
+            ),
+            database: DocumentId(
+                01a289f0-a864-7386-91c0-c26ba5b94feb,
+            ),
+            view_name: "Table",
+        },
+    ],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c2683c31d743,
+    ),
+    parent: None,
+    icon: None,
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c266605214a5,
+            ),
+            kind: Title,
+            text: "Views in a page",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2678fe2e624,
+            ),
+            kind: DatabaseView {
+                database: DocumentId(
+                    01a289f0-a864-7386-91c0-c2490692ed6f,
+                ),
+            },
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [
+                View {
+                    id: ViewId(
+                        01a289f0-a864-7386-91c0-c26925653c83,
+                    ),
+                    name: "Table",
+                    layout: Table,
+                    hidden_properties: [],
+                    icon: None,
+                    column_widths: [],
+                    sorts: [],
+                    filters: [],
+                    row_limit: TwentyFive,
+                    property_order: [],
+                    page_opening: SidePanel,
+                    shows_database_name: true,
+                    colours_board_columns: true,
+                    card_size: Medium,
+                },
+            ],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2744caba2d8,
+            ),
+            kind: Page {
+                page: DocumentId(
+                    01a289f0-a864-7386-91c0-c2710070695b,
+                ),
+            },
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c26f073c2b7e,
+            ),
+            kind: DatabaseView {
+                database: DocumentId(
+                    01a289f0-a864-7386-91c0-c26ba5b94feb,
+                ),
+            },
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [
+                View {
+                    id: ViewId(
+                        01a289f0-a864-7386-91c0-c26ed95afc7e,
+                    ),
+                    name: "Table",
+                    layout: Table,
+                    hidden_properties: [],
+                    icon: None,
+                    column_widths: [],
+                    sorts: [],
+                    filters: [],
+                    row_limit: TwentyFive,
+                    property_order: [],
+                    page_opening: SidePanel,
+                    shows_database_name: true,
+                    colours_board_columns: true,
+                    card_size: Medium,
+                },
+            ],
+            table: None,
+            media: None,
+        },
+    ],
+    database: None,
+    trashed_at: None,
+    cover: None,
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
+
+=== Database "A sub-database" (DocumentId(01a289f0-a864-7386-91c0-c2710070695b))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c2710070695b,
+    ),
+    kind: Database,
+    parent: Some(
+        DocumentId(
+            01a289f0-a864-7386-91c0-c2683c31d743,
+        ),
+    ),
+    title: "A sub-database",
+    icon: None,
+    children: [],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c2710070695b,
+    ),
+    parent: Some(
+        DocumentId(
+            01a289f0-a864-7386-91c0-c2683c31d743,
+        ),
+    ),
+    icon: None,
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c2706a3bb885,
+            ),
+            kind: Title,
+            text: "A sub-database",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: Some(
+        Database {
+            source: DataSource {
+                properties: [
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c272140ef187,
+                        ),
+                        name: "Name",
+                        kind: Title,
+                        icon: None,
+                    },
+                ],
+                rows: [],
+            },
+            views: [
+                View {
+                    id: ViewId(
+                        01a289f0-a864-7386-91c0-c2737c2918c9,
+                    ),
+                    name: "Table",
+                    layout: Table,
+                    hidden_properties: [],
+                    icon: None,
+                    column_widths: [],
+                    sorts: [],
+                    filters: [],
+                    row_limit: TwentyFive,
+                    property_order: [],
+                    page_opening: SidePanel,
+                    shows_database_name: true,
+                    colours_board_columns: true,
+                    card_size: Medium,
+                },
+            ],
+            made_in_a_page: false,
+            locked: false,
+        },
+    ),
+    trashed_at: None,
+    cover: None,
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
+
+=== Database "Made in the page" (DocumentId(01a289f0-a864-7386-91c0-c26ba5b94feb))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c26ba5b94feb,
+    ),
+    kind: Database,
+    parent: None,
+    title: "Made in the page",
+    icon: None,
+    children: [],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: true,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a864-7386-91c0-c26ba5b94feb,
+    ),
+    parent: None,
+    icon: None,
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a864-7386-91c0-c26aa73b460f,
+            ),
+            kind: Title,
+            text: "Made in the page",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: Some(
+        Database {
+            source: DataSource {
+                properties: [
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a864-7386-91c0-c26c9d59492d,
+                        ),
+                        name: "Name",
+                        kind: Title,
+                        icon: None,
+                    },
+                ],
+                rows: [],
+            },
+            views: [
+                View {
+                    id: ViewId(
+                        01a289f0-a864-7386-91c0-c26d8f428148,
+                    ),
+                    name: "Table",
+                    layout: Table,
+                    hidden_properties: [],
+                    icon: None,
+                    column_widths: [],
+                    sorts: [],
+                    filters: [],
+                    row_limit: TwentyFive,
+                    property_order: [],
+                    page_opening: SidePanel,
+                    shows_database_name: true,
+                    colours_board_columns: true,
+                    card_size: Medium,
+                },
+            ],
+            made_in_a_page: true,
+            locked: false,
+        },
+    ),
+    trashed_at: None,
+    cover: None,
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
+
+=== Whiteboard "Ideas" (DocumentId(01a289f0-a865-708f-8bde-0106939fa6f8))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-0106939fa6f8,
+    ),
+    kind: Whiteboard,
+    parent: None,
+    title: "Ideas",
+    icon: Some(
+        Emoji(
+            "💡",
+        ),
+    ),
+    children: [
+        DocumentId(
+            01a289f0-a865-708f-8bde-0109484470ad,
+        ),
+        DocumentId(
+            01a289f0-a865-708f-8bde-010c57bcede6,
+        ),
+        DocumentId(
+            01a289f0-a865-708f-8bde-0110941a853c,
+        ),
+    ],
+    trashed_at: None,
+    mentions: [
+        DocumentId(
+            01a289f0-a865-708f-8bde-01148e0fb2f4,
+        ),
+    ],
+    reminders: [],
+    cover: None,
+    block_assets: [
+        AssetId(
+            01a289f0-a865-708f-8bde-011635e46358,
+        ),
+    ],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [
+        DocumentConnection {
+            connector: ElementId(
+                01a289f0-a865-708f-8bde-0117d3fbebd3,
+            ),
+            from: DocumentId(
+                01a289f0-a865-708f-8bde-0109484470ad,
+            ),
+            to: DocumentId(
+                01a289f0-a865-708f-8bde-010c57bcede6,
+            ),
+            goes_both_ways: false,
+            label: "leads to",
+        },
+    ],
+    scenes: [
+        SceneName {
+            id: SceneId(
+                01a289f0-a865-708f-8bde-011eed40dbfd,
+            ),
+            name: "Scene 1",
+        },
+    ],
+}
+Whiteboard {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-0106939fa6f8,
+    ),
+    parent: None,
+    title: "Ideas",
+    icon: Some(
+        Emoji(
+            "💡",
+        ),
+    ),
+    trashed_at: None,
+    elements: [
+        WhiteboardElement {
+            id: ElementId(
+                01a289f0-a865-708f-8bde-010a4fb151c3,
+            ),
+            layer: 0,
+            frame: CanvasRect {
+                origin: CanvasPoint {
+                    x: 0.0,
+                    y: 40.0,
+                },
+                size: CanvasSize {
+                    width: 252.0,
+                    height: 54.0,
+                },
+            },
+            kind: Document(
+                DocumentCard {
+                    document: DocumentId(
+                        01a289f0-a865-708f-8bde-0109484470ad,
+                    ),
+                    display: Card,
+                    views: [],
+                },
+            ),
+        },
+        WhiteboardElement {
+            id: ElementId(
+                01a289f0-a865-708f-8bde-010f4a5d6e25,
+            ),
+            layer: 1,
+            frame: CanvasRect {
+                origin: CanvasPoint {
+                    x: 320.0,
+                    y: 40.0,
+                },
+                size: CanvasSize {
+                    width: 252.0,
+                    height: 54.0,
+                },
+            },
+            kind: Document(
+                DocumentCard {
+                    document: DocumentId(
+                        01a289f0-a865-708f-8bde-010c57bcede6,
+                    ),
+                    display: Card,
+                    views: [],
+                },
+            ),
+        },
+        WhiteboardElement {
+            id: ElementId(
+                01a289f0-a865-708f-8bde-011178cefb63,
+            ),
+            layer: 2,
+            frame: CanvasRect {
+                origin: CanvasPoint {
+                    x: 640.0,
+                    y: 40.0,
+                },
+                size: CanvasSize {
+                    width: 252.0,
+                    height: 54.0,
+                },
+            },
+            kind: Document(
+                DocumentCard {
+                    document: DocumentId(
+                        01a289f0-a865-708f-8bde-0110941a853c,
+                    ),
+                    display: Card,
+                    views: [],
+                },
+            ),
+        },
+        WhiteboardElement {
+            id: ElementId(
+                01a289f0-a865-708f-8bde-01159d34c6ea,
+            ),
+            layer: 3,
+            frame: CanvasRect {
+                origin: CanvasPoint {
+                    x: 0.0,
+                    y: 240.0,
+                },
+                size: CanvasSize {
+                    width: 252.0,
+                    height: 54.0,
+                },
+            },
+            kind: Link(
+                DocumentCard {
+                    document: DocumentId(
+                        01a289f0-a865-708f-8bde-01148e0fb2f4,
+                    ),
+                    display: Card,
+                    views: [],
+                },
+            ),
+        },
+        WhiteboardElement {
+            id: ElementId(
+                01a289f0-a865-708f-8bde-0117d3fbebd3,
+            ),
+            layer: 4,
+            frame: CanvasRect {
+                origin: CanvasPoint {
+                    x: 0.0,
+                    y: 0.0,
+                },
+                size: CanvasSize {
+                    width: 0.0,
+                    height: 0.0,
+                },
+            },
+            kind: Connector(
+                Connector {
+                    start: Attached {
+                        element: ElementId(
+                            01a289f0-a865-708f-8bde-010a4fb151c3,
+                        ),
+                        side: None,
+                    },
+                    end: Attached {
+                        element: ElementId(
+                            01a289f0-a865-708f-8bde-010f4a5d6e25,
+                        ),
+                        side: None,
+                    },
+                    route: Curved,
+                    start_arrow: false,
+                    end_arrow: true,
+                    color: Default,
+                    label: "leads to",
+                },
+            ),
+        },
+        WhiteboardElement {
+            id: ElementId(
+                01a289f0-a865-708f-8bde-01184bb7d6f9,
+            ),
+            layer: 5,
+            frame: CanvasRect {
+                origin: CanvasPoint {
+                    x: -24.0,
+                    y: 480.0,
+                },
+                size: CanvasSize {
+                    width: 612.0,
+                    height: 486.0,
+                },
+            },
+            kind: Section {
+                title: "A section",
+                color: Blue,
+            },
+        },
+        WhiteboardElement {
+            id: ElementId(
+                01a289f0-a865-708f-8bde-0119b15a48d4,
+            ),
+            layer: 6,
+            frame: CanvasRect {
+                origin: CanvasPoint {
+                    x: 0.0,
+                    y: 504.0,
+                },
+                size: CanvasSize {
+                    width: 144.0,
+                    height: 144.0,
+                },
+            },
+            kind: Shape(
+                Shape {
+                    form: Cylinder,
+                    color: Green,
+                    filled: true,
+                    text: "Text in\na shape",
+                    font: Sans,
+                },
+            ),
+        },
+        WhiteboardElement {
+            id: ElementId(
+                01a289f0-a865-708f-8bde-011a7306573b,
+            ),
+            layer: 7,
+            frame: CanvasRect {
+                origin: CanvasPoint {
+                    x: 240.0,
+                    y: 504.0,
+                },
+                size: CanvasSize {
+                    width: 252.0,
+                    height: 36.0,
+                },
+            },
+            kind: Text(
+                BoardText {
+                    text: "Free text",
+                    size: Large,
+                    color: Red,
+                    font: Serif,
+                },
+            ),
+        },
+        WhiteboardElement {
+            id: ElementId(
+                01a289f0-a865-708f-8bde-011b917af34e,
+            ),
+            layer: 8,
+            frame: CanvasRect {
+                origin: CanvasPoint {
+                    x: 240.0,
+                    y: 600.0,
+                },
+                size: CanvasSize {
+                    width: 144.0,
+                    height: 144.0,
+                },
+            },
+            kind: Table(
+                TextTable {
+                    rows: [
+                        [
+                            "",
+                            "A cell",
+                        ],
+                        [
+                            "",
+                            "",
+                        ],
+                    ],
+                    has_header: true,
+                },
+            ),
+        },
+        WhiteboardElement {
+            id: ElementId(
+                01a289f0-a865-708f-8bde-011c467d6879,
+            ),
+            layer: 9,
+            frame: CanvasRect {
+                origin: CanvasPoint {
+                    x: 600.0,
+                    y: 504.0,
+                },
+                size: CanvasSize {
+                    width: 144.0,
+                    height: 144.0,
+                },
+            },
+            kind: Image {
+                image: AssetId(
+                    01a289f0-a865-708f-8bde-011635e46358,
+                ),
+            },
+        },
+    ],
+    scenes: [
+        Scene {
+            id: SceneId(
+                01a289f0-a865-708f-8bde-011eed40dbfd,
+            ),
+            name: "Scene 1",
+            elements: [
+                ElementId(
+                    01a289f0-a865-708f-8bde-01184bb7d6f9,
+                ),
+                ElementId(
+                    01a289f0-a865-708f-8bde-011d7f0540e9,
+                ),
+            ],
+        },
+    ],
+    strokes: Strokes {
+        tiles: {
+            TileId {
+                column: 0,
+                row: 0,
+            }: [
+                Stroke {
+                    id: ElementId(
+                        01a289f0-a865-708f-8bde-011d7f0540e9,
+                    ),
+                    layer: 10,
+                    tool: Highlighter,
+                    color: Yellow,
+                    width: 200,
+                    started_at: 1800000000000,
+                    points: [
+                        StrokePoint {
+                            x: 160,
+                            y: 11200,
+                            time: 0,
+                            pressure: None,
+                            tilt: None,
+                        },
+                        StrokePoint {
+                            x: 1448,
+                            y: 11392,
+                            time: 16,
+                            pressure: None,
+                            tilt: None,
+                        },
+                    ],
+                },
+            ],
+        },
+    },
+}
+File AssetId(01a289f0-a865-708f-8bde-011635e46358): 43 bytes, checksum 51b300adba147405
+
+=== Page "A page card" (DocumentId(01a289f0-a865-708f-8bde-0109484470ad))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-0109484470ad,
+    ),
+    kind: Page,
+    parent: Some(
+        DocumentId(
+            01a289f0-a865-708f-8bde-0106939fa6f8,
+        ),
+    ),
+    title: "A page card",
+    icon: None,
+    children: [],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-0109484470ad,
+    ),
+    parent: Some(
+        DocumentId(
+            01a289f0-a865-708f-8bde-0106939fa6f8,
+        ),
+    ),
+    icon: None,
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a865-708f-8bde-010797424bdb,
+            ),
+            kind: Title,
+            text: "A page card",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a865-708f-8bde-010862d7dbc2,
+            ),
+            kind: Paragraph,
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: None,
+    trashed_at: None,
+    cover: None,
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
+
+=== Database "A database card" (DocumentId(01a289f0-a865-708f-8bde-010c57bcede6))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-010c57bcede6,
+    ),
+    kind: Database,
+    parent: Some(
+        DocumentId(
+            01a289f0-a865-708f-8bde-0106939fa6f8,
+        ),
+    ),
+    title: "A database card",
+    icon: None,
+    children: [],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-010c57bcede6,
+    ),
+    parent: Some(
+        DocumentId(
+            01a289f0-a865-708f-8bde-0106939fa6f8,
+        ),
+    ),
+    icon: None,
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a865-708f-8bde-010bcda43e02,
+            ),
+            kind: Title,
+            text: "A database card",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: Some(
+        Database {
+            source: DataSource {
+                properties: [
+                    Property {
+                        id: PropertyId(
+                            01a289f0-a865-708f-8bde-010d5ee71a88,
+                        ),
+                        name: "Name",
+                        kind: Title,
+                        icon: None,
+                    },
+                ],
+                rows: [],
+            },
+            views: [
+                View {
+                    id: ViewId(
+                        01a289f0-a865-708f-8bde-010e4d3a3d0d,
+                    ),
+                    name: "Table",
+                    layout: Table,
+                    hidden_properties: [],
+                    icon: None,
+                    column_widths: [],
+                    sorts: [],
+                    filters: [],
+                    row_limit: TwentyFive,
+                    property_order: [],
+                    page_opening: SidePanel,
+                    shows_database_name: true,
+                    colours_board_columns: true,
+                    card_size: Medium,
+                },
+            ],
+            made_in_a_page: false,
+            locked: false,
+        },
+    ),
+    trashed_at: None,
+    cover: None,
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
+
+=== Whiteboard "A whiteboard card" (DocumentId(01a289f0-a865-708f-8bde-0110941a853c))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-0110941a853c,
+    ),
+    kind: Whiteboard,
+    parent: Some(
+        DocumentId(
+            01a289f0-a865-708f-8bde-0106939fa6f8,
+        ),
+    ),
+    title: "A whiteboard card",
+    icon: None,
+    children: [],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Whiteboard {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-0110941a853c,
+    ),
+    parent: Some(
+        DocumentId(
+            01a289f0-a865-708f-8bde-0106939fa6f8,
+        ),
+    ),
+    title: "A whiteboard card",
+    icon: None,
+    trashed_at: None,
+    elements: [],
+    scenes: [],
+    strokes: Strokes {
+        tiles: {},
+    },
+}
+
+=== Page "Linked from a board" (DocumentId(01a289f0-a865-708f-8bde-01148e0fb2f4))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-01148e0fb2f4,
+    ),
+    kind: Page,
+    parent: None,
+    title: "Linked from a board",
+    icon: None,
+    children: [],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-01148e0fb2f4,
+    ),
+    parent: None,
+    icon: None,
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a865-708f-8bde-0112c8ad241d,
+            ),
+            kind: Title,
+            text: "Linked from a board",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a865-708f-8bde-0113f55afdbf,
+            ),
+            kind: Paragraph,
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: None,
+    trashed_at: None,
+    cover: None,
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
+
+=== Page "Image cover" (DocumentId(01a289f0-a865-708f-8bde-0121390d9e14))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-0121390d9e14,
+    ),
+    kind: Page,
+    parent: None,
+    title: "Image cover",
+    icon: None,
+    children: [],
+    trashed_at: None,
+    mentions: [],
+    reminders: [],
+    cover: Some(
+        AssetId(
+            01a289f0-a865-708f-8bde-012241f56057,
+        ),
+    ),
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-0121390d9e14,
+    ),
+    parent: None,
+    icon: None,
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a865-708f-8bde-011facebd9cb,
+            ),
+            kind: Title,
+            text: "Image cover",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a865-708f-8bde-0120de0058e1,
+            ),
+            kind: Paragraph,
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: None,
+    trashed_at: None,
+    cover: Some(
+        Image {
+            image: AssetId(
+                01a289f0-a865-708f-8bde-012241f56057,
+            ),
+            vertical_position: 30,
+        },
+    ),
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
+File AssetId(01a289f0-a865-708f-8bde-012241f56057): 43 bytes, checksum 51b300adba147405
+
+=== Page "In the Bin" (DocumentId(01a289f0-a865-708f-8bde-0125885c5b03))
+DocumentInfo {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-0125885c5b03,
+    ),
+    kind: Page,
+    parent: None,
+    title: "In the Bin",
+    icon: None,
+    children: [
+        DocumentId(
+            01a289f0-a865-708f-8bde-0128fc8926a1,
+        ),
+    ],
+    trashed_at: Some(
+        1797610580,
+    ),
+    mentions: [],
+    reminders: [],
+    cover: None,
+    block_assets: [],
+    view_blocks: [],
+    made_in_a_page: false,
+    connections: [],
+    scenes: [],
+}
+Page {
+    id: DocumentId(
+        01a289f0-a865-708f-8bde-0125885c5b03,
+    ),
+    parent: None,
+    icon: None,
+    blocks: [
+        Block {
+            id: BlockId(
+                01a289f0-a865-708f-8bde-01230d58e80b,
+            ),
+            kind: Title,
+            text: "In the Bin",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+        Block {
+            id: BlockId(
+                01a289f0-a865-708f-8bde-012468e5e9ff,
+            ),
+            kind: Page {
+                page: DocumentId(
+                    01a289f0-a865-708f-8bde-0128fc8926a1,
+                ),
+            },
+            text: "",
+            depth: 0,
+            marks: [],
+            font: Sans,
+            views: [],
+            table: None,
+            media: None,
+        },
+    ],
+    database: None,
+    trashed_at: Some(
+        1797610580,
+    ),
+    cover: None,
+    cover_address: None,
+    properties: PagePropertiesValues {
+        entries: [],
+        next_edit_order: 0,
+    },
+}
