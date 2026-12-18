@@ -31,6 +31,11 @@
 //! upgrade ([`PendingUpgrade`]). The phrase may also find a newer
 //! Atelier's database ([`NewerWorkspace`]).
 //!
+//! A new folder can also take a workspace another device holds
+//! ([`NewWorkspace::join`], ADR 0086): the recovery phrase gives the key,
+//! the other device tells the id, and [`JoiningWorkspace::create`] makes
+//! the workspace empty; sync then brings its pages.
+//!
 //! The workspace key is computed from the recovery phrase, so the phrase
 //! alone always reopens the database.
 
@@ -48,9 +53,9 @@ use super::sqlite::{
     DatabasePeek, SCHEMA_VERSION, connect_with_key, encrypt_plain_database, io_error,
     is_plain_database, peek_database, sync_folder_of,
 };
-use crate::crypto::{KeyError, KeyVault, KeysFile, RecoveryPhrase, WorkspaceKey};
+use crate::crypto::{KeyError, KeyVault, KeysFile, RecoveryPhrase, SyncKeys, WorkspaceKey};
 use crate::ids::WorkspaceId;
-use crate::workspace::{StoreError, Workspace};
+use crate::workspace::{PageStore, StoreError, Workspace};
 
 /// The database file inside a workspace folder.
 pub const DATABASE_FILE_NAME: &str = "workspace.db";
@@ -126,16 +131,136 @@ impl NewWorkspace {
             ));
         }
         let key = self.phrase.workspace_key().map_err(StoreError::Key)?;
-        let keys_file = KeysFile::new(self.workspace_id, &key).map_err(StoreError::Key)?;
-        vault
-            .store(self.workspace_id, &key)
-            .map_err(StoreError::Key)?;
-        write_atomically(&self.folder.join(KEYS_FILE_NAME), &keys_file.encode())?;
-        // A plain database predates every release: it is never upgraded.
-        let mut store = open_store(&self.folder.join(DATABASE_FILE_NAME), &key)?;
-        store.set_workspace_id(self.workspace_id)?;
-        finish_opening(store, &mut self.lock)
+        make_workspace(
+            &self.folder,
+            self.workspace_id,
+            &key,
+            vault,
+            &mut self.lock,
+            false,
+        )
     }
+
+    /// Takes, instead of a new workspace, the workspace another device
+    /// holds, whose recovery phrase is `phrase`: the folder stays locked
+    /// and empty until [`JoiningWorkspace::create`] (ADR 0086).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Key`] if the phrase gives no key, and
+    /// [`StoreError::Database`] if the folder already holds a database
+    /// (one saved before encryption): its pages would be mixed into the
+    /// other device's.
+    pub fn join(mut self, phrase: &RecoveryPhrase) -> Result<JoiningWorkspace, StoreError> {
+        if has_database(&self.folder.join(DATABASE_FILE_NAME))? {
+            return Err(StoreError::Database(
+                "this folder already holds pages: a workspace can only be joined in an \
+                 empty folder"
+                    .to_string(),
+            ));
+        }
+        let key = phrase.workspace_key().map_err(StoreError::Key)?;
+        Ok(JoiningWorkspace {
+            folder: self.folder.clone(),
+            key,
+            lock: self.lock.take(),
+        })
+    }
+}
+
+/// An empty folder waiting for a workspace that another device holds
+/// (ADR 0086): this device has its key, from the recovery phrase, and
+/// learns its id from a device of the workspace, over sync
+/// ([`SyncMessage::About`](crate::SyncMessage::About)). Nothing is
+/// written before [`create`](Self::create); dropped, it leaves the folder
+/// empty.
+///
+/// The folder stays locked meanwhile.
+#[derive(Debug)]
+pub struct JoiningWorkspace {
+    folder: PathBuf,
+    key: WorkspaceKey,
+    lock: Option<File>,
+}
+
+impl JoiningWorkspace {
+    /// The workspace's sync keys: enough to prove the key to a device of
+    /// the workspace, and to read what it sends.
+    pub fn sync_keys(&self) -> SyncKeys {
+        SyncKeys::new(&self.key)
+    }
+
+    /// Gives up joining: the folder, still empty and locked, waits for a
+    /// new workspace again, with a new recovery phrase.
+    ///
+    /// Fails only if the system can't give random bytes.
+    pub fn give_up(mut self) -> Result<NewWorkspace, StoreError> {
+        Ok(NewWorkspace {
+            folder: self.folder.clone(),
+            workspace_id: WorkspaceId::new(),
+            phrase: RecoveryPhrase::generate().map_err(StoreError::Key)?,
+            lock: self.lock.take(),
+        })
+    }
+
+    /// Makes the workspace `workspace_id` in the folder, empty: keeps its
+    /// key in `vault`, writes the keys file, then creates the database.
+    /// Sync then brings the pages from the other devices; until the first
+    /// ones arrive, it is [waiting for
+    /// them](Workspace::is_waiting_for_its_pages), even after the app
+    /// restarts.
+    ///
+    /// The id must be the one a device of the workspace sent: one that
+    /// proved it holds the same key. Made with another id, the folder
+    /// would hold a workspace of its own that its devices refuse to sync
+    /// with (their databases' ids differ).
+    ///
+    /// Fails when the key, the keys file or the database can't be
+    /// written, and if the workspace was already made.
+    pub fn create(
+        &mut self,
+        workspace_id: WorkspaceId,
+        vault: &mut dyn KeyVault,
+    ) -> Result<Workspace, StoreError> {
+        if self.lock.is_none() {
+            return Err(StoreError::Database(
+                "this workspace was already created".to_string(),
+            ));
+        }
+        make_workspace(
+            &self.folder,
+            workspace_id,
+            &self.key,
+            vault,
+            &mut self.lock,
+            true,
+        )
+    }
+}
+
+/// Makes the workspace `workspace_id` in `folder`: keeps `key` in
+/// `vault`, writes the keys file, then creates (or encrypts) the
+/// database, marked as waiting for its pages if `joined`. The order
+/// matters if the app stops half-way: once the keys file exists, the next
+/// launch finds the key.
+fn make_workspace(
+    folder: &Path,
+    workspace_id: WorkspaceId,
+    key: &WorkspaceKey,
+    vault: &mut dyn KeyVault,
+    lock: &mut Option<File>,
+    joined: bool,
+) -> Result<Workspace, StoreError> {
+    let keys_file = KeysFile::new(workspace_id, key).map_err(StoreError::Key)?;
+    vault.store(workspace_id, key).map_err(StoreError::Key)?;
+    write_atomically(&folder.join(KEYS_FILE_NAME), &keys_file.encode())?;
+    // A plain database predates every release: it is never upgraded.
+    let mut store = open_store(&folder.join(DATABASE_FILE_NAME), key)?;
+    store.set_workspace_id(workspace_id)?;
+    if joined {
+        store.set_waiting_for_its_pages(true)?;
+    }
+    finish_opening(store, lock)
 }
 
 /// A workspace opened with its key: ready, or saved by an older release and

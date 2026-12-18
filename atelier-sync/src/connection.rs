@@ -6,7 +6,10 @@
 //!    holds the workspace key ([`SyncKeys::proof`]). A device that can't
 //!    is refused: a stranger on the same network learns that an Atelier
 //!    device is there, and nothing more.
-//! 3. **Exchange**, in sealed packets: each sends its versions; each
+//! 3. **About**: a device of the workspace tells which workspace it is
+//!    ([`SyncMessage::About`]). A device joining with the recovery phrase
+//!    ([`SyncRole::Joining`]) only waits for it, then hangs up (ADR 0086).
+//! 4. **Exchange**, in sealed packets: each sends its versions; each
 //!    answers versions with the changes the other lacks, and merges the
 //!    changes it receives. After every save, this device tells the other
 //!    ([`SyncMessage::ChangesSaved`]), which sends its versions again, and
@@ -15,11 +18,11 @@
 use std::sync::Arc;
 
 use atelier_core::{PROOF_LENGTH, SyncKeys, SyncMessage};
-use iroh::endpoint::{Connection, SendStream};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::frames::{read_frame, write_frame};
-use crate::service::{DeviceId, Refusal, Reply, Shared, SyncEvent, SyncRequest};
+use crate::service::{DeviceId, Refusal, Reply, Shared, SyncEvent, SyncRequest, SyncRole};
 
 /// The version of the exchange, in the hello.
 const EXCHANGE_VERSION: u16 = 1;
@@ -109,8 +112,14 @@ async fn exchange(
     ) {
         return Ended::Refused(Refusal::NotThisWorkspace);
     }
+    let SyncRole::Member(workspace_id) = shared.role else {
+        return wait_for_about(shared, device, &mut recv).await;
+    };
     *connected = true;
     shared.tell(SyncEvent::Connected(device));
+    if let Err(ended) = send_message(shared, &mut send, &SyncMessage::About(workspace_id)).await {
+        return ended;
+    }
 
     // The frames are read on a task of their own: reading one can't be
     // stopped halfway, and this task waits for saves meanwhile.
@@ -146,6 +155,28 @@ async fn exchange(
     match ended {
         Ok(()) => Ended::Lost,
         Err(ended) => ended,
+    }
+}
+
+/// A joining device: reads the other's packets until it says which
+/// workspace it holds, tells the app, and hangs up.
+async fn wait_for_about(shared: &Shared, device: DeviceId, recv: &mut RecvStream) -> Ended {
+    loop {
+        let Ok(packet) = read_frame(recv).await else {
+            return Ended::Lost;
+        };
+        match SyncMessage::open(&packet, &shared.keys) {
+            Ok(SyncMessage::About(workspace_id)) => {
+                shared.tell(SyncEvent::WorkspaceFound {
+                    device,
+                    workspace_id,
+                });
+                return Ended::Lost;
+            }
+            // Its versions, sent right after: nothing to answer yet.
+            Ok(_) => {}
+            Err(error) => return Ended::Refused(Refusal::Packet(error)),
+        }
     }
 }
 
@@ -187,6 +218,12 @@ async fn answer(
             merged.await.map_err(|_| Ended::Lost)
         }
         SyncMessage::ChangesSaved => send_versions(shared, send).await,
+        SyncMessage::About(workspace_id) => match shared.role {
+            SyncRole::Member(this_workspace) if workspace_id != this_workspace => {
+                Err(Ended::Refused(Refusal::NotThisWorkspace))
+            }
+            _ => Ok(()),
+        },
     }
 }
 

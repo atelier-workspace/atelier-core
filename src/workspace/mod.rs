@@ -551,11 +551,10 @@ impl Workspace {
     ///
     /// Fails if the database can't be read, or has no workspace id.
     pub fn sync_keys(&self) -> Result<Option<SyncKeys>, StoreError> {
-        Ok(self.store.backup_source()?.and_then(|source| {
-            source
-                .key()
-                .map(|key| SyncKeys::new(key, source.workspace_id()))
-        }))
+        Ok(self
+            .store
+            .backup_source()?
+            .and_then(|source| source.key().map(SyncKeys::new)))
     }
 
     /// Writes every change since the last save to the store, in one

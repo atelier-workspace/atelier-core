@@ -20,11 +20,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{SyncChanges, SyncVersions};
 use crate::crypto::{KeyError, SyncKeys};
+use crate::ids::WorkspaceId;
 use crate::storage::SCHEMA_VERSION;
 
 /// The version of the packets' format, raised whenever their header or
 /// the shape of a [`SyncMessage`] changes.
-pub const SYNC_PACKET_FORMAT_VERSION: u16 = 1;
+pub const SYNC_PACKET_FORMAT_VERSION: u16 = 2;
 
 /// The first bytes of every packet.
 const PACKET_MAGIC: &[u8; 4] = b"ATSY";
@@ -43,6 +44,10 @@ pub enum SyncMessage {
     /// The sender saved changes: the receiver answers with its versions,
     /// and gets the changes it lacks in return.
     ChangesSaved,
+    /// The workspace the sender holds: the first message of a device of
+    /// the workspace, so that a device joining with the recovery phrase
+    /// learns which workspace to make (ADR 0086).
+    About(WorkspaceId),
 }
 
 /// Why a packet was refused.
