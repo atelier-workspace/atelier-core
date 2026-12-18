@@ -85,7 +85,8 @@ pub use caret::Caret;
 pub use clipboard::{decode_blocks, decode_board_clip, encode_blocks, encode_board_clip};
 pub use crypto::{
     InsecureFileKeyVault, KEY_LENGTH, KEYS_FORMAT_VERSION, KeyError, KeyVault, KeysFile,
-    MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
+    MemoryKeyVault, NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PROOF_LENGTH,
+    RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SyncKeys, SystemKeyVault, WorkspaceKey,
 };
 pub use database::{
     BoardColumn, CardSize, ColumnWidth, Currency, DataSource, Database, DatabaseError, DateTarget,
@@ -149,9 +150,9 @@ pub use workspace::{
     DocumentKind, EditKind, HistoryError, ImageKind, ImportDestination, ImportJob, ImportProgress,
     ImportReport, ImportedPageNotes, ItemCounts, LinkDirection, LinkedPage, MANY_ROWS_TO_COPY,
     MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion, PagePlace,
-    PageStore, PastedRows, PendingAsset, ReceivedChanges, ReportedNote, SavedWhiteboard,
-    StoreChanges, StoreError, StoredDocument, SyncChanges, SyncCopyCheck, SyncCopyDifference,
-    SyncVersions, TidyUp, UpcomingReminder, VersionId, VersionSummary, ViewSource, ViewStart,
-    ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
-    image_size,
+    PageStore, PastedRows, PendingAsset, ReceivedChanges, ReportedNote, SYNC_PACKET_FORMAT_VERSION,
+    SavedWhiteboard, StoreChanges, StoreError, StoredDocument, SyncChanges, SyncCopyCheck,
+    SyncCopyDifference, SyncMessage, SyncPacketError, SyncVersions, TidyUp, UpcomingReminder,
+    VersionId, VersionSummary, ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError,
+    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
 };

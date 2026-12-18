@@ -158,6 +158,11 @@ impl BackupSource {
         self.workspace_id
     }
 
+    /// The workspace's key, `None` for a plain database (tests).
+    pub(crate) fn key(&self) -> Option<&WorkspaceKey> {
+        self.key.as_ref()
+    }
+
     /// The workspace's database file.
     pub fn database_path(&self) -> &Path {
         &self.database_path
