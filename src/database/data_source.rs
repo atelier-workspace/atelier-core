@@ -53,6 +53,12 @@ impl DataSource {
         }
     }
 
+    /// Gives every row its new id, and forgets those without one, for a
+    /// database imported with new ids whose file left some rows out.
+    pub(crate) fn rewrite_rows(&mut self, new_id_of: impl Fn(DocumentId) -> Option<DocumentId>) {
+        self.rows = self.rows.iter().filter_map(|&row| new_id_of(row)).collect();
+    }
+
     /// Forgets every row, for a copied database whose rows are not copied.
     pub(crate) fn clear_rows(&mut self) {
         self.rows.clear();

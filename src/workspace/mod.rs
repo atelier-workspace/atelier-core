@@ -37,6 +37,7 @@
 //!   database row, a whiteboard card), for every operation on the tree.
 
 mod assets;
+mod atelier_import;
 mod board_elements;
 mod collapsing;
 mod database_lock;

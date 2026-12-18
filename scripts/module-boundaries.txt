@@ -30,7 +30,7 @@ crdt: block database ids page whiteboard workspace
 crypto: ids
 database: dates ids page
 dates:
-export: block database dates ids markdown page text_table whiteboard workspace
+export: block database dates ids markdown page storage text_table whiteboard workspace
 ids:
 import: block database dates ids markdown page text_table whiteboard
 internal_link: ids

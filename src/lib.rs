@@ -123,15 +123,16 @@ pub use search::{
     excerpt, first_match, search_words,
 };
 pub use storage::{
-    AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
-    BackupSource, BackupSummary, DATABASE_FILE_NAME, FIRST_RELEASED_SCHEMA_VERSION, FailedUpgrade,
-    JoiningWorkspace, KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS, KEYS_FILE_NAME, LOCK_FILE_NAME,
-    LockReason, LockedFolder, MissingDatabase, NewWorkspace, NewerWorkspace, OpenedFolder,
-    OpenedWorkspace, PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError,
-    PendingUpgrade, SCHEMA_VERSION, STROKES_FORMAT_VERSION, SqlitePageStore, UpgradedWorkspace,
-    WHITEBOARD_FORMAT_VERSION, decode_page, decode_property_values, decode_strokes,
-    decode_whiteboard, encode_page, encode_property_values, encode_strokes, encode_whiteboard,
-    inspect_backup, open_workspace_folder, restore_backup,
+    ATELIER_FILE_EXTENSION, AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile,
+    BackupFolder, BackupKind, BackupSource, BackupSummary, DATABASE_FILE_NAME,
+    FIRST_RELEASED_SCHEMA_VERSION, FailedUpgrade, JoiningWorkspace, KEPT_DAYS, KEPT_MONTHS,
+    KEPT_WEEKS, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
+    NewWorkspace, NewerWorkspace, OpenedFolder, OpenedWorkspace, PAGE_FORMAT_VERSION,
+    PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade, SCHEMA_VERSION,
+    STROKES_FORMAT_VERSION, SqlitePageStore, UpgradedWorkspace, WHITEBOARD_FORMAT_VERSION,
+    decode_page, decode_property_values, decode_strokes, decode_whiteboard, encode_page,
+    encode_property_values, encode_strokes, encode_whiteboard, inspect_backup,
+    open_workspace_folder, restore_backup,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use text_table::{MAX_TABLE_SIDE, NEW_TABLE_SIZE, TextTable};

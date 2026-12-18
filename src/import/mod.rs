@@ -154,6 +154,17 @@ pub enum ImportError {
     },
     /// The export holds no page this reader understands.
     NothingToImport,
+    /// An Atelier file written by an older version, whose saved formats
+    /// this version can't read (ADR 0091).
+    OlderAtelierFile {
+        /// The version of Atelier that wrote it.
+        written_by: String,
+    },
+    /// An Atelier file written by a newer version of Atelier.
+    NewerAtelierFile {
+        /// The version of Atelier that wrote it.
+        written_by: String,
+    },
     /// The workspace is read-only ([`Workspace::is_read_only`]): nothing
     /// can be imported into it.
     ///
@@ -182,6 +193,14 @@ impl fmt::Display for ImportError {
             ImportError::NothingToImport => {
                 write!(formatter, "the export holds no page to import")
             }
+            ImportError::OlderAtelierFile { written_by } => write!(
+                formatter,
+                "this file was made by Atelier {written_by}, whose documents this version can't read: export it again with this version"
+            ),
+            ImportError::NewerAtelierFile { written_by } => write!(
+                formatter,
+                "this file was made by a newer Atelier ({written_by}): update Atelier to import it"
+            ),
             ImportError::ReadOnly => {
                 write!(
                     formatter,
