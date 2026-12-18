@@ -279,17 +279,95 @@ fn an_html_export_is_a_site_with_an_index() {
     assert!(!trip.contains("<script"));
     let temples = read(folder.path(), "Trip to Kyoto/Temples.html");
     assert!(temples.contains("href=\"../style.css\""));
-    assert!(temples.contains("<a href=\"../Trip%20to%20Kyoto.html\">Trip to Kyoto</a>"));
+    assert!(
+        temples.contains("<a href=\"../Trip%20to%20Kyoto.html\">⛩️ Trip to Kyoto</a>"),
+        "the way back up, with the icons"
+    );
+    assert!(temples.contains("<span>Temples</span></nav>"), "{temples}");
     let dune = read(folder.path(), "Books/Dune.html");
     assert!(
         dune.contains("<tr><th>Status</th><td>Read</td></tr>"),
         "{dune}"
     );
     let index = read(folder.path(), "index.html");
-    assert!(index.contains("<a href=\"Books/Dune.html\">Dune</a>"));
+    assert!(index.contains("<a href=\"Books/Dune.html\"><span class=\"doc-icon\"></span>Dune</a>"));
+    assert!(
+        index.contains("Books</a>\n<ul>\n<li><a href=\"Books/Dune.html\">"),
+        "a database's rows are listed under it: {index}"
+    );
     assert!(read(folder.path(), "Ideas.html").contains("class=\"card\""));
-    assert!(read(folder.path(), "style.css").contains("--depth"));
+    assert!(read(folder.path(), "style.css").contains("prefers-color-scheme: dark"));
     check_links(folder.path());
+}
+
+#[test]
+fn an_html_cover_is_a_band_showing_its_saved_part() {
+    let mut sample = sample_workspace();
+    let image = sample.workspace.add_image(IMAGE.to_vec()).unwrap();
+    sample.workspace.edit_page(sample.temples, |page| {
+        page.cover = Some(PageCover::Image {
+            image,
+            vertical_position: 25,
+        });
+    });
+    sample.workspace.edit_page(sample.trip, |page| {
+        page.cover = Some(PageCover::Pattern(crate::page::CoverPattern::DotGrid));
+    });
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.trip],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let temples = read(folder.path(), "Trip to Kyoto/Temples.html");
+    assert!(
+        temples.contains("<div class=\"cover\"><img src=\"../attachments/"),
+        "{temples}"
+    );
+    assert!(temples.contains("style=\"object-position: center 25%\"></div>\n<main>"));
+    let trip = read(folder.path(), "Trip to Kyoto.html");
+    assert!(trip.contains(
+        "<div class=\"cover dot-grid\"></div>\n<main>\n<div class=\"page-icon\">⛩️</div>"
+    ));
+}
+
+#[test]
+fn html_lists_and_toggles_are_nested_elements() {
+    let mut sample = sample_workspace();
+    sample.workspace.edit_page(sample.temples, |page| {
+        page.blocks
+            .push(Block::new(BlockKind::Numbered, "Fushimi Inari"));
+        let mut nested = Block::new(BlockKind::Numbered, "the gates");
+        nested.depth = 1;
+        page.blocks.push(nested);
+        page.blocks
+            .push(Block::new(BlockKind::Numbered, "Kinkaku-ji"));
+        page.blocks.push(Block::new(
+            BlockKind::Toggle { open: false },
+            "Opening hours",
+        ));
+        let mut hidden = Block::new(BlockKind::Paragraph, "9 to 5");
+        hidden.depth = 1;
+        page.blocks.push(hidden);
+    });
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.temples],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let temples = read(folder.path(), "Temples.html");
+    assert!(
+        temples.contains(
+            "<ol>\n<li>Fushimi Inari\n<div class=\"children\">\n<ol>\n<li>the gates</li>\n</ol>\n</div></li>\n<li>Kinkaku-ji</li>\n</ol>"
+        ),
+        "{temples}"
+    );
+    assert!(temples.contains(
+        "<details class=\"toggle\"><summary><span>Opening hours</span></summary><div class=\"children\">\n<p>9 to 5</p>\n</div></details>"
+    ));
 }
 
 #[test]

@@ -7,72 +7,30 @@
 //! Equations keep their LaTeX source (drawing formulas needs the app's
 //! renderer).
 
-use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextStyle};
+mod blocks;
+
+use crate::block::{Block, INLINE_OBJECT_CHARACTER, TextStyle};
 use crate::database::{Database, PagePropertiesValues};
 use crate::ids::DocumentId;
 use crate::markdown::styled_text_with;
-use crate::page::{PageCover, PageIcon, is_openable_address};
+use crate::page::{COVER_POSITION_MAX, CoverPattern, PageCover, PageIcon, is_openable_address};
 use crate::text_table::TextTable;
 use crate::workspace::Workspace;
 
 use super::board_html::board;
 use super::markdown_files::view_table;
-use super::plan::ExportPlan;
+use super::plan::{ExportPlan, PlannedDocument};
 use super::values::{ValueStyle, is_exported, value_text};
 use super::{DocumentContent, FileLinks};
+use blocks::BlockContext;
 
-/// The style sheet every page of an HTML export uses.
-pub(super) const STYLE_SHEET: &str = r#"/* Atelier export */
-:root { color-scheme: light; --text: #2b2a27; --muted: #77756f; --line: #e6e3dc; --paper: #fdfcf9; --accent: #3b6fd8; }
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--paper); color: var(--text); font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; }
-nav.breadcrumbs { padding: 12px 24px; font-size: 14px; color: var(--muted); }
-nav.breadcrumbs a { color: var(--muted); text-decoration: none; }
-main { max-width: 760px; margin: 0 auto; padding: 24px 24px 96px; }
-.cover { width: 100%; max-height: 280px; object-fit: contain; display: block; margin-bottom: 24px; }
-.icon { font-size: 48px; line-height: 1; }
-h1.title { font-size: 36px; line-height: 1.2; margin: 8px 0 16px; }
-.block { margin: 4px 0 4px calc(var(--depth, 0) * 24px); }
-h2, h3, h4, h5 { line-height: 1.3; margin-top: 24px; }
-.bulleted::before { content: "•"; display: inline-block; width: 20px; color: var(--muted); }
-.toggle::before { content: "▸"; display: inline-block; width: 20px; color: var(--muted); }
-.numbered .marker { display: inline-block; min-width: 20px; color: var(--muted); }
-.todo input { margin-right: 8px; }
-.todo.checked .text { text-decoration: line-through; color: var(--muted); }
-blockquote { border-left: 3px solid var(--text); padding-left: 14px; }
-.callout { background: #f1efe9; border-radius: 6px; padding: 12px 16px; }
-pre { background: #f4f2ed; border-radius: 6px; padding: 12px 16px; overflow-x: auto; }
-code { font-family: "Lilex", ui-monospace, Menlo, monospace; font-size: 0.9em; }
-.equation { text-align: center; color: var(--muted); }
-figure { margin: 12px 0; }
-figure img { max-width: 100%; }
-a { color: var(--accent); }
-.mention, .sub-page a, .database-view a { font-weight: 500; }
-.file .size { color: var(--muted); font-size: 14px; margin-left: 8px; }
-table { border-collapse: collapse; width: 100%; margin: 16px 0; font-size: 15px; }
-th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
-th { color: var(--muted); font-weight: 500; }
-table.properties th { width: 30%; border: none; padding-left: 0; }
-table.properties td { border: none; }
-.board { overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: #faf9f5; }
-.board svg { display: block; }
-.in-board { width: 100%; height: 100%; font-size: 14px; line-height: 1.4; }
-.card { height: 100%; overflow: hidden; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: white; }
-.serif { font-family: "Source Serif 4", Georgia, serif; }
-.mono { font-family: "Lilex", ui-monospace, Menlo, monospace; }
-.shape-text { display: flex; align-items: center; justify-content: center; text-align: center; height: 100%; overflow: hidden; }
-.board-text { line-height: 1.4; }
-.section-title { font-size: 14px; font-weight: 600; fill: var(--text); }
-.arrow-label { display: flex; align-items: center; justify-content: center; height: 100%; }
-.arrow-label span { background: #faf9f5; padding: 0 6px; border-radius: 4px; }
-.board-image { width: 100%; height: 100%; object-fit: contain; }
-table.text-table { table-layout: fixed; }
-table.board-table { height: 100%; margin: 0; background: white; font-size: 14px; table-layout: fixed; }
-ul.tree { list-style: none; padding-left: 0; }
-ul.tree li { margin: 4px 0 4px calc(var(--depth, 0) * 24px); }
-"#;
+/// The style sheet every page of an HTML export uses: the app's look
+/// (its "Blue" colours, light and dark, its fonts and spacing), and a
+/// print layout.
+pub(super) const STYLE_SHEET: &str = include_str!("html_files/style.css");
 
-/// The page of a document.
+/// The page of a document: the way back up, the cover, then the icon,
+/// the title and the content in the text's width.
 pub(super) fn document(
     workspace: &mut Workspace,
     plan: &ExportPlan,
@@ -80,29 +38,22 @@ pub(super) fn document(
     content: &DocumentContent,
     links: &FileLinks,
 ) -> String {
+    let workspace: &Workspace = workspace;
     let document = plan
         .documents
         .iter()
         .find(|planned| format!("{}.html", planned.stem) == file);
     let title = document.map_or("", |planned| planned.title.as_str());
     let mut body = String::new();
-    body.push_str(&breadcrumbs(
-        plan,
-        document.map(|planned| planned.id),
-        workspace,
-        links,
-    ));
+    body.push_str(&breadcrumbs(plan, document, workspace, links));
+    if let DocumentContent::Page { page, .. } = content
+        && let Some(cover) = &page.cover
+    {
+        body.push_str(&cover_html(cover, links));
+    }
     body.push_str("<main>\n");
     match content {
         DocumentContent::Page { page, database } => {
-            if let Some(PageCover::Image { image, .. }) = &page.cover
-                && let Some(link) = links.attachment(*image)
-            {
-                body.push_str(&format!(
-                    "<img class=\"cover\" src=\"{}\" alt=\"\">\n",
-                    escape(link)
-                ));
-            }
             body.push_str(&icon(page.icon.as_ref()));
             let mut blocks = page.blocks.iter();
             if let Some(title_block) = blocks.next() {
@@ -114,7 +65,11 @@ pub(super) fn document(
             if let Some(database) = database {
                 body.push_str(&properties_table(database, &page.properties));
             }
-            body.push_str(&blocks_html(&page.blocks[1..], links));
+            let context = BlockContext { workspace, links };
+            body.push_str(&blocks::blocks_html(
+                page.blocks.get(1..).unwrap_or_default(),
+                &context,
+            ));
         }
         DocumentContent::Database {
             id,
@@ -148,24 +103,42 @@ pub(super) fn document(
     web_page(title, &links.to_root_path("style.css"), &body)
 }
 
-/// The page listing every document of the export, as a tree.
+/// The page listing every document of the export, as the tree they make:
+/// each one under the document holding it, with its icon.
 pub(super) fn index_page(plan: &ExportPlan) -> String {
-    let mut body =
-        String::from("<main>\n<h1 class=\"title\">Atelier export</h1>\n<ul class=\"tree\">\n");
-    for document in &plan.documents {
-        let icon = match &document.icon {
-            Some(PageIcon::Emoji(emoji)) => format!("{} ", escape(emoji)),
-            _ => String::new(),
-        };
+    let mut body = String::from(
+        "<main class=\"index\">\n<h1 class=\"title\">Atelier export</h1>\n<ul class=\"tree\">\n",
+    );
+    // The depth of the list being written: a deeper document opens a
+    // list in the previous one's item, a shallower one closes lists.
+    let mut open_depth = 0;
+    for (position, document) in plan.documents.iter().enumerate() {
+        if position > 0 {
+            if document.depth > open_depth {
+                body.push_str("\n<ul>\n");
+            } else {
+                body.push_str("</li>\n");
+                for _ in document.depth..open_depth {
+                    body.push_str("</ul></li>\n");
+                }
+            }
+        }
+        open_depth = document.depth;
         body.push_str(&format!(
-            "<li style=\"--depth: {}\">{icon}<a href=\"{}\">{}</a></li>\n",
-            document.depth,
+            "<li><a href=\"{}\"><span class=\"doc-icon\">{}</span>{}</a>",
             escape(&super::plan::relative_link(
                 "index.html",
                 &format!("{}.html", document.stem)
             )),
+            icon_text(document.icon.as_ref()),
             escape(shown_title(&document.title))
         ));
+    }
+    if !plan.documents.is_empty() {
+        body.push_str("</li>\n");
+        for _ in 0..open_depth {
+            body.push_str("</ul></li>\n");
+        }
     }
     body.push_str("</ul>\n</main>\n");
     web_page("Atelier export", "style.css", &body)
@@ -182,11 +155,11 @@ fn web_page(title: &str, style_sheet: &str, body: &str) -> String {
     )
 }
 
-/// The way back up: the index, then the exported documents holding this
-/// one.
+/// The way back up: the index, the exported documents holding this one,
+/// then this one.
 fn breadcrumbs(
     plan: &ExportPlan,
-    document: Option<DocumentId>,
+    document: Option<&PlannedDocument>,
     workspace: &Workspace,
     links: &FileLinks,
 ) -> String {
@@ -195,25 +168,105 @@ fn breadcrumbs(
         escape(&links.to_root_path("index.html"))
     )];
     if let Some(document) = document {
-        for ancestor in workspace.ancestors(document) {
+        for ancestor in workspace.ancestors(document.id) {
             if let Some(planned) = plan.document(ancestor) {
                 parts.push(format!(
-                    "<a href=\"{}\">{}</a>",
+                    "<a href=\"{}\">{}{}</a>",
                     escape(&links.to_stem(&planned.stem)),
+                    icon_prefix(planned.icon.as_ref()),
                     escape(shown_title(&planned.title))
                 ));
             }
         }
+        parts.push(format!(
+            "<span>{}{}</span>",
+            icon_prefix(document.icon.as_ref()),
+            escape(shown_title(&document.title))
+        ));
     }
-    format!("<nav class=\"breadcrumbs\">{}</nav>\n", parts.join(" › "))
+    format!(
+        "<nav class=\"breadcrumbs\">{}</nav>\n",
+        parts.join("<span class=\"separator\">/</span>")
+    )
+}
+
+/// A page's cover as a band across the window: its image, showing the
+/// part of its height the page saved, or its pattern.
+fn cover_html(cover: &PageCover, links: &FileLinks) -> String {
+    match cover {
+        PageCover::Image {
+            image,
+            vertical_position,
+        } => match links.attachment(*image) {
+            Some(link) => format!(
+                "<div class=\"cover\"><img src=\"{}\" alt=\"\" style=\"object-position: center {}%\"></div>\n",
+                escape(link),
+                cover_position_percent(*vertical_position)
+            ),
+            None => String::new(),
+        },
+        PageCover::Pattern(CoverPattern::DotGrid) => {
+            "<div class=\"cover dot-grid\"></div>\n".to_string()
+        }
+        PageCover::Pattern(CoverPattern::GraphPaper) => {
+            "<div class=\"cover graph-paper\"></div>\n".to_string()
+        }
+    }
+}
+
+/// A cover's saved position as a percentage of its image's height (0:
+/// the top shows, 100: the bottom).
+fn cover_position_percent(vertical_position: u8) -> u32 {
+    u32::from(vertical_position.min(COVER_POSITION_MAX)) * 100 / u32::from(COVER_POSITION_MAX)
 }
 
 /// An emoji icon above the title (a symbol of the apps' icon set has no
 /// text to show).
 fn icon(icon: Option<&PageIcon>) -> String {
     match icon {
-        Some(PageIcon::Emoji(emoji)) => format!("<div class=\"icon\">{}</div>\n", escape(emoji)),
+        Some(PageIcon::Emoji(emoji)) => {
+            format!("<div class=\"page-icon\">{}</div>\n", escape(emoji))
+        }
         _ => String::new(),
+    }
+}
+
+/// An emoji icon as text, escaped; empty for no icon or a symbol.
+fn icon_text(icon: Option<&PageIcon>) -> String {
+    match icon {
+        Some(PageIcon::Emoji(emoji)) => escape(emoji),
+        _ => String::new(),
+    }
+}
+
+/// An emoji icon and a space, to write before a title.
+fn icon_prefix(icon: Option<&PageIcon>) -> String {
+    match icon {
+        Some(PageIcon::Emoji(emoji)) => format!("{} ", escape(emoji)),
+        _ => String::new(),
+    }
+}
+
+/// A link to `document` with its icon, as a sub-page block shows it, or
+/// its title alone when it isn't exported.
+pub(super) fn page_link(workspace: &Workspace, links: &FileLinks, document: DocumentId) -> String {
+    let icon = workspace
+        .info(document)
+        .map(|info| icon_text(info.icon.as_ref()))
+        .unwrap_or_default();
+    let icon = if icon.is_empty() {
+        String::new()
+    } else {
+        format!("<span class=\"doc-icon\">{icon}</span>")
+    };
+    let (title, link) = links.document(document);
+    match link {
+        Some(link) => format!(
+            "<a href=\"{}\">{icon}{}</a>",
+            escape(link),
+            escape(shown_title(title))
+        ),
+        None => format!("{icon}{}", escape(shown_title(title))),
     }
 }
 
@@ -270,126 +323,6 @@ fn database_table(
     html
 }
 
-/// The blocks of a page, one element each.
-fn blocks_html(blocks: &[Block], links: &FileLinks) -> String {
-    let mut html = String::new();
-    // The number of the next numbered item at each depth, as in the app.
-    let mut next_numbers: Vec<usize> = Vec::new();
-    for block in blocks {
-        let depth = block.depth;
-        next_numbers.truncate(depth + 1);
-        next_numbers.resize(depth + 1, 1);
-        let number = if block.kind == BlockKind::Numbered {
-            let number = next_numbers[depth];
-            next_numbers[depth] += 1;
-            number
-        } else {
-            next_numbers[depth] = 1;
-            0
-        };
-        let style = format!(" style=\"--depth: {depth}\"");
-        let text = inline_text(block, links);
-        let element = match block.kind {
-            BlockKind::Title | BlockKind::Heading1 | BlockKind::ToggleHeading1 { .. } => {
-                format!("<h2 class=\"block\"{style}>{text}</h2>")
-            }
-            BlockKind::Heading2 | BlockKind::ToggleHeading2 { .. } => {
-                format!("<h3 class=\"block\"{style}>{text}</h3>")
-            }
-            BlockKind::Heading3 | BlockKind::ToggleHeading3 { .. } => {
-                format!("<h4 class=\"block\"{style}>{text}</h4>")
-            }
-            BlockKind::Heading4 | BlockKind::ToggleHeading4 { .. } => {
-                format!("<h5 class=\"block\"{style}>{text}</h5>")
-            }
-            BlockKind::Paragraph => format!("<p class=\"block\"{style}>{text}</p>"),
-            BlockKind::Url => {
-                // Only a web address becomes a link: nothing typed here
-                // may run a script.
-                let typed = block.text.trim();
-                let address = escape(typed);
-                if typed.starts_with("https://") || typed.starts_with("http://") {
-                    format!("<p class=\"block\"{style}><a href=\"{address}\">{address}</a></p>")
-                } else {
-                    format!("<p class=\"block\"{style}>{address}</p>")
-                }
-            }
-            BlockKind::Bulleted => format!("<p class=\"block bulleted\"{style}>{text}</p>"),
-            BlockKind::Toggle { .. } => format!("<p class=\"block toggle\"{style}>{text}</p>"),
-            BlockKind::Numbered => format!(
-                "<p class=\"block numbered\"{style}><span class=\"marker\">{number}.</span> {text}</p>"
-            ),
-            BlockKind::Todo { checked } => format!(
-                "<p class=\"block todo{}\"{style}><input type=\"checkbox\" disabled{}><span class=\"text\">{text}</span></p>",
-                if checked { " checked" } else { "" },
-                if checked { " checked" } else { "" }
-            ),
-            BlockKind::Quote => format!("<blockquote class=\"block\"{style}>{text}</blockquote>"),
-            BlockKind::Callout => format!("<div class=\"block callout\"{style}>{text}</div>"),
-            BlockKind::Divider => format!("<hr class=\"block\"{style}>"),
-            BlockKind::Code => format!(
-                "<pre class=\"block\"{style}><code>{}</code></pre>",
-                escape(&block.text)
-            ),
-            BlockKind::Equation => format!(
-                "<div class=\"block equation\"{style}><code>{}</code></div>",
-                escape(&block.text).replace('\n', "<br>")
-            ),
-            BlockKind::Page { page } => format!(
-                "<p class=\"block sub-page\"{style}>{}</p>",
-                document_link(links, page)
-            ),
-            BlockKind::DatabaseView { database } => format!(
-                "<p class=\"block database-view\"{style}>{}</p>",
-                document_link(links, database)
-            ),
-            BlockKind::WhiteboardEmbed { whiteboard, .. } => format!(
-                "<p class=\"block whiteboard-preview\"{style}>{}</p>",
-                document_link(links, whiteboard)
-            ),
-            BlockKind::Table => match &block.table {
-                Some(table) => format!(
-                    "<table class=\"block text-table\"{style}>\n{}</table>",
-                    text_table_rows(table)
-                ),
-                None => continue,
-            },
-            BlockKind::Image { image } => match links.attachment(image) {
-                Some(link) => format!(
-                    "<figure class=\"block\"{style}><img src=\"{}\" alt=\"\"></figure>",
-                    escape(link)
-                ),
-                None => continue,
-            },
-            BlockKind::LinkedImage { preview, full } => {
-                let source = match full.or(preview).and_then(|copy| links.attachment(copy)) {
-                    Some(link) => link,
-                    None => &block.text,
-                };
-                format!(
-                    "<figure class=\"block\"{style}><img src=\"{}\" alt=\"\"></figure>",
-                    escape(source)
-                )
-            }
-            BlockKind::File { file, size } => match links.attachment(file) {
-                Some(link) => format!(
-                    "<p class=\"block file\"{style}><a href=\"{}\">📎 {}</a><span class=\"size\">{}</span></p>",
-                    escape(link),
-                    escape(&block.text),
-                    file_size(size)
-                ),
-                None => format!(
-                    "<p class=\"block file\"{style}>📎 {}</p>",
-                    escape(&block.text)
-                ),
-            },
-        };
-        html.push_str(&element);
-        html.push('\n');
-    }
-    html
-}
-
 /// The rows of a simple table, its heading in `<th>` cells.
 pub(super) fn text_table_rows(table: &TextTable) -> String {
     let mut html = String::new();
@@ -411,7 +344,7 @@ pub(super) fn text_table_rows(table: &TextTable) -> String {
 
 /// A block's text as HTML: escaped, its styles as elements, its objects
 /// (mentions, equations, dates) in place, line breaks as `<br>`.
-fn inline_text(block: &Block, links: &FileLinks) -> String {
+pub(super) fn inline_text(block: &Block, links: &FileLinks) -> String {
     let styled = styled_text_with(&block.text, &block.marks, &style_elements, &escape);
     let mut objects = block.marks.iter().filter_map(|mark| match &mark.style {
         TextStyle::Mention { page } => Some(match links.document(*page) {
@@ -422,9 +355,10 @@ fn inline_text(block: &Block, links: &FileLinks) -> String {
             ),
             (title, None) => format!("@{}", escape(title)),
         }),
-        TextStyle::Equation { latex } => {
-            Some(format!("<code class=\"equation\">{}</code>", escape(latex)))
-        }
+        TextStyle::Equation { latex } => Some(format!(
+            "<code class=\"inline-equation\">{}</code>",
+            escape(latex)
+        )),
         TextStyle::Scene { whiteboard, scene } => {
             let (title, link) = links.scene(*whiteboard, *scene);
             Some(match link {
