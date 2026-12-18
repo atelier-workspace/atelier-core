@@ -9,8 +9,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use atelier_core::{
-    DeviceSyncSecret, JoiningWorkspace, KeyError, KeyVault, ReceivedChanges, StoreError,
-    SyncChanges, SyncKeys, SyncPacketError, SyncVersions, Workspace, WorkspaceId,
+    AssetId, DeviceSyncSecret, JoiningWorkspace, KeyError, KeyVault, PendingAsset, ReceivedChanges,
+    StoreError, SyncChanges, SyncKeys, SyncPacketError, SyncVersions, Workspace, WorkspaceId,
 };
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
@@ -197,30 +197,84 @@ pub enum SyncRequest {
         /// Told once they are merged.
         reply: Reply<()>,
     },
+    /// The assets the documents use that this device lacks
+    /// ([`Workspace::missing_assets`]): asked for after each merge.
+    MissingAssets(Reply<Vec<AssetId>>),
+    /// The assets another device asked for ([`Workspace::assets_for`]),
+    /// read by the service off the app's thread.
+    AssetsFor {
+        /// What the other device asked for.
+        wanted: Vec<AssetId>,
+        /// Where they go.
+        reply: Reply<Vec<PendingAsset>>,
+    },
+    /// An asset another device sent, to keep with
+    /// [`Workspace::receive_asset`].
+    ReceiveAsset {
+        /// Its id.
+        asset_id: AssetId,
+        /// Its bytes.
+        bytes: Vec<u8>,
+        /// Told once it is kept (or refused).
+        reply: Reply<()>,
+    },
+}
+
+/// What answering a [`SyncRequest`] did to the workspace, for the app to
+/// show.
+#[derive(Debug)]
+pub enum Answered {
+    /// Nothing the app shows changed.
+    Nothing,
+    /// Changes were merged.
+    Changes(ReceivedChanges),
+    /// An asset was kept: the documents that use it are drawn again.
+    Asset(AssetId),
 }
 
 impl SyncRequest {
-    /// Answers the request with `workspace`. Returns what merged changes
-    /// changed, for the app to show (`None` for the other requests).
+    /// Answers the request with `workspace`. Returns what it changed, for
+    /// the app to show.
     ///
     /// # Errors
     ///
     /// Like the workspace's methods. The service is then told the app
     /// could not answer.
-    pub fn answer(self, workspace: &mut Workspace) -> Result<Option<ReceivedChanges>, StoreError> {
+    pub fn answer(self, workspace: &mut Workspace) -> Result<Answered, StoreError> {
         match self {
             SyncRequest::Versions(reply) => {
                 reply.send(workspace.sync_versions()?);
-                Ok(None)
+                Ok(Answered::Nothing)
             }
             SyncRequest::ChangesFor { known, reply } => {
                 reply.send(workspace.changes_for(&known)?);
-                Ok(None)
+                Ok(Answered::Nothing)
             }
             SyncRequest::Receive { changes, reply, .. } => {
                 let received = workspace.receive_changes(&changes)?;
                 reply.send(());
-                Ok(Some(received))
+                Ok(Answered::Changes(received))
+            }
+            SyncRequest::MissingAssets(reply) => {
+                reply.send(workspace.missing_assets()?);
+                Ok(Answered::Nothing)
+            }
+            SyncRequest::AssetsFor { wanted, reply } => {
+                reply.send(workspace.assets_for(&wanted));
+                Ok(Answered::Nothing)
+            }
+            SyncRequest::ReceiveAsset {
+                asset_id,
+                bytes,
+                reply,
+            } => {
+                let kept = workspace.receive_asset(asset_id, &bytes)?;
+                reply.send(());
+                Ok(if kept {
+                    Answered::Asset(asset_id)
+                } else {
+                    Answered::Nothing
+                })
             }
         }
     }

@@ -11,13 +11,17 @@
 //!    ([`SyncRole::Joining`]) only waits for it, then hangs up (ADR 0086).
 //! 4. **Exchange**, in sealed packets: each sends its versions; each
 //!    answers versions with the changes the other lacks, and merges the
-//!    changes it receives. After every save, this device tells the other
+//!    changes it receives. Then each asks for the assets (images, files)
+//!    its documents use and it lacks ([`SyncMessage::WantAssets`]), and
+//!    gets them one by one ([`SyncMessage::Asset`]), read off the app's
+//!    thread. After every save, this device tells the other
 //!    ([`SyncMessage::ChangesSaved`]), which sends its versions again, and
 //!    gets what it lacks.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use atelier_core::{PROOF_LENGTH, SyncKeys, SyncMessage};
+use atelier_core::{AssetId, PROOF_LENGTH, SyncKeys, SyncMessage};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::sync::{broadcast, mpsc};
 
@@ -132,12 +136,16 @@ async fn exchange(
         }
     });
     let mut rounds = shared.rounds.subscribe();
+    // The assets asked for on this connection: not asked for twice.
+    let mut asked = HashSet::new();
     let ended = async {
         send_versions(shared, &mut send).await?;
+        // Assets that didn't come last time (a connection lost).
+        ask_for_missing_assets(shared, &mut send, &mut asked).await?;
         loop {
             tokio::select! {
                 frame = frames.recv() => match frame {
-                    Some(packet) => answer(shared, device, &mut send, &packet).await?,
+                    Some(packet) => answer(shared, device, &mut send, &packet, &mut asked).await?,
                     None => return Err(Ended::Lost),
                 },
                 round = rounds.recv() => match round {
@@ -189,12 +197,56 @@ async fn send_versions(shared: &Shared, send: &mut SendStream) -> Result<(), End
     send_message(shared, send, &SyncMessage::Versions(versions)).await
 }
 
+/// Asks the other device for the assets this one lacks and didn't ask
+/// for yet on this connection.
+async fn ask_for_missing_assets(
+    shared: &Shared,
+    send: &mut SendStream,
+    asked: &mut HashSet<AssetId>,
+) -> Result<(), Ended> {
+    let (reply, missing) = Reply::new();
+    shared.tell(SyncEvent::Request(SyncRequest::MissingAssets(reply)));
+    let missing = missing.await.map_err(|_| Ended::Lost)?;
+    let wanted: Vec<AssetId> = missing
+        .into_iter()
+        .filter(|asset_id| asked.insert(*asset_id))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    send_message(shared, send, &SyncMessage::WantAssets(wanted)).await
+}
+
+/// Sends the assets the other device asked for, one packet each, read on
+/// a thread of their own (a photo takes about 20 ms to read).
+async fn send_assets(
+    shared: &Shared,
+    send: &mut SendStream,
+    wanted: Vec<AssetId>,
+) -> Result<(), Ended> {
+    let (reply, pending) = Reply::new();
+    shared.tell(SyncEvent::Request(SyncRequest::AssetsFor { wanted, reply }));
+    for asset in pending.await.map_err(|_| Ended::Lost)? {
+        let asset_id = asset.asset_id();
+        let read = tokio::task::spawn_blocking(move || asset.read())
+            .await
+            .map_err(|_| Ended::Lost)?;
+        // One that can't be read is left out: it is asked for again at the
+        // next connection.
+        if let Ok(Some(bytes)) = read {
+            send_message(shared, send, &SyncMessage::Asset(asset_id, bytes.to_vec())).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Answers a packet of the other device.
 async fn answer(
     shared: &Shared,
     device: DeviceId,
     send: &mut SendStream,
     packet: &[u8],
+    asked: &mut HashSet<AssetId>,
 ) -> Result<(), Ended> {
     let message = SyncMessage::open(packet, &shared.keys)
         .map_err(|error| Ended::Refused(Refusal::Packet(error)))?;
@@ -215,7 +267,18 @@ async fn answer(
                 changes,
                 reply,
             }));
-            merged.await.map_err(|_| Ended::Lost)
+            merged.await.map_err(|_| Ended::Lost)?;
+            ask_for_missing_assets(shared, send, asked).await
+        }
+        SyncMessage::WantAssets(wanted) => send_assets(shared, send, wanted).await,
+        SyncMessage::Asset(asset_id, bytes) => {
+            let (reply, kept) = Reply::new();
+            shared.tell(SyncEvent::Request(SyncRequest::ReceiveAsset {
+                asset_id,
+                bytes,
+                reply,
+            }));
+            kept.await.map_err(|_| Ended::Lost)
         }
         SyncMessage::ChangesSaved => send_versions(shared, send).await,
         SyncMessage::About(workspace_id) => match shared.role {

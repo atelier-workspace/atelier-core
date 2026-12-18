@@ -5,8 +5,8 @@
 use std::time::{Duration, Instant};
 
 use atelier_core::{
-    DeviceSyncSecret, DocumentId, KEY_LENGTH, SqlitePageStore, SyncKeys, Workspace, WorkspaceId,
-    WorkspaceKey,
+    Block, BlockKind, DeviceSyncSecret, DocumentId, KEY_LENGTH, SqlitePageStore, SyncKeys,
+    Workspace, WorkspaceId, WorkspaceKey,
 };
 use atelier_sync::{Refusal, SyncConfig, SyncEvent, SyncRole, SyncService};
 
@@ -121,6 +121,36 @@ fn what_one_device_saves_reaches_the_other() {
         stopping.elapsed() < Duration::from_secs(1),
         "stopping took {:?}",
         stopping.elapsed()
+    );
+}
+
+#[test]
+fn an_image_follows_its_page() {
+    let garden = WorkspaceId::new();
+    let mut mac = device(garden, 7, 1);
+    let mut tablet = device(garden, 7, 2);
+    mac.service.connect(&tablet.service.address());
+    until(&mut mac, &mut tablet, |mac, tablet| {
+        mac.connected == 1 && tablet.connected == 1
+    });
+
+    // Added while connected: the page goes after the save, then the image.
+    let photo_bytes = b"\x89PNG\r\n\x1a\n tomatoes in the greenhouse".to_vec();
+    let journal = mac.workspace.create_page("Journal");
+    let photo = mac.workspace.add_image(photo_bytes.clone()).unwrap();
+    mac.workspace.edit_page(journal, |page| {
+        page.blocks
+            .push(Block::new(BlockKind::Image { image: photo }, ""));
+    });
+    mac.workspace.save_changes().unwrap();
+    mac.service.changes_saved();
+    until(&mut mac, &mut tablet, |_, tablet| {
+        tablet.workspace.asset(photo).is_some()
+    });
+
+    assert_eq!(
+        tablet.workspace.asset(photo).as_deref(),
+        Some(&photo_bytes[..])
     );
 }
 

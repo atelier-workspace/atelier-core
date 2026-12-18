@@ -482,7 +482,7 @@ impl Workspace {
 
     /// The assets some document uses: its cover, its image and file
     /// blocks, in the tree or in the trash.
-    fn used_assets(&self) -> Vec<AssetId> {
+    pub(super) fn used_assets(&self) -> Vec<AssetId> {
         self.index
             .values()
             .flat_map(|info| {

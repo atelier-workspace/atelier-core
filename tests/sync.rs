@@ -6,8 +6,9 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use atelier_core::{
-    BackupFolder, BackupKind, DATABASE_FILE_NAME, KeyVault, MemoryKeyVault, OpenedFolder,
-    RecoveryPhrase, SyncMessage, SyncPacketError, Workspace, WorkspaceId, open_workspace_folder,
+    BackupFolder, BackupKind, Block, BlockKind, DATABASE_FILE_NAME, KeyVault, MemoryKeyVault,
+    OpenedFolder, RecoveryPhrase, SyncMessage, SyncPacketError, Workspace, WorkspaceId,
+    open_workspace_folder,
 };
 
 /// A new workspace in `folder`: returns it with its recovery phrase.
@@ -243,4 +244,76 @@ fn giving_up_joining_leaves_the_folder_ready_for_a_new_workspace() {
     assert_ne!(new.phrase().to_text(), phrase.to_text());
     let workspace = new.create(&mut vault).unwrap();
     assert!(!workspace.is_waiting_for_its_pages().unwrap());
+}
+
+/// A PNG small enough for a test: only its header is checked.
+const PHOTO: &[u8] = b"\x89PNG\r\n\x1a\n tomatoes in the greenhouse";
+
+#[test]
+fn an_image_reaches_the_other_computer_once_its_page_has() {
+    let root = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (mut mac, phrase) = create(&root.path().join("mac"), &mut vault);
+    mac.save_changes().unwrap();
+    let mut imac = on_another_computer(&mac, &phrase, root.path(), &root.path().join("imac"));
+
+    let journal = mac.create_page("Journal");
+    let photo = mac.add_image(PHOTO.to_vec()).unwrap();
+    mac.edit_page(journal, |page| {
+        page.blocks
+            .push(Block::new(BlockKind::Image { image: photo }, ""));
+    });
+    send_changes(&mut mac, &mut imac);
+
+    // The page came, not its image: the iMac asks for it.
+    let wanted = imac.missing_assets().unwrap();
+    assert_eq!(wanted, [photo]);
+    let message = SyncMessage::WantAssets(wanted)
+        .seal(&imac.sync_keys().unwrap().unwrap())
+        .unwrap();
+    let SyncMessage::WantAssets(wanted) =
+        SyncMessage::open(&message, &mac.sync_keys().unwrap().unwrap()).unwrap()
+    else {
+        panic!("the iMac asked for assets");
+    };
+    for pending in mac.assets_for(&wanted) {
+        let asset_id = pending.asset_id();
+        let bytes = pending.read().unwrap().unwrap();
+        let message = SyncMessage::Asset(asset_id, bytes.to_vec())
+            .seal(&mac.sync_keys().unwrap().unwrap())
+            .unwrap();
+        let SyncMessage::Asset(asset_id, bytes) =
+            SyncMessage::open(&message, &imac.sync_keys().unwrap().unwrap()).unwrap()
+        else {
+            panic!("the Mac sent an asset");
+        };
+        assert!(imac.receive_asset(asset_id, &bytes).unwrap());
+    }
+
+    assert_eq!(imac.asset(photo).as_deref(), Some(PHOTO));
+    assert!(imac.missing_assets().unwrap().is_empty());
+}
+
+#[test]
+fn only_an_asset_a_page_uses_and_this_computer_lacks_is_kept() {
+    let root = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (mut mac, _) = create(&root.path().join("mac"), &mut vault);
+    let journal = mac.create_page("Journal");
+    let photo = mac.add_image(PHOTO.to_vec()).unwrap();
+    mac.edit_page(journal, |page| {
+        page.blocks
+            .push(Block::new(BlockKind::Image { image: photo }, ""));
+    });
+    mac.save_changes().unwrap();
+
+    // One no page uses: refused.
+    let stranger = atelier_core::AssetId::new();
+    assert!(!mac.receive_asset(stranger, b"anything").unwrap());
+    assert!(mac.asset(stranger).is_none());
+    // One already here: kept as it was.
+    assert!(!mac.receive_asset(photo, b"other bytes").unwrap());
+    assert_eq!(mac.asset(photo).as_deref(), Some(PHOTO));
+    // Only what pages use is given to another device.
+    assert_eq!(mac.assets_for(&[photo, stranger]).len(), 1);
 }

@@ -930,6 +930,18 @@ impl PageStore for SqlitePageStore {
         self.read_only
     }
 
+    fn has_asset(&self, asset_id: AssetId) -> Result<bool, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT 1 FROM assets WHERE id = ?1",
+                params![asset_id.0.as_bytes()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(database_error)
+    }
+
     fn is_waiting_for_its_pages(&self) -> Result<bool, StoreError> {
         self.connection
             .query_row(

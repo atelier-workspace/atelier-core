@@ -20,12 +20,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{SyncChanges, SyncVersions};
 use crate::crypto::{KeyError, SyncKeys};
-use crate::ids::WorkspaceId;
+use crate::ids::{AssetId, WorkspaceId};
 use crate::storage::SCHEMA_VERSION;
 
 /// The version of the packets' format, raised whenever their header or
 /// the shape of a [`SyncMessage`] changes.
-pub const SYNC_PACKET_FORMAT_VERSION: u16 = 2;
+pub const SYNC_PACKET_FORMAT_VERSION: u16 = 3;
 
 /// The first bytes of every packet.
 const PACKET_MAGIC: &[u8; 4] = b"ATSY";
@@ -48,6 +48,11 @@ pub enum SyncMessage {
     /// the workspace, so that a device joining with the recovery phrase
     /// learns which workspace to make (ADR 0086).
     About(WorkspaceId),
+    /// The assets (images, files) the sender lacks: the receiver sends
+    /// those it holds, one [`SyncMessage::Asset`] each.
+    WantAssets(Vec<AssetId>),
+    /// An asset the receiver asked for, with its bytes.
+    Asset(AssetId, Vec<u8>),
 }
 
 /// Why a packet was refused.

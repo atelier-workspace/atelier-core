@@ -13,15 +13,22 @@
 //! Both are plain data: how they travel (and how they are encrypted on the
 //! way) is up to the transport. Only what is **saved** is exchanged:
 //! [`Workspace::changes_for`] saves first.
+//!
+//! The images and files (assets) travel apart, since they never change:
+//! once documents are merged, a device asks for the assets they use and
+//! it lacks ([`Workspace::missing_assets`]); the other reads them off the
+//! interface's thread ([`Workspace::assets_for`]); the device keeps each
+//! one it asked for ([`Workspace::receive_asset`]).
 
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::assets::{MAX_FILE_BYTES, PendingAsset};
 use super::importing::place_cards;
-use super::{DocumentKind, StoreError, Workspace, sub_pages_of, trash};
+use super::{DocumentKind, StoreChanges, StoreError, Workspace, sub_pages_of, trash};
 use crate::block::BlockKind;
-use crate::ids::DocumentId;
+use crate::ids::{AssetId, DocumentId};
 use crate::page::Page;
 
 /// Which changes one device holds of each document of the workspace: what
@@ -222,6 +229,65 @@ impl Workspace {
             self.store.set_waiting_for_its_pages(false)?;
         }
         Ok(received)
+    }
+
+    /// The assets the documents use that this device doesn't hold: those
+    /// to ask another device for, once its changes are merged. Saves
+    /// first, so a document just changed counts.
+    ///
+    /// # Errors
+    ///
+    /// If the save fails, or like the store if it can't be read.
+    pub fn missing_assets(&mut self) -> Result<Vec<AssetId>, StoreError> {
+        self.save_changes()?;
+        let used: HashSet<AssetId> = self.used_assets().into_iter().collect();
+        let mut missing = Vec::new();
+        for asset_id in used {
+            if !self.store.has_asset(asset_id)? {
+                missing.push(asset_id);
+            }
+        }
+        missing.sort_by_key(|asset_id| asset_id.0);
+        Ok(missing)
+    }
+
+    /// The assets of `wanted` this device holds and some document uses,
+    /// ready to read off the interface's thread ([`PendingAsset::read`]):
+    /// what another device asked for. Instant: nothing is read yet.
+    pub fn assets_for(&mut self, wanted: &[AssetId]) -> Vec<PendingAsset> {
+        let used: HashSet<AssetId> = self.used_assets().into_iter().collect();
+        wanted
+            .iter()
+            .filter(|asset_id| used.contains(asset_id))
+            .map(|asset_id| self.pending_asset(*asset_id))
+            .collect()
+    }
+
+    /// Keeps an asset another device sent: only one some document uses
+    /// and this device lacks ([`Workspace::missing_assets`]), so a device
+    /// can't fill the workspace with anything else. Returns whether it was
+    /// kept; the app then draws the documents that use it again.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::ReadOnly`] for a read-only workspace, or like the
+    /// store if it can't write.
+    pub fn receive_asset(&mut self, asset_id: AssetId, bytes: &[u8]) -> Result<bool, StoreError> {
+        if self.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        if bytes.len() > MAX_FILE_BYTES
+            || !self.used_assets().contains(&asset_id)
+            || self.store.has_asset(asset_id)?
+        {
+            return Ok(false);
+        }
+        self.store.save_changes(&StoreChanges {
+            saved_assets: vec![(asset_id, bytes)],
+            ..Default::default()
+        })?;
+        self.revision += 1;
+        Ok(true)
     }
 
     /// Whether this workspace was joined from another device and none of

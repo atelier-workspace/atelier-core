@@ -357,6 +357,11 @@ pub trait PageStore {
         Ok(None)
     }
 
+    /// Whether the store holds the asset `asset_id`, without reading it.
+    fn has_asset(&self, asset_id: AssetId) -> Result<bool, StoreError> {
+        Ok(self.load_asset(asset_id)?.is_some())
+    }
+
     /// Whether the workspace was joined from another device and waits for
     /// its pages (ADR 0086). The default store never does.
     fn is_waiting_for_its_pages(&self) -> Result<bool, StoreError> {
