@@ -930,6 +930,12 @@ impl PageStore for SqlitePageStore {
         self.read_only
     }
 
+    fn load_sync_devices(&self) -> Result<Vec<crate::workspace::SyncDevice>, StoreError> {
+        Ok(super::crdt_copies::load_workspace(&self.connection)?
+            .map(|workspace| workspace.devices)
+            .unwrap_or_default())
+    }
+
     fn has_asset(&self, asset_id: AssetId) -> Result<bool, StoreError> {
         self.connection
             .query_row(
@@ -1216,6 +1222,7 @@ impl SqlitePageStore {
                 .iter()
                 .map(|(parent, listed)| (*parent, listed.as_slice()))
                 .collect(),
+            sync_devices: &[],
             settings: merged.settings.as_ref(),
             workspace_name: merged.name.as_deref(),
             favourites: merged.favourites.as_deref(),

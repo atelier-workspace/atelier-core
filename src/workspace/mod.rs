@@ -60,6 +60,7 @@ mod search;
 mod settings;
 mod store;
 mod sync_copies;
+mod sync_devices;
 mod sync_exchange;
 mod sync_packet;
 mod trash;
@@ -93,6 +94,7 @@ pub use store::{
 };
 pub use sync_copies::{CopyDifference, ItemCounts, SyncCopyCheck, SyncCopyDifference};
 pub(crate) use sync_copies::{compare_copy, compare_whiteboard_copy};
+pub use sync_devices::{MAX_DEVICE_NAME_CHARS, SyncDevice, SyncDeviceChange, SyncDeviceId};
 pub use sync_exchange::{ReceivedChanges, SyncChanges, SyncVersions};
 pub use sync_packet::{SYNC_PACKET_FORMAT_VERSION, SyncMessage, SyncPacketError};
 pub use versions::{WorkspaceUpgrade, WorkspaceVersions};
@@ -615,6 +617,7 @@ impl Workspace {
             (self.favourites_changed || favourite_deleted).then(|| self.favourites_to_save());
         let saved_by = self.undo_actor().cloned().unwrap_or_default();
         let changes = StoreChanges {
+            sync_devices: &[],
             saved_at: now,
             saved_by,
             saved_pages,

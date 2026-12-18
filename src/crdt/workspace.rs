@@ -29,7 +29,9 @@ use uuid::Uuid;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{Page, PageCover, PageIcon};
 use crate::whiteboard::Whiteboard;
-use crate::workspace::{DocumentKind, StoredDocument, WorkspaceSettings};
+use crate::workspace::{
+    DocumentKind, StoredDocument, SyncDevice, SyncDeviceChange, SyncDeviceId, WorkspaceSettings,
+};
 
 use super::shared::{
     CrdtError, SyncDocument, binary_value, decode_versioned, encode_versioned, longest_kept_run,
@@ -46,6 +48,13 @@ const WORKSPACE: &str = "workspace";
 const NAME: &str = "name";
 /// The key of the workspace's settings in [`WORKSPACE`].
 const SETTINGS: &str = "settings";
+/// The Loro map of the workspace's devices (ADR 0087): for each, by its
+/// id in hexadecimal, `<id>/name` and `<id>/removed`. Two keys, so a name
+/// changed on one device and a removal on another both stay.
+const DEVICES: &str = "devices";
+/// The suffixes of a device's keys in [`DEVICES`].
+const DEVICE_NAME: &str = "/name";
+const DEVICE_REMOVED: &str = "/removed";
 
 /// The key of a node's document id, as text (not versioned: it never
 /// changes shape).
@@ -132,6 +141,8 @@ pub(crate) struct WorkspaceChanges<'a> {
     pub(crate) name: Option<&'a str>,
     pub(crate) settings: Option<&'a WorkspaceSettings>,
     pub(crate) favourites: Option<&'a [DocumentId]>,
+    /// Changes of the list of devices.
+    pub(crate) devices: &'a [SyncDeviceChange],
 }
 
 /// What the workspace's copy holds, read back.
@@ -146,6 +157,8 @@ pub(crate) struct WorkspaceTree {
     pub(crate) settings: Option<WorkspaceSettings>,
     /// The favourite documents, in order.
     pub(crate) favourites: Vec<DocumentId>,
+    /// The workspace's devices, in the order of their ids.
+    pub(crate) devices: Vec<SyncDevice>,
 }
 
 impl WorkspaceTree {
@@ -285,6 +298,25 @@ impl WorkspaceCrdt {
         if let Some(favourites) = changes.favourites {
             let keys: Vec<String> = favourites.iter().map(|id| key_of(*id)).collect();
             write_order(&self.sync.document.get_movable_list(FAVOURITES), &keys)?;
+        }
+        let devices = self.sync.document.get_map(DEVICES);
+        for change in changes.devices {
+            match change {
+                SyncDeviceChange::Named(id, name) => {
+                    write_value(
+                        &devices,
+                        &format!("{}{DEVICE_NAME}", id.to_hex()),
+                        encode_field(name),
+                    )?;
+                }
+                SyncDeviceChange::Removed(id) => {
+                    write_value(
+                        &devices,
+                        &format!("{}{DEVICE_REMOVED}", id.to_hex()),
+                        encode_field(&true),
+                    )?;
+                }
+            }
         }
         self.sync.changes_since(&version_before)
     }
@@ -458,8 +490,35 @@ impl WorkspaceCrdt {
                 workspace.favourites.push(document_id);
             }
         }
+        workspace.devices = read_devices(&self.sync.document.get_map(DEVICES))?;
         Ok(workspace)
     }
+}
+
+/// The devices of the [`DEVICES`] map. A key that isn't a device's is
+/// skipped: a newer Atelier may keep more there.
+fn read_devices(map: &LoroMap) -> Result<Vec<SyncDevice>, CrdtError> {
+    let mut devices: std::collections::BTreeMap<SyncDeviceId, SyncDevice> =
+        std::collections::BTreeMap::new();
+    for key in map.keys() {
+        let Some((hex, field)) = key.split_once('/') else {
+            continue;
+        };
+        let Some(id) = SyncDeviceId::from_hex(hex) else {
+            continue;
+        };
+        let device = devices.entry(id).or_insert_with(|| SyncDevice {
+            id,
+            name: String::new(),
+            removed: false,
+        });
+        match field {
+            "name" => device.name = read_field(map, &key)?.unwrap_or_default(),
+            "removed" => device.removed = read_field(map, &key)?.unwrap_or(false),
+            _ => {}
+        }
+    }
+    Ok(devices.into_values().collect())
 }
 
 /// The key of a document in the Loro document: its id, as text.

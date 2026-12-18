@@ -144,6 +144,9 @@ pub struct StoreChanges<'workspace> {
     /// Images added: their id and bytes. Images never change, so an id
     /// already stored keeps its bytes.
     pub saved_assets: Vec<(AssetId, &'workspace [u8])>,
+    /// Changes of the workspace's list of devices (ADR 0087), written into
+    /// the workspace's own document only.
+    pub sync_devices: &'workspace [super::SyncDeviceChange],
     /// When this save happens (seconds since 1970, UTC): the time the saved
     /// documents are marked with, and what the history's rules measure from
     /// (ADR 0079). 0 means "unknown": nothing is archived.
@@ -355,6 +358,12 @@ pub trait PageStore {
     /// `Ok(None)` for a store that isn't a file (ADR 0032).
     fn backup_source(&self) -> Result<Option<crate::storage::BackupSource>, StoreError> {
         Ok(None)
+    }
+
+    /// The workspace's devices as its own document lists them (ADR 0087).
+    /// A store without that document (in memory) lists none.
+    fn load_sync_devices(&self) -> Result<Vec<super::SyncDevice>, StoreError> {
+        Ok(Vec::new())
     }
 
     /// Whether the store holds the asset `asset_id`, without reading it.

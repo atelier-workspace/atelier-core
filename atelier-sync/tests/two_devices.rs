@@ -21,6 +21,8 @@ struct Device {
     refused: Vec<Refusal>,
     /// The workspaces devices told it of, while joining.
     found: Vec<WorkspaceId>,
+    /// Whether another device said this one was removed.
+    removed: bool,
 }
 
 /// A device of the workspace `workspace_id` whose key is `[key_byte; 32]`,
@@ -52,6 +54,7 @@ fn device_on(role: SyncRole, key_byte: u8, secret_byte: u8, local_network: bool)
         connected: 0,
         refused: Vec::new(),
         found: Vec::new(),
+        removed: false,
     }
 }
 
@@ -67,6 +70,7 @@ impl Device {
                 SyncEvent::Disconnected(_) => self.connected -= 1,
                 SyncEvent::Refused { refusal, .. } => self.refused.push(refusal),
                 SyncEvent::WorkspaceFound { workspace_id, .. } => self.found.push(workspace_id),
+                SyncEvent::ThisDeviceRemoved => self.removed = true,
             }
         }
     }
@@ -76,7 +80,16 @@ impl Device {
 fn until(mac: &mut Device, tablet: &mut Device, done: impl Fn(&mut Device, &mut Device) -> bool) {
     let start = Instant::now();
     while !done(mac, tablet) {
-        assert!(start.elapsed() < PATIENCE, "the devices never got there");
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the devices never got there: {} {:?} {} / {} {:?} {}",
+            mac.connected,
+            mac.refused,
+            mac.removed,
+            tablet.connected,
+            tablet.refused,
+            tablet.removed
+        );
         mac.pump();
         tablet.pump();
     }
@@ -152,6 +165,64 @@ fn an_image_follows_its_page() {
         tablet.workspace.asset(photo).as_deref(),
         Some(&photo_bytes[..])
     );
+}
+
+#[test]
+fn a_removed_device_is_told_so_and_gets_nothing() {
+    let garden = WorkspaceId::new();
+    let mut mac = device(garden, 7, 1);
+    let mut tablet = device(garden, 7, 2);
+    let journal = mac.workspace.create_page("Journal");
+    mac.workspace.save_changes().unwrap();
+    mac.workspace
+        .remove_sync_device(tablet.service.device().sync_id())
+        .unwrap();
+
+    tablet.service.connect(&mac.service.address());
+    until(&mut mac, &mut tablet, |mac, tablet| {
+        tablet.removed && mac.refused == [Refusal::Removed]
+    });
+    assert!(tablet.workspace.open_page(journal).is_none());
+    assert_eq!((mac.connected, tablet.connected), (0, 0));
+}
+
+#[test]
+fn a_device_removed_while_connected_is_let_go() {
+    let garden = WorkspaceId::new();
+    let mut mac = device(garden, 7, 1);
+    let mut tablet = device(garden, 7, 2);
+    mac.service.connect(&tablet.service.address());
+    until(&mut mac, &mut tablet, |mac, tablet| {
+        mac.connected == 1 && tablet.connected == 1
+    });
+
+    let tablet_id = tablet.service.device().sync_id();
+    mac.workspace.remove_sync_device(tablet_id).unwrap();
+    mac.service.remove(tablet_id);
+    until(&mut mac, &mut tablet, |mac, tablet| {
+        tablet.removed && mac.connected == 0 && tablet.connected == 0
+    });
+
+    // It isn't connected to again.
+    tablet.service.connect(&mac.service.address());
+    std::thread::sleep(Duration::from_millis(300));
+    mac.pump();
+    tablet.pump();
+    assert_eq!((mac.connected, tablet.connected), (0, 0));
+}
+
+#[test]
+fn a_device_knows_its_own_id_before_it_starts() {
+    let key = WorkspaceKey::from_bytes(&[7; KEY_LENGTH]).unwrap();
+    let config = SyncConfig {
+        keys: SyncKeys::new(&key),
+        device_secret: DeviceSyncSecret::from_bytes(&[3; 32]).unwrap(),
+        local_network: false,
+        role: SyncRole::Member(WorkspaceId::new()),
+    };
+    let this_device = config.this_device();
+    let service = SyncService::start(config).unwrap();
+    assert_eq!(service.device().sync_id(), this_device);
 }
 
 #[test]
