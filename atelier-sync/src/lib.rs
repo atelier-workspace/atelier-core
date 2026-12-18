@@ -32,12 +32,12 @@ mod service;
 
 pub use service::{
     DeviceAddress, DeviceId, Refusal, Reply, SyncConfig, SyncError, SyncEvent, SyncRequest,
-    SyncService,
+    SyncRole, SyncService,
 };
 
 /// The protocol two devices speak, named when they connect: a device that
 /// speaks another (a newer version) is not connected to.
-pub const SYNC_PROTOCOL: &[u8] = b"atelier/sync/1";
+pub const SYNC_PROTOCOL: &[u8] = b"atelier/sync/2";
 
 /// The name the devices announce themselves under on the local network.
 /// Nothing in the announcement names the workspace or the user (ADR 0083

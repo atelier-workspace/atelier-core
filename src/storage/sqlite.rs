@@ -930,6 +930,32 @@ impl PageStore for SqlitePageStore {
         self.read_only
     }
 
+    fn is_waiting_for_its_pages(&self) -> Result<bool, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT 1 FROM meta WHERE name = 'waiting_for_pages'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(database_error)
+    }
+
+    fn set_waiting_for_its_pages(&mut self, waiting: bool) -> Result<(), StoreError> {
+        self.check_writable()?;
+        let statement = if waiting {
+            "INSERT INTO meta (name, value) VALUES ('waiting_for_pages', 1)
+             ON CONFLICT (name) DO NOTHING"
+        } else {
+            "DELETE FROM meta WHERE name = 'waiting_for_pages'"
+        };
+        self.connection
+            .execute(statement, [])
+            .map(|_| ())
+            .map_err(database_error)
+    }
+
     fn backup_source(&self) -> Result<Option<BackupSource>, StoreError> {
         // A read-only workspace never changes: nothing to back up, and its
         // backups are a newer Atelier's business.

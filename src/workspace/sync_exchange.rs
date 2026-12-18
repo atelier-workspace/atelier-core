@@ -218,7 +218,22 @@ impl Workspace {
         self.revision += 1;
         self.validate().map_err(StoreError::InconsistentIndex)?;
         self.save_changes()?;
+        if self.document_count() > 0 && self.store.is_waiting_for_its_pages()? {
+            self.store.set_waiting_for_its_pages(false)?;
+        }
         Ok(received)
+    }
+
+    /// Whether this workspace was joined from another device and none of
+    /// its documents arrived yet (ADR 0086): the app waits for them
+    /// instead of giving it the welcome pages, which would go to every
+    /// device.
+    ///
+    /// # Errors
+    ///
+    /// Like the store, if it can't be read.
+    pub fn is_waiting_for_its_pages(&self) -> Result<bool, StoreError> {
+        self.store.is_waiting_for_its_pages()
     }
 
     /// Repairs what a merge may break between documents: a mention or a

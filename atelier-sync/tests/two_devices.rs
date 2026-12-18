@@ -8,7 +8,7 @@ use atelier_core::{
     DeviceSyncSecret, DocumentId, KEY_LENGTH, SqlitePageStore, SyncKeys, Workspace, WorkspaceId,
     WorkspaceKey,
 };
-use atelier_sync::{Refusal, SyncConfig, SyncEvent, SyncService};
+use atelier_sync::{Refusal, SyncConfig, SyncEvent, SyncRole, SyncService};
 
 /// How long a test waits for the devices before it fails.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -19,27 +19,31 @@ struct Device {
     service: SyncService,
     connected: usize,
     refused: Vec<Refusal>,
+    /// The workspaces devices told it of, while joining.
+    found: Vec<WorkspaceId>,
 }
 
 /// A device of the workspace `workspace_id` whose key is `[key_byte; 32]`,
 /// in memory, connecting only to the devices it is given.
 fn device(workspace_id: WorkspaceId, key_byte: u8, secret_byte: u8) -> Device {
-    device_on(workspace_id, key_byte, secret_byte, false)
+    device_on(SyncRole::Member(workspace_id), key_byte, secret_byte, false)
 }
 
-/// [`device`], announced on the local network if `local_network`.
-fn device_on(
-    workspace_id: WorkspaceId,
-    key_byte: u8,
-    secret_byte: u8,
-    local_network: bool,
-) -> Device {
+/// A device with only the recovery phrase of the workspace whose key is
+/// `[key_byte; 32]`: it looks for the workspace's id.
+fn joining_device(key_byte: u8, secret_byte: u8) -> Device {
+    device_on(SyncRole::Joining, key_byte, secret_byte, false)
+}
+
+/// [`device`], with its `role`, announced on the local network if
+/// `local_network`.
+fn device_on(role: SyncRole, key_byte: u8, secret_byte: u8, local_network: bool) -> Device {
     let key = WorkspaceKey::from_bytes(&[key_byte; KEY_LENGTH]).unwrap();
-    let keys = SyncKeys::new(&key, workspace_id);
     let service = SyncService::start(SyncConfig {
-        keys,
+        keys: SyncKeys::new(&key),
         device_secret: DeviceSyncSecret::from_bytes(&[secret_byte; 32]).unwrap(),
         local_network,
+        role,
     })
     .unwrap();
     Device {
@@ -47,6 +51,7 @@ fn device_on(
         service,
         connected: 0,
         refused: Vec::new(),
+        found: Vec::new(),
     }
 }
 
@@ -61,6 +66,7 @@ impl Device {
                 SyncEvent::Connected(_) => self.connected += 1,
                 SyncEvent::Disconnected(_) => self.connected -= 1,
                 SyncEvent::Refused { refusal, .. } => self.refused.push(refusal),
+                SyncEvent::WorkspaceFound { workspace_id, .. } => self.found.push(workspace_id),
             }
         }
     }
@@ -138,11 +144,41 @@ fn a_device_of_another_workspace_is_refused() {
 }
 
 #[test]
+fn a_device_joining_with_the_phrase_learns_the_workspace_and_takes_nothing() {
+    let garden = WorkspaceId::new();
+    let mut mac = device(garden, 7, 1);
+    let mut linux = joining_device(7, 6);
+    let journal = mac.workspace.create_page("Journal");
+    mac.workspace.save_changes().unwrap();
+
+    linux.service.connect(&mac.service.address());
+    until(&mut mac, &mut linux, |_, linux| !linux.found.is_empty());
+
+    assert_eq!(linux.found, vec![garden]);
+    assert!(linux.refused.is_empty() && mac.refused.is_empty());
+    // It only learnt the id: the pages come once the workspace is made.
+    assert!(linux.workspace.open_page(journal).is_none());
+}
+
+#[test]
+fn a_device_joining_with_another_phrase_learns_nothing() {
+    let garden = WorkspaceId::new();
+    let mut mac = device(garden, 7, 1);
+    let mut stranger = joining_device(8, 6);
+
+    stranger.service.connect(&mac.service.address());
+    until(&mut mac, &mut stranger, |mac, _| !mac.refused.is_empty());
+
+    assert_eq!(mac.refused, vec![Refusal::NotThisWorkspace]);
+    assert!(stranger.found.is_empty());
+}
+
+#[test]
 #[ignore = "needs a local network that lets mDNS through; run with --ignored"]
 fn two_devices_on_the_same_network_find_each_other() {
     let garden = WorkspaceId::new();
-    let mut mac = device_on(garden, 7, 4, true);
-    let mut tablet = device_on(garden, 7, 5, true);
+    let mut mac = device_on(SyncRole::Member(garden), 7, 4, true);
+    let mut tablet = device_on(SyncRole::Member(garden), 7, 5, true);
     let journal = mac.workspace.create_page("Journal");
     mac.workspace.save_changes().unwrap();
 

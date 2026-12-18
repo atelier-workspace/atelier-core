@@ -3,10 +3,7 @@ use crate::crypto::{KEY_LENGTH, WorkspaceKey};
 use crate::ids::{DocumentId, WorkspaceId};
 
 fn keys_of(key_byte: u8) -> SyncKeys {
-    SyncKeys::new(
-        &WorkspaceKey::from_bytes(&[key_byte; KEY_LENGTH]).unwrap(),
-        WorkspaceId(uuid::Uuid::from_u128(1)),
-    )
+    SyncKeys::new(&WorkspaceKey::from_bytes(&[key_byte; KEY_LENGTH]).unwrap())
 }
 
 fn some_changes() -> SyncMessage {
@@ -31,6 +28,7 @@ fn a_packet_opens_into_its_message() {
         some_changes(),
         SyncMessage::Versions(SyncVersions::default()),
         SyncMessage::ChangesSaved,
+        SyncMessage::About(WorkspaceId(uuid::Uuid::from_u128(1))),
     ] {
         let packet = message.seal(&keys_of(7)).unwrap();
         assert_eq!(SyncMessage::open(&packet, &keys_of(7)), Ok(message));

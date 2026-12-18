@@ -3,7 +3,9 @@
 //! another device that this one holds the workspace key.
 //!
 //! Any device that has the recovery phrase gets the same keys: they are
-//! never stored, never sent. Each is derived for one use only (HKDF with
+//! never stored, never sent. They come from the workspace key alone (ADR
+//! 0086), so a device joining with the phrase, which doesn't know the
+//! workspace's id yet, can prove it holds the key. Each is derived for one use only (HKDF with
 //! its own label), so a weakness in one use can't reach the other, nor
 //! the database's encryption.
 
@@ -17,7 +19,6 @@ use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::{KEY_LENGTH, KeyError, WorkspaceKey, random_bytes};
-use crate::ids::WorkspaceId;
 
 /// Length of the random number drawn for each packet: 24 bytes, enough to
 /// draw it at random for every packet without two ever sharing one.
@@ -32,8 +33,12 @@ const SEALING_OVERHEAD: usize = PACKET_NONCE_LENGTH + 16;
 
 /// The label each key is derived with. A new version of a use gets a new
 /// label, never the same one with another meaning.
-const PACKET_KEY_LABEL: &[u8] = b"atelier/sync/packets/1";
-const PROOF_KEY_LABEL: &[u8] = b"atelier/sync/proof/1";
+const PACKET_KEY_LABEL: &[u8] = b"atelier/sync/packets/2";
+const PROOF_KEY_LABEL: &[u8] = b"atelier/sync/proof/2";
+
+/// The salt of the derivation: fixed, since the workspace key is already
+/// random and of its own workspace.
+const DERIVATION_SALT: &[u8] = b"atelier/sync";
 
 /// The sync keys of one workspace. Wiped from memory when dropped, never
 /// printed: `{:?}` shows `SyncKeys(hidden)`.
@@ -58,11 +63,11 @@ impl fmt::Display for NotSealedWithTheseKeys {
 impl std::error::Error for NotSealedWithTheseKeys {}
 
 impl SyncKeys {
-    /// The sync keys of the workspace `workspace_id`, whose key is `key`.
-    pub fn new(key: &WorkspaceKey, workspace_id: WorkspaceId) -> Self {
-        // The workspace id as salt: two workspaces never share sync keys,
-        // even if, against all odds, they shared a key.
-        let derivation = Hkdf::<Sha256>::new(Some(workspace_id.0.as_bytes()), key.as_bytes());
+    /// The sync keys of the workspace whose key is `key`. Each workspace
+    /// has a key of its own, drawn at random: two workspaces never share
+    /// sync keys.
+    pub fn new(key: &WorkspaceKey) -> Self {
+        let derivation = Hkdf::<Sha256>::new(Some(DERIVATION_SALT), key.as_bytes());
         let mut keys = SyncKeys {
             packet_key: [0; KEY_LENGTH],
             proof_key: [0; KEY_LENGTH],

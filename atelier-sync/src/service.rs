@@ -9,8 +9,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use atelier_core::{
-    DeviceSyncSecret, KeyVault, ReceivedChanges, StoreError, SyncChanges, SyncKeys,
-    SyncPacketError, SyncVersions, Workspace,
+    DeviceSyncSecret, JoiningWorkspace, KeyError, KeyVault, ReceivedChanges, StoreError,
+    SyncChanges, SyncKeys, SyncPacketError, SyncVersions, Workspace, WorkspaceId,
 };
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
@@ -37,6 +37,20 @@ pub struct SyncConfig {
     /// network (mDNS). Off, it only connects to the devices given to
     /// [`SyncService::connect`]: the tests do so.
     pub local_network: bool,
+    /// What this device does with the devices it connects to.
+    pub role: SyncRole,
+}
+
+/// What a device does with the devices of its workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncRole {
+    /// It holds the workspace `0`: it tells each device which one, then
+    /// exchanges changes with it.
+    Member(WorkspaceId),
+    /// It has only the recovery phrase, and looks for a device of the
+    /// workspace to learn its id ([`SyncEvent::WorkspaceFound`]); it
+    /// exchanges nothing (ADR 0086).
+    Joining,
 }
 
 impl SyncConfig {
@@ -68,7 +82,25 @@ impl SyncConfig {
             keys,
             device_secret,
             local_network,
+            role: SyncRole::Member(source.workspace_id()),
         }))
+    }
+
+    /// The configuration of a device joining with the recovery phrase
+    /// (ADR 0086): the keys the phrase gives, and a secret drawn for the
+    /// search only. Once the workspace is made, it syncs with the
+    /// configuration [`SyncConfig::for_workspace`] gives.
+    ///
+    /// # Errors
+    ///
+    /// If the system can't give random bytes.
+    pub fn for_joining(joining: &JoiningWorkspace, local_network: bool) -> Result<Self, KeyError> {
+        Ok(SyncConfig {
+            keys: joining.sync_keys(),
+            device_secret: DeviceSyncSecret::generate()?,
+            local_network,
+            role: SyncRole::Joining,
+        })
     }
 }
 
@@ -205,6 +237,15 @@ pub enum SyncEvent {
     Connected(DeviceId),
     /// The connection with a device ended.
     Disconnected(DeviceId),
+    /// A device of the workspace proved it holds the key and told which
+    /// workspace it is ([`SyncRole::Joining`] only): make it with
+    /// [`JoiningWorkspace::create`], then sync it.
+    WorkspaceFound {
+        /// The device that told it.
+        device: DeviceId,
+        /// The workspace's id.
+        workspace_id: WorkspaceId,
+    },
     /// A device was refused (see [`Refusal`]).
     Refused {
         /// The device.
@@ -226,6 +267,7 @@ enum Command {
 pub(crate) struct Shared {
     pub(crate) endpoint: Endpoint,
     pub(crate) keys: SyncKeys,
+    pub(crate) role: SyncRole,
     pub(crate) events: std_mpsc::Sender<SyncEvent>,
     /// Starts a new exchange on every connection: sent after each save.
     pub(crate) rounds: broadcast::Sender<()>,
@@ -387,6 +429,7 @@ async fn run(
     let shared = Arc::new(Shared {
         endpoint: endpoint.clone(),
         keys: config.keys.clone(),
+        role: config.role,
         events,
         rounds: broadcast::channel(16).0,
         connected: Mutex::new(HashSet::new()),

@@ -4,7 +4,7 @@
 use atelier_core::{
     KeyVault, MemoryKeyVault, OpenedFolder, SqlitePageStore, Workspace, open_workspace_folder,
 };
-use atelier_sync::{SyncConfig, SyncService};
+use atelier_sync::{SyncConfig, SyncRole, SyncService};
 
 fn new_workspace(folder: &std::path::Path, vault: &mut dyn KeyVault) -> Workspace {
     match open_workspace_folder(folder, vault).unwrap() {
@@ -67,4 +67,26 @@ fn a_workspace_in_memory_doesnt_sync() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn each_config_says_what_the_device_does() {
+    let root = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let workspace = new_workspace(&root.path().join("garden"), &mut vault);
+    let member = SyncConfig::for_workspace(&workspace, &mut vault, false)
+        .unwrap()
+        .unwrap();
+    let workspace_id = workspace.backup_source().unwrap().unwrap().workspace_id();
+    assert_eq!(member.role, SyncRole::Member(workspace_id));
+
+    let phrase = atelier_core::RecoveryPhrase::generate().unwrap();
+    let OpenedFolder::New(new) =
+        open_workspace_folder(&root.path().join("new"), &mut vault).unwrap()
+    else {
+        panic!("empty folder");
+    };
+    let joining = new.join(&phrase).unwrap();
+    let config = SyncConfig::for_joining(&joining, false).unwrap();
+    assert_eq!(config.role, SyncRole::Joining);
 }

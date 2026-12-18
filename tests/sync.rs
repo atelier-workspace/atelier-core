@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use atelier_core::{
     BackupFolder, BackupKind, DATABASE_FILE_NAME, KeyVault, MemoryKeyVault, OpenedFolder,
-    RecoveryPhrase, SyncMessage, SyncPacketError, Workspace, open_workspace_folder,
+    RecoveryPhrase, SyncMessage, SyncPacketError, Workspace, WorkspaceId, open_workspace_folder,
 };
 
 /// A new workspace in `folder`: returns it with its recovery phrase.
@@ -99,4 +99,148 @@ fn another_workspace_cant_read_the_packets() {
         SyncMessage::open(&packet, &kitchen.sync_keys().unwrap().unwrap()),
         Err(SyncPacketError::NotThisWorkspace)
     );
+}
+
+/// Sends `from` the changes `to` lacks, sealed and opened as on the
+/// network.
+fn send_changes(from: &mut Workspace, to: &mut Workspace) {
+    let from_keys = from.sync_keys().unwrap().unwrap();
+    let to_keys = to.sync_keys().unwrap().unwrap();
+    let versions = SyncMessage::Versions(to.sync_versions().unwrap())
+        .seal(&to_keys)
+        .unwrap();
+    let SyncMessage::Versions(known) = SyncMessage::open(&versions, &from_keys).unwrap() else {
+        panic!("versions were sent");
+    };
+    let changes = SyncMessage::Changes(from.changes_for(&known).unwrap())
+        .seal(&from_keys)
+        .unwrap();
+    let SyncMessage::Changes(received) = SyncMessage::open(&changes, &to_keys).unwrap() else {
+        panic!("changes were sent");
+    };
+    to.receive_changes(&received).unwrap();
+}
+
+#[test]
+fn a_computer_joining_with_the_phrase_gets_the_workspace_whole() {
+    let root = tempfile::tempdir().unwrap();
+    let mut mac_vault = MemoryKeyVault::default();
+    let (mut mac, phrase) = create(&root.path().join("mac"), &mut mac_vault);
+    mac.rename_workspace("Garden");
+    let journal = mac.create_page("Journal");
+    mac.edit_page(journal, |page| page.replace_text(1, 0..0, "Sowed tomatoes"));
+    let plans = mac.create_sub_page(journal, 1, "Plans").unwrap();
+    mac.save_changes().unwrap();
+    let workspace_id = mac.backup_source().unwrap().unwrap().workspace_id();
+
+    // The new computer has only the phrase: it proves the key with the
+    // sync keys, then learns the id from the Mac.
+    let mut linux_vault = MemoryKeyVault::default();
+    let OpenedFolder::New(new) =
+        open_workspace_folder(&root.path().join("linux"), &mut linux_vault).unwrap()
+    else {
+        panic!("the new computer's folder is empty");
+    };
+    let mut joining = new.join(&phrase).unwrap();
+    let about = SyncMessage::About(workspace_id)
+        .seal(&mac.sync_keys().unwrap().unwrap())
+        .unwrap();
+    let SyncMessage::About(told_id) = SyncMessage::open(&about, &joining.sync_keys()).unwrap()
+    else {
+        panic!("the Mac told its workspace");
+    };
+    let mut linux = joining.create(told_id, &mut linux_vault).unwrap();
+    assert!(linux.is_waiting_for_its_pages().unwrap());
+
+    send_changes(&mut mac, &mut linux);
+    assert!(!linux.is_waiting_for_its_pages().unwrap());
+    send_changes(&mut linux, &mut mac);
+    send_changes(&mut mac, &mut linux);
+
+    for workspace in [&mut mac, &mut linux] {
+        assert_eq!(workspace.name(), "Garden");
+        assert_eq!(workspace.root_documents(), [journal]);
+        assert_eq!(
+            workspace.open_page(journal).unwrap().blocks[1].text,
+            "Sowed tomatoes"
+        );
+        assert!(workspace.open_page(plans).is_some());
+    }
+    assert_eq!(mac.sync_versions().unwrap(), linux.sync_versions().unwrap());
+    // The new computer keeps the key: it opens without the phrase.
+    drop(linux);
+    assert!(matches!(
+        open_workspace_folder(&root.path().join("linux"), &mut linux_vault).unwrap(),
+        OpenedFolder::Unlocked(_)
+    ));
+}
+
+#[test]
+fn a_joined_workspace_still_waits_for_its_pages_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (_, phrase) = create(&root.path().join("mac"), &mut vault);
+    let folder = root.path().join("linux");
+    let OpenedFolder::New(new) = open_workspace_folder(&folder, &mut vault).unwrap() else {
+        panic!("empty folder");
+    };
+    drop(
+        new.join(&phrase)
+            .unwrap()
+            .create(WorkspaceId::new(), &mut vault)
+            .unwrap(),
+    );
+
+    let OpenedFolder::Unlocked(linux) = open_workspace_folder(&folder, &mut vault).unwrap() else {
+        panic!("the key is kept");
+    };
+    assert!(linux.is_waiting_for_its_pages().unwrap());
+    assert_eq!(linux.document_count(), 0);
+}
+
+#[test]
+fn a_folder_with_pages_cant_join() {
+    let root = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (_, phrase) = create(&root.path().join("mac"), &mut vault);
+    let folder = root.path().join("old");
+    std::fs::create_dir_all(&folder).unwrap();
+    // A database saved before encryption: plain, so the folder is "new".
+    drop(atelier_core::SqlitePageStore::open(&folder.join(DATABASE_FILE_NAME)).unwrap());
+    let OpenedFolder::New(new) = open_workspace_folder(&folder, &mut vault).unwrap() else {
+        panic!("a plain database opens as new");
+    };
+    assert!(new.join(&phrase).is_err());
+}
+
+#[test]
+fn the_sync_keys_dont_depend_on_the_workspace_id() {
+    let root = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (mac, phrase) = create(&root.path().join("mac"), &mut vault);
+    let OpenedFolder::New(new) =
+        open_workspace_folder(&root.path().join("linux"), &mut vault).unwrap()
+    else {
+        panic!("empty folder");
+    };
+    let joining = new.join(&phrase).unwrap();
+    let packet = SyncMessage::About(WorkspaceId::new())
+        .seal(&mac.sync_keys().unwrap().unwrap())
+        .unwrap();
+    assert!(SyncMessage::open(&packet, &joining.sync_keys()).is_ok());
+}
+
+#[test]
+fn giving_up_joining_leaves_the_folder_ready_for_a_new_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (_, phrase) = create(&root.path().join("mac"), &mut vault);
+    let folder = root.path().join("linux");
+    let OpenedFolder::New(new) = open_workspace_folder(&folder, &mut vault).unwrap() else {
+        panic!("empty folder");
+    };
+    let mut new = new.join(&phrase).unwrap().give_up().unwrap();
+    assert_ne!(new.phrase().to_text(), phrase.to_text());
+    let workspace = new.create(&mut vault).unwrap();
+    assert!(!workspace.is_waiting_for_its_pages().unwrap());
 }

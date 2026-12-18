@@ -357,6 +357,17 @@ pub trait PageStore {
         Ok(None)
     }
 
+    /// Whether the workspace was joined from another device and waits for
+    /// its pages (ADR 0086). The default store never does.
+    fn is_waiting_for_its_pages(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Marks the workspace as waiting for its pages, or not any more.
+    fn set_waiting_for_its_pages(&mut self, _waiting: bool) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Deletes every asset but `kept`, and returns how many went.
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError>;
 
