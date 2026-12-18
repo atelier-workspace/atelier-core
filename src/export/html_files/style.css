@@ -250,6 +250,7 @@ ul.tree li { padding: 0; }
 ul.tree a { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; text-decoration: none; }
 ul.tree a:hover { background: var(--hover); }
 ul.tree .doc-icon { width: 22px; text-align: center; }
+ul.tree .kind { margin-left: auto; font-size: 13px; color: var(--muted); }
 
 /* Print: no bar, every toggle open, every view shown under its name. */
 @media print {

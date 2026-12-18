@@ -290,9 +290,13 @@ fn an_html_export_is_a_site_with_an_index() {
         "{dune}"
     );
     let index = read(folder.path(), "index.html");
-    assert!(index.contains("<a href=\"Books/Dune.html\"><span class=\"doc-icon\"></span>Dune</a>"));
+    assert!(index.contains(
+        "<a href=\"Books/Dune.html\"><span class=\"doc-icon\"></span>Dune<span class=\"kind\">Page</span></a>"
+    ));
+    assert!(index.contains("Books<span class=\"kind\">Database</span></a>"));
+    assert!(index.contains("Ideas<span class=\"kind\">Whiteboard</span></a>"));
     assert!(
-        index.contains("Books</a>\n<ul>\n<li><a href=\"Books/Dune.html\">"),
+        index.contains("Database</span></a>\n<ul>\n<li><a href=\"Books/Dune.html\">"),
         "a database's rows are listed under it: {index}"
     );
     assert!(read(folder.path(), "Ideas.html").contains("class=\"card\""));
