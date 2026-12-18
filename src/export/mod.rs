@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::block::{Block, BlockKind};
+use crate::database::{View, ViewLayout};
 use crate::ids::{AssetId, DocumentId, SceneId};
 use crate::page::{PageCover, PageIcon};
 use crate::whiteboard::ElementKind;
@@ -365,6 +366,36 @@ impl ExportJob {
                     }
                     _ => {}
                 }
+            }
+        }
+        // A web page draws the cards of its galleries with their rows'
+        // covers: those of the rows of each database it shows in a
+        // gallery.
+        if self.format == ExportFormat::Html {
+            let has_gallery =
+                |views: &[View]| views.iter().any(|view| view.layout == ViewLayout::Gallery);
+            let mut galleries: Vec<DocumentId> = content
+                .blocks()
+                .iter()
+                .filter_map(|block| match block.kind {
+                    BlockKind::DatabaseView { database } if has_gallery(&block.views) => {
+                        Some(database)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let DocumentContent::Database { id, database, .. } = content
+                && has_gallery(database.views())
+            {
+                galleries.push(*id);
+            }
+            for database in galleries {
+                let rows = workspace
+                    .open_database(database)
+                    .map(|database| database.source().rows().to_vec())
+                    .unwrap_or_default();
+                let covers = rows.iter().filter_map(|row| workspace.info(*row)?.cover);
+                attachments.extend(covers.map(|cover| (cover, None)));
             }
         }
         mentioned.extend(content.linked_documents());

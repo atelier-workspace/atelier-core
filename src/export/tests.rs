@@ -382,6 +382,52 @@ fn an_html_view_block_draws_its_views_as_tabs() {
 }
 
 #[test]
+fn an_html_gallery_card_shows_its_row_s_cover() {
+    let mut sample = sample_workspace();
+    let image = sample.workspace.add_image(IMAGE.to_vec()).unwrap();
+    sample.workspace.edit_page(sample.dune, |page| {
+        page.cover = Some(PageCover::centered(image));
+    });
+    let (_, block) = sample
+        .workspace
+        .create_database_view(
+            sample.temples,
+            1,
+            ViewSource::Existing {
+                database: sample.books,
+                start: crate::workspace::ViewStart::NewView,
+            },
+        )
+        .unwrap();
+    let owner = crate::workspace::ViewsOwner::Block {
+        page: sample.temples,
+        block,
+        database: sample.books,
+    };
+    sample
+        .workspace
+        .edit_views(owner, |views| {
+            views.add_view("Covers", crate::database::ViewLayout::Gallery);
+            Ok(())
+        })
+        .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.temples],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let temples = read(folder.path(), "Temples.html");
+    assert!(
+        temples
+            .contains("<div class=\"view-card\"><div class=\"card-cover\"><img src=\"attachments/"),
+        "the cover is written even though the row's page isn't exported: {temples}"
+    );
+    check_links(folder.path());
+}
+
+#[test]
 fn an_html_cover_is_a_band_showing_its_saved_part() {
     let mut sample = sample_workspace();
     let image = sample.workspace.add_image(IMAGE.to_vec()).unwrap();
