@@ -11,7 +11,7 @@ mod blocks;
 mod values;
 mod views;
 
-use crate::block::{Block, INLINE_OBJECT_CHARACTER, TextStyle};
+use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextStyle};
 use crate::database::{Database, PagePropertiesValues};
 use crate::ids::DocumentId;
 use crate::markdown::styled_text_with;
@@ -41,6 +41,15 @@ pub(super) fn document(
     content: &DocumentContent,
     links: &FileLinks,
 ) -> String {
+    // The databases the page's view blocks show, loaded with their rows'
+    // values, so their views can be drawn.
+    if let DocumentContent::Page { page, .. } = content {
+        for block in &page.blocks {
+            if let BlockKind::DatabaseView { database } = block.kind {
+                workspace.open_database(database);
+            }
+        }
+    }
     let workspace: &Workspace = workspace;
     let document = plan
         .documents
@@ -68,7 +77,11 @@ pub(super) fn document(
             if let Some(database) = database {
                 body.push_str(&properties_list(database, &page.properties));
             }
-            let context = BlockContext { workspace, links };
+            let context = BlockContext {
+                workspace,
+                plan,
+                links,
+            };
             body.push_str(&blocks::blocks_html(
                 page.blocks.get(1..).unwrap_or_default(),
                 &context,
@@ -90,7 +103,13 @@ pub(super) fn document(
                 plan,
                 links,
             };
-            body.push_str(&database_table(&context, *id, database));
+            body.push_str(&views::views_html(
+                &context,
+                *id,
+                database,
+                database.views(),
+                "views",
+            ));
         }
         DocumentContent::Whiteboard(whiteboard) => {
             body.push_str(&icon(whiteboard.icon.as_ref()));
@@ -248,7 +267,7 @@ pub(super) fn icon_text(icon: Option<&PageIcon>) -> String {
 }
 
 /// An emoji icon and a space, to write before a title.
-fn icon_prefix(icon: Option<&PageIcon>) -> String {
+pub(super) fn icon_prefix(icon: Option<&PageIcon>) -> String {
     match icon {
         Some(PageIcon::Emoji(emoji)) => format!("{} ", escape(emoji)),
         _ => String::new(),
@@ -299,18 +318,6 @@ fn properties_list(database: &Database, values: &PagePropertiesValues) -> String
     } else {
         format!("<dl class=\"properties\">\n{rows}</dl>\n")
     }
-}
-
-/// A database's own page: its first view as a table, and how many rows
-/// it shows.
-fn database_table(context: &ViewContext, database_id: DocumentId, database: &Database) -> String {
-    let view = database.views().first();
-    let row_count = views::rows_of(context, database_id, database, view).len();
-    format!(
-        "{}{}",
-        views::table_view(context, database_id, database, view),
-        views::view_footer(context, database_id, row_count)
-    )
 }
 
 /// The rows of a simple table, its heading in `<th>` cells.

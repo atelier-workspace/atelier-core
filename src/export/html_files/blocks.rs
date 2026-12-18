@@ -17,13 +17,18 @@
 use crate::block::{Block, BlockFont, BlockKind, EmbedAlign};
 use crate::workspace::Workspace;
 
+use super::views::{ViewContext, views_html};
 use super::{escape, file_size, inline_text, page_link, text_table_rows};
 use crate::export::FileLinks;
+use crate::export::plan::ExportPlan;
+use crate::ids::DocumentId;
 
 /// What every block needs to be written: the workspace (for the icons of
-/// the documents it shows) and the links of the file being written.
+/// the documents it shows and the rows of its views), the export's plan
+/// (where each row's page is) and the links of the file being written.
 pub(super) struct BlockContext<'export> {
     pub(super) workspace: &'export Workspace,
+    pub(super) plan: &'export ExportPlan,
     pub(super) links: &'export FileLinks,
 }
 
@@ -217,10 +222,7 @@ fn block_html(block: &Block, children: &[Block], context: &BlockContext) -> Stri
             "<p class=\"sub-page\">{}</p>",
             page_link(context.workspace, links, *page)
         ),
-        BlockKind::DatabaseView { database } => format!(
-            "<p class=\"sub-page\">{}</p>",
-            page_link(context.workspace, links, *database)
-        ),
+        BlockKind::DatabaseView { database } => database_view(block, *database, context),
         BlockKind::WhiteboardEmbed { whiteboard, .. } => format!(
             "<p class=\"sub-page\">{}</p>",
             page_link(context.workspace, links, *whiteboard)
@@ -258,6 +260,39 @@ fn block_html(block: &Block, children: &[Block], context: &BlockContext) -> Stri
         return format!("{element}\n");
     }
     format!("{element}{}\n", children_html(children, context))
+}
+
+/// A database view block: the database's name when the block shows it,
+/// then its views. Only a link when the database can't be read.
+fn database_view(block: &Block, database_id: DocumentId, context: &BlockContext) -> String {
+    let name = page_link(context.workspace, context.links, database_id);
+    let Some(database) = context.workspace.database(database_id) else {
+        return format!("<p class=\"sub-page\">{name}</p>");
+    };
+    let view_context = ViewContext {
+        workspace: context.workspace,
+        plan: context.plan,
+        links: context.links,
+    };
+    let heading = if block
+        .views
+        .first()
+        .is_some_and(|view| view.shows_database_name)
+    {
+        format!("<h3 class=\"database-name\">{name}</h3>\n")
+    } else {
+        String::new()
+    };
+    format!(
+        "<section class=\"database-view\">\n{heading}{}</section>",
+        views_html(
+            &view_context,
+            database_id,
+            database,
+            &block.views,
+            &format!("views-{}", block.id.0.simple())
+        )
+    )
 }
 
 /// Whether a block holds its children in a `<details>`.
@@ -351,6 +386,7 @@ mod tests {
 
     fn render(blocks: &[Block]) -> String {
         let workspace = Workspace::new();
+        let plan = ExportPlan::new(&workspace, &[]);
         let links = FileLinks {
             file: "Page.html".to_string(),
             extension: "html",
@@ -362,6 +398,7 @@ mod tests {
             blocks,
             &BlockContext {
                 workspace: &workspace,
+                plan: &plan,
                 links: &links,
             },
         )
