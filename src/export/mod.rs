@@ -444,7 +444,11 @@ impl ExportJob {
         let name = match file_name {
             Some(name) if !name.trim().is_empty() => name,
             _ => {
-                let short_id = &asset.0.simple().to_string()[..8];
+                // An id starts with the time it was made: images added
+                // together would share its start, so the name takes its
+                // random end.
+                let id = asset.0.simple().to_string();
+                let short_id = &id[id.len() - 8..];
                 let extension = match ImageKind::of(&bytes) {
                     Some(ImageKind::Png) => "png",
                     Some(ImageKind::Jpeg) => "jpg",
