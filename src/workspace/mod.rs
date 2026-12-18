@@ -78,6 +78,7 @@ pub use database_views::{DataSourceState, ViewSource, ViewStart, ViewsOwner};
 pub use history::{Actor, EditKind, PageCaret};
 pub use importing::{
     ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes, ReportedNote,
+    WebCover,
 };
 pub use invariants::WorkspaceError;
 pub use moving::{MANY_ROWS_TO_COPY, PagePlace};

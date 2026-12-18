@@ -56,7 +56,9 @@ pub use note::ImportedNote;
 pub(crate) use note::add_imported_note;
 pub(crate) use object_bundle::ObjectBundleReader;
 pub(crate) use page_content::COMMENTS_NOTE;
-pub use page_content::{ImportedBlock, ImportedIcon, ImportedPage, read_page_content};
+pub use page_content::{
+    ImportedBlock, ImportedCover, ImportedIcon, ImportedPage, read_page_content,
+};
 pub use page_export::read_page_export;
 pub(crate) use reader::{ImportReader, ImportedWhiteboard};
 pub(crate) use workspace_backup::WorkspaceBackupReader;

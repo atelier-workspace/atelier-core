@@ -25,7 +25,7 @@ use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyl
 use crate::dates::{CalendarDate, TimeOfDay};
 use crate::ids::DocumentId;
 use crate::markdown::plain_text_of_cell;
-use crate::page::check_image_address;
+use crate::page::{COVER_POSITION_MAX, check_image_address};
 use crate::text_table::TextTable;
 
 /// The content of one page of an export, ready for the writer.
@@ -35,13 +35,36 @@ pub struct ImportedPage {
     pub title: String,
     /// Its icon, if it has one.
     pub icon: Option<ImportedIcon>,
-    /// The path of its cover image in the export, if it has one, or its
-    /// `https` address when the other app kept it on the web.
-    pub cover: Option<String>,
+    /// Its cover image, if it has one.
+    pub cover: Option<ImportedCover>,
     /// Its blocks, in order, the title left out.
     pub blocks: Vec<ImportedBlock>,
     /// What was converted or left out, for the report, each sentence once.
     pub notes: Vec<ImportedNote>,
+}
+
+/// The cover of an imported page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedCover {
+    /// The path of its image in the export, or its `https` address when
+    /// the other app kept it on the web. A path may be missing from the
+    /// export: the writer reports it.
+    pub source: String,
+    /// Which part of the image's height the cover's frame shows, as in
+    /// [`PageCover`](crate::page::PageCover): 0 is the top,
+    /// [`COVER_POSITION_MAX`] the bottom.
+    pub vertical_position: u8,
+}
+
+impl ImportedCover {
+    /// A cover showing the middle of the image's height, for formats that
+    /// don't say which part shows.
+    pub fn centered(source: String) -> Self {
+        Self {
+            source,
+            vertical_position: COVER_POSITION_MAX / 2,
+        }
+    }
 }
 
 /// The icon of an imported page.
@@ -132,6 +155,34 @@ pub fn read_page_content(
     Ok(reader.page)
 }
 
+/// The part of a cover's height its frame shows, from the
+/// `object-position` of its style (`center 22.18%`: the second value is the
+/// height's); the middle when the style doesn't say.
+fn cover_position(style: Option<&str>) -> u8 {
+    let middle = COVER_POSITION_MAX / 2;
+    let Some(position) = style.and_then(|style| {
+        style.split(';').find_map(|declaration| {
+            let (name, value) = declaration.split_once(':')?;
+            (name.trim() == "object-position").then(|| value.trim())
+        })
+    }) else {
+        return middle;
+    };
+    match position.split_whitespace().nth(1) {
+        Some("top") => 0,
+        Some("bottom") => COVER_POSITION_MAX,
+        Some(height) => height
+            .strip_suffix('%')
+            .and_then(|percent| percent.parse::<f32>().ok())
+            .filter(|percent| percent.is_finite())
+            .map_or(middle, |percent| {
+                // Clamped first, so the cast can't overflow.
+                percent.clamp(0.0, f32::from(COVER_POSITION_MAX)).round() as u8
+            }),
+        None => middle,
+    }
+}
+
 /// Reads one page's HTML into an [`ImportedPage`].
 struct PageReader<'reading> {
     export: &'reading ExportFiles,
@@ -153,10 +204,15 @@ impl PageReader<'_> {
             } else if has_class(element, "page-title") {
                 self.page.title = text_of(element).trim().to_string();
             } else if tag == "img" && has_class(element, "page-cover-image") {
-                self.page.cover = element.value().attr("src").and_then(|source| {
-                    self.file_in_export(source)
-                        .or_else(|| check_image_address(source).ok())
-                });
+                let vertical_position = cover_position(element.value().attr("style"));
+                self.page.cover = element
+                    .value()
+                    .attr("src")
+                    .and_then(|source| self.cover_source(source))
+                    .map(|source| ImportedCover {
+                        source,
+                        vertical_position,
+                    });
             } else if has_class(element, "page-description") {
                 let (text, marks) = self.inline_content(element, BlockKind::Paragraph);
                 if !text.trim().is_empty() {
@@ -690,6 +746,16 @@ impl PageReader<'_> {
         self.export.contains(&path).then_some(path)
     }
 
+    /// Where the cover's image is: its checked web address, or its path in
+    /// the export, kept even when the export left the file out so that the
+    /// writer can say so.
+    fn cover_source(&self, link: &str) -> Option<String> {
+        if is_web_address(link) {
+            return check_image_address(link).ok();
+        }
+        Some(resolve(self.folder, &percent_decode(link)))
+    }
+
     /// The workspace id of the imported document with this source id
     /// (written with or without dashes).
     fn document_with_id(&self, id: &str) -> Option<DocumentId> {
@@ -877,6 +943,28 @@ mod tests {
 
     const NOTES: &str = "0123456789abcdef0123456789abcdef";
     const KYOTO: &str = "11111111111111111111111111111111";
+
+    #[test]
+    fn a_cover_position_reads_the_height_of_its_object_position() {
+        assert_eq!(cover_position(Some("object-position:center 22.18%")), 22);
+        assert_eq!(
+            cover_position(Some("width: 1px; object-position: 50% 80%")),
+            80
+        );
+        assert_eq!(cover_position(Some("object-position:center top")), 0);
+        assert_eq!(cover_position(Some("object-position:center bottom")), 100);
+        assert_eq!(cover_position(Some("object-position:center 250%")), 100);
+        assert_eq!(cover_position(Some("object-position:center -4%")), 0);
+    }
+
+    #[test]
+    fn a_cover_position_is_the_middle_when_the_style_does_not_say() {
+        assert_eq!(cover_position(None), 50);
+        assert_eq!(cover_position(Some("max-height: 30vh")), 50);
+        assert_eq!(cover_position(Some("object-position:center")), 50);
+        assert_eq!(cover_position(Some("object-position:center NaN%")), 50);
+        assert_eq!(cover_position(Some("object-position:center 12px")), 50);
+    }
 
     /// Reads a page "Notes" whose body is `body`, next to a sub-page
     /// "Kyoto" and a file `Notes/photo 1.png`.

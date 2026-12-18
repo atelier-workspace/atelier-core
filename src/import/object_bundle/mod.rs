@@ -38,8 +38,8 @@ use self::blocks::PageReading;
 use self::database::{Dictionary, Surroundings};
 use self::markup::text_of;
 use super::{
-    ExportFiles, ImportError, ImportReader, ImportedDatabase, ImportedDocument, ImportedIcon,
-    ImportedKind, ImportedPage, ImportedTree,
+    ExportFiles, ImportError, ImportReader, ImportedCover, ImportedDatabase, ImportedDocument,
+    ImportedIcon, ImportedKind, ImportedPage, ImportedTree,
 };
 use crate::ids::DocumentId;
 
@@ -375,7 +375,8 @@ impl ImportReader for ObjectBundleReader {
             .files
             .get(text_of(&object["cover"]["file"]))
             .filter(|path| reading.export.contains(path))
-            .cloned();
+            .cloned()
+            .map(ImportedCover::centered);
         if cover.is_none() && !object["cover"].is_null() {
             reading.note_page("a cover that isn't an image of the export was left out");
         }

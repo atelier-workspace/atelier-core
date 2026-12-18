@@ -28,8 +28,8 @@ use serde_json::Value;
 
 use self::database::{DatabaseFile, Surroundings};
 use super::{
-    ExportFiles, ImportError, ImportReader, ImportedBlock, ImportedDatabase, ImportedDocument,
-    ImportedIcon, ImportedKind, ImportedPage, ImportedTree,
+    ExportFiles, ImportError, ImportReader, ImportedBlock, ImportedCover, ImportedDatabase,
+    ImportedDocument, ImportedIcon, ImportedKind, ImportedPage, ImportedTree,
 };
 use crate::block::{Block, BlockKind};
 use crate::ids::DocumentId;
@@ -294,7 +294,7 @@ impl ImportReader for WorkspaceBackupReader {
                     None,
                 );
             }
-            file
+            file.map(ImportedCover::centered)
         });
         Ok(ImportedPage {
             title: imported.title.clone(),

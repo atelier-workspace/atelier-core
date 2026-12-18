@@ -34,9 +34,9 @@ use crate::dates::CalendarDate;
 use crate::ids::{BlockId, DocumentId, PropertyId};
 use crate::import::{
     COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
-    ImportedColumn, ImportedDatabase, ImportedIcon, ImportedKind, ImportedLayout, ImportedPage,
-    ImportedTree, ImportedView, MarkdownFolderReader, ObjectBundleReader, WorkspaceBackupReader,
-    closest_symbol,
+    ImportedColumn, ImportedCover, ImportedDatabase, ImportedIcon, ImportedKind, ImportedLayout,
+    ImportedPage, ImportedTree, ImportedView, MarkdownFolderReader, ObjectBundleReader,
+    WorkspaceBackupReader, closest_symbol,
 };
 use crate::page::check_image_address;
 use crate::page::{Page, PageCover, PageIcon};
@@ -56,11 +56,23 @@ pub struct ImportReport {
     /// counted in [`ImportReport::created`]; `None` when there was nothing
     /// to report.
     pub report_page: Option<DocumentId>,
-    /// Documents whose cover the other app kept on the web: each with the
-    /// image's address. The core never goes to the web, so the app fetches
-    /// them once the import is done, as for a cover chosen by its link
-    /// (ADR 0080).
-    pub web_covers: Vec<(DocumentId, String)>,
+    /// Documents whose cover the other app kept on the web. The core never
+    /// goes to the web, so the app fetches them once the import is done, as
+    /// for a cover chosen by its link (ADR 0080).
+    pub web_covers: Vec<WebCover>,
+}
+
+/// A cover an import left on the web, for the app to fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebCover {
+    /// The imported document it covers.
+    pub document: DocumentId,
+    /// The image's `https` address, checked by
+    /// [`check_image_address`](crate::page::check_image_address).
+    pub address: String,
+    /// Which part of the image's height shows, as in
+    /// [`PageCover::Image`]: the framing the other app kept.
+    pub vertical_position: u8,
 }
 
 /// The conversions made on one imported page.
@@ -462,8 +474,8 @@ impl ImportWriter {
         if let Ok(content) = &content {
             database.icon = page_icon(content, &mut notes);
             database.cover = page_cover(workspace, export, content, &mut notes);
-            if let Some(address) = web_cover(content) {
-                self.report.web_covers.push((database.id, address));
+            if let Some(cover) = web_cover(database.id, content) {
+                self.report.web_covers.push(cover);
             }
             // Its other notes are about blocks, which a database has none of.
             if content
@@ -678,8 +690,8 @@ impl ImportWriter {
         let mut on_page = Vec::new();
         page.icon = page_icon(&content, &mut on_page);
         page.cover = page_cover(workspace, export, &content, &mut on_page);
-        if let Some(address) = web_cover(&content) {
-            self.report.web_covers.push((page.id, address));
+        if let Some(cover) = web_cover(page.id, &content) {
+            self.report.web_covers.push(cover);
         }
         if let Some((database_index, row)) = row {
             self.set_values(database_index, &row.values, &mut page, &mut on_page);
@@ -1073,29 +1085,47 @@ fn page_cover(
     content: &ImportedPage,
     notes: &mut Vec<String>,
 ) -> Option<PageCover> {
-    let path = content.cover.as_ref()?;
+    let cover = content.cover.as_ref()?;
     // A cover on the web is fetched by the app afterwards (`web_cover`).
-    if web_cover(content).is_some() {
+    if is_on_the_web(cover) {
+        return None;
+    }
+    if !export.contains(&cover.source) {
+        note(notes, "its cover isn't in the export");
         return None;
     }
     let image = export
-        .read(path)
+        .read(&cover.source)
         .ok()
         .and_then(|bytes| workspace.save_image_now(bytes).ok());
     if image.is_none() {
         note(notes, "its cover couldn't be added");
     }
-    image.map(PageCover::centered)
+    image.map(|image| PageCover::Image {
+        image,
+        vertical_position: cover.vertical_position,
+    })
 }
 
-/// The address of the page's cover when the other app kept it on the web
-/// (readers give an `https` address instead of a path of the export).
-fn web_cover(content: &ImportedPage) -> Option<String> {
+/// The page's cover when the other app kept it on the web (readers give
+/// an `https` address instead of a path of the export), for `document`.
+fn web_cover(document: DocumentId, content: &ImportedPage) -> Option<WebCover> {
     let cover = content.cover.as_ref()?;
-    cover
-        .starts_with("https://")
-        .then(|| check_image_address(cover).ok())
-        .flatten()
+    if !is_on_the_web(cover) {
+        return None;
+    }
+    let address = check_image_address(&cover.source).ok()?;
+    Some(WebCover {
+        document,
+        address,
+        vertical_position: cover.vertical_position,
+    })
+}
+
+/// Whether the reader gave the cover's web address rather than a path of
+/// the export.
+fn is_on_the_web(cover: &ImportedCover) -> bool {
+    cover.source.starts_with("https://")
 }
 
 /// Whether a file's name says it is an image Atelier shows.
@@ -1155,6 +1185,7 @@ mod tests {
     use super::*;
     use crate::database::{MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, Sort, SortDirection};
     use crate::import::ImportedDocument;
+    use crate::page::COVER_POSITION_MAX;
     use crate::test_support::zip_of;
 
     const NOTES: &str = "0123456789abcdef0123456789abcdef";
@@ -1261,10 +1292,76 @@ mod tests {
         let page = report.created[0];
         assert_eq!(
             report.web_covers,
-            [(page, "https://images.example.com/sky.jpg".to_string())]
+            [WebCover {
+                document: page,
+                address: "https://images.example.com/sky.jpg".to_string(),
+                vertical_position: COVER_POSITION_MAX / 2,
+            }]
         );
         assert_eq!(workspace.page(page).unwrap().cover, None, "fetched later");
         assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    /// Imports one page whose header is `header` (its cover), with the
+    /// export's other `files`.
+    fn import_page_with_header(
+        workspace: &mut Workspace,
+        header: &str,
+        files: &[(&str, &[u8])],
+    ) -> ImportReport {
+        let notes = format!("Notes {NOTES}.html");
+        let html = format!(
+            r#"<article><header>{header}<h1 class="page-title">Notes</h1></header><div class="page-body"></div></article>"#
+        );
+        let mut entries = vec![(notes.as_str(), html.as_bytes())];
+        entries.extend_from_slice(files);
+        let mut export = ExportFiles::new();
+        export
+            .add_zip_bytes(zip_of(&entries), "export.zip")
+            .unwrap();
+        ImportJob::new(export, ImportDestination::TopLevel)
+            .unwrap()
+            .finish(workspace)
+    }
+
+    #[test]
+    fn a_cover_of_the_export_keeps_the_part_of_the_image_it_showed() {
+        let mut workspace = Workspace::new();
+        let report = import_page_with_header(
+            &mut workspace,
+            r#"<img class="page-cover-image" src="Notes/sky.png" style="object-position:center 22.18%"/>"#,
+            &[("Notes/sky.png", b"\x89PNG\r\n\x1a\n sky pixels")],
+        );
+        let cover = workspace.page(report.created[0]).unwrap().cover.unwrap();
+        assert_eq!(cover.vertical_position(), Some(22));
+    }
+
+    #[test]
+    fn a_cover_on_the_web_keeps_the_part_of_the_image_it_showed() {
+        let mut workspace = Workspace::new();
+        let report = import_page_with_header(
+            &mut workspace,
+            r#"<img class="page-cover-image" src="https://images.example.com/sky.jpg" style="object-position:center 75%"/>"#,
+            &[],
+        );
+        assert_eq!(report.web_covers[0].vertical_position, 75);
+    }
+
+    #[test]
+    fn a_cover_missing_from_the_export_is_reported() {
+        let mut workspace = Workspace::new();
+        let report = import_page_with_header(
+            &mut workspace,
+            r#"<img class="page-cover-image" src="Notes/forgotten.jpg"/>"#,
+            &[],
+        );
+        assert_eq!(workspace.page(report.created[0]).unwrap().cover, None);
+        let messages: Vec<&str> = report.pages[0]
+            .notes
+            .iter()
+            .map(|note| note.message.as_str())
+            .collect();
+        assert_eq!(messages, ["its cover isn't in the export"]);
     }
 
     #[test]
