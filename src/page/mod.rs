@@ -46,6 +46,7 @@ pub use styles::is_openable_address;
 use serde::{Deserialize, Serialize};
 
 use crate::block::{Block, BlockKind};
+use crate::caret::Caret;
 use crate::database::{Database, PagePropertiesValues};
 use crate::ids::DocumentId;
 
@@ -175,11 +176,40 @@ impl Page {
         }
         numbered_siblings_above + 1
     }
+
+    /// `caret` brought back inside the page: on its last block if it was
+    /// past it, at the end of its block's text if it was past it, and on
+    /// a character boundary. Used when the page changed under the cursor
+    /// (changes received from another device).
+    pub fn caret_within(&self, caret: Caret) -> Caret {
+        let block = caret.block.min(self.blocks.len() - 1);
+        let text = &self.blocks[block].text;
+        let mut offset = caret.offset.min(text.len());
+        while !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        Caret::new(block, offset)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_caret_past_the_page_comes_back_inside() {
+        let page = Page::new("Garden");
+        assert_eq!(page.caret_within(Caret::new(5, 3)), Caret::new(1, 0));
+        assert_eq!(page.caret_within(Caret::new(0, 40)), Caret::new(0, 6));
+        assert_eq!(page.caret_within(Caret::new(0, 2)), Caret::new(0, 2));
+    }
+
+    #[test]
+    fn a_caret_inside_a_character_moves_to_its_start() {
+        let page = Page::from_blocks(vec![Block::new(BlockKind::Title, "Thé")]);
+        // "é" takes bytes 2 and 3.
+        assert_eq!(page.caret_within(Caret::new(0, 3)), Caret::new(0, 2));
+    }
     use crate::test_support::page_with;
 
     #[test]

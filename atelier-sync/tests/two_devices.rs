@@ -5,7 +5,8 @@
 use std::time::{Duration, Instant};
 
 use atelier_core::{
-    DocumentId, KEY_LENGTH, SqlitePageStore, SyncKeys, Workspace, WorkspaceId, WorkspaceKey,
+    DeviceSyncSecret, DocumentId, KEY_LENGTH, SqlitePageStore, SyncKeys, Workspace, WorkspaceId,
+    WorkspaceKey,
 };
 use atelier_sync::{Refusal, SyncConfig, SyncEvent, SyncService};
 
@@ -37,7 +38,7 @@ fn device_on(
     let keys = SyncKeys::new(&key, workspace_id);
     let service = SyncService::start(SyncConfig {
         keys,
-        device_secret: [secret_byte; 32],
+        device_secret: DeviceSyncSecret::from_bytes(&[secret_byte; 32]).unwrap(),
         local_network,
     })
     .unwrap();
@@ -106,6 +107,15 @@ fn what_one_device_saves_reaches_the_other() {
     until(&mut mac, &mut tablet, |mac, _| {
         text_of(&mut mac.workspace, journal).as_deref() == Some("Sowed tomatoes and basil")
     });
+
+    // Quitting stops the service: it must not hold the app back.
+    let stopping = Instant::now();
+    drop(mac.service);
+    assert!(
+        stopping.elapsed() < Duration::from_secs(1),
+        "stopping took {:?}",
+        stopping.elapsed()
+    );
 }
 
 #[test]
