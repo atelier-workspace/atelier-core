@@ -22,9 +22,12 @@
 use crate::block::Block;
 use crate::database::{Database, PropertyType, PropertyValue};
 use crate::dates::CalendarDate;
-use crate::ids::DocumentId;
-use crate::markdown::{MarkdownLinks, ObjectLine, blocks_to_markdown_with};
+use crate::ids::{DocumentId, SceneId};
+use crate::markdown::{
+    MarkdownLinks, ObjectLine, blocks_to_markdown_with, table_cell, table_lines,
+};
 use crate::page::{PageCover, PageIcon};
+use crate::whiteboard::{ElementKind, Whiteboard, WhiteboardElement};
 use crate::workspace::Workspace;
 
 use super::base_file;
@@ -62,20 +65,7 @@ pub(super) fn document(
         } => database_page(workspace, plan, *id, title, icon.as_ref(), database, links),
         DocumentContent::Whiteboard(whiteboard) => {
             let mut lines = vec![heading(&whiteboard.title)];
-            let mut cards: Vec<_> = whiteboard.cards.iter().collect();
-            cards.sort_by(|first, second| {
-                (first.position.y, first.position.x)
-                    .partial_cmp(&(second.position.y, second.position.x))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            if !cards.is_empty() {
-                lines.push(String::new());
-            }
-            for card in cards {
-                if let Some(document) = card.document() {
-                    lines.push(format!("- {}", document_link(links, document)));
-                }
-            }
+            lines.extend(board_lines(whiteboard, links));
             let mut front_matter = FrontMatter::default();
             front_matter.icon(whiteboard.icon.as_ref());
             format!("{}{}\n", front_matter.finish(), lines.join("\n"))
@@ -238,6 +228,75 @@ fn heading(title: &str) -> String {
     format!("# {title}")
 }
 
+/// What a whiteboard holds, in reading order (from the top, then from the
+/// left): its documents as a list, then everything with text, its images
+/// and its files, then the documents its arrows join. Markdown can't hold
+/// the drawing itself: strokes, and shapes without text, are left out (the
+/// HTML export draws them).
+fn board_lines(whiteboard: &Whiteboard, links: &FileLinks) -> Vec<String> {
+    let mut elements: Vec<_> = whiteboard.elements.iter().collect();
+    elements.sort_by(|first, second| {
+        let place = |element: &WhiteboardElement| (element.frame.origin.y, element.frame.origin.x);
+        place(first)
+            .partial_cmp(&place(second))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let documents: Vec<String> = elements
+        .iter()
+        .filter_map(|element| element.shown_document())
+        .map(|document| format!("- {}", document_link(links, document)))
+        .collect();
+    let mut lines = Vec::new();
+    if !documents.is_empty() {
+        lines.push(String::new());
+        lines.extend(documents);
+    }
+    for element in &elements {
+        let text = match &element.kind {
+            ElementKind::Section { title, .. } if !title.trim().is_empty() => {
+                format!("## {title}")
+            }
+            ElementKind::Shape(_) | ElementKind::Text(_) => {
+                element.text().unwrap_or_default().trim().to_string()
+            }
+            ElementKind::Table(table) => table_lines(table).join("\n"),
+            ElementKind::Image { image } => links
+                .attachment(*image)
+                .map(|link| format!("![]({link})"))
+                .unwrap_or_default(),
+            ElementKind::File { file, name, .. } => match links.attachment(*file) {
+                Some(link) => format!("[{}]({link})", link_text(name)),
+                None => link_text(name),
+            },
+            _ => String::new(),
+        };
+        if !text.is_empty() {
+            lines.extend([String::new(), text]);
+        }
+    }
+    let connections = whiteboard.document_connections();
+    if !connections.is_empty() {
+        lines.push(String::new());
+    }
+    for connection in connections {
+        let arrow = if connection.goes_both_ways {
+            "↔"
+        } else {
+            "→"
+        };
+        let label = match connection.label.trim() {
+            "" => String::new(),
+            label => format!(": {label}"),
+        };
+        lines.push(format!(
+            "- {} {arrow} {}{label}",
+            document_link(links, connection.from),
+            document_link(links, connection.to)
+        ));
+    }
+    lines
+}
+
 /// A link to `document` (`[Title](path.md)`), or its title alone when it
 /// isn't exported.
 fn document_link(links: &FileLinks, document: DocumentId) -> String {
@@ -270,11 +329,6 @@ fn link_text(text: &str) -> String {
     escaped
 }
 
-/// A table cell: `|` escaped, line breaks as `<br>`.
-fn table_cell(text: &str) -> String {
-    text.replace('|', "\\|").replace('\n', "<br>")
-}
-
 /// How an export writes mentions and the blocks that show other things.
 struct ExportLinks<'links> {
     links: &'links FileLinks,
@@ -288,16 +342,36 @@ impl MarkdownLinks for ExportLinks<'_> {
         }
     }
 
+    fn scene(&self, whiteboard: DocumentId, scene: SceneId) -> String {
+        let (title, link) = self.links.scene(whiteboard, scene);
+        match link {
+            Some(link) => format!("[{}]({link})", link_text(&title)),
+            None => title,
+        }
+    }
+
     fn object_line(&self, block: &Block) -> ObjectLine {
         use crate::block::BlockKind;
         match block.kind {
-            BlockKind::Page { page } | BlockKind::DatabaseView { database: page } => {
-                ObjectLine::Line(document_link(self.links, page))
-            }
+            BlockKind::Page { page }
+            | BlockKind::DatabaseView { database: page }
+            | BlockKind::WhiteboardEmbed {
+                whiteboard: page, ..
+            } => ObjectLine::Line(document_link(self.links, page)),
             BlockKind::Image { image } => match self.links.attachment(image) {
                 Some(link) => ObjectLine::Line(format!("![]({link})")),
                 None => ObjectLine::LeftOut,
             },
+            // The kept copy when there is one, else the web address.
+            BlockKind::LinkedImage { preview, full } => {
+                match full
+                    .or(preview)
+                    .and_then(|copy| self.links.attachment(copy))
+                {
+                    Some(link) => ObjectLine::Line(format!("![]({link})")),
+                    None => ObjectLine::Line(format!("![]({})", block.text)),
+                }
+            }
             BlockKind::File { file, .. } => match self.links.attachment(file) {
                 Some(link) => ObjectLine::Line(format!("[{}]({link})", link_text(&block.text))),
                 None => ObjectLine::AsText,

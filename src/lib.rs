@@ -34,14 +34,16 @@
 //! | `database` | [`Database`]: its data ([`DataSource`]: properties, [`Property`], [`PropertyType`]); the values of each page ([`PagePropertiesValues`], [`PropertyValue`]); its views ([`View`], [`ViewLayout`]); matching a page that enters a database |
 //! | `dates` | [`CalendarDate`], [`TimeOfDay`]: dates in the text, typed with `@` |
 //! | `page` | [`Page`]: creation, editing operations, invariants |
-//! | `whiteboard` | [`Whiteboard`]: an infinite canvas holding cards ([`WhiteboardCard`]) for its sub-documents (ADR 0025) |
+//! | `whiteboard` | [`Whiteboard`]: an infinite canvas holding elements ([`WhiteboardElement`]: cards of documents, shapes, arrows…) and strokes (ADR 0025, 0067, 0068) |
 //! | `workspace` | [`Workspace`], [`DocumentInfo`], [`PageStore`]: the tree of pages; undo and redo ([`EditKind`], [`PageCaret`], [`Actor`]); the settings ([`WorkspaceSettings`]); the versions behind it ([`WorkspaceVersions`]) |
 //! | `storage` | Saving documents: [`encode_page`], [`decode_page`], [`encode_whiteboard`], [`decode_whiteboard`] (versioned formats), [`SqlitePageStore`] (the database), [`open_workspace_folder`] (a workspace on disk), [`BackupFolder`] and [`restore_backup`] (backups, ADR 0032) |
+//! | `crdt` | Documents as Loro documents, for sync (ADR 0082): pages written and read back, merged by block. Not used by the store yet |
 //! | `crypto` | Encryption: [`WorkspaceKey`], [`RecoveryPhrase`], [`KeysFile`], [`KeyVault`] |
 //! | `export` | Exporting documents to Markdown (databases also as CSV) or HTML, images and files decrypted (ADR 0032): [`ExportJob`] |
 //! | `import` | Importing other apps' exports (ADR 0024): [`ExportFiles`] (the archives), [`read_page_export`] (HTML page exports) into an [`ImportedTree`] |
 //! | `search` | Finding documents by title and content (ADR 0027): [`SearchFilter`], [`SearchResult`], [`Excerpt`]; [`Workspace::search`] puts them together |
 //! | `markdown`, `clipboard` | Blocks as Markdown and on the clipboard: [`encode_blocks`], [`decode_blocks`] |
+//! | `text_table` | [`TextTable`]: the simple tables of pages and whiteboards (ADR 0074) |
 //! | `text` | Cursor movement inside text ([`previous_boundary`]…) |
 //!
 //! ## Text positions
@@ -55,6 +57,7 @@
 mod block;
 mod caret;
 mod clipboard;
+mod crdt;
 mod crypto;
 mod database;
 mod dates;
@@ -67,18 +70,23 @@ mod page;
 mod search;
 mod storage;
 mod text;
+mod text_table;
 mod whiteboard;
 mod workspace;
 
 #[cfg(test)]
 mod test_support;
 
-pub use block::{Block, BlockFont, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
+pub use block::{
+    Block, BlockFont, BlockKind, BlockMedia, EmbedAlign, EmbedFrame, INLINE_OBJECT_CHARACTER,
+    TextMark, TextStyle,
+};
 pub use caret::Caret;
-pub use clipboard::{decode_blocks, encode_blocks};
+pub use clipboard::{decode_blocks, decode_board_clip, encode_blocks, encode_board_clip};
 pub use crypto::{
-    InsecureFileKeyVault, KEY_LENGTH, KEYS_FORMAT_VERSION, KeyError, KeyVault, KeysFile,
-    MemoryKeyVault, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SystemKeyVault, WorkspaceKey,
+    DeviceSyncSecret, InsecureFileKeyVault, KEY_LENGTH, KEYS_FORMAT_VERSION, KeyError, KeyVault,
+    KeysFile, MemoryKeyVault, NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PROOF_LENGTH,
+    RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SyncKeys, SystemKeyVault, WorkspaceKey,
 };
 pub use database::{
     BoardColumn, CardSize, ColumnWidth, Currency, DataSource, Database, DatabaseError, DateTarget,
@@ -91,11 +99,14 @@ pub use dates::{
     CalendarDate, CalendarMonth, CalendarWeek, Reminder, TextDate, TimeOfDay, WEEKS_SHOWN,
 };
 pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport};
-pub use ids::{AssetId, BlockId, DocumentId, PropertyId, SelectOptionId, ViewId, WorkspaceId};
+pub use ids::{
+    AssetId, BlockId, DevicePeerId, DocumentId, ElementId, PropertyId, SceneId, SelectOptionId,
+    ViewId, WorkspaceId,
+};
 pub use import::{
-    ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedColumn, ImportedDatabase,
-    ImportedDocument, ImportedIcon, ImportedKind, ImportedLayout, ImportedNote, ImportedPage,
-    ImportedProperty, ImportedRow, ImportedTree, ImportedView, closest_symbol,
+    ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedColumn, ImportedCover,
+    ImportedDatabase, ImportedDocument, ImportedIcon, ImportedKind, ImportedLayout, ImportedNote,
+    ImportedPage, ImportedProperty, ImportedRow, ImportedTree, ImportedView, closest_symbol,
     read_database_content, read_page_content, read_page_export,
 };
 pub use internal_link::{
@@ -103,34 +114,47 @@ pub use internal_link::{
 };
 pub use markdown::{blocks_from_markdown, blocks_to_markdown, blocks_to_markdown_with_titles};
 pub use page::{
-    BlockPlace, COVER_POSITION_MAX, CoverPattern, InvariantError, Page, PageCover, PageIcon,
-    ViewBlock, is_openable_address,
+    BlockPlace, COVER_POSITION_MAX, CoverPattern, ImageAddressError, InvariantError,
+    MAX_IMAGE_ADDRESS_BYTES, Page, PageCover, PageIcon, ViewBlock, check_image_address,
+    image_address_in_text, is_openable_address,
 };
 pub use search::{
     BlockMatch, CONTENT_SEARCH_MIN_CHARACTERS, Excerpt, SearchFilter, SearchResult, SearchableText,
     excerpt, first_match, search_words,
 };
 pub use storage::{
-    AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
-    BackupSource, BackupSummary, DATABASE_FILE_NAME, FIRST_RELEASED_SCHEMA_VERSION, FailedUpgrade,
-    KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder,
-    MissingDatabase, NewWorkspace, NewerWorkspace, OpenedFolder, OpenedWorkspace,
-    PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade,
-    SCHEMA_VERSION, SqlitePageStore, UpgradedWorkspace, WHITEBOARD_FORMAT_VERSION, decode_page,
-    decode_property_values, decode_whiteboard, encode_page, encode_property_values,
-    encode_whiteboard, inspect_backup, open_workspace_folder, restore_backup,
+    ATELIER_FILE_EXTENSION, AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile,
+    BackupFolder, BackupKind, BackupSource, BackupSummary, DATABASE_FILE_NAME,
+    FIRST_RELEASED_SCHEMA_VERSION, FailedUpgrade, JoiningWorkspace, KEPT_DAYS, KEPT_MONTHS,
+    KEPT_WEEKS, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
+    NewWorkspace, NewerWorkspace, OpenedFolder, OpenedWorkspace, PAGE_FORMAT_VERSION,
+    PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade, SCHEMA_VERSION,
+    STROKES_FORMAT_VERSION, SqlitePageStore, UpgradedWorkspace, WHITEBOARD_FORMAT_VERSION,
+    decode_page, decode_property_values, decode_strokes, decode_whiteboard, encode_page,
+    encode_property_values, encode_strokes, encode_whiteboard, inspect_backup,
+    open_workspace_folder, restore_backup,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
+pub use text_table::{MAX_TABLE_SIDE, NEW_TABLE_SIZE, TextTable};
 pub use whiteboard::{
-    CARD_SPACING, CanvasOffset, CanvasPoint, Whiteboard, WhiteboardCard, WhiteboardCardKind,
-    WhiteboardError,
+    BoardClip, BoardText, BoardTextSize, CARD_SPACING, CanvasOffset, CanvasPoint, CanvasRect,
+    CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DATABASE_PREVIEW_SIZE, DOCUMENT_CARD_SIZE,
+    DOCUMENT_PREVIEW_SIZE, DocumentCard, DocumentConnection, DocumentDisplay, Drawn, ElementKind,
+    ElementSide, FILE_CARD_SIZE, GRID_STEP, LayerMove, MIN_ELEMENT_SIZE, NearbyAnchor, PenTilt,
+    ResizeHandle, SECTION_SIZE, SECTION_TITLE_HEIGHT, SHAPE_SIZE, Scene, SceneName, Shape,
+    ShapeForm, ShapeOutline, Stroke, StrokePoint, StrokeTool, Strokes, TABLE_CELL_SIZE, TEXT_SIZE,
+    TILE_SIZE, Tile, TileId, UNITS_PER_CANVAS_UNIT, Whiteboard, WhiteboardElement, WhiteboardError,
+    arrowhead, path_middle,
 };
 pub use workspace::{
-    Actor, AssetError, AssetReader, CloseError, DataSourceState, DocumentInfo, DocumentKind,
-    EditKind, ImageKind, ImportDestination, ImportJob, ImportProgress, ImportReport,
-    ImportedPageNotes, MANY_ROWS_TO_COPY, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore,
-    PageCaret, PageDeletion, PagePlace, PageStore, PastedRows, PendingAsset, ReportedNote,
-    StoreChanges, StoreError, StoredDocument, TidyUp, UpcomingReminder, ViewSource, ViewStart,
-    ViewsOwner, Workspace, WorkspaceError, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
-    image_size,
+    Actor, AssetError, AssetReader, CloseError, CopyDifference, DataSourceState, DocumentInfo,
+    DocumentKind, EditKind, HistoryError, ImageKind, ImportDestination, ImportJob, ImportProgress,
+    ImportReport, ImportedPageNotes, ItemCounts, LinkDirection, LinkedPage, MANY_ROWS_TO_COPY,
+    MAX_DEVICE_NAME_CHARS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, PageCaret,
+    PageDeletion, PagePlace, PageStore, PastedRows, PendingAsset, ReceivedChanges, ReportedNote,
+    SYNC_PACKET_FORMAT_VERSION, SavedWhiteboard, StoreChanges, StoreError, StoredDocument,
+    SyncChanges, SyncCopyCheck, SyncCopyDifference, SyncDevice, SyncDeviceChange, SyncDeviceId,
+    SyncMessage, SyncPacketError, SyncVersions, TidyUp, UpcomingReminder, VersionId,
+    VersionSummary, ViewSource, ViewStart, ViewsOwner, WebCover, Workspace, WorkspaceError,
+    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
 };

@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use super::Workspace;
 use crate::block::{Block, BlockKind};
 use crate::database::{DatabaseError, View, ViewLayout, ViewsEditor};
-use crate::ids::{BlockId, DocumentId, ViewId};
+use crate::ids::{BlockId, DocumentId, ElementId, ViewId};
 use crate::page::Page;
 
 /// Whose views are shown or changed: a database's own, or those of a view
@@ -35,13 +35,25 @@ pub enum ViewsOwner {
         /// The database the block shows.
         database: DocumentId,
     },
+    /// The views of a database shown by its content on a whiteboard
+    /// ([`DocumentCard::views`](crate::DocumentCard::views)).
+    Element {
+        /// The whiteboard.
+        whiteboard: DocumentId,
+        /// The element showing the database.
+        element: ElementId,
+        /// The database it shows.
+        database: DocumentId,
+    },
 }
 
 impl ViewsOwner {
     /// The database whose rows the views show.
     pub fn database(self) -> DocumentId {
         match self {
-            ViewsOwner::Database(database) | ViewsOwner::Block { database, .. } => database,
+            ViewsOwner::Database(database)
+            | ViewsOwner::Block { database, .. }
+            | ViewsOwner::Element { database, .. } => database,
         }
     }
 }
@@ -179,10 +191,22 @@ impl Workspace {
             ViewsOwner::Block { page, block, .. } => {
                 Some(&view_block(self.page(page)?, block)?.views)
             }
+            ViewsOwner::Element {
+                whiteboard,
+                element,
+                database,
+            } => {
+                let card = self
+                    .whiteboard(whiteboard)?
+                    .element(element)?
+                    .document_card()?;
+                (card.document == database).then_some(card.views.as_slice())
+            }
         }
     }
 
-    /// Changes the views of a database or of a view block (add a view,
+    /// Changes the views of a database, of a view block or of a database
+    /// on a whiteboard (add a view,
     /// sort, filter, hide a property…) with a [`ViewsEditor`], checked
     /// against the database's data source. One undo step. A block's
     /// settings naming a property the data source no longer has are
@@ -211,6 +235,29 @@ impl Workspace {
                 let result = change(&mut database.views_mut())?;
                 self.edit_page(database_id, |database_page| {
                     database_page.database = Some(database);
+                });
+                return Ok(result);
+            }
+            ViewsOwner::Element {
+                whiteboard,
+                element,
+                ..
+            } => {
+                self.open_whiteboard(whiteboard);
+                let mut views = self
+                    .views(owner)
+                    .ok_or(DatabaseError::NotADatabase(database_id))?
+                    .to_vec();
+                for view in &mut views {
+                    view.tidy_for(&source);
+                }
+                let result = change(&mut ViewsEditor::new(&source, &mut views))?;
+                self.edit_whiteboard(whiteboard, |board| {
+                    board.change_element(element, |element| {
+                        if let Some(card) = element.document_card_mut() {
+                            card.views = views;
+                        }
+                    })
                 });
                 return Ok(result);
             }
@@ -246,8 +293,10 @@ impl Workspace {
     /// name ("Table 2"). The block keeps its view: nothing is ever synced
     /// (ADR 0023). One undo step.
     ///
-    /// Refused if `owner` isn't a view block, or the view isn't one of its
-    /// views.
+    /// The same goes for a database shown on a whiteboard.
+    ///
+    /// Refused if `owner` is the database itself, or the view isn't one of
+    /// its views.
     pub fn push_view_to_data_source(
         &mut self,
         owner: ViewsOwner,
@@ -257,21 +306,24 @@ impl Workspace {
             return Err(DatabaseError::ReadOnlyWorkspace);
         }
         self.refuse_if_locked(owner.database())?;
-        let ViewsOwner::Block { block, .. } = owner else {
-            return Err(DatabaseError::UnknownView(view_id));
-        };
+        match owner {
+            ViewsOwner::Database(_) => return Err(DatabaseError::UnknownView(view_id)),
+            ViewsOwner::Block { page, .. } => {
+                self.open_page(page);
+            }
+            ViewsOwner::Element { whiteboard, .. } => {
+                self.open_whiteboard(whiteboard);
+            }
+        }
         let database_id = owner.database();
         let source = self
             .open_database(database_id)
             .ok_or(DatabaseError::NotADatabase(database_id))?
             .source()
             .clone();
-        if let ViewsOwner::Block { page, .. } = owner {
-            self.open_page(page);
-        }
         let mut pushed = self
             .views(owner)
-            .ok_or(DatabaseError::NotAViewBlock(block))?
+            .ok_or(DatabaseError::UnknownView(view_id))?
             .iter()
             .find(|view| view.id == view_id)
             .ok_or(DatabaseError::UnknownView(view_id))?

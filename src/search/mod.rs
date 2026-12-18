@@ -24,7 +24,7 @@ use crate::block::{BlockKind, INLINE_OBJECT_CHARACTER};
 use crate::database::{PropertyValue, comparable_text};
 use crate::ids::DocumentId;
 use crate::page::Page;
-use crate::whiteboard::Whiteboard;
+use crate::whiteboard::{ElementKind, Whiteboard};
 
 /// Fewest characters a query needs before the content is searched. A single
 /// letter starts a word of nearly every page: only titles are searched then.
@@ -41,7 +41,7 @@ const EXCERPT_LEAD: usize = 30;
 pub struct SearchableText {
     /// The document's title.
     pub title: String,
-    /// Everything else, one line per block or value. Empty for a
+    /// Everything else, one line per block, value or element of a
     /// whiteboard.
     pub body: String,
 }
@@ -49,11 +49,16 @@ pub struct SearchableText {
 impl SearchableText {
     /// The searchable text of `page`: its title, then as the body the text
     /// of each block that has some (an inline object such as a mention
-    /// becomes a space), the names of its files, and its text, URL, email
+    /// becomes a space), each cell of its tables, the names of its files, and its text, URL, email
     /// and phone values when it is a database row.
     pub fn of_page(page: &Page) -> Self {
         let mut lines: Vec<String> = Vec::new();
         for block in &page.blocks {
+            if let Some(table) = &block.table {
+                let cells = table.rows().iter().flatten();
+                lines.extend(cells.filter(|cell| !cell.trim().is_empty()).cloned());
+                continue;
+            }
             let holds_text = block.kind.has_text() || block.kind.holds_file_name();
             if block.kind == BlockKind::Title || !holds_text {
                 continue;
@@ -79,11 +84,24 @@ impl SearchableText {
         }
     }
 
-    /// The searchable text of `whiteboard`: its title only, for now.
+    /// The searchable text of `whiteboard`: its title, then as the body
+    /// the text of its elements (shapes, texts, sections, arrows, tables)
+    /// and the names of its files. What is drawn by hand isn't read.
     pub fn of_whiteboard(whiteboard: &Whiteboard) -> Self {
+        let mut lines: Vec<&str> = Vec::new();
+        for element in &whiteboard.elements {
+            match &element.kind {
+                ElementKind::Table(table) => {
+                    lines.extend(table.rows().iter().flatten().map(String::as_str));
+                }
+                ElementKind::File { name, .. } => lines.push(name),
+                _ => lines.extend(element.text()),
+            }
+        }
+        lines.retain(|line| !line.trim().is_empty());
         Self {
             title: whiteboard.title.clone(),
-            body: String::new(),
+            body: lines.join("\n"),
         }
     }
 
@@ -170,15 +188,18 @@ pub(crate) fn title_holds_words(title: &str, words: &[String]) -> bool {
 pub struct BlockMatch {
     /// The index of the block in the page.
     pub block_index: usize,
-    /// Where the first matched word is in the block's text (bytes, on
-    /// character boundaries).
+    /// The row and the column of the cell holding the word, when the block
+    /// is a table.
+    pub cell: Option<(usize, usize)>,
+    /// Where the first matched word is in the block's text, or in the
+    /// cell's (bytes, on character boundaries).
     pub word: Range<usize>,
 }
 
 /// Where `words` (from [`search_words`]) are first found in `page`: the
 /// first block, after the title, holding a word that starts with one of
 /// them, the way [`excerpt`] finds its line. Only the blocks the search
-/// reads are looked at (text blocks and file names). `None` when the
+/// reads are looked at (text blocks, tables and file names). `None` when the
 /// title or a row's value matched, not a block: the app then opens the
 /// page at its top.
 ///
@@ -196,16 +217,40 @@ pub fn first_match(page: &Page, words: &[String]) -> Option<BlockMatch> {
         .enumerate()
         .filter(|(_, block)| {
             block.kind != BlockKind::Title
-                && (block.kind.has_text() || block.kind.holds_file_name())
+                && (block.kind.has_text()
+                    || block.kind.holds_file_name()
+                    || block.kind == BlockKind::Table)
         })
         .find_map(|(block_index, block)| {
-            let (word, _) = words_in(&block.text).find(|(_, block_word)| {
-                words
-                    .iter()
-                    .any(|query_word| block_word.starts_with(query_word.as_str()))
-            })?;
-            Some(BlockMatch { block_index, word })
+            let Some(table) = &block.table else {
+                let word = first_word_found(&block.text, words)?;
+                return Some(BlockMatch {
+                    block_index,
+                    cell: None,
+                    word,
+                });
+            };
+            table.rows().iter().enumerate().find_map(|(row, cells)| {
+                cells.iter().enumerate().find_map(|(column, text)| {
+                    Some(BlockMatch {
+                        block_index,
+                        cell: Some((row, column)),
+                        word: first_word_found(text, words)?,
+                    })
+                })
+            })
         })
+}
+
+/// Where the first word of `text` starting with one of `words` is.
+fn first_word_found(text: &str, words: &[String]) -> Option<Range<usize>> {
+    words_in(text)
+        .find(|(_, word)| {
+            words
+                .iter()
+                .any(|query_word| word.starts_with(query_word.as_str()))
+        })
+        .map(|(range, _)| range)
 }
 
 /// A piece of a document's body where the query was found, to show under
@@ -424,6 +469,26 @@ mod tests {
     }
 
     #[test]
+    fn a_whiteboard_is_searched_by_the_text_of_its_elements() {
+        use crate::text_table::TextTable;
+        use crate::whiteboard::{CanvasRect, Shape, ShapeForm, TABLE_CELL_SIZE, WhiteboardElement};
+        let mut board = Whiteboard::new("Plans");
+        let mut shape = Shape::new(ShapeForm::Ellipse);
+        shape.text = "Ryokan".to_string();
+        let mut table = TextTable::new(2, 2);
+        table.set_cell(1, 1, "onsen");
+        for kind in [ElementKind::Shape(shape), ElementKind::Table(table)] {
+            board.add_element(WhiteboardElement::new(
+                kind,
+                CanvasRect::new(Default::default(), TABLE_CELL_SIZE),
+            ));
+        }
+        let text = SearchableText::of_whiteboard(&board);
+        assert_eq!(text.body, "Ryokan\nonsen");
+        assert!(text.matches(&search_words("plan onsen")));
+    }
+
+    #[test]
     fn a_whiteboard_is_searched_by_its_title() {
         let text = SearchableText::of_whiteboard(&Whiteboard::new("Plans"));
         assert_eq!(text.title, "Plans");
@@ -543,5 +608,18 @@ mod tests {
         assert!(SearchFilter::Bin.searches_content());
         assert!(!SearchFilter::Databases.searches_content());
         assert!(!SearchFilter::Titles.searches_content());
+    }
+
+    #[test]
+    fn the_cells_of_a_table_are_found_where_they_are() {
+        let mut page = Page::new("Trip");
+        let index = page.place_table_block(1);
+        let table = page.blocks[index].table.as_mut().unwrap();
+        table.set_cell(0, 1, "Day");
+        table.set_cell(2, 0, "The Ryōkan");
+        assert_eq!(SearchableText::of_page(&page).body, "Day\nThe Ryōkan");
+        let found = first_match(&page, &search_words("ryokan")).unwrap();
+        assert_eq!((found.block_index, found.cell), (index, Some((2, 0))));
+        assert_eq!(&"The Ryōkan"[found.word], "Ryōkan");
     }
 }

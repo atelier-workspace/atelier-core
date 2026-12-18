@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ids::{AssetId, DocumentId};
 use crate::page::PageIcon;
-use crate::workspace::Workspace;
+use crate::workspace::{DocumentKind, Workspace};
 
 /// The folder holding the images and files of an export.
 pub(super) const ATTACHMENTS_FOLDER: &str = "attachments";
@@ -42,6 +42,8 @@ pub(super) struct PlannedDocument {
     pub(super) title: String,
     /// Its icon.
     pub(super) icon: Option<PageIcon>,
+    /// A page, a database or a whiteboard: the HTML index says which.
+    pub(super) kind: DocumentKind,
     /// How deep in the export's tree (0: one of the documents asked for).
     pub(super) depth: usize,
     /// Its path without extension, from the export's root.
@@ -110,6 +112,7 @@ impl ExportPlan {
                 id: document,
                 title: info.title.clone(),
                 icon: info.icon.clone(),
+                kind: info.kind,
                 depth,
                 stem: stem.clone(),
             });
@@ -129,6 +132,16 @@ impl ExportPlan {
             }
         }
         plan
+    }
+
+    /// The documents asked for (those at the top of the export's tree), in
+    /// order.
+    pub(super) fn root_ids(&self) -> Vec<DocumentId> {
+        self.documents
+            .iter()
+            .filter(|document| document.depth == 0)
+            .map(|document| document.id)
+            .collect()
     }
 
     /// The planned document `document`, `None` if it isn't exported.

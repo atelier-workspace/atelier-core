@@ -10,14 +10,19 @@
 //!   ([`BackupFolder`], [`restore_backup`], ADR 0032);
 //! - `folder`: a workspace on disk, encrypted and locked
 //!   ([`open_workspace_folder`]);
+//! - `page_versions`: the table of a page's versions (ADR 0079);
+//! - `crdt_copies`: the Loro copy of every document, for sync (ADR 0082);
 //! - `migrations`: upgrading a workspace saved by an older release
 //!   ([`FIRST_RELEASED_SCHEMA_VERSION`], ADR 0037).
 
 mod backup;
+mod crdt_copies;
 mod folder;
 mod format;
 mod migrations;
+mod page_versions;
 mod sqlite;
+mod sync_exchange;
 
 pub use backup::{
     AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
@@ -25,15 +30,21 @@ pub use backup::{
     restore_backup,
 };
 pub use folder::{
-    DATABASE_FILE_NAME, FailedUpgrade, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder,
-    MissingDatabase, NewWorkspace, NewerWorkspace, OpenedFolder, OpenedWorkspace, PendingUpgrade,
-    UpgradedWorkspace, open_workspace_folder,
+    DATABASE_FILE_NAME, FailedUpgrade, JoiningWorkspace, KEYS_FILE_NAME, LOCK_FILE_NAME,
+    LockReason, LockedFolder, MissingDatabase, NewWorkspace, NewerWorkspace, OpenedFolder,
+    OpenedWorkspace, PendingUpgrade, UpgradedWorkspace, open_workspace_folder,
 };
 
+mod atelier_file;
+pub use atelier_file::ATELIER_FILE_EXTENSION;
+pub(crate) use atelier_file::{
+    FORMAT_NAME, FormatVersions, MANIFEST_PATH, Manifest, ManifestAsset, ManifestDocument,
+    ManifestKind, asset_path, document_path,
+};
 pub use format::{
-    PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError,
-    WHITEBOARD_FORMAT_VERSION, decode_page, decode_property_values, decode_whiteboard, encode_page,
-    encode_property_values, encode_whiteboard,
+    PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, STROKES_FORMAT_VERSION,
+    WHITEBOARD_FORMAT_VERSION, decode_page, decode_property_values, decode_strokes,
+    decode_whiteboard, encode_page, encode_property_values, encode_strokes, encode_whiteboard,
 };
 pub(crate) use format::{decode_page_repairing, decode_settings, encode_settings};
 pub use migrations::FIRST_RELEASED_SCHEMA_VERSION;

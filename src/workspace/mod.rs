@@ -37,6 +37,8 @@
 //!   database row, a whiteboard card), for every operation on the tree.
 
 mod assets;
+mod atelier_import;
+mod board_elements;
 mod collapsing;
 mod database_lock;
 mod database_views;
@@ -49,6 +51,7 @@ mod invariants;
 mod links;
 mod moving;
 mod name;
+mod page_history;
 mod placing;
 #[cfg(test)]
 mod read_only_tests;
@@ -57,8 +60,13 @@ mod row_copies;
 mod search;
 mod settings;
 mod store;
+mod sync_copies;
+mod sync_devices;
+mod sync_exchange;
+mod sync_packet;
 mod trash;
 mod versions;
+mod whiteboard_embeds;
 mod whiteboards;
 
 pub(crate) use assets::ReadStoredAssets;
@@ -66,30 +74,46 @@ pub use assets::{
     AssetError, AssetReader, CloseError, ImageKind, MAX_FILE_BYTES, MAX_IMAGE_BYTES, PendingAsset,
     image_size,
 };
+pub use board_elements::{LinkDirection, LinkedPage};
 pub use database_views::{DataSourceState, ViewSource, ViewStart, ViewsOwner};
 pub use history::{Actor, EditKind, PageCaret};
 pub use importing::{
     ImportDestination, ImportJob, ImportProgress, ImportReport, ImportedPageNotes, ReportedNote,
+    WebCover,
 };
 pub use invariants::WorkspaceError;
 pub use moving::{MANY_ROWS_TO_COPY, PagePlace};
+pub use page_history::{HistoryError, VersionId, VersionSummary};
+pub(crate) use page_history::{
+    PrunableVersion, SavedState, archives_old_content, versions_to_prune,
+};
 pub use reminders::UpcomingReminder;
 pub use row_copies::PastedRows;
 pub use settings::WorkspaceSettings;
 pub(crate) use store::settings_from_bytes;
-pub use store::{MemoryPageStore, PageStore, StoreChanges, StoreError, StoredDocument, TidyUp};
+pub use store::{
+    MemoryPageStore, PageStore, SavedWhiteboard, StoreChanges, StoreError, StoredDocument, TidyUp,
+};
+pub use sync_copies::{CopyDifference, ItemCounts, SyncCopyCheck, SyncCopyDifference};
+pub(crate) use sync_copies::{compare_copy, compare_whiteboard_copy};
+pub use sync_devices::{MAX_DEVICE_NAME_CHARS, SyncDevice, SyncDeviceChange, SyncDeviceId};
+pub use sync_exchange::{ReceivedChanges, SyncChanges, SyncVersions};
+pub use sync_packet::{SYNC_PACKET_FORMAT_VERSION, SyncMessage, SyncPacketError};
 pub use versions::{WorkspaceUpgrade, WorkspaceVersions};
 pub(crate) use versions::{time_from_text, time_to_text};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::block::BlockKind;
+use crate::crypto::SyncKeys;
 use crate::database::PagePropertiesValues;
 use crate::dates::TextDate;
 use crate::ids::{AssetId, DocumentId};
 use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
-use crate::whiteboard::Whiteboard;
+use crate::whiteboard::{DocumentConnection, SceneName, Strokes, Whiteboard};
 use history::UndoHistory;
 
 /// How many pages stay loaded, at most, besides the pages in view (see
@@ -102,7 +126,7 @@ const LOADED_PAGES_CAPACITY: usize = 16;
 
 /// What kind of document an index entry describes. Every kind lives in
 /// the same tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DocumentKind {
     /// A page of blocks.
     Page,
@@ -114,6 +138,29 @@ pub enum DocumentKind {
 }
 
 impl DocumentKind {
+    /// The kind whose name is the first word of `query`, and what is typed
+    /// after it: `db trip` asks for the databases about "trip". `None` when
+    /// the first word isn't the whole name of a kind.
+    ///
+    /// ```
+    /// use atelier_core::DocumentKind;
+    ///
+    /// let (kind, rest) = DocumentKind::named_by("db trip").unwrap();
+    /// assert_eq!((kind, rest), (DocumentKind::Database, "trip"));
+    /// assert_eq!(DocumentKind::named_by("data"), None);
+    /// ```
+    pub fn named_by(query: &str) -> Option<(Self, &str)> {
+        let query = query.trim();
+        let (name, rest) = query.split_once(char::is_whitespace).unwrap_or((query, ""));
+        let kind = match name.to_lowercase().as_str() {
+            "page" | "pages" => DocumentKind::Page,
+            "db" | "database" | "databases" => DocumentKind::Database,
+            "whiteboard" | "whiteboards" | "board" | "boards" => DocumentKind::Whiteboard,
+            _ => return None,
+        };
+        Some((kind, rest.trim_start()))
+    }
+
     /// The kind of `page`: a database if it holds one.
     pub fn of_page(page: &Page) -> Self {
         if page.is_database() {
@@ -147,7 +194,8 @@ pub struct DocumentInfo {
     /// document keeps its `parent` (where it goes back when restored), but
     /// is listed neither there nor at the top level (ADR 0011).
     pub trashed_at: Option<u64>,
-    /// The pages it mentions (`@Page`), once each, in reading order: what
+    /// The pages it mentions (`@Page`), or that a whiteboard links to, once
+    /// each, in reading order: what
     /// [`Workspace::backlinks`] reads, without loading any page.
     pub mentions: Vec<DocumentId>,
     /// Its dates with a reminder, for [`Workspace::upcoming_reminders`].
@@ -155,8 +203,8 @@ pub struct DocumentInfo {
     /// The image of its cover, if it has one: which images are still used
     /// is known without loading any page.
     pub cover: Option<AssetId>,
-    /// The assets its blocks use (see [`Page::block_assets`]: images and
-    /// files), for the same reason.
+    /// The assets its blocks or a whiteboard's elements use (see
+    /// [`Page::block_assets`]: images and files), for the same reason.
     pub block_assets: Vec<AssetId>,
     /// The databases its view blocks show (see [`Page::view_blocks`]): the
     /// sidebar lists them under the page, and a database made in a page is
@@ -165,6 +213,13 @@ pub struct DocumentInfo {
     /// For a database: whether it was made by a view block in a page
     /// ([`Database::is_made_in_a_page`](crate::Database::is_made_in_a_page)).
     pub made_in_a_page: bool,
+    /// For a whiteboard: the documents its arrows join, what
+    /// [`Workspace::linked_pages`] reads without loading any board.
+    pub connections: Vec<DocumentConnection>,
+    /// For a whiteboard: its scenes by name (see
+    /// [`Whiteboard::scene_names`]), which pages name without loading any
+    /// board.
+    pub scenes: Vec<SceneName>,
 }
 
 impl DocumentInfo {
@@ -184,6 +239,8 @@ impl DocumentInfo {
             block_assets: page.block_assets(),
             view_blocks: page.view_blocks(),
             made_in_a_page: made_in_a_page(page),
+            connections: Vec::new(),
+            scenes: Vec::new(),
         }
     }
 
@@ -198,12 +255,14 @@ impl DocumentInfo {
             icon: whiteboard.icon.clone(),
             children: whiteboard.sub_documents(),
             trashed_at: whiteboard.trashed_at,
-            mentions: Vec::new(),
+            mentions: whiteboard.linked_documents(),
             reminders: Vec::new(),
             cover: None,
-            block_assets: Vec::new(),
+            block_assets: whiteboard.assets(),
             view_blocks: Vec::new(),
             made_in_a_page: false,
+            connections: whiteboard.document_connections(),
+            scenes: whiteboard.scene_names(),
         }
     }
 }
@@ -269,6 +328,11 @@ pub struct Workspace {
     /// rules of pages: `recently_used`, `pages_in_view` and the unsaved
     /// documents count both.
     loaded_whiteboards: HashMap<DocumentId, Whiteboard>,
+    /// The strokes of the loaded whiteboards as the store holds them: what
+    /// changed since is found by comparing, and only those tiles are
+    /// written (ADR 0068). A loaded whiteboard missing here is written
+    /// whole.
+    saved_strokes: HashMap<DocumentId, Strokes>,
     /// The property values of database rows that are not loaded, read when
     /// their database was opened. A page is never both here and in
     /// `loaded_pages`: a loaded page holds its own values.
@@ -344,16 +408,28 @@ impl Workspace {
 
     /// [`Workspace::open`], for a store that is already boxed.
     fn open_boxed(store: Box<dyn PageStore>) -> Result<Self, StoreError> {
-        let stored_documents = store.load_index()?;
-        let settings = store.load_settings()?.unwrap_or_default();
-        let name = store.load_workspace_name()?.unwrap_or_default();
-        let favourites = store.load_favourites()?;
-        let versions = store.load_versions()?;
         let mut workspace = Self::empty(store);
-        workspace.settings = settings;
-        workspace.versions = versions;
-        workspace.name = name;
-        workspace.favourites = favourites;
+        workspace.read_index()?;
+        workspace
+            .validate()
+            .map_err(StoreError::InconsistentIndex)?;
+        Ok(workspace)
+    }
+
+    /// Reads every document's index entry, the settings, the name, the
+    /// favourites and the versions from the store, in place of those in
+    /// memory: at opening, and after changes from another device were
+    /// saved. Doesn't validate: the caller does.
+    ///
+    /// Fails, changing nothing, if the store can't be read or a document is
+    /// listed under a parent that doesn't exist.
+    fn read_index(&mut self) -> Result<(), StoreError> {
+        let stored_documents = self.store.load_index()?;
+        let settings = self.store.load_settings()?.unwrap_or_default();
+        let name = self.store.load_workspace_name()?.unwrap_or_default();
+        let favourites = self.store.load_favourites()?;
+        let versions = self.store.load_versions()?;
+        let mut root_documents = Vec::new();
         let mut children_by_parent: HashMap<DocumentId, Vec<DocumentId>> = HashMap::new();
         for document in &stored_documents {
             // A trashed document is listed nowhere: the trash finds it by
@@ -362,13 +438,14 @@ impl Workspace {
                 continue;
             }
             match document.parent {
-                None => workspace.root_documents.push(document.id),
+                None => root_documents.push(document.id),
                 Some(parent_id) => children_by_parent
                     .entry(parent_id)
                     .or_default()
                     .push(document.id),
             }
         }
+        let mut index = HashMap::with_capacity(stored_documents.len());
         for document in stored_documents {
             let children = children_by_parent.remove(&document.id).unwrap_or_default();
             let info = DocumentInfo {
@@ -385,8 +462,10 @@ impl Workspace {
                 block_assets: document.block_assets,
                 view_blocks: document.view_blocks,
                 made_in_a_page: document.made_in_a_page,
+                connections: document.connections,
+                scenes: document.scenes,
             };
-            workspace.index.insert(info.id, info);
+            index.insert(info.id, info);
         }
         // Children listed under a parent that doesn't exist.
         if let Some(orphan) = children_by_parent.values().flatten().next() {
@@ -394,10 +473,13 @@ impl Workspace {
                 WorkspaceError::MisplacedDocument(*orphan),
             ));
         }
-        workspace
-            .validate()
-            .map_err(StoreError::InconsistentIndex)?;
-        Ok(workspace)
+        self.index = index;
+        self.root_documents = root_documents;
+        self.settings = settings;
+        self.versions = versions;
+        self.name = name;
+        self.favourites = favourites;
+        Ok(())
     }
 
     /// A workspace with no documents, saving to `store`.
@@ -407,6 +489,7 @@ impl Workspace {
             root_documents: Vec::new(),
             loaded_pages: HashMap::new(),
             loaded_whiteboards: HashMap::new(),
+            saved_strokes: HashMap::new(),
             unloaded_property_values: HashMap::new(),
             databases_with_all_values: HashMap::new(),
             recently_used: VecDeque::new(),
@@ -462,6 +545,22 @@ impl Workspace {
         self.store.backup_source()
     }
 
+    /// The keys this workspace's sync packets are sealed with, derived
+    /// from its key (ADR 0083 §4): every device that opened the workspace
+    /// with its recovery phrase gets the same.
+    ///
+    /// `Ok(None)` for a workspace that doesn't sync: one in memory, one
+    /// not encrypted (tests), or a read-only one (opened by an older
+    /// Atelier, it must not take changes in).
+    ///
+    /// Fails if the database can't be read, or has no workspace id.
+    pub fn sync_keys(&self) -> Result<Option<SyncKeys>, StoreError> {
+        Ok(self
+            .store
+            .backup_source()?
+            .and_then(|source| source.key().map(SyncKeys::new)))
+    }
+
     /// Writes every change since the last save to the store, in one
     /// transaction: created and changed pages, deleted documents, the
     /// order of pages that moved, the settings, the name and the favourites. Does nothing if nothing
@@ -473,6 +572,13 @@ impl Workspace {
     /// A read-only workspace saves nothing: a page repaired as it opened
     /// (ADR 0041) stays repaired in memory only.
     pub fn save_changes(&mut self) -> Result<(), StoreError> {
+        self.save_changes_at(trash::seconds_since_1970())
+    }
+
+    /// [`Workspace::save_changes`] as if the clock said `now` (seconds
+    /// since 1970, UTC): the page history's rules measure the time between
+    /// saves (ADR 0079), which tests and benchmarks need to control.
+    pub fn save_changes_at(&mut self, now: u64) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
         }
@@ -484,10 +590,14 @@ impl Workspace {
             .iter()
             .filter_map(|document_id| self.loaded_pages.get(document_id))
             .collect();
-        let saved_whiteboards: Vec<&Whiteboard> = self
+        let saved_whiteboards: Vec<SavedWhiteboard<'_>> = self
             .unsaved_documents
             .iter()
             .filter_map(|document_id| self.loaded_whiteboards.get(document_id))
+            .map(|whiteboard| SavedWhiteboard {
+                whiteboard,
+                strokes_before: self.saved_strokes.get(&whiteboard.id),
+            })
             .collect();
         // A changed page may have gained, lost or reordered sub-pages.
         let mut orders: Vec<(Option<DocumentId>, &[DocumentId])> = self
@@ -507,7 +617,11 @@ impl Workspace {
             .any(|document_id| self.deleted_documents.contains(document_id));
         let favourites =
             (self.favourites_changed || favourite_deleted).then(|| self.favourites_to_save());
+        let saved_by = self.undo_actor().cloned().unwrap_or_default();
         let changes = StoreChanges {
+            sync_devices: &[],
+            saved_at: now,
+            saved_by,
             saved_pages,
             saved_whiteboards,
             removed_documents: self.deleted_documents.iter().copied().collect(),
@@ -525,6 +639,12 @@ impl Workspace {
                 .collect(),
         };
         self.store.save_changes(&changes)?;
+        for document_id in &self.unsaved_documents {
+            if let Some(whiteboard) = self.loaded_whiteboards.get(document_id) {
+                self.saved_strokes
+                    .insert(*document_id, whiteboard.strokes.clone());
+            }
+        }
         self.settings_changed = false;
         self.name_changed = false;
         self.favourites_changed = false;
@@ -660,11 +780,42 @@ impl Workspace {
     /// `@` menu: titles starting with it first, then the others, each group
     /// by title. Documents in the trash are left out; an empty query
     /// matches every other document.
+    ///
+    /// A query starting with the name of a kind lists the documents of that
+    /// kind first (see [`DocumentKind::named_by`]): `db` every database,
+    /// `db trip` those with "trip" in their title. The documents with the
+    /// words themselves in their title follow.
+    ///
+    /// ```
+    /// use atelier_core::Workspace;
+    ///
+    /// let mut workspace = Workspace::new();
+    /// workspace.create_page("Budget");
+    /// let trips = workspace.create_database("Trips");
+    /// assert_eq!(workspace.documents_matching("db"), [trips]);
+    /// ```
     pub fn documents_matching(&self, query: &str) -> Vec<DocumentId> {
+        let Some((kind, rest)) = DocumentKind::named_by(query) else {
+            return self.documents_titled(query, None);
+        };
+        let mut matching = self.documents_titled(rest, Some(kind));
+        let of_the_kind: HashSet<DocumentId> = matching.iter().copied().collect();
+        matching.extend(
+            self.documents_titled(query.trim(), None)
+                .into_iter()
+                .filter(|document| !of_the_kind.contains(document)),
+        );
+        matching
+    }
+
+    /// The documents of `kind` (of any kind when `None`) with `query` in
+    /// their title, in the order of [`Workspace::documents_matching`].
+    fn documents_titled(&self, query: &str, kind: Option<DocumentKind>) -> Vec<DocumentId> {
         let query = query.to_lowercase();
         let mut matching: Vec<(bool, String, DocumentId)> = self
             .index
             .values()
+            .filter(|info| kind.is_none_or(|kind| info.kind == kind))
             .filter(|info| !self.is_in_trash(info.id))
             .filter_map(|info| {
                 let title = info.title.to_lowercase();
@@ -799,6 +950,23 @@ impl Workspace {
             self.remember_before_change(document_id);
             self.take_document(document_id);
         }
+        // A document in the Bin whose parent goes for good would come back
+        // at the top level: it is there from now on, as the workspace's
+        // sync copy holds no document under one that is gone.
+        let left_in_the_bin: Vec<DocumentId> = self
+            .index
+            .values()
+            .filter(|info| {
+                info.trashed_at.is_some()
+                    && info
+                        .parent
+                        .is_some_and(|parent_id| deleted_documents.contains(&parent_id))
+            })
+            .map(|info| info.id)
+            .collect();
+        for document_id in left_in_the_bin {
+            self.set_parent(document_id, None);
+        }
         self.remove_mentions_of(&deleted_documents);
         Some(PageDeletion {
             parent,
@@ -808,7 +976,8 @@ impl Workspace {
     }
 
     /// Removes the mentions of pages deleted for good from every page that
-    /// still has some, in the trash too: nothing points to a page that is
+    /// still has some, and their links from the whiteboards, in the trash
+    /// too: nothing points to a page that is
     /// gone. These edits join the undo step of the deletion, so undo brings
     /// the mentions back with the pages.
     fn remove_mentions_of(&mut self, deleted: &[DocumentId]) {
@@ -819,7 +988,11 @@ impl Workspace {
             .map(|info| info.id)
             .collect();
         for page_id in mentioning {
-            self.edit_page(page_id, |page| page.remove_mentions_of(deleted));
+            if self.kind_of(page_id) == Some(DocumentKind::Whiteboard) {
+                self.edit_whiteboard(page_id, |board| board.remove_links_to(deleted));
+            } else {
+                self.edit_page(page_id, |page| page.remove_mentions_of(deleted));
+            }
         }
     }
 
@@ -1072,6 +1245,7 @@ impl Workspace {
                 break;
             };
             self.loaded_whiteboards.remove(&released_id);
+            self.saved_strokes.remove(&released_id);
             if let Some(released_page) = self.loaded_pages.remove(&released_id)
                 && self.is_database_row(&released_page)
             {
@@ -1220,6 +1394,31 @@ mod tests {
         assert_eq!(workspace.documents_matching("").len(), 4);
         assert!(workspace.documents_matching("zzz").is_empty());
         assert!(workspace.documents_matching("").contains(&budget));
+    }
+
+    #[test]
+    fn the_name_of_a_kind_filters_the_documents() {
+        let mut workspace = Workspace::new();
+        let notes = workspace.create_page("Page of notes");
+        let trip = workspace.create_page("Trip");
+        let books = workspace.create_database("Books");
+        let trips = workspace.create_database("Trips");
+        let sketches = workspace.create_whiteboard("Sketches");
+        for name in ["db", "DB", "database", "Databases "] {
+            assert_eq!(workspace.documents_matching(name), [books, trips], "{name}");
+        }
+        assert_eq!(workspace.documents_matching("db tri"), [trips]);
+        assert_eq!(workspace.documents_matching("whiteboard"), [sketches]);
+        assert_eq!(workspace.documents_matching("page"), [notes, trip]);
+        // A title with the words themselves is still found, after.
+        let old = workspace.create_page("Database ideas");
+        assert_eq!(
+            workspace.documents_matching("database"),
+            [books, trips, old]
+        );
+        assert_eq!(workspace.documents_matching("database id"), [old]);
+        // Not the start of another word.
+        assert!(workspace.documents_matching("dbx").is_empty());
     }
 
     #[test]

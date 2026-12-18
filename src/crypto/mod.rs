@@ -17,11 +17,14 @@
 //! - `key`: the workspace key;
 //! - `phrase`: the recovery phrase, and the key computed from it;
 //! - `keys_file`: the keys file;
+//! - `sync_keys`: the keys sync encrypts its packets and proves the
+//!   workspace with, derived from the workspace key;
 //! - `vault`: where this computer keeps its keys.
 
 mod key;
 mod keys_file;
 mod phrase;
+mod sync_keys;
 mod vault;
 
 use std::fmt;
@@ -29,6 +32,9 @@ use std::fmt;
 pub use key::{KEY_LENGTH, WorkspaceKey};
 pub use keys_file::{KEYS_FORMAT_VERSION, KeysFile};
 pub use phrase::{RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase};
+pub use sync_keys::{
+    DeviceSyncSecret, NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PROOF_LENGTH, SyncKeys,
+};
 pub use vault::{InsecureFileKeyVault, KeyVault, MemoryKeyVault, SystemKeyVault};
 
 /// Why a key could not be created, found or opened.

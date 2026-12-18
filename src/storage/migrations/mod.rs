@@ -31,6 +31,16 @@
 
 mod layout_12;
 mod layout_13;
+mod layout_14;
+mod layout_15;
+mod layout_16;
+mod layout_17;
+mod layout_18;
+mod layout_19;
+mod layout_20;
+mod layout_21;
+mod layout_22;
+mod layout_23;
 
 use std::time::SystemTime;
 
@@ -92,6 +102,56 @@ pub(crate) const STEPS: &[MigrationStep] = &[
         from: 12,
         keeps_older_readers: true,
         run: layout_13::run,
+    },
+    MigrationStep {
+        from: 13,
+        keeps_older_readers: false,
+        run: layout_14::run,
+    },
+    MigrationStep {
+        from: 14,
+        keeps_older_readers: false,
+        run: layout_15::run,
+    },
+    MigrationStep {
+        from: 15,
+        keeps_older_readers: false,
+        run: layout_16::run,
+    },
+    MigrationStep {
+        from: 16,
+        keeps_older_readers: true,
+        run: layout_17::run,
+    },
+    MigrationStep {
+        from: 17,
+        keeps_older_readers: false,
+        run: layout_18::run,
+    },
+    MigrationStep {
+        from: 18,
+        keeps_older_readers: true,
+        run: layout_19::run,
+    },
+    MigrationStep {
+        from: 19,
+        keeps_older_readers: true,
+        run: layout_20::run,
+    },
+    MigrationStep {
+        from: 20,
+        keeps_older_readers: true,
+        run: layout_21::run,
+    },
+    MigrationStep {
+        from: 21,
+        keeps_older_readers: true,
+        run: layout_22::run,
+    },
+    MigrationStep {
+        from: 22,
+        keeps_older_readers: true,
+        run: layout_23::run,
     },
 ];
 
@@ -255,7 +315,10 @@ fn read_every_document(connection: &Connection) -> Result<(), StoreError> {
             StoreError::DamagedIndex(format!("unknown kind of document `{kind_name}`"))
         })?;
         let decoded = match kind {
-            DocumentKind::Whiteboard => decode_whiteboard(&content).map(|_| ()),
+            DocumentKind::Whiteboard => {
+                let strokes = super::sqlite::load_strokes(connection, document_id)?;
+                decode_whiteboard(&content, strokes).map(|_| ())
+            }
             DocumentKind::Page | DocumentKind::Database => decode_page(&content).map(|_| ()),
         };
         decoded.map_err(|error| StoreError::DamagedPage(document_id, error))?;
@@ -319,6 +382,18 @@ mod tests {
         connection
             .pragma_update(None, "user_version", layout)
             .unwrap();
+        connection
+    }
+
+    /// [`database_at_layout`], without the tables layout `layout` didn't
+    /// have yet: for the real steps, which create them.
+    fn database_of_release_layout(path: &Path, layout: u32) -> Connection {
+        let connection = database_at_layout(path, layout);
+        if layout < 19 {
+            connection
+                .execute_batch("DROP TABLE crdt_snapshots; DROP TABLE crdt_updates;")
+                .unwrap();
+        }
         connection
     }
 
@@ -817,7 +892,17 @@ mod tests {
     fn a_workspace_of_atelier_0_0_6_is_upgraded() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("workspace.db");
-        let mut connection = database_at_layout(&path, 11);
+        let mut connection = database_of_release_layout(&path, 11);
+        // The helper makes the current tables: without what layouts 14,
+        // 15 and 17 add.
+        connection
+            .execute_batch(
+                "DROP TABLE whiteboard_strokes; ALTER TABLE pages DROP COLUMN connections;
+                 ALTER TABLE pages DROP COLUMN scenes;
+                 DROP TABLE page_versions; ALTER TABLE pages DROP COLUMN saved_at;
+                 ALTER TABLE pages DROP COLUMN saved_by;",
+            )
+            .unwrap();
         // The values of a row without any, in format 2: no entry, then the
         // next edit order.
         connection
@@ -825,6 +910,19 @@ mod tests {
                 "INSERT INTO page_properties_values (id, property_values)
                  SELECT id, ?1 FROM pages",
                 [vec![2u8, 0, 0, 0]],
+            )
+            .unwrap();
+        // The page, in format 16.
+        let content = |connection: &Connection| -> Vec<u8> {
+            connection
+                .query_row("SELECT content FROM page_content", [], |row| row.get(0))
+                .unwrap()
+        };
+        let page = decode_page(&content(&connection)).unwrap();
+        connection
+            .execute(
+                "UPDATE page_content SET content = ?1",
+                [layout_16::tests::old_bytes(&page)],
             )
             .unwrap();
 
@@ -841,6 +939,70 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decode_property_values(&bytes), Ok(Default::default()));
+        assert_eq!(decode_page(&content(&connection)), Ok(page.clone()));
+        assert_eq!(
+            super::super::crdt_copies::load_page(&connection, page.id),
+            Ok(Some(page)),
+            "the Loro copy gives back the same page"
+        );
+    }
+
+    /// The page in the database's one row of `page_content`.
+    fn the_page_content(connection: &Connection) -> Vec<u8> {
+        connection
+            .query_row("SELECT content FROM page_content", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_layout_17_without_the_page_history_gets_it() {
+        // Made by a development build of the linked images before they
+        // met the page history: pages in the current format, no history.
+        let folder = tempfile::tempdir().unwrap();
+        let mut connection = database_of_release_layout(&folder.path().join("workspace.db"), 17);
+        connection
+            .execute_batch(
+                "DROP TABLE page_versions; ALTER TABLE pages DROP COLUMN saved_at;
+                 ALTER TABLE pages DROP COLUMN saved_by;",
+            )
+            .unwrap();
+        let page = the_page_content(&connection);
+
+        assert_eq!(
+            upgrade(&mut connection, STEPS, SCHEMA_VERSION, SystemTime::now()),
+            Ok(17)
+        );
+        assert_eq!(layout_version(&connection), Ok(SCHEMA_VERSION));
+        let saved_at: i64 = connection
+            .query_row("SELECT saved_at FROM pages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(saved_at, 0, "unknown: nothing archived");
+        let versions: i64 = connection
+            .query_row("SELECT count(*) FROM page_versions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(versions, 0);
+        assert_eq!(the_page_content(&connection), page, "left alone");
+    }
+
+    #[test]
+    fn a_layout_17_with_the_page_history_gets_its_pages_rewritten() {
+        // Made by the page history before the linked images: pages in
+        // format 17.
+        let folder = tempfile::tempdir().unwrap();
+        let mut connection = database_of_release_layout(&folder.path().join("workspace.db"), 17);
+        let page = decode_page(&the_page_content(&connection)).unwrap();
+        connection
+            .execute(
+                "UPDATE page_content SET content = ?1",
+                [layout_18::tests::old_bytes(&page)],
+            )
+            .unwrap();
+
+        assert_eq!(
+            upgrade(&mut connection, STEPS, SCHEMA_VERSION, SystemTime::now()),
+            Ok(17)
+        );
+        assert_eq!(decode_page(&the_page_content(&connection)), Ok(page));
     }
 
     #[test]

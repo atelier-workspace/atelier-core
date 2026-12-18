@@ -446,11 +446,33 @@ impl Page {
         // never moves a root still to turn.
         for root in self.group_roots(&group).into_iter().rev() {
             let block = &mut self.blocks[root];
-            if !block.kind.has_text() || block.kind == new_kind {
+            // An image or a linked image can become text too: a linked
+            // image gives its address, an image `[Image] "its name"` (undo
+            // gives the image back).
+            let is_image = matches!(
+                block.kind,
+                BlockKind::Image { .. } | BlockKind::LinkedImage { .. }
+            );
+            if !(block.kind.has_text() || is_image) || block.kind == new_kind {
                 continue;
             }
             let was_code = block.kind.holds_source();
+            if matches!(block.kind, BlockKind::Image { .. }) {
+                let name = block
+                    .media
+                    .as_ref()
+                    .map(|media| media.source_file.as_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("Image");
+                block.text = format!("[Image] \"{name}\"");
+            }
             block.kind = new_kind;
+            // The layout and origin belong to the image or file.
+            block.media = None;
+            // A URL is one line.
+            if !new_kind.holds_line_breaks() && !was_code {
+                block.text = block.text.replace('\n', " ");
+            }
             // A code block has no styles.
             if !new_kind.holds_styles() {
                 block.clear_styles();
@@ -991,6 +1013,63 @@ mod tests {
         assert_eq!(page.blocks[2].kind, TEXT, "the children keep their type");
         assert_eq!(page.blocks[3].kind, BULLET);
         assert_eq!(outline(&page)[2..4], [("child", 1), ("grandchild", 2)]);
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn turning_images_into_text_gives_the_address_or_the_image_name() {
+        let mut page = tree(&[(BlockKind::Title, "T", 0), (BlockKind::Paragraph, "a", 0)]);
+        let index = page
+            .place_linked_image_block(1, "https://example.com/a.png")
+            .unwrap();
+        page.set_media_layout(
+            page.blocks[index].id,
+            crate::block::EmbedAlign::Right,
+            Some(200),
+        );
+        let image = page.place_image_block(index, crate::ids::AssetId::new());
+        assert!(page.turn_blocks_into(index..image + 1, BlockKind::Paragraph));
+        assert_eq!(page.blocks[index].kind, BlockKind::Paragraph);
+        assert_eq!(page.blocks[index].text, "https://example.com/a.png");
+        assert_eq!(page.blocks[index].media, None);
+        assert_eq!(page.blocks[image].kind, BlockKind::Paragraph);
+        assert_eq!(
+            page.blocks[image].text, "[Image] \"Image\"",
+            "an image without a name"
+        );
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_linked_image_turns_into_a_url_and_text_into_a_one_line_url() {
+        let mut page = tree(&[
+            (BlockKind::Title, "T", 0),
+            (BlockKind::Paragraph, "see\nhere", 0),
+        ]);
+        page.blocks[1].marks = vec![crate::block::TextMark::new(
+            0..3,
+            crate::block::TextStyle::Bold,
+        )];
+        let linked = page
+            .place_linked_image_block(1, "https://example.com/a.png")
+            .unwrap();
+        assert!(page.turn_blocks_into(linked..linked + 1, BlockKind::Url));
+        assert_eq!(page.blocks[linked].kind, BlockKind::Url);
+        assert_eq!(page.blocks[linked].text, "https://example.com/a.png");
+        assert!(page.turn_blocks_into(1..2, BlockKind::Url));
+        assert_eq!(page.blocks[1].text, "see here");
+        assert!(page.blocks[1].marks.is_empty(), "a URL has no styles");
+        assert_eq!(page.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_named_image_turned_into_text_keeps_its_name() {
+        let mut page = tree(&[(BlockKind::Title, "T", 0), (BlockKind::Paragraph, "", 0)]);
+        let image = page.place_image_block(1, crate::ids::AssetId::new());
+        let id = page.blocks[image].id;
+        page.set_media_origin(id, "holiday.jpg", "Studio laptop");
+        assert!(page.turn_blocks_into(image..image + 1, BlockKind::Paragraph));
+        assert_eq!(page.blocks[image].text, "[Image] \"holiday.jpg\"");
         assert_eq!(page.validate(), Ok(()));
     }
 }

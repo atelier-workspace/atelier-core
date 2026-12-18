@@ -15,19 +15,25 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use super::Actor;
 use super::DocumentKind;
 use super::WorkspaceSettings;
 use super::assets::{AssetReader, ReadStoredAssets};
+use super::page_history::{
+    PrunableVersion, SavedState, VersionId, VersionSummary, archives_old_content, versions_to_prune,
+};
+use super::sync_copies::SyncCopyCheck;
+use super::sync_exchange::{ReceivedChanges, SyncChanges, SyncVersions};
 use super::versions::WorkspaceVersions;
 use crate::database::PagePropertiesValues;
-use crate::ids::{AssetId, DocumentId};
+use crate::ids::{AssetId, DevicePeerId, DocumentId, WorkspaceId};
 use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
 use crate::search::{SearchableText, title_holds_words};
 use crate::storage::{
     PageFormatError, decode_page, decode_page_repairing, decode_property_values, decode_settings,
     decode_whiteboard, encode_page, encode_property_values, encode_settings, encode_whiteboard,
 };
-use crate::whiteboard::Whiteboard;
+use crate::whiteboard::{DocumentConnection, SceneName, Strokes, Whiteboard};
 use uuid::Uuid;
 
 /// One document as the store lists it at startup: what the sidebar needs,
@@ -59,6 +65,13 @@ pub struct StoredDocument {
     pub view_blocks: Vec<ViewBlock>,
     /// For a database: whether it was made by a view block in a page.
     pub made_in_a_page: bool,
+    /// For a whiteboard: the documents its arrows join (see
+    /// [`Whiteboard::document_connections`]).
+    pub connections: Vec<DocumentConnection>,
+    /// For a whiteboard: its scenes by name (see
+    /// [`Whiteboard::scene_names`]), which pages name without loading any
+    /// board.
+    pub scenes: Vec<SceneName>,
 }
 
 impl StoredDocument {
@@ -77,11 +90,14 @@ impl StoredDocument {
             block_assets: page.block_assets(),
             view_blocks: page.view_blocks(),
             made_in_a_page: super::made_in_a_page(page),
+            connections: Vec::new(),
+            scenes: Vec::new(),
         }
     }
 
-    /// The index entry of `whiteboard`, as the store keeps it. A whiteboard
-    /// mentions nothing and has no cover, assets or view blocks yet.
+    /// The index entry of `whiteboard`, as the store keeps it. The
+    /// documents it links to are its mentions, the images and files it
+    /// shows its assets.
     pub fn of_whiteboard(whiteboard: &Whiteboard) -> Self {
         Self {
             id: whiteboard.id,
@@ -90,12 +106,14 @@ impl StoredDocument {
             title: whiteboard.title.clone(),
             icon: whiteboard.icon.clone(),
             trashed_at: whiteboard.trashed_at,
-            mentions: Vec::new(),
+            mentions: whiteboard.linked_documents(),
             reminders: Vec::new(),
             cover: None,
-            block_assets: Vec::new(),
+            block_assets: whiteboard.assets(),
             view_blocks: Vec::new(),
             made_in_a_page: false,
+            connections: whiteboard.document_connections(),
+            scenes: whiteboard.scene_names(),
         }
     }
 }
@@ -107,9 +125,9 @@ pub struct StoreChanges<'workspace> {
     /// Pages created or changed: saved whole (index entry, content and
     /// property values).
     pub saved_pages: Vec<&'workspace Page>,
-    /// Whiteboards created or changed: saved whole (index entry and
-    /// cards).
-    pub saved_whiteboards: Vec<&'workspace Whiteboard>,
+    /// Whiteboards created or changed: their index entry and their
+    /// elements are saved whole, their strokes by tile.
+    pub saved_whiteboards: Vec<SavedWhiteboard<'workspace>>,
     /// Documents deleted (with their content). Ids the store doesn't hold
     /// are ignored.
     pub removed_documents: Vec<DocumentId>,
@@ -126,6 +144,25 @@ pub struct StoreChanges<'workspace> {
     /// Images added: their id and bytes. Images never change, so an id
     /// already stored keeps its bytes.
     pub saved_assets: Vec<(AssetId, &'workspace [u8])>,
+    /// Changes of the workspace's list of devices (ADR 0087), written into
+    /// the workspace's own document only.
+    pub sync_devices: &'workspace [super::SyncDeviceChange],
+    /// When this save happens (seconds since 1970, UTC): the time the saved
+    /// documents are marked with, and what the history's rules measure from
+    /// (ADR 0079). 0 means "unknown": nothing is archived.
+    pub saved_at: u64,
+    /// Who made the changes being saved (ADR 0063).
+    pub saved_by: Actor,
+}
+
+/// A whiteboard to save.
+#[derive(Clone, Copy, Debug)]
+pub struct SavedWhiteboard<'workspace> {
+    /// The whiteboard.
+    pub whiteboard: &'workspace Whiteboard,
+    /// Its strokes as the store holds them: only the tiles that differ are
+    /// written. `None` when that isn't known: every tile is replaced.
+    pub strokes_before: Option<&'workspace Strokes>,
 }
 
 /// Why the store could not read or write.
@@ -323,6 +360,44 @@ pub trait PageStore {
         Ok(None)
     }
 
+    /// The workspace's devices as its own document lists them (ADR 0087).
+    /// A store without that document (in memory) lists none.
+    fn load_sync_devices(&self) -> Result<Vec<super::SyncDevice>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Whether the store holds the asset `asset_id`, without reading it.
+    fn has_asset(&self, asset_id: AssetId) -> Result<bool, StoreError> {
+        Ok(self.load_asset(asset_id)?.is_some())
+    }
+
+    /// When each device of the workspace was last connected to this one
+    /// (seconds since 1970, UTC), kept on this device only (ADR 0088). A
+    /// store that keeps none gives none.
+    fn load_sync_last_seen(&self) -> Result<Vec<(super::SyncDeviceId, u64)>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Keeps that the device `device` was connected to at `seen_at`.
+    fn save_sync_last_seen(
+        &mut self,
+        _device: super::SyncDeviceId,
+        _seen_at: u64,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Whether the workspace was joined from another device and waits for
+    /// its pages (ADR 0086). The default store never does.
+    fn is_waiting_for_its_pages(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Marks the workspace as waiting for its pages, or not any more.
+    fn set_waiting_for_its_pages(&mut self, _waiting: bool) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Deletes every asset but `kept`, and returns how many went.
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError>;
 
@@ -338,6 +413,57 @@ pub trait PageStore {
         })
     }
 
+    /// Compares the saved pages and databases with their sync copies until
+    /// `deadline`, starting at a page drawn at random (see
+    /// [`Workspace::check_sync_copies`](crate::Workspace::check_sync_copies)).
+    /// A store that keeps no copies checks nothing.
+    fn check_sync_copies(&self, deadline: Instant) -> Result<SyncCopyCheck, StoreError> {
+        let _ = deadline;
+        Ok(SyncCopyCheck::default())
+    }
+
+    /// The id of the workspace the store belongs to, `Ok(None)` if it
+    /// doesn't say (a store in memory, a database from before ids were
+    /// kept).
+    fn stored_workspace_id(&self) -> Result<Option<WorkspaceId>, StoreError> {
+        Ok(None)
+    }
+
+    /// Writes the sync copies with `peer_id`, this device's own (ADR 0083),
+    /// from now on. A store that keeps no copies ignores it.
+    fn write_copies_as(&mut self, peer_id: DevicePeerId) {
+        let _ = peer_id;
+    }
+
+    /// Which changes the saved copies hold of each document (see
+    /// [`Workspace::sync_versions`](crate::Workspace::sync_versions)). A
+    /// store that keeps no copies holds none.
+    fn sync_versions(&self) -> Result<SyncVersions, StoreError> {
+        Ok(SyncVersions::default())
+    }
+
+    /// The changes of the saved copies that a device at `known` lacks (see
+    /// [`Workspace::changes_for`](crate::Workspace::changes_for)). A store
+    /// that keeps no copies has none.
+    fn sync_changes_since(&self, known: &SyncVersions) -> Result<SyncChanges, StoreError> {
+        let _ = known;
+        Ok(SyncChanges::default())
+    }
+
+    /// Merges the changes another device sent into the saved copies, and
+    /// saves every document they changed as read back from its copy, in
+    /// one transaction, marked as saved at `saved_at` (see
+    /// [`Workspace::receive_changes`](crate::Workspace::receive_changes)).
+    /// A store that keeps no copies merges nothing.
+    fn apply_sync_changes(
+        &mut self,
+        changes: &SyncChanges,
+        saved_at: u64,
+    ) -> Result<ReceivedChanges, StoreError> {
+        let _ = (changes, saved_at);
+        Ok(ReceivedChanges::default())
+    }
+
     /// The documents whose searchable text holds every one of `words` (from
     /// [`search_words`](crate::search_words)) at the start of a word, most
     /// relevant first (ADR 0027). Documents in the Bin are included: the
@@ -351,6 +477,49 @@ pub trait PageStore {
         document_id: DocumentId,
     ) -> Result<Option<SearchableText>, StoreError>;
 
+    /// The versions of a page, newest first (ADR 0079). A store that keeps
+    /// no history gives none.
+    fn list_versions(&self, page_id: DocumentId) -> Result<Vec<VersionSummary>, StoreError> {
+        let _ = page_id;
+        Ok(Vec::new())
+    }
+
+    /// The page as a version holds it, `Ok(None)` if the store has no such
+    /// version of this page.
+    fn load_version(
+        &self,
+        page_id: DocumentId,
+        version_id: VersionId,
+    ) -> Result<Option<Page>, StoreError> {
+        let _ = (page_id, version_id);
+        Ok(None)
+    }
+
+    /// Makes a version of the page **as it is saved now**, `name`d or not,
+    /// dated `now`, and applies the limits. Save the changes first to
+    /// version what the person sees. `Ok(None)` if the store keeps no
+    /// history or doesn't hold the page.
+    fn archive_current_version(
+        &mut self,
+        page_id: DocumentId,
+        name: Option<&str>,
+        actor: &Actor,
+        now: u64,
+    ) -> Result<Option<VersionId>, StoreError> {
+        let _ = (page_id, name, actor, now);
+        Ok(None)
+    }
+
+    /// Deletes one version, named or not. Does nothing if it doesn't exist.
+    fn delete_version(
+        &mut self,
+        page_id: DocumentId,
+        version_id: VersionId,
+    ) -> Result<(), StoreError> {
+        let _ = (page_id, version_id);
+        Ok(())
+    }
+
     /// Saves every change at once, or none of them. The search index
     /// follows: saved documents are indexed again, removed ones leave it.
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError>;
@@ -363,6 +532,36 @@ pub trait PageStore {
 pub(super) struct ReadOnlyStore(pub(super) Box<dyn PageStore>);
 
 impl PageStore for ReadOnlyStore {
+    fn list_versions(&self, page_id: DocumentId) -> Result<Vec<VersionSummary>, StoreError> {
+        self.0.list_versions(page_id)
+    }
+
+    fn load_version(
+        &self,
+        page_id: DocumentId,
+        version_id: VersionId,
+    ) -> Result<Option<Page>, StoreError> {
+        self.0.load_version(page_id, version_id)
+    }
+
+    fn archive_current_version(
+        &mut self,
+        _page_id: DocumentId,
+        _name: Option<&str>,
+        _actor: &Actor,
+        _now: u64,
+    ) -> Result<Option<VersionId>, StoreError> {
+        Err(StoreError::ReadOnly)
+    }
+
+    fn delete_version(
+        &mut self,
+        _page_id: DocumentId,
+        _version_id: VersionId,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::ReadOnly)
+    }
+
     fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
         self.0.load_index()
     }
@@ -429,6 +628,22 @@ impl PageStore for ReadOnlyStore {
         self.0.search_content(words)
     }
 
+    fn sync_versions(&self) -> Result<SyncVersions, StoreError> {
+        self.0.sync_versions()
+    }
+
+    fn sync_changes_since(&self, known: &SyncVersions) -> Result<SyncChanges, StoreError> {
+        self.0.sync_changes_since(known)
+    }
+
+    fn apply_sync_changes(
+        &mut self,
+        _changes: &SyncChanges,
+        _saved_at: u64,
+    ) -> Result<ReceivedChanges, StoreError> {
+        Err(StoreError::ReadOnly)
+    }
+
     fn load_searchable_text(
         &self,
         document_id: DocumentId,
@@ -467,8 +682,26 @@ struct MemoryRow {
     content: Vec<u8>,
     /// `None` when the page has no property values (no row in the table).
     property_values: Option<Vec<u8>>,
+    /// A whiteboard's strokes.
+    strokes: Strokes,
     /// What the search looks at, like the `search` table.
     searchable: SearchableText,
+    /// When the row was last saved, and by whom (the `saved_at` and
+    /// `saved_by` columns).
+    saved_at: u64,
+    saved_by: Actor,
+}
+
+/// One version kept by [`MemoryPageStore`]: a row of the `page_versions`
+/// table.
+#[derive(Debug)]
+struct MemoryVersion {
+    id: VersionId,
+    taken_at: u64,
+    actor: Actor,
+    name: Option<String>,
+    content: Vec<u8>,
+    property_values: Option<Vec<u8>>,
 }
 
 /// A [`PageStore`] in memory, for the tests and the generated workspaces
@@ -487,6 +720,10 @@ pub struct MemoryPageStore {
     favourites: Vec<DocumentId>,
     /// The saved images, shared with the store's [`AssetReader`].
     assets: MemoryAssets,
+    /// The versions of each page (ADR 0079).
+    versions: HashMap<DocumentId, Vec<MemoryVersion>>,
+    /// The id the next version gets.
+    next_version_id: i64,
 }
 
 /// The saved assets of a [`MemoryPageStore`], readable from other threads.
@@ -526,6 +763,90 @@ impl MemoryPageStore {
     }
 }
 
+impl MemoryPageStore {
+    /// Adds a version and returns its id.
+    fn add_version(
+        &mut self,
+        page_id: DocumentId,
+        taken_at: u64,
+        actor: Actor,
+        name: Option<String>,
+        content: Vec<u8>,
+        property_values: Option<Vec<u8>>,
+    ) -> VersionId {
+        self.next_version_id += 1;
+        let id = VersionId(self.next_version_id);
+        self.versions
+            .entry(page_id)
+            .or_default()
+            .push(MemoryVersion {
+                id,
+                taken_at,
+                actor,
+                name,
+                content,
+                property_values,
+            });
+        id
+    }
+
+    /// Applies the history's limits to one page's versions (ADR 0079).
+    fn prune_versions(&mut self, page_id: DocumentId, now: u64) {
+        let Some(versions) = self.versions.get_mut(&page_id) else {
+            return;
+        };
+        let prunable: Vec<PrunableVersion> = versions
+            .iter()
+            .map(|version| PrunableVersion {
+                id: version.id,
+                taken_at: version.taken_at,
+                named: version.name.is_some(),
+                size_in_bytes: version.content.len(),
+            })
+            .collect();
+        let pruned = versions_to_prune(&prunable, now);
+        versions.retain(|version| !pruned.contains(&version.id));
+    }
+
+    /// Before a save overwrites a page: archives its old content when the
+    /// history's rules say so (ADR 0079), unless nothing differs.
+    fn archive_before_overwrite(
+        &mut self,
+        page_id: DocumentId,
+        new_content: &[u8],
+        new_property_values: Option<&[u8]>,
+        changes: &StoreChanges<'_>,
+    ) {
+        let Some(row) = self.rows.get(&page_id) else {
+            return;
+        };
+        if row.document.kind == DocumentKind::Whiteboard {
+            return;
+        }
+        let nothing_differs =
+            row.content == new_content && row.property_values.as_deref() == new_property_values;
+        let old = SavedState {
+            saved_at: row.saved_at,
+            content_size: row.content.len(),
+            latest_version_at: self
+                .versions
+                .get(&page_id)
+                .and_then(|versions| versions.iter().map(|version| version.taken_at).max()),
+        };
+        if nothing_differs || !archives_old_content(old, new_content.len(), changes.saved_at) {
+            return;
+        }
+        let (content, property_values, taken_at, actor) = (
+            row.content.clone(),
+            row.property_values.clone(),
+            row.saved_at,
+            row.saved_by.clone(),
+        );
+        self.add_version(page_id, taken_at, actor, None, content, property_values);
+        self.prune_versions(page_id, changes.saved_at);
+    }
+}
+
 impl PageStore for MemoryPageStore {
     fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
         let mut rows: Vec<&MemoryRow> = self.rows.values().collect();
@@ -561,7 +882,7 @@ impl PageStore for MemoryPageStore {
         let Some(row) = self.rows.get(&whiteboard_id) else {
             return Ok(None);
         };
-        decode_whiteboard(&row.content)
+        decode_whiteboard(&row.content, row.strokes.clone())
             .map(Some)
             .map_err(|error| StoreError::DamagedPage(whiteboard_id, error))
     }
@@ -650,6 +971,85 @@ impl PageStore for MemoryPageStore {
             .map(|row| row.searchable.clone()))
     }
 
+    fn list_versions(&self, page_id: DocumentId) -> Result<Vec<VersionSummary>, StoreError> {
+        let mut summaries: Vec<VersionSummary> = self
+            .versions
+            .get(&page_id)
+            .map(|versions| {
+                versions
+                    .iter()
+                    .map(|version| VersionSummary {
+                        id: version.id,
+                        taken_at: version.taken_at,
+                        actor: version.actor.clone(),
+                        name: version.name.clone(),
+                        size_in_bytes: version.content.len(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        summaries.sort_by_key(|summary| std::cmp::Reverse((summary.taken_at, summary.id)));
+        Ok(summaries)
+    }
+
+    fn load_version(
+        &self,
+        page_id: DocumentId,
+        version_id: VersionId,
+    ) -> Result<Option<Page>, StoreError> {
+        let Some(version) = self
+            .versions
+            .get(&page_id)
+            .and_then(|versions| versions.iter().find(|version| version.id == version_id))
+        else {
+            return Ok(None);
+        };
+        let mut page = decode_page(&version.content)
+            .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        if let Some(bytes) = &version.property_values {
+            page.properties = decode_property_values(bytes)
+                .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        }
+        Ok(Some(page))
+    }
+
+    fn archive_current_version(
+        &mut self,
+        page_id: DocumentId,
+        name: Option<&str>,
+        actor: &Actor,
+        now: u64,
+    ) -> Result<Option<VersionId>, StoreError> {
+        let Some(row) = self.rows.get(&page_id) else {
+            return Ok(None);
+        };
+        if row.document.kind == DocumentKind::Whiteboard {
+            return Ok(None);
+        }
+        let (content, property_values) = (row.content.clone(), row.property_values.clone());
+        let id = self.add_version(
+            page_id,
+            now,
+            actor.clone(),
+            name.map(str::to_string),
+            content,
+            property_values,
+        );
+        self.prune_versions(page_id, now);
+        Ok(Some(id))
+    }
+
+    fn delete_version(
+        &mut self,
+        page_id: DocumentId,
+        version_id: VersionId,
+    ) -> Result<(), StoreError> {
+        if let Some(versions) = self.versions.get_mut(&page_id) {
+            versions.retain(|version| version.id != version_id);
+        }
+        Ok(())
+    }
+
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
         {
             let mut assets = self.assets.lock();
@@ -668,8 +1068,13 @@ impl PageStore for MemoryPageStore {
         }
         for removed_id in &changes.removed_documents {
             self.rows.remove(removed_id);
+            self.versions.remove(removed_id);
         }
         for page in &changes.saved_pages {
+            let new_content = encode_page(page);
+            let new_values = (!page.properties.entries().is_empty())
+                .then(|| encode_property_values(&page.properties));
+            self.archive_before_overwrite(page.id, &new_content, new_values.as_deref(), changes);
             let position = self.rows.get(&page.id).map_or(0, |row| row.position);
             self.rows.insert(
                 page.id,
@@ -679,11 +1084,14 @@ impl PageStore for MemoryPageStore {
                     content: encode_page(page),
                     property_values: (!page.properties.entries().is_empty())
                         .then(|| encode_property_values(&page.properties)),
+                    strokes: Strokes::default(),
                     searchable: SearchableText::of_page(page),
+                    saved_at: changes.saved_at,
+                    saved_by: changes.saved_by.clone(),
                 },
             );
         }
-        for whiteboard in &changes.saved_whiteboards {
+        for SavedWhiteboard { whiteboard, .. } in &changes.saved_whiteboards {
             let position = self.rows.get(&whiteboard.id).map_or(0, |row| row.position);
             self.rows.insert(
                 whiteboard.id,
@@ -692,7 +1100,10 @@ impl PageStore for MemoryPageStore {
                     position,
                     content: encode_whiteboard(whiteboard),
                     property_values: None,
+                    strokes: whiteboard.strokes.clone(),
                     searchable: SearchableText::of_whiteboard(whiteboard),
+                    saved_at: changes.saved_at,
+                    saved_by: changes.saved_by.clone(),
                 },
             );
         }
@@ -738,7 +1149,10 @@ mod tests {
         board.place_document_card(DocumentId::new(), crate::CanvasPoint::new(10.0, 20.0));
         store
             .save_changes(&StoreChanges {
-                saved_whiteboards: vec![&board],
+                saved_whiteboards: vec![SavedWhiteboard {
+                    whiteboard: &board,
+                    strokes_before: None,
+                }],
                 ..StoreChanges::default()
             })
             .unwrap();
@@ -796,6 +1210,7 @@ mod tests {
                 workspace_name: None,
                 favourites: None,
                 saved_assets: Vec::new(),
+                ..StoreChanges::default()
             })
             .unwrap();
         let ids: Vec<DocumentId> = store

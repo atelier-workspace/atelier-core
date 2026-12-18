@@ -170,7 +170,7 @@ impl Workspace {
 }
 
 /// Now, in seconds since 1970 (UTC). A clock set before 1970 gives 0.
-fn seconds_since_1970() -> u64 {
+pub(super) fn seconds_since_1970() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())

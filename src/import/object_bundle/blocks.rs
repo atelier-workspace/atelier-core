@@ -12,7 +12,10 @@ use super::List;
 use super::markup::{self, DATE_ID, Parsed, text_of};
 use super::views;
 use crate::block::{Block, BlockKind, marks};
+use crate::import::page_content::TABLE_STYLES_NOTE;
+use crate::markdown::plain_text_of_cell;
 use crate::page::is_openable_address;
+use crate::text_table::TextTable;
 
 /// A page being read.
 pub(super) struct PageReading<'a> {
@@ -169,6 +172,10 @@ impl PageReading<'_> {
         if address.is_empty() {
             return;
         }
+        if let Some(block) = super::super::web_blocks::web_block(address, false, depth) {
+            self.blocks.push(ImportedBlock::Ready(block));
+            return;
+        }
         let mut parsed = Parsed {
             text: address.to_string(),
             ..Parsed::default()
@@ -224,18 +231,34 @@ impl PageReading<'_> {
         });
     }
 
-    /// A table: a bulleted line per row, its cells separated by " | ".
+    /// A table. Its first row is its heading when the row says so.
     fn read_table(&mut self, table: &Value, depth: usize) {
-        self.note("simple tables became bulleted lists, a line per row");
-        for row in table["rows"].as_array().into_iter().flatten() {
-            let cells: Vec<&str> = row["cells"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(cell_text)
-                .collect();
-            let parsed = markup::parse(&cells.join(" | "), self.tree);
-            self.push_text(BlockKind::Bulleted, parsed, depth);
+        let source_rows = table["rows"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut has_styles = false;
+        let mut rows = Vec::new();
+        for row in source_rows {
+            let mut cells = Vec::new();
+            for cell in row["cells"].as_array().into_iter().flatten() {
+                let parsed = markup::parse(cell_text(cell), self.tree);
+                for note in parsed.notes {
+                    self.note(note);
+                }
+                has_styles |= !parsed.marks.is_empty();
+                cells.push(plain_text_of_cell(&parsed.text, &parsed.marks, &|id| {
+                    self.tree.title_of(id)
+                }));
+            }
+            rows.push(cells);
+        }
+        if has_styles {
+            self.note(TABLE_STYLES_NOTE);
+        }
+        let has_header = source_rows
+            .first()
+            .is_some_and(|row| row["is_header"] == true);
+        for table in TextTable::from_rows(rows, has_header) {
+            let block = Block::of_table(table).at_depth(depth);
+            self.blocks.push(ImportedBlock::Ready(block));
         }
     }
 

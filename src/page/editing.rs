@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use super::Page;
 use crate::block::marks;
-use crate::block::{Block, BlockKind};
+use crate::block::{Block, BlockKind, new_table_of};
 use crate::caret::Caret;
 use crate::ids::DocumentId;
 
@@ -161,9 +161,9 @@ impl Page {
     /// 4. a top-level paragraph merges into the visible block above it, and
     ///    its children follow it there.
     ///
-    /// Page blocks are never deleted this way: below a page block, Backspace
-    /// only moves the cursor to the end of the nearest text block above,
-    /// jumping over any page blocks in between (ADR 0004).
+    /// Page blocks and tables are never deleted this way: below one,
+    /// Backspace only moves the cursor to the end of the nearest text block
+    /// above, jumping over any other in between (ADR 0004, ADR 0074).
     pub fn backspace_at_start(&mut self, block_index: usize) -> Option<Caret> {
         let kind = self.blocks[block_index].kind;
         if kind.has_text() && kind != BlockKind::Title && self.empty_block_above(block_index) {
@@ -175,7 +175,10 @@ impl Page {
             | BlockKind::Page { .. }
             | BlockKind::DatabaseView { .. }
             | BlockKind::Image { .. }
-            | BlockKind::File { .. } => None,
+            | BlockKind::LinkedImage { .. }
+            | BlockKind::File { .. }
+            | BlockKind::WhiteboardEmbed { .. }
+            | BlockKind::Table => None,
             // Lines of code can't go into a paragraph: only an empty code
             // block turns back into text.
             BlockKind::Code | BlockKind::Equation if !self.blocks[block_index].text.is_empty() => {
@@ -222,17 +225,17 @@ impl Page {
     /// become children of the block it merged into (or move up, if that
     /// block can't have children).
     ///
-    /// Page blocks are protected: a page block is never merged away, and when
-    /// the block above is a page block, nothing changes and the cursor jumps
+    /// Page blocks and tables are protected: they are never merged away, and
+    /// when the block above is one, nothing changes and the cursor jumps
     /// to the nearest text block above.
     fn merge_into_previous(&mut self, block_index: usize) -> Option<Caret> {
-        if block_index == 0 || self.blocks[block_index].kind.linked_page().is_some() {
+        if block_index == 0 || self.blocks[block_index].kind.survives_typing() {
             return None;
         }
         // The block above on screen: blocks inside a closed toggle are skipped.
         let previous_index = self.previous_visible(block_index)?;
 
-        if self.blocks[previous_index].kind.linked_page().is_some() {
+        if self.blocks[previous_index].kind.survives_typing() {
             // The title holds text, so there is always a block to land on.
             let landing_index = (0..previous_index)
                 .rev()
@@ -428,12 +431,15 @@ impl Page {
     /// Returns `None`, and changes nothing, if the title or a page block is
     /// involved: the title cannot change type and no other block can become a
     /// title; a page block stays a page block, and only the
-    /// [`Workspace`](crate::Workspace) creates them (they need a page).
+    /// [`Workspace`](crate::Workspace) creates them (they need a page). A
+    /// table is refused too: text has no cells, and its cells are more than
+    /// a text ([`Page::place_table_block`] adds one).
     pub fn turn_into(&mut self, block_index: usize, new_kind: BlockKind) -> Option<Caret> {
         let current_kind = self.blocks[block_index].kind;
         let involves_title = current_kind == BlockKind::Title || new_kind == BlockKind::Title;
         let involves_page_block = current_kind.needs_a_document() || new_kind.needs_a_document();
-        if involves_title || involves_page_block {
+        let involves_table = current_kind == BlockKind::Table || new_kind == BlockKind::Table;
+        if involves_title || involves_page_block || involves_table {
             return None;
         }
         let was_code = self.blocks[block_index].kind.holds_source();
@@ -456,9 +462,20 @@ impl Page {
         }
         let block = &mut self.blocks[block_index];
         block.kind = new_kind;
+        // Only an image or a file keeps a layout and an origin (ADR 0080).
+        if !matches!(
+            new_kind,
+            BlockKind::Image { .. } | BlockKind::LinkedImage { .. } | BlockKind::File { .. }
+        ) {
+            block.media = None;
+        }
         // A title or a code block has no styles.
         if !new_kind.holds_styles() {
             block.clear_styles();
+        }
+        // A URL is one line.
+        if new_kind == BlockKind::Url && !was_code {
+            block.text = block.text.replace('\n', " ");
         }
         self.split_lines_into_blocks(block_index, was_code);
         // A code block can't have children: they move up.
@@ -472,10 +489,11 @@ impl Page {
     /// cursor always lands in a block that can hold text.
     ///
     /// Returns `None`, and changes nothing, for a title (a page has exactly
-    /// one; found by the property tests) and for a page block (only the
-    /// [`Workspace`](crate::Workspace) creates them).
+    /// one; found by the property tests), for a page block (only the
+    /// [`Workspace`](crate::Workspace) creates them) and for a table
+    /// ([`Page::place_table_block`] adds one).
     pub fn insert_block_after(&mut self, block_index: usize, kind: BlockKind) -> Option<Caret> {
-        if kind == BlockKind::Title || kind.needs_a_document() {
+        if matches!(kind, BlockKind::Title | BlockKind::Table) || kind.needs_a_document() {
             return None;
         }
         let (new_index, depth) = self.position_after(block_index);
@@ -515,7 +533,9 @@ impl Page {
             && target.text.is_empty()
             && !self.has_children(block_index)
         {
-            self.blocks[block_index].kind = page_block_kind;
+            let block = &mut self.blocks[block_index];
+            block.kind = page_block_kind;
+            block.table = new_table_of(page_block_kind);
             return block_index;
         }
         let (new_index, depth) = self.position_after(block_index);

@@ -10,10 +10,13 @@
 //! type, a setting…), add it here: the next golden workspace will hold it.
 
 use atelier_core::{
-    Block, BlockFont, BlockKind, CalendarDate, CanvasPoint, Caret, CoverPattern, Currency,
-    DocumentId, DocumentKind, Filter, FilterCondition, NumberFormat, NumberStyle, OptionColor,
-    PageCover, PageIcon, PropertyType, PropertyValue, SortDirection, TextMark, TextStyle,
-    TimeOfDay, ViewLayout, ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceSettings,
+    Block, BlockFont, BlockKind, BoardText, BoardTextSize, CalendarDate, CanvasPoint, CanvasRect,
+    Caret, Connector, ConnectorEnd, ConnectorRoute, CoverPattern, Currency, DocumentId,
+    DocumentKind, ElementId, ElementKind, Filter, FilterCondition, NumberFormat, NumberStyle,
+    OptionColor, PageCover, PageIcon, PropertyType, PropertyValue, SECTION_SIZE, SHAPE_SIZE, Shape,
+    ShapeForm, SortDirection, Stroke, StrokePoint, StrokeTool, TEXT_SIZE, TextMark, TextStyle,
+    TextTable, TimeOfDay, ViewLayout, ViewSource, ViewStart, ViewsOwner, WhiteboardElement,
+    Workspace, WorkspaceSettings,
 };
 
 /// The smallest image there is: a GIF of one pixel.
@@ -291,6 +294,75 @@ fn whiteboard_with_cards(workspace: &mut Workspace) {
             .create_on_whiteboard(whiteboard, kind, title, CanvasPoint::new(x, 40.0))
             .unwrap();
     }
+    elements_of_every_kind(workspace, whiteboard);
+}
+
+/// Everything a whiteboard can hold besides its cards, with a scene.
+fn elements_of_every_kind(workspace: &mut Workspace, whiteboard: DocumentId) {
+    let linked = workspace.create_page("Linked from a board");
+    workspace.place_link_on_whiteboard(whiteboard, linked, CanvasPoint::new(0.0, 240.0));
+    let image = workspace.add_image(ONE_PIXEL_GIF.to_vec()).unwrap();
+    let mut shape = Shape::new(ShapeForm::Cylinder);
+    shape.text = "Text in\na shape".to_string();
+    shape.color = OptionColor::Green;
+    let mut table = TextTable::new(2, 2);
+    table.set_cell(0, 1, "A cell");
+    workspace.edit_whiteboard(whiteboard, |board| {
+        let held = |index: usize| ConnectorEnd::Attached {
+            element: board.elements[index].id,
+            side: None,
+        };
+        let mut arrow = Connector::new(held(0), held(1), ConnectorRoute::Curved, true);
+        arrow.label = "leads to".to_string();
+        let kinds = [
+            (ElementKind::Connector(arrow), CanvasRect::default()),
+            (
+                ElementKind::Section {
+                    title: "A section".to_string(),
+                    color: OptionColor::Blue,
+                },
+                CanvasRect::new(CanvasPoint::new(-24.0, 480.0), SECTION_SIZE),
+            ),
+            (
+                ElementKind::Shape(shape),
+                CanvasRect::new(CanvasPoint::new(0.0, 504.0), SHAPE_SIZE),
+            ),
+            (
+                ElementKind::Text(BoardText {
+                    text: "Free text".to_string(),
+                    size: BoardTextSize::Large,
+                    color: OptionColor::Red,
+                    font: BlockFont::Serif,
+                }),
+                CanvasRect::new(CanvasPoint::new(240.0, 504.0), TEXT_SIZE),
+            ),
+            (
+                ElementKind::Table(table),
+                CanvasRect::new(CanvasPoint::new(240.0, 600.0), SHAPE_SIZE),
+            ),
+            (
+                ElementKind::Image { image },
+                CanvasRect::new(CanvasPoint::new(600.0, 504.0), SHAPE_SIZE),
+            ),
+        ];
+        let added: Vec<_> = kinds
+            .into_iter()
+            .map(|(kind, frame)| board.add_element(WhiteboardElement::new(kind, frame)))
+            .collect();
+        let stroke = board.add_stroke(Stroke {
+            id: ElementId::new(),
+            layer: 0,
+            tool: StrokeTool::Highlighter,
+            color: OptionColor::Yellow,
+            width: 200,
+            started_at: 1_800_000_000_000,
+            points: vec![
+                StrokePoint::new(CanvasPoint::new(10.0, 700.0), 0),
+                StrokePoint::new(CanvasPoint::new(90.5, 712.0), 16),
+            ],
+        });
+        board.create_scene(&[added[1], stroke]);
+    });
 }
 
 /// A page whose cover is an image.

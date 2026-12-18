@@ -162,7 +162,7 @@ fn blocks_keep_their_nesting_without_the_columns() {
 }
 
 #[test]
-fn embeds_become_equations_code_or_links() {
+fn embeds_become_equations_code_or_url_blocks() {
     let frame = "<iframe src=\"https://open.spotify.com/embed/1\"></iframe>";
     let blocks = json!([
         {"type": "embed", "text": "x^2 \n"},
@@ -176,7 +176,7 @@ fn embeds_become_equations_code_or_links() {
             (BlockKind::Equation, 0, "x^2".to_string()),
             (BlockKind::Code, 0, "graph TD".to_string()),
             (
-                BlockKind::Paragraph,
+                BlockKind::Url,
                 0,
                 "https://open.spotify.com/embed/1".to_string()
             ),
@@ -402,4 +402,19 @@ proptest! {
         });
         prop_assert!(fits);
     }
+}
+
+#[test]
+fn a_table_keeps_its_cells() {
+    let blocks = json!([
+        {"type": "table", "rows": [
+            {"is_header": true, "cells": ["Place", "Day"]},
+            {"cells": ["**Kyoto**", {"text": "1"}]},
+        ]},
+    ]);
+    let (workspace, report) = import(vec![object("o1", "Trip", blocks)]);
+    let page = page_titled(&workspace, &report, "Trip");
+    let table = page.blocks[1].table.as_ref().unwrap();
+    assert_eq!(table.rows(), [["Place", "Day"], ["Kyoto", "1"]]);
+    assert!(table.has_header);
 }

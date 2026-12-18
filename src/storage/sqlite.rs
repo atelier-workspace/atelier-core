@@ -3,13 +3,16 @@
 //! One file per workspace, with these tables:
 //!
 //! ```sql
-//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders)  -- the index, read at startup
-//! page_content           (id, content)          -- a page's blocks or a whiteboard's cards, read when opened
+//! pages                  (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders, connections)  -- the index, read at startup
+//! page_content           (id, content)          -- a page's blocks or a whiteboard's elements, read when opened
+//! whiteboard_strokes     (whiteboard, tile_column, tile_row, content)  -- what is drawn by hand, by tile (ADR 0068)
 //! page_properties_values (id, property_values)  -- a page's database values (ADR 0008)
 //! assets                 (id, content)          -- binary files, such as cover images
 //! meta                   (name, value)          -- the workspace's id and settings
 //! search                 (title, body)          -- FTS5 index of the searchable text (ADR 0027)
 //! search_rows            (row, id)              -- which `search` row holds which document
+//! page_versions          (…)                    -- the history of a page (ADR 0079)
+//! crdt_snapshots, crdt_updates                  -- the Loro copy of each document, for sync (ADR 0082)
 //! ```
 //!
 //! `search` is kept in the same transaction as the documents it describes,
@@ -53,24 +56,27 @@ use uuid::Uuid;
 
 use crate::crypto::WorkspaceKey;
 use crate::database::PagePropertiesValues;
-use crate::ids::WorkspaceId;
-use crate::ids::{AssetId, DocumentId};
+use crate::ids::{AssetId, DevicePeerId, DocumentId, WorkspaceId};
 use crate::page::{InvariantError, Page, PageCover, PageIcon};
 use crate::search::SearchableText;
 use crate::storage::BackupSource;
+use crate::storage::crdt_copies::{self, CREATE_CRDT_COPIES, CopyWriter};
 use crate::storage::encode_settings;
 use crate::storage::migrations::{
     APP_VERSION, READABLE_FROM_LAYOUT_ROW, STEPS, readable_from_layout,
 };
+use crate::storage::page_versions::{self, CREATE_PAGE_VERSIONS};
+use crate::storage::sync_exchange;
 use crate::storage::{
-    decode_page, decode_page_repairing, decode_property_values, decode_whiteboard, encode_page,
-    encode_property_values, encode_whiteboard,
+    decode_page, decode_page_repairing, decode_property_values, decode_strokes, decode_whiteboard,
+    encode_page, encode_property_values, encode_strokes, encode_whiteboard,
 };
-use crate::whiteboard::Whiteboard;
+use crate::whiteboard::{DocumentConnection, SceneName, Strokes, TileId, Whiteboard};
 use crate::workspace::{
-    AssetReader, DocumentKind, PageStore, ReadStoredAssets, StoreChanges, StoreError,
-    StoredDocument, TidyUp, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions,
-    settings_from_bytes, time_from_text,
+    Actor, AssetReader, DocumentKind, PageStore, ReadStoredAssets, ReceivedChanges,
+    SavedWhiteboard, StoreChanges, StoreError, StoredDocument, SyncChanges, SyncCopyCheck,
+    SyncVersions, TidyUp, VersionId, VersionSummary, WorkspaceSettings, WorkspaceUpgrade,
+    WorkspaceVersions, settings_from_bytes, time_from_text,
 };
 
 /// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
@@ -103,8 +109,32 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 ///   (ADR 0054);
 /// - 12: property values format 3: a date value can have a reminder (ADR
 ///   0055);
-/// - 13: the `meta` row `favourites` (ADR 0061).
-pub const SCHEMA_VERSION: u32 = 13;
+/// - 13: the `meta` row `favourites` (ADR 0061);
+/// - 14: whiteboard format 2 (elements, ADR 0067), `whiteboard_strokes`
+///   (ADR 0068) and `pages.connections` (the documents joined by a
+///   whiteboard's arrows, with postcard) added;
+/// - 15: whiteboard format 3 (the font of a text) and `pages.scenes` (the
+///   names of a whiteboard's scenes, with postcard) added (ADR 0069);
+/// - 16: page format 17: the cells of a table block (ADR 0074);
+/// - 17: `pages.saved_at` and `pages.saved_by` and the `page_versions`
+///   table: the history of a page (ADR 0079);
+/// - 18: page format 18: the linked image and URL blocks, the layout and
+///   origin of images and files (ADR 0080);
+/// - 19: `crdt_snapshots` and `crdt_updates`: the Loro copy of every page
+///   and database, for sync (ADR 0082);
+/// - 20: the Loro copy of every whiteboard, in the same tables;
+/// - 21: the Loro copy of the workspace's own document (its tree of
+///   documents, name, settings and favourites), in the same tables;
+/// - 22: the Loro copies of databases and rows, merged by property, view
+///   and value;
+/// - 23: `crdt_snapshots.writer_draw`: the number a copy's writer peer id
+///   is drawn with on this device.
+pub const SCHEMA_VERSION: u32 = 23;
+
+/// The start of the `meta` rows saying when a device of the workspace was
+/// last connected to this one: `seen/<its id in hexadecimal>`, holding
+/// the time as 8 bytes, little-endian (ADR 0088). Never synced.
+const LAST_SEEN_PREFIX: &str = "seen/";
 
 /// The version of the `favourites` row's format, its first two bytes
 /// (little-endian). Raised, with the layout, if the row's shape changes.
@@ -142,7 +172,26 @@ fn decode_favourites(bytes: &[u8]) -> Result<Vec<DocumentId>, StoreError> {
         .collect()
 }
 
-/// The tables of the current layout.
+/// The `connections` column of a document without any: an empty list, with
+/// postcard.
+pub(super) const NO_CONNECTIONS: &str = "x'00'";
+
+/// The `scenes` column of a document without any.
+pub(super) const NO_SCENES: &str = "x'00'";
+
+/// The table of the strokes, apart from [`CREATE_TABLES`] so the upgrade to
+/// layout 14 creates the same one.
+pub(super) const CREATE_WHITEBOARD_STROKES: &str = "
+    CREATE TABLE whiteboard_strokes (
+        whiteboard BLOB NOT NULL,
+        tile_column INTEGER NOT NULL,
+        tile_row INTEGER NOT NULL,
+        content BLOB NOT NULL,
+        PRIMARY KEY (whiteboard, tile_column, tile_row)
+    ) WITHOUT ROWID;
+";
+
+/// The other tables of the current layout.
 const CREATE_TABLES: &str = "
     CREATE TABLE pages (
         id BLOB PRIMARY KEY,
@@ -157,7 +206,11 @@ const CREATE_TABLES: &str = "
         block_assets BLOB NOT NULL,
         view_blocks BLOB NOT NULL,
         made_in_a_page INTEGER NOT NULL,
-        reminders BLOB NOT NULL
+        reminders BLOB NOT NULL,
+        connections BLOB NOT NULL DEFAULT x'00',
+        scenes BLOB NOT NULL DEFAULT x'00',
+        saved_at INTEGER NOT NULL DEFAULT 0,
+        saved_by TEXT NOT NULL DEFAULT 'user'
     ) WITHOUT ROWID;
     CREATE INDEX pages_by_parent ON pages (parent, position);
     CREATE TABLE page_content (
@@ -229,6 +282,9 @@ pub struct SqlitePageStore {
     /// Opened read-only ([`SqlitePageStore::open_read_only`]): every
     /// write is refused with [`StoreError::ReadOnly`].
     read_only: bool,
+    /// Writes the Loro copies of the documents saved, keeping the last
+    /// ones open.
+    copies: CopyWriter,
 }
 
 impl Drop for SqlitePageStore {
@@ -440,6 +496,7 @@ impl SqlitePageStore {
                 connection: Mutex::new(ReaderConnection::NotOpened),
             })),
             read_only: true,
+            copies: CopyWriter::new(),
         })
     }
 
@@ -549,7 +606,8 @@ impl SqlitePageStore {
             let readable_from = readable_from_layout(STEPS, SCHEMA_VERSION);
             connection
                 .execute_batch(&format!(
-                    "BEGIN; {CREATE_TABLES} \
+                    "BEGIN; {CREATE_TABLES} {CREATE_WHITEBOARD_STROKES} {CREATE_PAGE_VERSIONS} \
+                     {CREATE_CRDT_COPIES} \
                      INSERT INTO meta (name, value) \
                          VALUES ('created_by_version', CAST('{APP_VERSION}' AS BLOB)), \
                                 ('{READABLE_FROM_LAYOUT_ROW}', CAST('{readable_from}' AS BLOB)); \
@@ -562,6 +620,7 @@ impl SqlitePageStore {
             _folder_lock: None,
             asset_reader: None,
             read_only: false,
+            copies: CopyWriter::new(),
         })
     }
 
@@ -773,98 +832,7 @@ impl SqlitePageStore {
 
 impl PageStore for SqlitePageStore {
     fn load_index(&self) -> Result<Vec<StoredDocument>, StoreError> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets, \
-                 view_blocks, made_in_a_page, reminders FROM pages \
-                 ORDER BY parent, position",
-            )
-            .map_err(database_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<Vec<u8>>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
-                    row.get::<_, Vec<u8>>(6)?,
-                    row.get::<_, Option<Vec<u8>>>(7)?,
-                    row.get::<_, Vec<u8>>(8)?,
-                    row.get::<_, Vec<u8>>(9)?,
-                    row.get::<_, bool>(10)?,
-                    row.get::<_, Vec<u8>>(11)?,
-                ))
-            })
-            .map_err(database_error)?;
-        let mut documents = Vec::new();
-        for row in rows {
-            let (
-                id,
-                kind,
-                parent,
-                title,
-                icon,
-                trashed_at,
-                mentions,
-                cover,
-                block_assets,
-                view_blocks,
-                made_in_a_page,
-                reminders,
-            ) = row.map_err(database_error)?;
-            let Some(kind) = kind_from_name(&kind) else {
-                return Err(StoreError::DamagedIndex(format!(
-                    "unknown kind of document \"{kind}\""
-                )));
-            };
-            documents.push(StoredDocument {
-                id: document_id_from_bytes(&id)?,
-                kind,
-                parent: parent
-                    .map(|parent| document_id_from_bytes(&parent))
-                    .transpose()?,
-                title,
-                icon: icon
-                    .map(|stored_text| {
-                        PageIcon::from_stored_text(&stored_text).ok_or_else(|| {
-                            StoreError::DamagedIndex(format!("unknown icon \"{stored_text}\""))
-                        })
-                    })
-                    .transpose()?,
-                // A date before 1970 would be damage: read as 1970.
-                trashed_at: trashed_at.map(|seconds| u64::try_from(seconds).unwrap_or(0)),
-                mentions: mentions
-                    .chunks(16)
-                    .map(document_id_from_bytes)
-                    .collect::<Result<_, _>>()?,
-                cover: cover
-                    .map(|bytes| {
-                        Uuid::from_slice(&bytes).map(AssetId).map_err(|_| {
-                            StoreError::DamagedIndex("a cover id has the wrong size".to_string())
-                        })
-                    })
-                    .transpose()?,
-                block_assets: block_assets
-                    .chunks(16)
-                    .map(|bytes| {
-                        Uuid::from_slice(bytes).map(AssetId).map_err(|_| {
-                            StoreError::DamagedIndex("an asset id has the wrong size".to_string())
-                        })
-                    })
-                    .collect::<Result<_, _>>()?,
-                view_blocks: postcard::from_bytes(&view_blocks).map_err(|_| {
-                    StoreError::DamagedIndex("the view blocks of a page can't be read".to_string())
-                })?,
-                made_in_a_page,
-                reminders: postcard::from_bytes(&reminders).map_err(|error| {
-                    StoreError::DamagedIndex(format!("unreadable reminders: {error}"))
-                })?,
-            });
-        }
-        Ok(documents)
+        load_index_from(&self.connection)
     }
 
     fn load_page(&self, page_id: DocumentId) -> Result<Option<Page>, StoreError> {
@@ -895,7 +863,8 @@ impl PageStore for SqlitePageStore {
         let Some(content) = self.load_content(whiteboard_id)? else {
             return Ok(None);
         };
-        decode_whiteboard(&content)
+        let strokes = load_strokes(&self.connection, whiteboard_id)?;
+        decode_whiteboard(&content, strokes)
             .map(Some)
             .map_err(|error| StoreError::DamagedPage(whiteboard_id, error))
     }
@@ -924,16 +893,7 @@ impl PageStore for SqlitePageStore {
     }
 
     fn load_settings(&self) -> Result<Option<WorkspaceSettings>, StoreError> {
-        let bytes: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'settings'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database_error)?;
-        bytes.as_deref().map(settings_from_bytes).transpose()
+        load_settings_from(&self.connection)
     }
 
     fn load_versions(&self) -> Result<WorkspaceVersions, StoreError> {
@@ -954,35 +914,11 @@ impl PageStore for SqlitePageStore {
     }
 
     fn load_workspace_name(&self) -> Result<Option<String>, StoreError> {
-        let bytes: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'workspace_name'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database_error)?;
-        bytes
-            .map(|bytes| {
-                String::from_utf8(bytes).map_err(|_| {
-                    StoreError::DamagedIndex("the workspace's name isn't UTF-8 text".to_string())
-                })
-            })
-            .transpose()
+        load_workspace_name_from(&self.connection)
     }
 
     fn load_favourites(&self) -> Result<Vec<DocumentId>, StoreError> {
-        let bytes: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'favourites'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(database_error)?;
-        bytes.map_or(Ok(Vec::new()), |bytes| decode_favourites(&bytes))
+        load_favourites_from(&self.connection)
     }
 
     fn load_asset(&self, asset_id: AssetId) -> Result<Option<Vec<u8>>, StoreError> {
@@ -997,6 +933,96 @@ impl PageStore for SqlitePageStore {
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn load_sync_devices(&self) -> Result<Vec<crate::workspace::SyncDevice>, StoreError> {
+        Ok(super::crdt_copies::load_workspace(&self.connection)?
+            .map(|workspace| workspace.devices)
+            .unwrap_or_default())
+    }
+
+    fn has_asset(&self, asset_id: AssetId) -> Result<bool, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT 1 FROM assets WHERE id = ?1",
+                params![asset_id.0.as_bytes()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(database_error)
+    }
+
+    fn is_waiting_for_its_pages(&self) -> Result<bool, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT 1 FROM meta WHERE name = 'waiting_for_pages'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(database_error)
+    }
+
+    fn load_sync_last_seen(
+        &self,
+    ) -> Result<Vec<(crate::workspace::SyncDeviceId, u64)>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT name, value FROM meta WHERE name LIKE 'seen/%'")
+            .map_err(database_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(database_error)?;
+        let mut seen = Vec::new();
+        for row in rows {
+            let (name, value) = row.map_err(database_error)?;
+            // A row that isn't one of ours is skipped: it is only shown.
+            let device = name
+                .strip_prefix(LAST_SEEN_PREFIX)
+                .and_then(crate::workspace::SyncDeviceId::from_hex);
+            let seen_at = <[u8; 8]>::try_from(value.as_slice()).map(u64::from_le_bytes);
+            if let (Some(device), Ok(seen_at)) = (device, seen_at) {
+                seen.push((device, seen_at));
+            }
+        }
+        Ok(seen)
+    }
+
+    fn save_sync_last_seen(
+        &mut self,
+        device: crate::workspace::SyncDeviceId,
+        seen_at: u64,
+    ) -> Result<(), StoreError> {
+        self.check_writable()?;
+        self.connection
+            .execute(
+                "INSERT INTO meta (name, value) VALUES (?1, ?2)
+                     ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![
+                    format!("{LAST_SEEN_PREFIX}{}", device.to_hex()),
+                    seen_at.to_le_bytes().to_vec()
+                ],
+            )
+            .map(|_| ())
+            .map_err(database_error)
+    }
+
+    fn set_waiting_for_its_pages(&mut self, waiting: bool) -> Result<(), StoreError> {
+        self.check_writable()?;
+        let statement = if waiting {
+            "INSERT INTO meta (name, value) VALUES ('waiting_for_pages', 1)
+             ON CONFLICT (name) DO NOTHING"
+        } else {
+            "DELETE FROM meta WHERE name = 'waiting_for_pages'"
+        };
+        self.connection
+            .execute(statement, [])
+            .map(|_| ())
+            .map_err(database_error)
     }
 
     fn backup_source(&self) -> Result<Option<BackupSource>, StoreError> {
@@ -1080,6 +1106,45 @@ impl PageStore for SqlitePageStore {
         })
     }
 
+    fn stored_workspace_id(&self) -> Result<Option<WorkspaceId>, StoreError> {
+        self.workspace_id()
+    }
+
+    fn write_copies_as(&mut self, peer_id: DevicePeerId) {
+        self.copies.use_peer_id(peer_id);
+    }
+
+    fn sync_versions(&self) -> Result<SyncVersions, StoreError> {
+        sync_exchange::saved_versions(&self.connection)
+    }
+
+    fn sync_changes_since(&self, known: &SyncVersions) -> Result<SyncChanges, StoreError> {
+        sync_exchange::changes_since(&self.connection, known)
+    }
+
+    fn apply_sync_changes(
+        &mut self,
+        changes: &SyncChanges,
+        saved_at: u64,
+    ) -> Result<ReceivedChanges, StoreError> {
+        self.check_writable()?;
+        let applied = self.apply_in_one_transaction(changes, saved_at);
+        if applied.is_err() {
+            // The open Loro copies may hold what was rolled back.
+            self.copies.forget_open_copies();
+        }
+        applied
+    }
+
+    fn check_sync_copies(&self, deadline: Instant) -> Result<SyncCopyCheck, StoreError> {
+        crdt_copies::check_copies(
+            &self.connection,
+            deadline,
+            |page_id| self.load_page(page_id),
+            |whiteboard_id| self.load_whiteboard(whiteboard_id),
+        )
+    }
+
     fn search_content(&self, words: &[String]) -> Result<Vec<DocumentId>, StoreError> {
         if words.is_empty() {
             return Ok(Vec::new());
@@ -1123,181 +1188,573 @@ impl PageStore for SqlitePageStore {
             .map_err(database_error)
     }
 
+    fn list_versions(&self, page_id: DocumentId) -> Result<Vec<VersionSummary>, StoreError> {
+        page_versions::list(&self.connection, page_id)
+    }
+
+    fn load_version(
+        &self,
+        page_id: DocumentId,
+        version_id: VersionId,
+    ) -> Result<Option<Page>, StoreError> {
+        let Some(saved) = page_versions::load_bytes(&self.connection, page_id, version_id)? else {
+            return Ok(None);
+        };
+        let mut page =
+            decode_page(&saved.content).map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        if let Some(bytes) = saved.property_values {
+            page.properties = decode_property_values(&bytes)
+                .map_err(|error| StoreError::DamagedPage(page_id, error))?;
+        }
+        Ok(Some(page))
+    }
+
+    fn archive_current_version(
+        &mut self,
+        page_id: DocumentId,
+        name: Option<&str>,
+        actor: &Actor,
+        now: u64,
+    ) -> Result<Option<VersionId>, StoreError> {
+        self.check_writable()?;
+        let transaction = self.connection.transaction().map_err(database_error)?;
+        let version = page_versions::archive_current(&transaction, page_id, name, actor, now)?;
+        transaction.commit().map_err(database_error)?;
+        Ok(version)
+    }
+
+    fn delete_version(
+        &mut self,
+        page_id: DocumentId,
+        version_id: VersionId,
+    ) -> Result<(), StoreError> {
+        self.check_writable()?;
+        page_versions::delete(&self.connection, page_id, version_id)
+    }
+
     fn save_changes(&mut self, changes: &StoreChanges<'_>) -> Result<(), StoreError> {
         self.check_writable()?;
+        let saved = self.save_changes_in_one_transaction(changes);
+        if saved.is_err() {
+            // The open Loro copies may hold what was rolled back.
+            self.copies.forget_open_copies();
+        }
+        saved
+    }
+}
+
+impl SqlitePageStore {
+    /// Merges `changes` and saves what they changed, in one transaction
+    /// ([`PageStore::apply_sync_changes`]).
+    fn apply_in_one_transaction(
+        &mut self,
+        changes: &SyncChanges,
+        saved_at: u64,
+    ) -> Result<ReceivedChanges, StoreError> {
+        let transaction = self.connection.transaction().map_err(database_error)?;
+        let Some(merged) = sync_exchange::merge_changes(&transaction, &mut self.copies, changes)?
+        else {
+            transaction.commit().map_err(database_error)?;
+            return Ok(ReceivedChanges::default());
+        };
+        let store_changes = StoreChanges {
+            saved_pages: merged.pages.iter().collect(),
+            saved_whiteboards: merged
+                .whiteboards
+                .iter()
+                .map(|whiteboard| SavedWhiteboard {
+                    whiteboard,
+                    strokes_before: None,
+                })
+                .collect(),
+            removed_documents: merged.removed.clone(),
+            orders: merged
+                .orders
+                .iter()
+                .map(|(parent, listed)| (*parent, listed.as_slice()))
+                .collect(),
+            sync_devices: &[],
+            settings: merged.settings.as_ref(),
+            workspace_name: merged.name.as_deref(),
+            favourites: merged.favourites.as_deref(),
+            saved_assets: Vec::new(),
+            saved_at,
+            // The person, on another device.
+            saved_by: Actor::User,
+        };
+        write_changes(&transaction, &mut self.copies, &store_changes)?;
+        transaction.commit().map_err(database_error)?;
+        Ok(ReceivedChanges {
+            saved_documents: merged
+                .pages
+                .iter()
+                .map(|page| page.id)
+                .chain(merged.whiteboards.iter().map(|whiteboard| whiteboard.id))
+                .collect(),
+            removed_documents: merged.removed,
+            workspace_changed: !merged.orders.is_empty()
+                || merged.name.is_some()
+                || merged.settings.is_some()
+                || merged.favourites.is_some(),
+        })
+    }
+
+    /// Saves `changes` in one transaction ([`PageStore::save_changes`]).
+    fn save_changes_in_one_transaction(
+        &mut self,
+        changes: &StoreChanges<'_>,
+    ) -> Result<(), StoreError> {
         // Everything happens in one transaction: if anything fails, nothing
         // is written (the transaction is rolled back when dropped).
         let transaction = self.connection.transaction().map_err(database_error)?;
-        {
-            // An image never changes: one already stored stays as it is.
-            let mut save_asset = transaction
-                .prepare_cached("INSERT OR IGNORE INTO assets (id, content) VALUES (?1, ?2)")
-                .map_err(database_error)?;
-            for (asset_id, bytes) in &changes.saved_assets {
-                save_asset
-                    .execute(params![asset_id.0.as_bytes(), bytes])
-                    .map_err(database_error)?;
-            }
-            if let Some(settings) = changes.settings {
-                transaction
-                    .execute(
-                        "INSERT INTO meta (name, value) VALUES ('settings', ?1)
-                         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-                        params![encode_settings(settings)],
-                    )
-                    .map_err(database_error)?;
-            }
-            if let Some(workspace_name) = changes.workspace_name {
-                transaction
-                    .execute(
-                        "INSERT INTO meta (name, value) VALUES ('workspace_name', ?1)
-                         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-                        params![workspace_name.as_bytes()],
-                    )
-                    .map_err(database_error)?;
-            }
-            if let Some(favourites) = changes.favourites {
-                transaction
-                    .execute(
-                        "INSERT INTO meta (name, value) VALUES ('favourites', ?1)
-                         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-                        params![encode_favourites(favourites)],
-                    )
-                    .map_err(database_error)?;
-            }
-            let mut delete_page = transaction
-                .prepare_cached("DELETE FROM pages WHERE id = ?1")
-                .map_err(database_error)?;
-            let mut delete_content = transaction
-                .prepare_cached("DELETE FROM page_content WHERE id = ?1")
-                .map_err(database_error)?;
-            let mut delete_property_values = transaction
-                .prepare_cached("DELETE FROM page_properties_values WHERE id = ?1")
-                .map_err(database_error)?;
-            for removed_id in &changes.removed_documents {
-                let id = removed_id.0.as_bytes();
-                remove_from_search(&transaction, id)?;
-                delete_page.execute(params![id]).map_err(database_error)?;
-                delete_content
-                    .execute(params![id])
-                    .map_err(database_error)?;
-                delete_property_values
-                    .execute(params![id])
-                    .map_err(database_error)?;
-            }
-
-            // A page keeps its position when saved again; new pages get 0
-            // until their parent's order is written below.
-            let mut save_page = transaction
-                .prepare_cached(
-                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders)
-                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                     ON CONFLICT (id) DO UPDATE SET
-                        kind = excluded.kind, parent = excluded.parent,
-                        title = excluded.title, icon = excluded.icon,
-                        trashed_at = excluded.trashed_at, mentions = excluded.mentions,
-                        cover = excluded.cover, block_assets = excluded.block_assets,
-                        view_blocks = excluded.view_blocks, made_in_a_page = excluded.made_in_a_page,
-                        reminders = excluded.reminders",
-                )
-                .map_err(database_error)?;
-            let mut save_content = transaction
-                .prepare_cached(
-                    "INSERT INTO page_content (id, content) VALUES (?1, ?2)
-                     ON CONFLICT (id) DO UPDATE SET content = excluded.content",
-                )
-                .map_err(database_error)?;
-            let mut save_property_values = transaction
-                .prepare_cached(
-                    "INSERT INTO page_properties_values (id, property_values) VALUES (?1, ?2)
-                     ON CONFLICT (id) DO UPDATE SET property_values = excluded.property_values",
-                )
-                .map_err(database_error)?;
-            for page in &changes.saved_pages {
-                let id = page.id.0.as_bytes();
-                save_page
-                    .execute(params![
-                        id,
-                        kind_name(DocumentKind::of_page(page)),
-                        page.parent.map(|parent| parent.0.as_bytes().to_vec()),
-                        page.title(),
-                        page.icon.as_ref().map(PageIcon::to_stored_text),
-                        page.trashed_at
-                            .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
-                        page.mentioned_pages()
-                            .iter()
-                            .flat_map(|mentioned| *mentioned.0.as_bytes())
-                            .collect::<Vec<u8>>(),
-                        page.cover
-                            .and_then(PageCover::image)
-                            .map(|image| image.0.as_bytes().to_vec()),
-                        page.block_assets()
-                            .iter()
-                            .flat_map(|asset| *asset.0.as_bytes())
-                            .collect::<Vec<u8>>(),
-                        postcard::to_allocvec(&page.view_blocks())
-                            .expect("view blocks hold only ids and text"),
-                        crate::workspace::made_in_a_page(page),
-                        postcard::to_allocvec(&page.reminders()).expect("dates hold only numbers"),
-                    ])
-                    .map_err(database_error)?;
-                save_content
-                    .execute(params![id, encode_page(page)])
-                    .map_err(database_error)?;
-                index_for_search(&transaction, id, &SearchableText::of_page(page))?;
-                if page.properties.entries().is_empty() {
-                    delete_property_values
-                        .execute(params![id])
-                        .map_err(database_error)?;
-                } else {
-                    save_property_values
-                        .execute(params![id, encode_property_values(&page.properties)])
-                        .map_err(database_error)?;
-                }
-            }
-
-            for whiteboard in &changes.saved_whiteboards {
-                let id = whiteboard.id.0.as_bytes();
-                save_page
-                    .execute(params![
-                        id,
-                        kind_name(DocumentKind::Whiteboard),
-                        whiteboard.parent.map(|parent| parent.0.as_bytes().to_vec()),
-                        whiteboard.title,
-                        whiteboard.icon.as_ref().map(PageIcon::to_stored_text),
-                        whiteboard
-                            .trashed_at
-                            .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
-                        Vec::<u8>::new(),
-                        None::<Vec<u8>>,
-                        Vec::<u8>::new(),
-                        postcard::to_allocvec(&Vec::<crate::page::ViewBlock>::new())
-                            .expect("an empty list can be encoded"),
-                        false,
-                        postcard::to_allocvec(&Vec::<TextDate>::new())
-                            .expect("an empty list can be encoded"),
-                    ])
-                    .map_err(database_error)?;
-                save_content
-                    .execute(params![id, encode_whiteboard(whiteboard)])
-                    .map_err(database_error)?;
-                index_for_search(&transaction, id, &SearchableText::of_whiteboard(whiteboard))?;
-            }
-
-            let mut set_position = transaction
-                .prepare_cached("UPDATE pages SET position = ?1 WHERE id = ?2")
-                .map_err(database_error)?;
-            for (_, ordered_ids) in &changes.orders {
-                for (position, document_id) in ordered_ids.iter().enumerate() {
-                    let position = i64::try_from(position).unwrap_or(i64::MAX);
-                    set_position
-                        .execute(params![position, document_id.0.as_bytes()])
-                        .map_err(database_error)?;
-                }
-            }
-        }
+        write_changes(&transaction, &mut self.copies, changes)?;
         transaction.commit().map_err(database_error)
     }
+}
+
+/// Writes `changes` with `connection`, inside a transaction the caller
+/// commits: a save, or the documents merged from another device.
+fn write_changes(
+    transaction: &rusqlite::Transaction<'_>,
+    copies: &mut CopyWriter,
+    changes: &StoreChanges<'_>,
+) -> Result<(), StoreError> {
+    // An image never changes: one already stored stays as it is.
+    let mut save_asset = transaction
+        .prepare_cached("INSERT OR IGNORE INTO assets (id, content) VALUES (?1, ?2)")
+        .map_err(database_error)?;
+    for (asset_id, bytes) in &changes.saved_assets {
+        save_asset
+            .execute(params![asset_id.0.as_bytes(), bytes])
+            .map_err(database_error)?;
+    }
+    if let Some(settings) = changes.settings {
+        transaction
+            .execute(
+                "INSERT INTO meta (name, value) VALUES ('settings', ?1)
+                     ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![encode_settings(settings)],
+            )
+            .map_err(database_error)?;
+    }
+    if let Some(workspace_name) = changes.workspace_name {
+        transaction
+            .execute(
+                "INSERT INTO meta (name, value) VALUES ('workspace_name', ?1)
+                     ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![workspace_name.as_bytes()],
+            )
+            .map_err(database_error)?;
+    }
+    if let Some(favourites) = changes.favourites {
+        transaction
+            .execute(
+                "INSERT INTO meta (name, value) VALUES ('favourites', ?1)
+                     ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![encode_favourites(favourites)],
+            )
+            .map_err(database_error)?;
+    }
+    let mut delete_page = transaction
+        .prepare_cached("DELETE FROM pages WHERE id = ?1")
+        .map_err(database_error)?;
+    let mut delete_content = transaction
+        .prepare_cached("DELETE FROM page_content WHERE id = ?1")
+        .map_err(database_error)?;
+    let mut delete_property_values = transaction
+        .prepare_cached("DELETE FROM page_properties_values WHERE id = ?1")
+        .map_err(database_error)?;
+    let mut delete_strokes = transaction
+        .prepare_cached("DELETE FROM whiteboard_strokes WHERE whiteboard = ?1")
+        .map_err(database_error)?;
+    for removed_id in &changes.removed_documents {
+        let id = removed_id.0.as_bytes();
+        remove_from_search(transaction, id)?;
+        delete_page.execute(params![id]).map_err(database_error)?;
+        delete_content
+            .execute(params![id])
+            .map_err(database_error)?;
+        delete_property_values
+            .execute(params![id])
+            .map_err(database_error)?;
+        delete_strokes
+            .execute(params![id])
+            .map_err(database_error)?;
+        page_versions::remove_all(transaction, *removed_id)?;
+        crdt_copies::remove_document(transaction, copies, *removed_id)?;
+    }
+
+    // A page keeps its position when saved again; new pages get 0
+    // until their parent's order is written below.
+    let mut save_page = transaction
+            .prepare_cached(
+                "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders, connections, scenes, saved_at, saved_by)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT (id) DO UPDATE SET
+                    kind = excluded.kind, parent = excluded.parent,
+                    title = excluded.title, icon = excluded.icon,
+                    trashed_at = excluded.trashed_at, mentions = excluded.mentions,
+                    cover = excluded.cover, block_assets = excluded.block_assets,
+                    view_blocks = excluded.view_blocks, made_in_a_page = excluded.made_in_a_page,
+                    reminders = excluded.reminders, connections = excluded.connections,
+                    scenes = excluded.scenes, saved_at = excluded.saved_at,
+                    saved_by = excluded.saved_by",
+            )
+            .map_err(database_error)?;
+    let mut save_content = transaction
+        .prepare_cached(
+            "INSERT INTO page_content (id, content) VALUES (?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET content = excluded.content",
+        )
+        .map_err(database_error)?;
+    let mut save_property_values = transaction
+        .prepare_cached(
+            "INSERT INTO page_properties_values (id, property_values) VALUES (?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET property_values = excluded.property_values",
+        )
+        .map_err(database_error)?;
+    let saved_at = i64::try_from(changes.saved_at).unwrap_or(i64::MAX);
+    let saved_by = changes.saved_by.to_stored_text();
+    for page in &changes.saved_pages {
+        let id = page.id.0.as_bytes();
+        let new_content = encode_page(page);
+        let new_property_values = if page.properties.entries().is_empty() {
+            Vec::new()
+        } else {
+            encode_property_values(&page.properties)
+        };
+        page_versions::archive_before_overwrite(
+            transaction,
+            page.id,
+            &new_content,
+            &new_property_values,
+            changes.saved_at,
+        )?;
+        save_page
+            .execute(params![
+                id,
+                kind_name(DocumentKind::of_page(page)),
+                page.parent.map(|parent| parent.0.as_bytes().to_vec()),
+                page.title(),
+                page.icon.as_ref().map(PageIcon::to_stored_text),
+                page.trashed_at
+                    .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
+                page.mentioned_pages()
+                    .iter()
+                    .flat_map(|mentioned| *mentioned.0.as_bytes())
+                    .collect::<Vec<u8>>(),
+                page.cover
+                    .and_then(PageCover::image)
+                    .map(|image| image.0.as_bytes().to_vec()),
+                page.block_assets()
+                    .iter()
+                    .flat_map(|asset| *asset.0.as_bytes())
+                    .collect::<Vec<u8>>(),
+                postcard::to_allocvec(&page.view_blocks())
+                    .expect("view blocks hold only ids and text"),
+                crate::workspace::made_in_a_page(page),
+                postcard::to_allocvec(&page.reminders()).expect("dates hold only numbers"),
+                postcard::to_allocvec(&Vec::<DocumentConnection>::new())
+                    .expect("an empty list can be encoded"),
+                postcard::to_allocvec(&Vec::<SceneName>::new())
+                    .expect("an empty list can be encoded"),
+                saved_at,
+                saved_by,
+            ])
+            .map_err(database_error)?;
+        save_content
+            .execute(params![id, new_content])
+            .map_err(database_error)?;
+        index_for_search(transaction, id, &SearchableText::of_page(page))?;
+        crdt_copies::write_page(transaction, copies, page)?;
+        if new_property_values.is_empty() {
+            delete_property_values
+                .execute(params![id])
+                .map_err(database_error)?;
+        } else {
+            save_property_values
+                .execute(params![id, new_property_values])
+                .map_err(database_error)?;
+        }
+    }
+
+    let mut save_strokes = transaction
+        .prepare_cached(
+            "INSERT INTO whiteboard_strokes (whiteboard, tile_column, tile_row, content)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (whiteboard, tile_column, tile_row)
+                 DO UPDATE SET content = excluded.content",
+        )
+        .map_err(database_error)?;
+    let mut delete_tile = transaction
+        .prepare_cached(
+            "DELETE FROM whiteboard_strokes
+                 WHERE whiteboard = ?1 AND tile_column = ?2 AND tile_row = ?3",
+        )
+        .map_err(database_error)?;
+    for SavedWhiteboard {
+        whiteboard,
+        strokes_before,
+    } in &changes.saved_whiteboards
+    {
+        let id = whiteboard.id.0.as_bytes();
+        save_page
+            .execute(params![
+                id,
+                kind_name(DocumentKind::Whiteboard),
+                whiteboard.parent.map(|parent| parent.0.as_bytes().to_vec()),
+                whiteboard.title,
+                whiteboard.icon.as_ref().map(PageIcon::to_stored_text),
+                whiteboard
+                    .trashed_at
+                    .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
+                whiteboard
+                    .linked_documents()
+                    .iter()
+                    .flat_map(|linked| *linked.0.as_bytes())
+                    .collect::<Vec<u8>>(),
+                None::<Vec<u8>>,
+                whiteboard
+                    .assets()
+                    .iter()
+                    .flat_map(|asset| *asset.0.as_bytes())
+                    .collect::<Vec<u8>>(),
+                postcard::to_allocvec(&Vec::<crate::page::ViewBlock>::new())
+                    .expect("an empty list can be encoded"),
+                false,
+                postcard::to_allocvec(&Vec::<TextDate>::new())
+                    .expect("an empty list can be encoded"),
+                postcard::to_allocvec(&whiteboard.document_connections())
+                    .expect("connections hold only ids and text"),
+                postcard::to_allocvec(&whiteboard.scene_names())
+                    .expect("scene names hold only ids and text"),
+                saved_at,
+                saved_by,
+            ])
+            .map_err(database_error)?;
+        save_content
+            .execute(params![id, encode_whiteboard(whiteboard)])
+            .map_err(database_error)?;
+        index_for_search(transaction, id, &SearchableText::of_whiteboard(whiteboard))?;
+        crdt_copies::write_whiteboard(transaction, copies, whiteboard, *strokes_before)?;
+        let nothing_saved = Strokes::default();
+        let strokes_before = match strokes_before {
+            Some(strokes) => strokes,
+            None => {
+                delete_strokes
+                    .execute(params![id])
+                    .map_err(database_error)?;
+                &nothing_saved
+            }
+        };
+        for (tile_id, tile) in whiteboard.strokes.changes_since(strokes_before) {
+            match tile {
+                Some(strokes) => save_strokes.execute(params![
+                    id,
+                    tile_id.column,
+                    tile_id.row,
+                    encode_strokes(&strokes)
+                ]),
+                None => delete_tile.execute(params![id, tile_id.column, tile_id.row]),
+            }
+            .map_err(database_error)?;
+        }
+    }
+
+    let mut set_position = transaction
+        .prepare_cached("UPDATE pages SET position = ?1 WHERE id = ?2")
+        .map_err(database_error)?;
+    for (_, ordered_ids) in &changes.orders {
+        for (position, document_id) in ordered_ids.iter().enumerate() {
+            let position = i64::try_from(position).unwrap_or(i64::MAX);
+            set_position
+                .execute(params![position, document_id.0.as_bytes()])
+                .map_err(database_error)?;
+        }
+    }
+    // Last: a new copy of the workspace reads the index as this save
+    // leaves it.
+    crdt_copies::write_workspace(transaction, copies, changes)
+}
+
+/// The index of every document, by parent then place among its siblings.
+pub(crate) fn load_index_from(connection: &Connection) -> Result<Vec<StoredDocument>, StoreError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT id, kind, parent, title, icon, trashed_at, mentions, cover, block_assets, \
+             view_blocks, made_in_a_page, reminders, connections, scenes FROM pages \
+             ORDER BY parent, position",
+        )
+        .map_err(database_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Vec<u8>>(6)?,
+                row.get::<_, Option<Vec<u8>>>(7)?,
+                row.get::<_, Vec<u8>>(8)?,
+                row.get::<_, Vec<u8>>(9)?,
+                row.get::<_, bool>(10)?,
+                row.get::<_, Vec<u8>>(11)?,
+                row.get::<_, Vec<u8>>(12)?,
+                row.get::<_, Vec<u8>>(13)?,
+            ))
+        })
+        .map_err(database_error)?;
+    let mut documents = Vec::new();
+    for row in rows {
+        let (
+            id,
+            kind,
+            parent,
+            title,
+            icon,
+            trashed_at,
+            mentions,
+            cover,
+            block_assets,
+            view_blocks,
+            made_in_a_page,
+            reminders,
+            connections,
+            scenes,
+        ) = row.map_err(database_error)?;
+        let Some(kind) = kind_from_name(&kind) else {
+            return Err(StoreError::DamagedIndex(format!(
+                "unknown kind of document \"{kind}\""
+            )));
+        };
+        documents.push(StoredDocument {
+            id: document_id_from_bytes(&id)?,
+            kind,
+            parent: parent
+                .map(|parent| document_id_from_bytes(&parent))
+                .transpose()?,
+            title,
+            icon: icon
+                .map(|stored_text| {
+                    PageIcon::from_stored_text(&stored_text).ok_or_else(|| {
+                        StoreError::DamagedIndex(format!("unknown icon \"{stored_text}\""))
+                    })
+                })
+                .transpose()?,
+            // A date before 1970 would be damage: read as 1970.
+            trashed_at: trashed_at.map(|seconds| u64::try_from(seconds).unwrap_or(0)),
+            mentions: mentions
+                .chunks(16)
+                .map(document_id_from_bytes)
+                .collect::<Result<_, _>>()?,
+            cover: cover
+                .map(|bytes| {
+                    Uuid::from_slice(&bytes).map(AssetId).map_err(|_| {
+                        StoreError::DamagedIndex("a cover id has the wrong size".to_string())
+                    })
+                })
+                .transpose()?,
+            block_assets: block_assets
+                .chunks(16)
+                .map(|bytes| {
+                    Uuid::from_slice(bytes).map(AssetId).map_err(|_| {
+                        StoreError::DamagedIndex("an asset id has the wrong size".to_string())
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+            view_blocks: postcard::from_bytes(&view_blocks).map_err(|_| {
+                StoreError::DamagedIndex("the view blocks of a page can't be read".to_string())
+            })?,
+            made_in_a_page,
+            reminders: postcard::from_bytes(&reminders).map_err(|error| {
+                StoreError::DamagedIndex(format!("unreadable reminders: {error}"))
+            })?,
+            connections: postcard::from_bytes(&connections).map_err(|error| {
+                StoreError::DamagedIndex(format!("unreadable connections: {error}"))
+            })?,
+            scenes: postcard::from_bytes(&scenes)
+                .map_err(|error| StoreError::DamagedIndex(format!("unreadable scenes: {error}")))?,
+        });
+    }
+    Ok(documents)
+}
+
+/// The workspace's settings, if they were ever saved.
+pub(crate) fn load_settings_from(
+    connection: &Connection,
+) -> Result<Option<WorkspaceSettings>, StoreError> {
+    let bytes: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM meta WHERE name = 'settings'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    bytes.as_deref().map(settings_from_bytes).transpose()
+}
+
+/// The workspace's name, if it was ever saved.
+pub(crate) fn load_workspace_name_from(
+    connection: &Connection,
+) -> Result<Option<String>, StoreError> {
+    let bytes: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM meta WHERE name = 'workspace_name'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    bytes
+        .map(|bytes| {
+            String::from_utf8(bytes).map_err(|_| {
+                StoreError::DamagedIndex("the workspace's name isn't UTF-8 text".to_string())
+            })
+        })
+        .transpose()
+}
+
+/// The favourite documents, in order.
+pub(crate) fn load_favourites_from(connection: &Connection) -> Result<Vec<DocumentId>, StoreError> {
+    let bytes: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM meta WHERE name = 'favourites'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    bytes.map_or(Ok(Vec::new()), |bytes| decode_favourites(&bytes))
+}
+
+/// The strokes of a whiteboard: every tile it has.
+pub(super) fn load_strokes(
+    connection: &Connection,
+    whiteboard_id: DocumentId,
+) -> Result<Strokes, StoreError> {
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT tile_column, tile_row, content FROM whiteboard_strokes WHERE whiteboard = ?1",
+        )
+        .map_err(database_error)?;
+    let mut rows = statement
+        .query(params![whiteboard_id.0.as_bytes()])
+        .map_err(database_error)?;
+    let mut tiles = Vec::new();
+    while let Some(row) = rows.next().map_err(database_error)? {
+        let tile_id = TileId {
+            column: row.get(0).map_err(database_error)?,
+            row: row.get(1).map_err(database_error)?,
+        };
+        let content: Vec<u8> = row.get(2).map_err(database_error)?;
+        let strokes = decode_strokes(&content)
+            .map_err(|error| StoreError::DamagedPage(whiteboard_id, error))?;
+        tiles.push((tile_id, strokes));
+    }
+    Ok(Strokes::from_tiles(tiles))
 }
 
 /// The FTS5 query for `words` (from `search_words`): each word, quoted so
@@ -1507,6 +1964,13 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<(), StoreError> {
 }
 
 impl SqlitePageStore {
+    /// The database connection, for the tests of the other storage
+    /// modules.
+    #[cfg(test)]
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     /// The saved content of a document (a page or a whiteboard, in its
     /// saved format), `Ok(None)` if the store doesn't hold it.
     fn load_content(&self, document_id: DocumentId) -> Result<Option<Vec<u8>>, StoreError> {
@@ -1536,6 +2000,8 @@ pub(super) fn document_id_from_bytes(bytes: &[u8]) -> Result<DocumentId, StoreEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::ElementId;
+    use crate::whiteboard::{Stroke, StrokePoint, StrokeTool};
 
     #[test]
     fn favourites_come_back_from_their_bytes_in_order() {
@@ -1797,7 +2263,7 @@ mod tests {
         save(&mut store, &[&page]);
         store
             .save_changes(&StoreChanges {
-                saved_whiteboards: vec![&whiteboard],
+                saved_whiteboards: vec![whole(&whiteboard)],
                 ..StoreChanges::default()
             })
             .unwrap();
@@ -1857,7 +2323,7 @@ mod tests {
         store
             .save_changes(&StoreChanges {
                 saved_pages: vec![&notes],
-                saved_whiteboards: vec![&board],
+                saved_whiteboards: vec![whole(&board)],
                 ..StoreChanges::default()
             })
             .unwrap();
@@ -1870,6 +2336,92 @@ mod tests {
             Err(StoreError::DamagedPage(id, _)) if id == board.id
         ));
         assert!(store.load_whiteboard(notes.id).is_err());
+    }
+
+    /// `whiteboard` to save whole, its strokes included.
+    fn whole(whiteboard: &Whiteboard) -> SavedWhiteboard<'_> {
+        SavedWhiteboard {
+            whiteboard,
+            strokes_before: None,
+        }
+    }
+
+    /// A stroke starting at `x`, in the tile of `x`.
+    fn stroke_at(x: f32) -> Stroke {
+        Stroke {
+            id: ElementId::new(),
+            layer: 0,
+            tool: StrokeTool::Pen,
+            color: crate::database::OptionColor::Blue,
+            width: 40,
+            started_at: 1_800_000_000_000,
+            points: vec![
+                StrokePoint::new(crate::CanvasPoint::new(x, 0.0), 0),
+                StrokePoint::new(crate::CanvasPoint::new(x + 5.5, 3.0), 9),
+            ],
+        }
+    }
+
+    #[test]
+    fn strokes_are_saved_by_tile_and_only_the_changed_tiles_are_written() {
+        let mut store = SqlitePageStore::open_in_memory().unwrap();
+        let mut board = Whiteboard::new("Sketches");
+        let near = board.add_stroke(stroke_at(10.0));
+        let far = board.add_stroke(stroke_at(9000.0));
+        board.create_scene(&[near]);
+        let save = |store: &mut SqlitePageStore, board: &Whiteboard, before: Option<&Strokes>| {
+            store
+                .save_changes(&StoreChanges {
+                    saved_whiteboards: vec![SavedWhiteboard {
+                        whiteboard: board,
+                        strokes_before: before,
+                    }],
+                    ..StoreChanges::default()
+                })
+                .unwrap();
+        };
+        save(&mut store, &board, None);
+        assert_eq!(store.load_whiteboard(board.id), Ok(Some(board.clone())));
+
+        // The far tile is damaged on purpose: saving a change of the near
+        // one must not write it.
+        store
+            .connection
+            .execute(
+                "UPDATE whiteboard_strokes SET content = x'00' WHERE tile_column > 0",
+                [],
+            )
+            .unwrap();
+        let before = board.strokes.clone();
+        board.add_stroke(stroke_at(20.0));
+        save(&mut store, &board, Some(&before));
+        assert!(store.load_whiteboard(board.id).is_err());
+
+        // Without knowing what the store holds, every tile is replaced.
+        save(&mut store, &board, None);
+        assert_eq!(store.load_whiteboard(board.id), Ok(Some(board.clone())));
+
+        // An emptied tile leaves the table, and a deleted board takes its
+        // strokes with it.
+        let before = board.strokes.clone();
+        board.remove(&[far]);
+        save(&mut store, &board, Some(&before));
+        let tiles = |store: &SqlitePageStore| -> i64 {
+            store
+                .connection
+                .query_row("SELECT count(*) FROM whiteboard_strokes", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(tiles(&store), 1);
+        store
+            .save_changes(&StoreChanges {
+                removed_documents: vec![board.id],
+                ..StoreChanges::default()
+            })
+            .unwrap();
+        assert_eq!(tiles(&store), 0);
     }
 
     #[test]
@@ -1965,6 +2517,7 @@ mod tests {
                 workspace_name: None,
                 favourites: None,
                 saved_assets: Vec::new(),
+                ..StoreChanges::default()
             })
             .unwrap();
         let children: Vec<DocumentId> = store
@@ -2223,6 +2776,7 @@ mod tests {
                     workspace_name: None,
                     favourites: None,
                     saved_assets: Vec::new(),
+                    ..StoreChanges::default()
                 })
                 .unwrap();
         }

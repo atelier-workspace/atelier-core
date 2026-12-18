@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use super::DocumentKind;
+use super::atelier_import::AtelierFileImport;
 use super::import_report::{excerpt, report_page};
 use super::{ImageKind, Workspace};
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
@@ -34,10 +35,11 @@ use crate::dates::CalendarDate;
 use crate::ids::{BlockId, DocumentId, PropertyId};
 use crate::import::{
     COMMENTS_NOTE, ExportFiles, HtmlExportReader, ImportError, ImportReader, ImportedBlock,
-    ImportedColumn, ImportedDatabase, ImportedIcon, ImportedKind, ImportedLayout, ImportedPage,
-    ImportedTree, ImportedView, MarkdownFolderReader, ObjectBundleReader, WorkspaceBackupReader,
-    closest_symbol,
+    ImportedColumn, ImportedCover, ImportedDatabase, ImportedIcon, ImportedKind, ImportedLayout,
+    ImportedPage, ImportedTree, ImportedView, MarkdownFolderReader, ObjectBundleReader,
+    WorkspaceBackupReader, closest_symbol,
 };
+use crate::page::check_image_address;
 use crate::page::{Page, PageCover, PageIcon};
 use crate::whiteboard::{CARD_SPACING, CanvasPoint, Whiteboard};
 
@@ -55,6 +57,23 @@ pub struct ImportReport {
     /// counted in [`ImportReport::created`]; `None` when there was nothing
     /// to report.
     pub report_page: Option<DocumentId>,
+    /// Documents whose cover the other app kept on the web. The core never
+    /// goes to the web, so the app fetches them once the import is done, as
+    /// for a cover chosen by its link (ADR 0080).
+    pub web_covers: Vec<WebCover>,
+}
+
+/// A cover an import left on the web, for the app to fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebCover {
+    /// The imported document it covers.
+    pub document: DocumentId,
+    /// The image's `https` address, checked by
+    /// [`check_image_address`](crate::page::check_image_address).
+    pub address: String,
+    /// Which part of the image's height shows, as in
+    /// [`PageCover::Image`]: the framing the other app kept.
+    pub vertical_position: u8,
 }
 
 /// The conversions made on one imported page.
@@ -131,12 +150,25 @@ pub struct ImportProgress {
 /// ```
 pub struct ImportJob {
     export: ExportFiles,
-    writer: ImportWriter,
     destination: ImportDestination,
+    progress: ImportProgress,
+    work: ImportWork,
+}
+
+/// What an import does with its export.
+enum ImportWork {
+    /// Another app's export, converted into Atelier's documents.
+    Converting(Box<Conversion>),
+    /// An Atelier file, copied with new ids (ADR 0091).
+    Copying(Box<AtelierFileImport>),
+}
+
+/// The conversion of another app's export.
+struct Conversion {
+    writer: ImportWriter,
     /// The databases still to read, then the documents still to build.
     to_read: Vec<usize>,
     to_build: Vec<usize>,
-    progress: ImportProgress,
 }
 
 impl ImportJob {
@@ -178,6 +210,31 @@ impl ImportJob {
         Self::with_reader(export, Box::<ObjectBundleReader>::default(), destination)
     }
 
+    /// Reads an Atelier file (`.atelier`, ADR 0091) and gets ready to
+    /// import its documents, as they are but with new ids, at
+    /// `destination`. Fill `export` from [`ExportFiles::new`]. Refused when
+    /// it isn't an Atelier file, holds no document, or was written by
+    /// another version whose saved formats differ
+    /// ([`ImportError::OlderAtelierFile`], [`ImportError::NewerAtelierFile`]).
+    pub fn atelier_file(
+        mut export: ExportFiles,
+        destination: ImportDestination,
+    ) -> Result<Self, ImportError> {
+        if !AtelierFileImport::is_atelier_file(&mut export) {
+            return Err(ImportError::NothingToImport);
+        }
+        let copying = AtelierFileImport::new(&mut export)?;
+        Ok(Self {
+            export,
+            destination,
+            progress: ImportProgress {
+                done: 0,
+                total: copying.total_work(),
+            },
+            work: ImportWork::Copying(Box::new(copying)),
+        })
+    }
+
     /// The same, for the format `reader` reads.
     fn with_reader(
         mut export: ExportFiles,
@@ -194,11 +251,13 @@ impl ImportJob {
         let total = to_read.len() + tree.documents.len();
         Ok(Self {
             export,
-            writer: ImportWriter::new(reader, tree),
             destination,
-            to_read,
-            to_build: Vec::new(),
             progress: ImportProgress { done: 0, total },
+            work: ImportWork::Converting(Box::new(Conversion {
+                writer: ImportWriter::new(reader, tree),
+                to_read,
+                to_build: Vec::new(),
+            })),
         })
     }
 
@@ -216,23 +275,13 @@ impl ImportJob {
             return true;
         }
         loop {
-            if let Some(database) = self.to_read.pop() {
-                self.writer.read_database(&mut self.export, database);
-            } else if !self.writer.planned {
-                self.plan_building();
-                continue;
-            } else if let Some(index) = self.to_build.pop() {
-                match self.writer.tree.documents[index].kind {
-                    ImportedKind::Database => {
-                        self.writer
-                            .build_database(workspace, &mut self.export, index);
-                    }
-                    ImportedKind::Page => {
-                        self.writer.build_page(workspace, &mut self.export, index);
-                    }
-                    ImportedKind::Whiteboard => self.writer.build_whiteboard(index),
+            let worked = match &mut self.work {
+                ImportWork::Converting(conversion) => {
+                    conversion.work_once(workspace, &mut self.export, &mut self.progress)
                 }
-            } else {
+                ImportWork::Copying(copying) => copying.work_once(workspace, &mut self.export),
+            };
+            if !worked {
                 return true;
             }
             self.progress.done += 1;
@@ -242,28 +291,11 @@ impl ImportJob {
         }
     }
 
-    /// Once the databases are read: what to build, databases first (the
-    /// pages showing them copy their views), then the pages, each in the
-    /// export's order.
-    fn plan_building(&mut self) {
-        self.writer.plan();
-        let tree = &self.writer.tree;
-        let (databases, pages): (Vec<usize>, Vec<usize>) = self
-            .writer
-            .order
-            .iter()
-            .partition(|&&index| tree.documents[index].kind == ImportedKind::Database);
-        // Taken from the end.
-        self.to_build = pages
-            .into_iter()
-            .rev()
-            .chain(databases.into_iter().rev())
-            .collect();
-        self.progress.total = self.progress.done + self.to_build.len();
-    }
-
     fn is_built(&self) -> bool {
-        self.to_read.is_empty() && self.writer.planned && self.to_build.is_empty()
+        match &self.work {
+            ImportWork::Converting(conversion) => conversion.is_built(),
+            ImportWork::Copying(copying) => copying.is_done(),
+        }
     }
 
     /// Whether the import needs `page` to stay where it is: the page it
@@ -292,12 +324,14 @@ impl ImportJob {
                 pages: Vec::new(),
                 notes: vec!["the workspace is read-only: nothing was imported".to_string()],
                 report_page: None,
+                web_covers: Vec::new(),
             };
         }
         while !self.work(
             workspace,
             Instant::now() + std::time::Duration::from_secs(3600),
         ) {}
+        let mut notes = Vec::new();
         let destination = match self.destination {
             ImportDestination::Under(chosen)
                 if workspace.info(chosen).is_some_and(|info| {
@@ -307,14 +341,77 @@ impl ImportJob {
                 Some(chosen)
             }
             ImportDestination::Under(_) => {
-                self.writer.report.notes.push(
+                notes.push(
                     "the page chosen to receive the import is gone: the import went to the top level".to_string(),
                 );
                 None
             }
             ImportDestination::TopLevel => None,
         };
-        self.writer.add_to(workspace, destination)
+        match self.work {
+            ImportWork::Converting(conversion) => {
+                let mut writer = conversion.writer;
+                writer.report.notes.extend(notes);
+                writer.add_to(workspace, destination)
+            }
+            ImportWork::Copying(copying) => copying.add_to(workspace, destination, notes),
+        }
+    }
+}
+
+impl Conversion {
+    /// Does one piece of work: reads a database, plans, or builds a
+    /// document. Returns `false` once there is none left.
+    fn work_once(
+        &mut self,
+        workspace: &mut Workspace,
+        export: &mut ExportFiles,
+        progress: &mut ImportProgress,
+    ) -> bool {
+        if let Some(database) = self.to_read.pop() {
+            self.writer.read_database(export, database);
+        } else if !self.writer.planned {
+            self.plan_building(progress);
+            // Planning is not a piece of work of its own.
+            return self.work_once(workspace, export, progress);
+        } else if let Some(index) = self.to_build.pop() {
+            match self.writer.tree.documents[index].kind {
+                ImportedKind::Database => {
+                    self.writer.build_database(workspace, export, index);
+                }
+                ImportedKind::Page => {
+                    self.writer.build_page(workspace, export, index);
+                }
+                ImportedKind::Whiteboard => self.writer.build_whiteboard(index),
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Once the databases are read: what to build, databases first (the
+    /// pages showing them copy their views), then the pages, each in the
+    /// export's order.
+    fn plan_building(&mut self, progress: &mut ImportProgress) {
+        self.writer.plan();
+        let tree = &self.writer.tree;
+        let (databases, pages): (Vec<usize>, Vec<usize>) = self
+            .writer
+            .order
+            .iter()
+            .partition(|&&index| tree.documents[index].kind == ImportedKind::Database);
+        // Taken from the end.
+        self.to_build = pages
+            .into_iter()
+            .rev()
+            .chain(databases.into_iter().rev())
+            .collect();
+        progress.total = progress.done + self.to_build.len();
+    }
+
+    fn is_built(&self) -> bool {
+        self.to_read.is_empty() && self.writer.planned && self.to_build.is_empty()
     }
 }
 
@@ -455,6 +552,9 @@ impl ImportWriter {
         if let Ok(content) = &content {
             database.icon = page_icon(content, &mut notes);
             database.cover = page_cover(workspace, export, content, &mut notes);
+            if let Some(cover) = web_cover(database.id, content) {
+                self.report.web_covers.push(cover);
+            }
             // Its other notes are about blocks, which a database has none of.
             if content
                 .notes
@@ -668,6 +768,9 @@ impl ImportWriter {
         let mut on_page = Vec::new();
         page.icon = page_icon(&content, &mut on_page);
         page.cover = page_cover(workspace, export, &content, &mut on_page);
+        if let Some(cover) = web_cover(page.id, &content) {
+            self.report.web_covers.push(cover);
+        }
         if let Some((database_index, row)) = row {
             self.set_values(database_index, &row.values, &mut page, &mut on_page);
         }
@@ -824,20 +927,8 @@ impl ImportWriter {
             workspace.add_loaded_page(page);
             self.report.created.push(page_id);
         }
-        if let Some(destination) = destination
-            && !under_destination.is_empty()
-        {
-            // A whiteboard shows them as cards, a page as page blocks.
-            let on_board = workspace.edit_whiteboard(destination, |board| {
-                place_cards(board, &under_destination);
-            });
-            if on_board.is_none() {
-                workspace.edit_page(destination, |page| {
-                    for imported in &under_destination {
-                        page.append_page_block(*imported);
-                    }
-                });
-            }
+        if let Some(destination) = destination {
+            place_under_destination(workspace, destination, &under_destination);
         }
         self.report
             .notes
@@ -852,26 +943,59 @@ impl ImportWriter {
         self.report
     }
 
-    /// Writes the report as a page of the workspace, next to what was
-    /// imported: last under `destination`, or last at the top level.
+    /// Writes the report as a page of the workspace (see
+    /// [`add_report_page`]).
     fn add_report_page(&mut self, workspace: &mut Workspace, destination: Option<DocumentId>) {
-        let excerpt = |page, block| excerpt_of(workspace, page, block);
-        let Some(mut page) = report_page(&self.report, CalendarDate::today(), excerpt) else {
-            return;
-        };
-        page.parent = destination;
-        let page_id = page.id;
-        workspace.remember_before_change(page_id);
-        if destination.is_none() {
-            workspace.root_documents.push(page_id);
-            workspace.root_order_changed = true;
-        }
-        workspace.add_loaded_page(page);
-        if let Some(destination) = destination {
-            workspace.edit_page(destination, |parent| parent.append_page_block(page_id));
-        }
-        self.report.report_page = Some(page_id);
+        add_report_page(workspace, &mut self.report, destination);
     }
+}
+
+/// Lists `imported`, the documents placed under `destination`, there: as
+/// cards on a whiteboard, as page blocks in a page.
+pub(super) fn place_under_destination(
+    workspace: &mut Workspace,
+    destination: DocumentId,
+    imported: &[DocumentId],
+) {
+    if imported.is_empty() {
+        return;
+    }
+    let on_board = workspace.edit_whiteboard(destination, |board| {
+        place_cards(board, imported);
+    });
+    if on_board.is_none() {
+        workspace.edit_page(destination, |page| {
+            for document in imported {
+                page.append_page_block(*document);
+            }
+        });
+    }
+}
+
+/// Writes the report as a page of the workspace, next to what was
+/// imported: last under `destination`, or last at the top level. Nothing
+/// when there is nothing to report.
+pub(super) fn add_report_page(
+    workspace: &mut Workspace,
+    report: &mut ImportReport,
+    destination: Option<DocumentId>,
+) {
+    let excerpt = |page, block| excerpt_of(workspace, page, block);
+    let Some(mut page) = report_page(report, CalendarDate::today(), excerpt) else {
+        return;
+    };
+    page.parent = destination;
+    let page_id = page.id;
+    workspace.remember_before_change(page_id);
+    if destination.is_none() {
+        workspace.root_documents.push(page_id);
+        workspace.root_order_changed = true;
+    }
+    workspace.add_loaded_page(page);
+    if let Some(destination) = destination {
+        workspace.edit_page(destination, |parent| parent.append_page_block(page_id));
+    }
+    report.report_page = Some(page_id);
 }
 
 /// A few words of `block`, for the report to show.
@@ -886,8 +1010,8 @@ fn excerpt_of(workspace: &Workspace, page: DocumentId, block: BlockId) -> Option
 
 /// Puts a card for each of `documents` on the board, in rows under the cards
 /// it already has.
-fn place_cards(board: &mut Whiteboard, documents: &[DocumentId]) {
-    let positions = board.cards.iter().map(|card| card.position);
+pub(super) fn place_cards(board: &mut Whiteboard, documents: &[DocumentId]) {
+    let positions = board.elements.iter().map(|element| element.frame.origin);
     let start = positions
         .reduce(|corner, position| {
             CanvasPoint::new(corner.x.min(position.x), corner.y.max(position.y))
@@ -1060,15 +1184,47 @@ fn page_cover(
     content: &ImportedPage,
     notes: &mut Vec<String>,
 ) -> Option<PageCover> {
-    let path = content.cover.as_ref()?;
+    let cover = content.cover.as_ref()?;
+    // A cover on the web is fetched by the app afterwards (`web_cover`).
+    if is_on_the_web(cover) {
+        return None;
+    }
+    if !export.contains(&cover.source) {
+        note(notes, "its cover isn't in the export");
+        return None;
+    }
     let image = export
-        .read(path)
+        .read(&cover.source)
         .ok()
         .and_then(|bytes| workspace.save_image_now(bytes).ok());
     if image.is_none() {
         note(notes, "its cover couldn't be added");
     }
-    image.map(PageCover::centered)
+    image.map(|image| PageCover::Image {
+        image,
+        vertical_position: cover.vertical_position,
+    })
+}
+
+/// The page's cover when the other app kept it on the web (readers give
+/// an `https` address instead of a path of the export), for `document`.
+fn web_cover(document: DocumentId, content: &ImportedPage) -> Option<WebCover> {
+    let cover = content.cover.as_ref()?;
+    if !is_on_the_web(cover) {
+        return None;
+    }
+    let address = check_image_address(&cover.source).ok()?;
+    Some(WebCover {
+        document,
+        address,
+        vertical_position: cover.vertical_position,
+    })
+}
+
+/// Whether the reader gave the cover's web address rather than a path of
+/// the export.
+fn is_on_the_web(cover: &ImportedCover) -> bool {
+    cover.source.starts_with("https://")
 }
 
 /// Whether a file's name says it is an image Atelier shows.
@@ -1128,6 +1284,7 @@ mod tests {
     use super::*;
     use crate::database::{MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, Sort, SortDirection};
     use crate::import::ImportedDocument;
+    use crate::page::COVER_POSITION_MAX;
     use crate::test_support::zip_of;
 
     const NOTES: &str = "0123456789abcdef0123456789abcdef";
@@ -1217,6 +1374,93 @@ mod tests {
         ImportJob::new(export, destination)
             .unwrap()
             .finish(workspace)
+    }
+
+    #[test]
+    fn a_cover_kept_on_the_web_is_left_for_the_app_to_fetch() {
+        let mut workspace = Workspace::new();
+        let notes = format!("Notes {NOTES}.html");
+        let html = r#"<article><header><img class="page-cover-image" src="https://images.example.com/sky.jpg"/><h1 class="page-title">Notes</h1></header><div class="page-body"></div></article>"#;
+        let mut export = ExportFiles::new();
+        export
+            .add_zip_bytes(zip_of(&[(notes.as_str(), html.as_bytes())]), "export.zip")
+            .unwrap();
+        let report = ImportJob::new(export, ImportDestination::TopLevel)
+            .unwrap()
+            .finish(&mut workspace);
+        let page = report.created[0];
+        assert_eq!(
+            report.web_covers,
+            [WebCover {
+                document: page,
+                address: "https://images.example.com/sky.jpg".to_string(),
+                vertical_position: COVER_POSITION_MAX / 2,
+            }]
+        );
+        assert_eq!(workspace.page(page).unwrap().cover, None, "fetched later");
+        assert_eq!(workspace.validate(), Ok(()));
+    }
+
+    /// Imports one page whose header is `header` (its cover), with the
+    /// export's other `files`.
+    fn import_page_with_header(
+        workspace: &mut Workspace,
+        header: &str,
+        files: &[(&str, &[u8])],
+    ) -> ImportReport {
+        let notes = format!("Notes {NOTES}.html");
+        let html = format!(
+            r#"<article><header>{header}<h1 class="page-title">Notes</h1></header><div class="page-body"></div></article>"#
+        );
+        let mut entries = vec![(notes.as_str(), html.as_bytes())];
+        entries.extend_from_slice(files);
+        let mut export = ExportFiles::new();
+        export
+            .add_zip_bytes(zip_of(&entries), "export.zip")
+            .unwrap();
+        ImportJob::new(export, ImportDestination::TopLevel)
+            .unwrap()
+            .finish(workspace)
+    }
+
+    #[test]
+    fn a_cover_of_the_export_keeps_the_part_of_the_image_it_showed() {
+        let mut workspace = Workspace::new();
+        let report = import_page_with_header(
+            &mut workspace,
+            r#"<img class="page-cover-image" src="Notes/sky.png" style="object-position:center 22.18%"/>"#,
+            &[("Notes/sky.png", b"\x89PNG\r\n\x1a\n sky pixels")],
+        );
+        let cover = workspace.page(report.created[0]).unwrap().cover.unwrap();
+        assert_eq!(cover.vertical_position(), Some(22));
+    }
+
+    #[test]
+    fn a_cover_on_the_web_keeps_the_part_of_the_image_it_showed() {
+        let mut workspace = Workspace::new();
+        let report = import_page_with_header(
+            &mut workspace,
+            r#"<img class="page-cover-image" src="https://images.example.com/sky.jpg" style="object-position:center 75%"/>"#,
+            &[],
+        );
+        assert_eq!(report.web_covers[0].vertical_position, 75);
+    }
+
+    #[test]
+    fn a_cover_missing_from_the_export_is_reported() {
+        let mut workspace = Workspace::new();
+        let report = import_page_with_header(
+            &mut workspace,
+            r#"<img class="page-cover-image" src="Notes/forgotten.jpg"/>"#,
+            &[],
+        );
+        assert_eq!(workspace.page(report.created[0]).unwrap().cover, None);
+        let messages: Vec<&str> = report.pages[0]
+            .notes
+            .iter()
+            .map(|note| note.message.as_str())
+            .collect();
+        assert_eq!(messages, ["its cover isn't in the export"]);
     }
 
     #[test]

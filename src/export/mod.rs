@@ -30,7 +30,9 @@
 //! ([`ExportJob::finish`]): a folder with the destination's name is always
 //! a whole export.
 
+mod atelier_file;
 mod base_file;
+mod board_html;
 mod html_files;
 mod markdown_files;
 mod plan;
@@ -41,11 +43,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::block::{Block, BlockKind, TextStyle};
-use crate::ids::{AssetId, DocumentId};
+use crate::block::{Block, BlockKind};
+use crate::database::{View, ViewLayout};
+use crate::ids::{AssetId, DocumentId, SceneId};
 use crate::page::{PageCover, PageIcon};
+use crate::whiteboard::ElementKind;
 use crate::workspace::{DocumentKind, ImageKind, Workspace};
 
+use crate::storage::ATELIER_FILE_EXTENSION;
+use atelier_file::AtelierFileWriter;
 use plan::{ExportPlan, PlannedDocument, relative_link};
 
 /// The format of an export.
@@ -57,6 +63,10 @@ pub enum ExportFormat {
     /// Web pages (`.html`) with a shared style sheet, readable in any
     /// browser, offline.
     Html,
+    /// One Atelier file (`.atelier`, ADR 0091): the documents exactly as
+    /// Atelier saves them, for another workspace (or this one) to import.
+    /// Its destination is the file, not a folder.
+    Atelier,
 }
 
 impl ExportFormat {
@@ -65,6 +75,7 @@ impl ExportFormat {
         match self {
             ExportFormat::Markdown => "md",
             ExportFormat::Html => "html",
+            ExportFormat::Atelier => ATELIER_FILE_EXTENSION,
         }
     }
 }
@@ -160,15 +171,20 @@ pub struct ExportJob {
     /// The next document to write, in the plan's order.
     next: usize,
     destination: PathBuf,
-    /// Where the files are written until [`ExportJob::finish`].
+    /// Where the files are written until [`ExportJob::finish`] (for an
+    /// Atelier file, the hidden file being written).
     working_folder: PathBuf,
+    /// The Atelier file being written, for that format.
+    atelier_file: Option<AtelierFileWriter>,
     report: ExportReport,
 }
 
 impl ExportJob {
     /// Prepares the export of `roots` and everything they hold, in
     /// `format`, into the folder `destination` (created; it may exist if it
-    /// is empty). Writes nothing yet but an empty working folder.
+    /// is empty). Writes nothing yet but an empty working folder. For
+    /// [`ExportFormat::Atelier`], `destination` is the file to write, which
+    /// must not exist yet.
     ///
     /// Fails with [`ExportError::NothingToExport`] if no root can be
     /// exported, [`ExportError::DestinationNotEmpty`] if the destination
@@ -191,6 +207,28 @@ impl ExportJob {
         {
             return Err(ExportError::InsideWorkspace);
         }
+        let working_folder = working_folder_for(&destination)?;
+        if format == ExportFormat::Atelier {
+            if destination.exists() {
+                return Err(ExportError::DestinationNotEmpty(destination));
+            }
+            if let Some(folder) = destination.parent() {
+                std::fs::create_dir_all(folder).map_err(|error| io_error(folder, &error))?;
+            }
+            let atelier_file = AtelierFileWriter::new(&working_folder, plan.root_ids())?;
+            return Ok(Self {
+                format,
+                plan,
+                next: 0,
+                report: ExportReport {
+                    folder: destination.clone(),
+                    ..ExportReport::default()
+                },
+                destination,
+                working_folder,
+                atelier_file: Some(atelier_file),
+            });
+        }
         if destination.exists() {
             let mut entries =
                 std::fs::read_dir(&destination).map_err(|error| io_error(&destination, &error))?;
@@ -198,7 +236,6 @@ impl ExportJob {
                 return Err(ExportError::DestinationNotEmpty(destination));
             }
         }
-        let working_folder = working_folder_for(&destination)?;
         if working_folder.exists() {
             std::fs::remove_dir_all(&working_folder)
                 .map_err(|error| io_error(&working_folder, &error))?;
@@ -215,6 +252,7 @@ impl ExportJob {
             },
             destination,
             working_folder,
+            atelier_file: None,
         })
     }
 
@@ -252,11 +290,17 @@ impl ExportJob {
     /// Ends the export: writes what goes with all the documents (the HTML
     /// index and style sheet), then gives the folder its name. Call it once
     /// [`ExportJob::work`] returned `true`.
-    pub fn finish(self) -> Result<ExportReport, ExportError> {
+    pub fn finish(mut self) -> Result<ExportReport, ExportError> {
         if self.next < self.plan.documents.len() {
             return Err(ExportError::Io(
                 "the export isn't finished: some documents aren't written".to_string(),
             ));
+        }
+        if let Some(atelier_file) = self.atelier_file.take() {
+            let written = atelier_file.finish()?;
+            std::fs::rename(&written, &self.destination)
+                .map_err(|error| io_error(&self.destination, &error))?;
+            return Ok(self.report);
         }
         if self.format == ExportFormat::Html {
             let index = html_files::index_page(&self.plan);
@@ -273,7 +317,14 @@ impl ExportJob {
     }
 
     /// Stops the export and removes what it wrote.
-    pub fn cancel(self) -> Result<(), ExportError> {
+    pub fn cancel(mut self) -> Result<(), ExportError> {
+        if self.atelier_file.take().is_some() {
+            if self.working_folder.exists() {
+                std::fs::remove_file(&self.working_folder)
+                    .map_err(|error| io_error(&self.working_folder, &error))?;
+            }
+            return Ok(());
+        }
         if self.working_folder.exists() {
             std::fs::remove_dir_all(&self.working_folder)
                 .map_err(|error| io_error(&self.working_folder, &error))?;
@@ -287,6 +338,12 @@ impl ExportJob {
         workspace: &mut Workspace,
         document: &PlannedDocument,
     ) -> Result<(), ExportError> {
+        if let Some(atelier_file) = &mut self.atelier_file {
+            let (written, missing) = atelier_file.add_document(workspace, document)?;
+            self.report.attachments += written;
+            self.report.missing_attachments += missing;
+            return Ok(());
+        }
         let file = format!("{}.{}", document.stem, self.format.extension());
         let content = DocumentContent::read(workspace, document.id);
         let links = self.links_for(workspace, &file, &content)?;
@@ -297,6 +354,7 @@ impl ExportJob {
             ExportFormat::Html => {
                 html_files::document(workspace, &self.plan, &file, &content, &links)
             }
+            ExportFormat::Atelier => unreachable!("an Atelier file has a writer of its own"),
         };
         self.write_text(&file, &text)?;
         if let DocumentContent::Database { .. } = &content
@@ -324,6 +382,7 @@ impl ExportJob {
             file: file.to_string(),
             extension: self.format.extension(),
             documents: HashMap::new(),
+            scenes: HashMap::new(),
             attachments: HashMap::new(),
         };
         let mut mentioned: Vec<DocumentId> = Vec::new();
@@ -333,16 +392,65 @@ impl ExportJob {
         }
         for block in content.blocks() {
             for mark in &block.marks {
-                if let TextStyle::Mention { page } = mark.style {
-                    mentioned.push(page);
+                if let Some(document) = mark.style.mentioned_page() {
+                    mentioned.push(document);
                 }
             }
             match block.kind {
                 BlockKind::Page { page } => mentioned.push(page),
                 BlockKind::DatabaseView { database } => mentioned.push(database),
+                BlockKind::WhiteboardEmbed { whiteboard, .. } => mentioned.push(whiteboard),
                 BlockKind::Image { image } => attachments.push((image, None)),
+                // The copy that is kept, the full-size one first: the
+                // export holds what the page shows (ADR 0080).
+                BlockKind::LinkedImage { preview, full } => {
+                    if let Some(copy) = full.or(preview) {
+                        attachments.push((copy, None));
+                    }
+                }
                 BlockKind::File { file, .. } => attachments.push((file, Some(block.text.clone()))),
                 _ => {}
+            }
+        }
+        if let DocumentContent::Whiteboard(whiteboard) = content {
+            for element in &whiteboard.elements {
+                match &element.kind {
+                    ElementKind::Image { image } => attachments.push((*image, None)),
+                    ElementKind::File { file, name, .. } => {
+                        attachments.push((*file, Some(name.clone())));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // A web page draws the cards of its galleries with their rows'
+        // covers: those of the rows of each database it shows in a
+        // gallery.
+        if self.format == ExportFormat::Html {
+            let has_gallery =
+                |views: &[View]| views.iter().any(|view| view.layout == ViewLayout::Gallery);
+            let mut galleries: Vec<DocumentId> = content
+                .blocks()
+                .iter()
+                .filter_map(|block| match block.kind {
+                    BlockKind::DatabaseView { database } if has_gallery(&block.views) => {
+                        Some(database)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let DocumentContent::Database { id, database, .. } = content
+                && has_gallery(database.views())
+            {
+                galleries.push(*id);
+            }
+            for database in galleries {
+                let rows = workspace
+                    .open_database(database)
+                    .map(|database| database.source().rows().to_vec())
+                    .unwrap_or_default();
+                let covers = rows.iter().filter_map(|row| workspace.info(*row)?.cover);
+                attachments.extend(covers.map(|cover| (cover, None)));
             }
         }
         mentioned.extend(content.linked_documents());
@@ -357,6 +465,12 @@ impl ExportJob {
                     &format!("{}.{}", planned.stem, self.format.extension()),
                 )
             });
+            if let Some(info) = workspace.info(document) {
+                let names = info.scenes.iter();
+                links
+                    .scenes
+                    .extend(names.map(|scene| (scene.id, scene.name.clone())));
+            }
             links.documents.insert(document, (title, link));
         }
         for (asset, file_name) in attachments {
@@ -385,7 +499,11 @@ impl ExportJob {
         let name = match file_name {
             Some(name) if !name.trim().is_empty() => name,
             _ => {
-                let short_id = &asset.0.simple().to_string()[..8];
+                // An id starts with the time it was made: images added
+                // together would share its start, so the name takes its
+                // random end.
+                let id = asset.0.simple().to_string();
+                let short_id = &id[id.len() - 8..];
                 let extension = match ImageKind::of(&bytes) {
                     Some(ImageKind::Png) => "png",
                     Some(ImageKind::Jpeg) => "jpg",
@@ -592,7 +710,11 @@ impl DocumentContent {
     fn linked_documents(&self) -> Vec<DocumentId> {
         match self {
             DocumentContent::Database { database, .. } => database.source().rows().to_vec(),
-            DocumentContent::Whiteboard(whiteboard) => whiteboard.sub_documents(),
+            DocumentContent::Whiteboard(whiteboard) => whiteboard
+                .elements
+                .iter()
+                .filter_map(|element| element.shown_document())
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -607,6 +729,8 @@ pub(super) struct FileLinks {
     /// Each document it links to: its title, and the relative link to its
     /// file (`None` when it isn't exported).
     documents: HashMap<DocumentId, (String, Option<String>)>,
+    /// The names of the scenes of the whiteboards it links to.
+    scenes: HashMap<SceneId, String>,
     /// Each attachment it uses: the relative link (`None` when missing).
     attachments: HashMap<AssetId, Option<String>>,
 }
@@ -618,6 +742,19 @@ impl FileLinks {
             Some((title, link)) => (title.as_str(), link.as_deref()),
             None => ("", None),
         }
+    }
+
+    /// How a scene of `whiteboard` is written ("Board - Scene 1"), and the
+    /// link to the board's file. A scene that is gone leaves the board's
+    /// title alone.
+    fn scene(&self, whiteboard: DocumentId, scene: SceneId) -> (String, Option<&str>) {
+        let (title, link) = self.document(whiteboard);
+        let title = html_files::shown_title(title);
+        let written = match self.scenes.get(&scene) {
+            Some(name) => format!("{title} - {name}"),
+            None => title.to_string(),
+        };
+        (written, link)
     }
 
     /// The link to an attachment, `None` when it is missing.

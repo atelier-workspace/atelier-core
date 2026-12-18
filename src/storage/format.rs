@@ -10,7 +10,8 @@
 //! A whiteboard is saved the same way, with its own version
 //! ([`WHITEBOARD_FORMAT_VERSION`], ADR 0025): [`encode_whiteboard`] and
 //! [`decode_whiteboard`]. The same rules apply to `Whiteboard`,
-//! `WhiteboardCard` and `WhiteboardCardKind` as to pages.
+//! `WhiteboardElement` and every type they hold as to pages. Its strokes
+//! are saved apart, tile by tile ([`encode_strokes`], ADR 0068).
 //!
 //! A page's property values are saved apart, in the same way (a version,
 //! then postcard), by [`encode_property_values`]: a database reads them for
@@ -47,6 +48,10 @@
 //!   coloured and its cards' size; a database gains `locked` (last).
 //! - version 16 (periods and reminders, ADR 0054): a date in the text
 //!   gains its end and its reminder.
+//! - version 17 (simple tables, ADR 0074): each block gains `table` (last),
+//!   the cells of the new table block.
+//! - version 18 (linked images, ADR 0080): the new `BlockKind::LinkedImage`
+//!   and `BlockKind::Url` (last); no other shape changes.
 //!
 //! Postcard writes fields **by position, not by name**, and an enum variant
 //! **by its number** (`Title` is 0, `Paragraph` is 1…). Saves stay
@@ -68,24 +73,32 @@
 //! one of these rules is broken by accident.
 
 use std::fmt;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
 use crate::database::PagePropertiesValues;
 use crate::page::{InvariantError, Page};
-use crate::whiteboard::{Whiteboard, WhiteboardError};
+use crate::whiteboard::{Stroke, Strokes, Whiteboard, WhiteboardError};
 use crate::workspace::WorkspaceSettings;
 
 /// The version written in front of every saved page. Raised whenever the
 /// saved shape of a page changes (see the module documentation).
-pub const PAGE_FORMAT_VERSION: u16 = 16;
+pub const PAGE_FORMAT_VERSION: u16 = 18;
 
 /// The version written in front of every saved whiteboard. Raised
 /// whenever the saved shape of a whiteboard changes.
 ///
 /// History: version 1, the first whiteboards (ADR 0025): id, parent,
-/// title, icon, date in the Bin, cards for sub-documents.
-pub const WHITEBOARD_FORMAT_VERSION: u16 = 1;
+/// title, icon, date in the Bin, cards for sub-documents; version 2 (ADR
+/// 0067): the cards become elements of every kind, and the scenes are
+/// added after them; version 3 (ADR 0069): a shape's text and a free text
+/// gain their font, last.
+pub const WHITEBOARD_FORMAT_VERSION: u16 = 3;
+
+/// The version written in front of every saved tile of strokes (ADR 0068).
+/// Raised whenever the saved shape of a stroke changes.
+pub const STROKES_FORMAT_VERSION: u16 = 1;
 
 /// The version written in front of every page's saved property values.
 pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 3;
@@ -223,14 +236,14 @@ fn decode_page_unchecked(bytes: &[u8]) -> Result<Page, PageFormatError> {
 }
 
 /// Turns a whiteboard into the bytes that are saved: the format version,
-/// then the whiteboard.
+/// then the whiteboard without its strokes ([`encode_strokes`]).
 ///
 /// ```
-/// use atelier_core::{Whiteboard, decode_whiteboard, encode_whiteboard};
+/// use atelier_core::{Strokes, Whiteboard, decode_whiteboard, encode_whiteboard};
 ///
 /// let board = Whiteboard::new("Trip ideas");
 /// let bytes = encode_whiteboard(&board);
-/// assert_eq!(decode_whiteboard(&bytes), Ok(board));
+/// assert_eq!(decode_whiteboard(&bytes, Strokes::default()), Ok(board));
 /// ```
 pub fn encode_whiteboard(whiteboard: &Whiteboard) -> Vec<u8> {
     let mut bytes = WHITEBOARD_FORMAT_VERSION.to_le_bytes().to_vec();
@@ -241,22 +254,48 @@ pub fn encode_whiteboard(whiteboard: &Whiteboard) -> Vec<u8> {
     bytes
 }
 
-/// Reads back a whiteboard saved by [`encode_whiteboard`], and checks its
-/// rules. Fails like [`decode_page`].
-pub fn decode_whiteboard(bytes: &[u8]) -> Result<Whiteboard, PageFormatError> {
+/// Reads back a whiteboard saved by [`encode_whiteboard`], gives it its
+/// `strokes`, saved apart, and checks its rules. Fails like
+/// [`decode_page`].
+pub fn decode_whiteboard(bytes: &[u8], strokes: Strokes) -> Result<Whiteboard, PageFormatError> {
     if bytes.len() < VERSION_LENGTH {
         return Err(PageFormatError::TooShort);
     }
     let (version_bytes, whiteboard_bytes) = bytes.split_at(VERSION_LENGTH);
     let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
-    let whiteboard: Whiteboard = match version {
+    let mut whiteboard: Whiteboard = match version {
         WHITEBOARD_FORMAT_VERSION => decode_all(whiteboard_bytes)?,
+        1..WHITEBOARD_FORMAT_VERSION => return Err(PageFormatError::OlderPrototype(version)),
         unknown => return Err(PageFormatError::UnknownVersion(unknown)),
     };
+    whiteboard.strokes = strokes;
     whiteboard
         .validate()
         .map_err(PageFormatError::InvalidWhiteboard)?;
     Ok(whiteboard)
+}
+
+/// Turns the strokes of a tile into the bytes that are saved: the format
+/// version, then the strokes.
+pub fn encode_strokes(strokes: &[Arc<Stroke>]) -> Vec<u8> {
+    let mut bytes = STROKES_FORMAT_VERSION.to_le_bytes().to_vec();
+    let strokes: Vec<&Stroke> = strokes.iter().map(Arc::as_ref).collect();
+    let encoded_strokes =
+        postcard::to_allocvec(&strokes).expect("a stroke holds only numbers and ids");
+    bytes.extend_from_slice(&encoded_strokes);
+    bytes
+}
+
+/// Reads back the strokes of a tile saved by [`encode_strokes`]. Their
+/// rules are checked with their whiteboard ([`decode_whiteboard`]).
+pub fn decode_strokes(bytes: &[u8]) -> Result<Vec<Stroke>, PageFormatError> {
+    let (version, strokes) = bytes
+        .split_first_chunk::<VERSION_LENGTH>()
+        .ok_or(PageFormatError::TooShort)?;
+    match u16::from_le_bytes(*version) {
+        STROKES_FORMAT_VERSION => decode_all(strokes),
+        unknown => Err(PageFormatError::UnknownVersion(unknown)),
+    }
 }
 
 /// Decodes postcard bytes that must hold exactly one `T`: extra bytes mean
@@ -339,6 +378,8 @@ mod tests {
     use super::*;
     use crate::block::{Block, BlockKind};
     use crate::ids::{BlockId, DocumentId};
+    use crate::ids::{ElementId, SceneId};
+    use crate::whiteboard::{PenTilt, StrokePoint, StrokeTool};
 
     /// A page with fixed ids, so its saved bytes are always the same.
     fn known_page() -> Page {
@@ -350,6 +391,8 @@ mod tests {
             marks: Vec::new(),
             font: crate::block::BlockFont::Sans,
             views: Vec::new(),
+            table: None,
+            media: None,
         };
         let mut page = Page::from_blocks(vec![
             block(1, BlockKind::Title, "Kyoto"),
@@ -564,11 +607,11 @@ mod tests {
         assert_round_trip(&page);
     }
 
-    /// The bytes of `known_page()` in format version 14, in hexadecimal.
+    /// The bytes of `known_page()` in format version 18, in hexadecimal.
     /// Ids are `10` (16 bytes) then their bytes, texts their length then
     /// their UTF-8 bytes, `01` before an optional value means "present".
     const KNOWN_PAGE_BYTES: &str = concat!(
-        "1000",                                 // format version 16
+        "1200",                                 // format version 18
         "1000000000000000000000000000000007",   // page id (16 bytes)
         "011000000000000000000000000000000008", // parent: Some, then its id
         "010006e29c88efb88f",                   // icon: Some, emoji, "✈️" (6 bytes)
@@ -579,12 +622,16 @@ mod tests {
         "00",                                   // no styles
         "00",                                   // font: sans
         "00",                                   // no views
+        "00",                                   // no table
+        "00",                                   // no media
         "1000000000000000000000000000000002",   // block 2: id
         "080104426f6f6b",                       // To-do (variant 8), ticked, "Book"
         "00",                                   // depth 0
         "00",                                   // no styles
         "00",                                   // font: sans
         "00",                                   // no views
+        "00",                                   // no table
+        "00",                                   // no media
         "1000000000000000000000000000000003",   // block 3: id
         "0d1000000000000000000000000000000009", // Page block (variant 13), sub-page id
         "00",                                   // no text
@@ -592,9 +639,12 @@ mod tests {
         "00",                                   // no styles
         "00",                                   // font: sans
         "00",                                   // no views
+        "00",                                   // no table
+        "00",                                   // no media
         "00",                                   // database: None
         "00",                                   // trashed_at: None
         "00",                                   // cover: None
+        "00",                                   // cover address: None
     );
 
     #[test]
@@ -677,13 +727,154 @@ mod tests {
             DocumentId(Uuid::from_u128(9)),
             crate::whiteboard::CanvasPoint::new(1.5, -2.0),
         );
+        board.elements[0].id = ElementId(Uuid::from_u128(10));
+        board.create_scene(&[ElementId(Uuid::from_u128(10))]);
+        board.scenes[0].id = SceneId(Uuid::from_u128(11));
         board
     }
+
+    /// A stroke of two points with fixed ids, with everything a tablet
+    /// gives.
+    fn known_stroke() -> Stroke {
+        let point = |x, y, time| StrokePoint {
+            x,
+            y,
+            time,
+            pressure: Some(300),
+            tilt: Some(PenTilt {
+                altitude: 60,
+                azimuth: 45,
+            }),
+        };
+        Stroke {
+            id: ElementId(Uuid::from_u128(12)),
+            layer: 3,
+            tool: StrokeTool::Highlighter,
+            color: crate::database::OptionColor::Yellow,
+            width: 200,
+            started_at: 1000,
+            points: vec![point(160, -32, 0), point(161, -30, 8)],
+        }
+    }
+
+    /// Every kind of element and everything it holds, with ids made up by
+    /// the number of each: what is saved by variant number.
+    #[test]
+    fn every_kind_of_element_keeps_its_saved_number() {
+        use crate::text_table::TextTable;
+        use crate::whiteboard::{
+            BoardText, BoardTextSize, Connector, ConnectorEnd, ConnectorRoute, DocumentCard,
+            ElementKind, Shape, ShapeForm,
+        };
+        let asset = crate::ids::AssetId(Uuid::from_u128(1));
+        let card = DocumentCard::new(DocumentId(Uuid::from_u128(2)));
+        let free = ConnectorEnd::Free(crate::whiteboard::CanvasPoint::default());
+        let kinds = [
+            ElementKind::Document(card.clone()),
+            ElementKind::Link(card),
+            ElementKind::Shape(Shape::new(ShapeForm::Rectangle)),
+            ElementKind::Text(BoardText {
+                text: String::new(),
+                size: BoardTextSize::Medium,
+                color: crate::database::OptionColor::Default,
+                font: crate::block::BlockFont::Sans,
+            }),
+            ElementKind::Section {
+                title: String::new(),
+                color: crate::database::OptionColor::Default,
+            },
+            ElementKind::Connector(Connector::new(free, free, ConnectorRoute::Elbow, true)),
+            ElementKind::Table(TextTable::new(1, 1)),
+            ElementKind::Image { image: asset },
+            ElementKind::File {
+                file: asset,
+                name: String::new(),
+                size: 0,
+            },
+        ];
+        for (number, kind) in kinds.iter().enumerate() {
+            // No catch-all: a new kind fails to compile here until it is
+            // added above, last.
+            let expected = match kind {
+                ElementKind::Document(_) => 0,
+                ElementKind::Link(_) => 1,
+                ElementKind::Shape(_) => 2,
+                ElementKind::Text(_) => 3,
+                ElementKind::Section { .. } => 4,
+                ElementKind::Connector(_) => 5,
+                ElementKind::Table(_) => 6,
+                ElementKind::Image { .. } => 7,
+                ElementKind::File { .. } => 8,
+            };
+            assert_eq!(number, expected);
+            assert_eq!(
+                usize::from(postcard::to_allocvec(kind).unwrap()[0]),
+                expected
+            );
+        }
+        for (number, form) in ShapeForm::ALL.iter().enumerate() {
+            assert_eq!(usize::from(postcard::to_allocvec(form).unwrap()[0]), number);
+        }
+    }
+
+    #[test]
+    fn strokes_saved_then_read_back_are_identical() {
+        let mut dot = known_stroke();
+        dot.points.truncate(1);
+        dot.points[0].pressure = None;
+        dot.points[0].x = i32::MIN;
+        let strokes = [Arc::new(known_stroke()), Arc::new(dot)];
+        let read = decode_strokes(&encode_strokes(&strokes)).unwrap();
+        assert_eq!(
+            read,
+            [strokes[0].as_ref().clone(), strokes[1].as_ref().clone()]
+        );
+        assert!(decode_strokes(&[]).is_err());
+        assert!(decode_strokes(&[9, 0, 0]).is_err());
+        let mut cut = encode_strokes(&strokes);
+        cut.pop();
+        assert!(decode_strokes(&cut).is_err());
+    }
+
+    #[test]
+    fn the_saved_bytes_of_a_known_stroke_never_change() {
+        let hex: String = encode_strokes(&[Arc::new(known_stroke())])
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(hex, KNOWN_STROKE_BYTES);
+    }
+
+    const KNOWN_STROKE_BYTES: &str = concat!(
+        "0100", // format version 1
+        "01",   // one stroke
+        "10",
+        "0000000000000000000000000000000c", // id (16 bytes)
+        "06",                               // layer 3
+        "01",                               // highlighter
+        "04",                               // yellow
+        "c801",                             // 200 sixteenths wide
+        "e807",                             // started at 1000 ms
+        "02",                               // two points
+        "c002",
+        "3f",
+        "00", // 160 right, 32 up, at 0 ms
+        "01ac02",
+        "013c2d", // pressure 300, altitude 60, azimuth 45
+        "02",
+        "04",
+        "08", // then 1 right, 2 down, 8 ms later
+        "01ac02",
+        "013c2d",
+    );
 
     #[test]
     fn a_whiteboard_saved_then_read_back_is_identical() {
         let board = known_whiteboard();
-        assert_eq!(decode_whiteboard(&encode_whiteboard(&board)), Ok(board));
+        assert_eq!(
+            decode_whiteboard(&encode_whiteboard(&board), Strokes::default()),
+            Ok(board)
+        );
     }
 
     #[test]
@@ -698,7 +889,7 @@ mod tests {
     }
 
     const KNOWN_WHITEBOARD_BYTES: &str = concat!(
-        "0100", // format version 1
+        "0300", // format version 3
         "10",
         "00000000000000000000000000000007", // id (16 bytes)
         "01",
@@ -711,12 +902,27 @@ mod tests {
         "06",
         "e29c88efb88f", // icon: an emoji "✈️"
         "00",           // not in the Bin
-        "01",           // one card
+        "01",           // one element
+        "10",
+        "0000000000000000000000000000000a", // its id
+        "00",                               // layer 0
         "0000c03f",
         "000000c0", // at x 1.5, y -2.0
+        "00007c43",
+        "00005842", // 252 wide, 54 high
         "00",
         "10",
-        "00000000000000000000000000000009", // a card for document 9
+        "00000000000000000000000000000009", // a sub-document: document 9
+        "00",                               // as a card
+        "00",                               // no view of its own
+        "01",                               // one scene
+        "10",
+        "0000000000000000000000000000000b", // its id
+        "07",
+        "5363656e652031", // named "Scene 1"
+        "01",
+        "10",
+        "0000000000000000000000000000000a", // holding the element
     );
 
     #[test]
@@ -724,7 +930,7 @@ mod tests {
         let mut bytes = encode_whiteboard(&known_whiteboard());
         bytes[..2].copy_from_slice(&(WHITEBOARD_FORMAT_VERSION + 1).to_le_bytes());
         assert_eq!(
-            decode_whiteboard(&bytes),
+            decode_whiteboard(&bytes, Strokes::default()),
             Err(PageFormatError::UnknownVersion(
                 WHITEBOARD_FORMAT_VERSION + 1
             ))
@@ -734,10 +940,11 @@ mod tests {
     #[test]
     fn a_saved_whiteboard_breaking_its_rules_is_refused() {
         let mut board = known_whiteboard();
-        let card = board.cards[0].clone();
-        board.cards.push(card);
+        let mut card = board.elements[0].clone();
+        card.id = ElementId::new();
+        board.elements.push(card);
         assert_eq!(
-            decode_whiteboard(&encode_whiteboard(&board)),
+            decode_whiteboard(&encode_whiteboard(&board), Strokes::default()),
             Err(PageFormatError::InvalidWhiteboard(
                 WhiteboardError::DocumentPlacedTwice(DocumentId(Uuid::from_u128(9)))
             ))
@@ -746,7 +953,7 @@ mod tests {
 
     #[test]
     fn a_page_is_not_read_as_a_whiteboard() {
-        assert!(decode_whiteboard(&encode_page(&known_page())).is_err());
+        assert!(decode_whiteboard(&encode_page(&known_page()), Strokes::default()).is_err());
     }
 
     fn assert_round_trip(page: &Page) {
@@ -787,6 +994,17 @@ mod tests {
             BlockKind::ToggleHeading2 { open: false },
             BlockKind::ToggleHeading3 { open: true },
             BlockKind::ToggleHeading4 { open: false },
+            BlockKind::Table,
+            BlockKind::WhiteboardEmbed {
+                whiteboard: crate::ids::DocumentId::new(),
+                scene: Some(crate::ids::SceneId::new()),
+                frame: crate::block::EmbedFrame::default(),
+            },
+            BlockKind::LinkedImage {
+                preview: Some(crate::ids::AssetId(uuid::Uuid::from_u128(19))),
+                full: None,
+            },
+            BlockKind::Url,
         ];
         kinds
             .into_iter()
@@ -815,6 +1033,10 @@ mod tests {
                     BlockKind::ToggleHeading2 { .. } => 20,
                     BlockKind::ToggleHeading3 { .. } => 21,
                     BlockKind::ToggleHeading4 { .. } => 22,
+                    BlockKind::Table => 23,
+                    BlockKind::WhiteboardEmbed { .. } => 24,
+                    BlockKind::LinkedImage { .. } => 25,
+                    BlockKind::Url => 26,
                 };
                 (kind, saved_number)
             })
@@ -941,11 +1163,12 @@ mod tests {
         let bytes = encode_page(&page);
         assert_eq!(decode_page(&bytes).as_ref(), Ok(&page));
         // Per block: an id (17 bytes), a type and a text length (a few
-        // bytes), and one byte for its empty list of views (ADR 0023). No
-        // hidden bloat on big pages.
+        // bytes), one byte for its empty list of views (ADR 0023), one for
+        // its absent table (ADR 0074) and one for its absent media
+        // (ADR 0080). No hidden bloat on big pages.
         let overhead_per_block = (bytes.len() - text_bytes) / page.blocks.len();
         assert!(
-            overhead_per_block <= 23,
+            overhead_per_block <= 25,
             "{overhead_per_block} bytes per block"
         );
     }

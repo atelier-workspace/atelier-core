@@ -11,7 +11,10 @@ use super::local_file;
 use super::text::{Run, Text};
 use crate::block::{Block, BlockKind, marks};
 use crate::ids::DocumentId;
+use crate::import::page_content::TABLE_STYLES_NOTE;
 use crate::import::{ImportedNote, add_imported_note};
+use crate::markdown::plain_text_of_cell;
+use crate::text_table::TextTable;
 
 /// A page's file.
 #[derive(Deserialize)]
@@ -217,6 +220,15 @@ impl<'a> PageReading<'a> {
             // A block of an unknown type: its address or its text is kept.
             unknown => {
                 let address = data["url"].as_str().or_else(|| data["link"].as_str());
+                // A bookmark (a link shown as a card) is a URL block.
+                if matches!(unknown, "link_preview" | "bookmark")
+                    && let Some(block) = address.and_then(|address| {
+                        super::super::web_blocks::web_block(address, false, depth)
+                    })
+                {
+                    self.blocks.push(ImportedBlock::Ready(block));
+                    return Some(depth);
+                }
                 if let Some(address) = address.filter(|address| !address.is_empty()) {
                     let name = data["name"].as_str().or_else(|| data["title"].as_str());
                     text.push_link(name.unwrap_or_default(), address);
@@ -313,6 +325,10 @@ impl<'a> PageReading<'a> {
                 is_image,
                 depth,
             });
+        } else if is_image
+            && let Some(block) = super::super::web_blocks::web_block(address, true, depth)
+        {
+            self.blocks.push(ImportedBlock::Ready(block));
         } else {
             let mut text = Text::default();
             text.push_link(name, address);
@@ -321,30 +337,42 @@ impl<'a> PageReading<'a> {
         }
     }
 
-    /// A simple table: a bulleted line per row, its cells separated by
-    /// " | ", until Atelier has tables.
+    /// A simple table. Its first row is its heading when the table says
+    /// so.
     fn read_table(&mut self, document: &Document, table: &Node, depth: usize) {
-        self.note("simple tables became bulleted lists, a line per row");
         let nodes = |node: &Node| -> Vec<&Node> {
             children_of(document, node)
                 .filter_map(|id| document.blocks.get(id))
                 .collect()
         };
+        let mut has_styles = false;
+        let mut rows = Vec::new();
         for row in nodes(table) {
-            let mut line = Text::default();
-            for (column, cell) in nodes(row).into_iter().enumerate() {
-                if column > 0 {
-                    line.push_plain(" | ");
-                }
+            let mut cells = Vec::new();
+            for cell in nodes(row) {
+                // Each block of a cell is a line of its text.
+                let mut lines = Vec::new();
                 for content in nodes(cell) {
                     let part = self.text_of(document, content);
-                    let start = line.text.len();
-                    line.text.push_str(&part.text);
-                    marks::append(&mut line.marks, part.marks, start);
-                    line.notes.extend(part.notes);
+                    for note in part.notes {
+                        self.note(note);
+                    }
+                    has_styles |= !part.marks.is_empty();
+                    lines.push(plain_text_of_cell(&part.text, &part.marks, &|id| {
+                        self.tree.title_of(id)
+                    }));
                 }
+                cells.push(lines.join("\n"));
             }
-            self.push_text(BlockKind::Bulleted, line, depth);
+            rows.push(cells);
+        }
+        if has_styles {
+            self.note(TABLE_STYLES_NOTE);
+        }
+        let has_header = table.data["enable_header_row"] == true;
+        for table in TextTable::from_rows(rows, has_header) {
+            let block = Block::of_table(table).at_depth(depth);
+            self.blocks.push(ImportedBlock::Ready(block));
         }
     }
 

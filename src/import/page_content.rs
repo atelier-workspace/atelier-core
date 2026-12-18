@@ -24,6 +24,9 @@ use super::{
 use crate::block::{Block, BlockKind, INLINE_OBJECT_CHARACTER, TextMark, TextStyle};
 use crate::dates::{CalendarDate, TimeOfDay};
 use crate::ids::DocumentId;
+use crate::markdown::plain_text_of_cell;
+use crate::page::{COVER_POSITION_MAX, check_image_address};
+use crate::text_table::TextTable;
 
 /// The content of one page of an export, ready for the writer.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,12 +35,36 @@ pub struct ImportedPage {
     pub title: String,
     /// Its icon, if it has one.
     pub icon: Option<ImportedIcon>,
-    /// The path of its cover image in the export, if it has one.
-    pub cover: Option<String>,
+    /// Its cover image, if it has one.
+    pub cover: Option<ImportedCover>,
     /// Its blocks, in order, the title left out.
     pub blocks: Vec<ImportedBlock>,
     /// What was converted or left out, for the report, each sentence once.
     pub notes: Vec<ImportedNote>,
+}
+
+/// The cover of an imported page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedCover {
+    /// The path of its image in the export, or its `https` address when
+    /// the other app kept it on the web. A path may be missing from the
+    /// export: the writer reports it.
+    pub source: String,
+    /// Which part of the image's height the cover's frame shows, as in
+    /// [`PageCover`](crate::page::PageCover): 0 is the top,
+    /// [`COVER_POSITION_MAX`] the bottom.
+    pub vertical_position: u8,
+}
+
+impl ImportedCover {
+    /// A cover showing the middle of the image's height, for formats that
+    /// don't say which part shows.
+    pub fn centered(source: String) -> Self {
+        Self {
+            source,
+            vertical_position: COVER_POSITION_MAX / 2,
+        }
+    }
 }
 
 /// The icon of an imported page.
@@ -78,6 +105,10 @@ pub enum ImportedBlock {
         views: Vec<ImportedView>,
     },
 }
+
+/// The report's note for a table whose cells had styles, links or
+/// mentions: Atelier's cells are plain text (ADR 0074).
+pub(crate) const TABLE_STYLES_NOTE: &str = "the cells of tables became plain text";
 
 /// The report's note for a page with comments.
 pub(crate) const COMMENTS_NOTE: &str = "comments were not imported";
@@ -124,6 +155,34 @@ pub fn read_page_content(
     Ok(reader.page)
 }
 
+/// The part of a cover's height its frame shows, from the
+/// `object-position` of its style (`center 22.18%`: the second value is the
+/// height's); the middle when the style doesn't say.
+fn cover_position(style: Option<&str>) -> u8 {
+    let middle = COVER_POSITION_MAX / 2;
+    let Some(position) = style.and_then(|style| {
+        style.split(';').find_map(|declaration| {
+            let (name, value) = declaration.split_once(':')?;
+            (name.trim() == "object-position").then(|| value.trim())
+        })
+    }) else {
+        return middle;
+    };
+    match position.split_whitespace().nth(1) {
+        Some("top") => 0,
+        Some("bottom") => COVER_POSITION_MAX,
+        Some(height) => height
+            .strip_suffix('%')
+            .and_then(|percent| percent.parse::<f32>().ok())
+            .filter(|percent| percent.is_finite())
+            .map_or(middle, |percent| {
+                // Clamped first, so the cast can't overflow.
+                percent.clamp(0.0, f32::from(COVER_POSITION_MAX)).round() as u8
+            }),
+        None => middle,
+    }
+}
+
 /// Reads one page's HTML into an [`ImportedPage`].
 struct PageReader<'reading> {
     export: &'reading ExportFiles,
@@ -145,10 +204,15 @@ impl PageReader<'_> {
             } else if has_class(element, "page-title") {
                 self.page.title = text_of(element).trim().to_string();
             } else if tag == "img" && has_class(element, "page-cover-image") {
+                let vertical_position = cover_position(element.value().attr("style"));
                 self.page.cover = element
                     .value()
                     .attr("src")
-                    .and_then(|source| self.file_in_export(source));
+                    .and_then(|source| self.cover_source(source))
+                    .map(|source| ImportedCover {
+                        source,
+                        vertical_position,
+                    });
             } else if has_class(element, "page-description") {
                 let (text, marks) = self.inline_content(element, BlockKind::Paragraph);
                 if !text.trim().is_empty() {
@@ -378,6 +442,12 @@ impl PageReader<'_> {
                     depth,
                 });
             }
+            // On the web: an image is shown from its address; a bookmark, or
+            // an embed shown as its bare address, is a URL block. A named
+            // file stays a link with its name.
+            None if let Some(block) = self.web_figure_block(figure, link, source, depth) => {
+                self.push_ready(block);
+            }
             None => {
                 // Not in the export: kept as a link.
                 let text = link
@@ -395,6 +465,25 @@ impl PageReader<'_> {
                 self.note_on_last("a file outside the export was kept as a link");
             }
         }
+    }
+
+    /// The block of a figure whose source is on the web (see
+    /// `web_blocks`), or `None` when it stays a link: a file with a name.
+    fn web_figure_block(
+        &self,
+        figure: ElementRef,
+        link: Option<ElementRef>,
+        source: &str,
+        depth: usize,
+    ) -> Option<Block> {
+        let is_image = has_class(figure, "image");
+        let is_bookmark =
+            has_class(figure, "bookmark") || link.is_some_and(|link| has_class(link, "bookmark"));
+        let shown = link.map(text_of).unwrap_or_default();
+        let shows_its_address = shown.trim().is_empty() || shown.trim() == source;
+        (is_image || is_bookmark || shows_its_address)
+            .then(|| super::web_blocks::web_block(source, is_image, depth))
+            .flatten()
     }
 
     /// A link to a sub-page: a page block when the page is imported too.
@@ -451,15 +540,32 @@ impl PageReader<'_> {
         }
     }
 
-    /// A simple table: a bulleted line per row, its cells separated by
-    /// " | ", until Atelier has tables.
+    /// A simple table, with a heading when its first row is made of
+    /// heading cells only (one heading cell a row is a heading column).
     fn read_simple_table(&mut self, table: ElementRef, depth: usize) {
-        self.note("simple tables became bulleted lists, a line per row");
+        let mut has_header = false;
+        let mut has_styles = false;
+        let mut rows = Vec::new();
         for row in descendants(table).filter(|row| row.value().name() == "tr") {
-            let cells: Vec<String> = child_elements(row)
-                .map(|cell| text_of(cell).trim().to_string())
-                .collect();
-            self.push_text_block(BlockKind::Bulleted, cells.join(" | "), Vec::new(), depth);
+            if rows.is_empty() {
+                let mut cells = child_elements(row).peekable();
+                has_header =
+                    cells.peek().is_some() && cells.all(|cell| cell.value().name() == "th");
+            }
+            let mut cells = Vec::new();
+            for cell in child_elements(row) {
+                let (text, marks) = self.inline_content(cell, BlockKind::Paragraph);
+                has_styles |= !marks.is_empty();
+                let text = plain_text_of_cell(&text, &marks, &|id| self.tree.title_of(id));
+                cells.push(text.trim().to_string());
+            }
+            rows.push(cells);
+        }
+        for table in TextTable::from_rows(rows, has_header) {
+            self.push_ready(Block::of_table(table).at_depth(depth));
+        }
+        if has_styles {
+            self.note_on_last(TABLE_STYLES_NOTE);
         }
     }
 
@@ -638,6 +744,16 @@ impl PageReader<'_> {
         }
         let path = resolve(self.folder, &percent_decode(link));
         self.export.contains(&path).then_some(path)
+    }
+
+    /// Where the cover's image is: its checked web address, or its path in
+    /// the export, kept even when the export left the file out so that the
+    /// writer can say so.
+    fn cover_source(&self, link: &str) -> Option<String> {
+        if is_web_address(link) {
+            return check_image_address(link).ok();
+        }
+        Some(resolve(self.folder, &percent_decode(link)))
     }
 
     /// The workspace id of the imported document with this source id
@@ -828,6 +944,28 @@ mod tests {
     const NOTES: &str = "0123456789abcdef0123456789abcdef";
     const KYOTO: &str = "11111111111111111111111111111111";
 
+    #[test]
+    fn a_cover_position_reads_the_height_of_its_object_position() {
+        assert_eq!(cover_position(Some("object-position:center 22.18%")), 22);
+        assert_eq!(
+            cover_position(Some("width: 1px; object-position: 50% 80%")),
+            80
+        );
+        assert_eq!(cover_position(Some("object-position:center top")), 0);
+        assert_eq!(cover_position(Some("object-position:center bottom")), 100);
+        assert_eq!(cover_position(Some("object-position:center 250%")), 100);
+        assert_eq!(cover_position(Some("object-position:center -4%")), 0);
+    }
+
+    #[test]
+    fn a_cover_position_is_the_middle_when_the_style_does_not_say() {
+        assert_eq!(cover_position(None), 50);
+        assert_eq!(cover_position(Some("max-height: 30vh")), 50);
+        assert_eq!(cover_position(Some("object-position:center")), 50);
+        assert_eq!(cover_position(Some("object-position:center NaN%")), 50);
+        assert_eq!(cover_position(Some("object-position:center 12px")), 50);
+    }
+
     /// Reads a page "Notes" whose body is `body`, next to a sub-page
     /// "Kyoto" and a file `Notes/photo 1.png`.
     fn read_body(body: &str) -> (ImportedPage, ImportedTree) {
@@ -943,10 +1081,13 @@ mod tests {
     }
 
     #[test]
-    fn files_of_the_export_become_files_and_others_links() {
+    fn files_of_the_export_become_files_web_images_linked_and_bookmarks_urls() {
         let (page, _) = read_body(concat!(
             r#"<figure class="image"><a href="Notes/photo%201.png"><img src="Notes/photo%201.png"/></a></figure>"#,
             r#"<figure><div class="source"><a href="https://example.com/a.pdf">a.pdf</a></div></figure>"#,
+            r#"<figure class="image"><img src="https://example.com/cat.png"/></figure>"#,
+            r#"<figure><a class="bookmark source" href="https://example.com/post">A post</a></figure>"#,
+            r#"<figure><div class="source"><a href="https://example.com/v">https://example.com/v</a></div></figure>"#,
         ));
         assert_eq!(
             page.blocks[0],
@@ -959,7 +1100,19 @@ mod tests {
         );
         assert_eq!(
             ready_blocks(&page),
-            [(BlockKind::Paragraph, "a.pdf".into(), 0)]
+            [
+                (BlockKind::Paragraph, "a.pdf".into(), 0),
+                (
+                    BlockKind::LinkedImage {
+                        preview: None,
+                        full: None
+                    },
+                    "https://example.com/cat.png".into(),
+                    0
+                ),
+                (BlockKind::Url, "https://example.com/post".into(), 0),
+                (BlockKind::Url, "https://example.com/v".into(), 0),
+            ]
         );
         assert_eq!(page.notes, ["a file outside the export was kept as a link"]);
     }
@@ -996,5 +1149,26 @@ mod tests {
         assert_eq!(percent_decode("d%20e%C3%A9.png"), "d eé.png");
         assert_eq!(date_of("2025-03-24"), CalendarDate::new(2025, 3, 24));
         assert_eq!(date_of("not a date"), None);
+    }
+
+    #[test]
+    fn a_simple_table_keeps_its_cells_and_its_heading() {
+        let (page, _) = read_body(
+            r#"<table class="simple-table"><thead class="simple-table-header"><tr><th>Place</th><th>Day</th></tr></thead><tbody><tr><td>Kyoto<br/>Gion</td><td><strong>1</strong></td></tr></tbody></table><table class="simple-table"><tbody><tr><th>a</th><td>b</td></tr></tbody></table>"#,
+        );
+        let tables: Vec<&TextTable> = page
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                ImportedBlock::Ready(block) => block.table.as_ref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].rows(), [["Place", "Day"], ["Kyoto\nGion", "1"]]);
+        assert!(tables[0].has_header);
+        assert!(!tables[1].has_header, "a heading column only");
+        assert_eq!(page.notes.len(), 1);
+        assert_eq!(page.notes[0].message, TABLE_STYLES_NOTE);
     }
 }

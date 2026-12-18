@@ -6,7 +6,11 @@ use super::frontmatter::{self, Frontmatter};
 use super::index::FolderIndex;
 use super::inline::{self, Embed, Gathered, Line};
 use crate::block::{Block, BlockKind};
+use crate::import::page_content::TABLE_STYLES_NOTE;
 use crate::import::{ImportedBlock, ImportedNote};
+use crate::markdown::{
+    is_table_rule, plain_text_of_cell, table_row_cells, tables_from_markdown_rows,
+};
 
 /// How many quotes may nest before the rest is kept as text.
 const DEEPEST_QUOTE: usize = 16;
@@ -17,6 +21,18 @@ pub(super) struct NoteReading<'index> {
     blocks: Vec<ImportedBlock>,
     /// The text of the footnotes, by name.
     footnotes: Vec<(String, String)>,
+}
+
+/// Whether a line is a web address alone, written as it is: its whole
+/// text is one link to that same address.
+fn is_only_its_address(line: &Line) -> bool {
+    match line.marks.as_slice() {
+        [mark] => {
+            mark.range == (0..line.text.len())
+                && matches!(&mark.style, crate::block::TextStyle::Link { url } if *url == line.text)
+        }
+        _ => false,
+    }
 }
 
 /// The columns before a line's first character, a tab counting as four.
@@ -82,25 +98,6 @@ fn list_item(content: &str) -> Option<(BlockKind, &str, bool)> {
         return Some((BlockKind::Todo { checked }, text, special));
     }
     Some((kind, item, false))
-}
-
-/// The cells of a table's line.
-fn cells(line: &str) -> Vec<String> {
-    let line = line.trim().replace("\\|", "\u{1}");
-    let line = line.strip_prefix('|').unwrap_or(&line);
-    let line = line.strip_suffix('|').unwrap_or(line);
-    line.split('|')
-        .map(|cell| cell.trim().replace('\u{1}', "|"))
-        .collect()
-}
-
-/// Whether a line separates a table's header from its rows.
-fn is_table_rule(line: &str) -> bool {
-    line.contains('-')
-        && line.contains('|')
-        && line
-            .chars()
-            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
 }
 
 /// The text without its comments (`%%…%%`, `<!--…-->`), which may span
@@ -366,17 +363,51 @@ impl<'index> NoteReading<'index> {
         self.push_line(kind, line, depth);
     }
 
+    /// Adds a table, then the files its cells embed.
+    fn push_table(&mut self, mut rows: Vec<Vec<String>>, depth: usize) {
+        let mut embeds = Vec::new();
+        let mut has_styles = false;
+        for cell in rows.iter_mut().flatten() {
+            let line = inline::read(cell, &mut self.gathered);
+            has_styles |= !line.marks.is_empty();
+            let index = self.gathered.index;
+            *cell = plain_text_of_cell(&line.text, &line.marks, &|id| index.title_of(id));
+            embeds.extend(line.embeds);
+        }
+        if has_styles {
+            self.gathered.note(TABLE_STYLES_NOTE);
+        }
+        for table in tables_from_markdown_rows(rows) {
+            self.push(Block::of_table(table).at_depth(depth));
+        }
+        for embed in embeds {
+            self.push_embed(embed, depth);
+        }
+    }
+
     fn push_line(&mut self, kind: BlockKind, line: Line, depth: usize) {
-        // A paragraph that only embeds files is those files.
-        let only_files =
-            kind == BlockKind::Paragraph && line.text.trim().is_empty() && !line.embeds.is_empty();
-        if !only_files {
+        // A paragraph that only embeds files or web images is those.
+        let only_files = kind == BlockKind::Paragraph
+            && line.text.trim().is_empty()
+            && !(line.embeds.is_empty() && line.web_images.is_empty());
+        // A paragraph that is only a web address is a URL block.
+        let url_block = (kind == BlockKind::Paragraph && is_only_its_address(&line))
+            .then(|| super::super::web_blocks::web_block(&line.text, false, depth))
+            .flatten();
+        if let Some(block) = url_block {
+            self.push(block);
+        } else if !only_files {
             let mut block = Block::new(kind, line.text).at_depth(depth);
             block.marks = line.marks;
             self.push(block);
         }
         for embed in line.embeds {
             self.push_embed(embed, depth);
+        }
+        for address in line.web_images {
+            if let Some(block) = super::super::web_blocks::web_block(&address, true, depth) {
+                self.push(block);
+            }
         }
     }
 
@@ -481,17 +512,13 @@ impl<'index> NoteReading<'index> {
             }
             if content.contains('|') && index < lines.len() && is_table_rule(lines[index]) {
                 self.end_paragraph(&mut paragraph, depth);
-                let mut rows = vec![cells(content)];
+                let mut rows = vec![table_row_cells(content)];
                 index += 1;
                 while index < lines.len() && lines[index].contains('|') {
-                    rows.push(cells(lines[index]));
+                    rows.push(table_row_cells(lines[index]));
                     index += 1;
                 }
-                self.gathered
-                    .note("a table became a bulleted list, one item per row");
-                for row in rows {
-                    self.push_text(BlockKind::Bulleted, &row.join(" · "), level);
-                }
+                self.push_table(rows, level);
                 continue;
             }
             if let Some((level_of_heading, text)) = heading(content) {

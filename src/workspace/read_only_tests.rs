@@ -14,7 +14,7 @@ use crate::ids::{PropertyId, SelectOptionId, ViewId};
 use crate::import::{ExportFiles, ImportError};
 use crate::page::BlockPlace;
 use crate::storage::SqlitePageStore;
-use crate::whiteboard::{CanvasOffset, CanvasPoint};
+use crate::whiteboard::{CanvasOffset, CanvasPoint, DocumentDisplay};
 
 /// The documents of the workspace the test reads.
 #[derive(Clone, Copy)]
@@ -214,7 +214,19 @@ fn a_read_only_workspace_refuses_every_change_and_writes_nothing() {
     assert!(!workspace.move_page_onto_whiteboard(child, whiteboard, here));
     assert!(!workspace.move_page_into_database(child, database));
     assert!(!workspace.move_whiteboard_card(whiteboard, card, here));
-    assert!(!workspace.move_whiteboard_cards(whiteboard, &[card], CanvasOffset { x: 1.0, y: 1.0 }));
+    let element = workspace.whiteboard(whiteboard).unwrap().elements[0].id;
+    let clip = workspace.whiteboard(whiteboard).unwrap().copy(&[element]);
+    assert!(
+        workspace
+            .paste_on_whiteboard(whiteboard, &clip, CanvasOffset { x: 1.0, y: 1.0 })
+            .is_empty()
+    );
+    assert!(!workspace.remove_from_whiteboard(whiteboard, &[element]));
+    assert!(!workspace.show_on_whiteboard(whiteboard, element, DocumentDisplay::Content));
+    assert_eq!(
+        workspace.place_link_on_whiteboard(whiteboard, page, here),
+        None
+    );
 
     // Databases.
     let refused = Err(DatabaseError::ReadOnlyWorkspace);

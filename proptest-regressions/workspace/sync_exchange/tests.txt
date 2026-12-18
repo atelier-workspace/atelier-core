@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 388cb59356f8ecbaef32ba2ae3b8df69d3080ed96fb8ccb2ce6b7e33fc3e949d # shrinks to actions = [Type { on_mac: false, page: 0 }, Type { on_mac: false, page: 5 }, Delete { on_mac: true, page: 3 }, Type { on_mac: false, page: 3 }]
+cc e99ba6571d0dc301d83cd1100de571bc9c1fbc6ce4253e91df027b1d03507dfd # shrinks to actions = [CreateSubPage { on_mac: false, parent: 3 }, Type { on_mac: false, page: 0 }, Type { on_mac: false, page: 0 }, Sync, Move { on_mac: false, page: 4, into: 5 }, Delete { on_mac: true, page: 3 }]
+cc c9fa8a1676442c88a7f65a3e3fc7ce0754a9c75a1a93d867d651468411f9a478 # shrinks to actions = [Delete { on_mac: false, page: 4 }, CreateSubPage { on_mac: false, parent: 0 }, Trash { on_mac: false, page: 2 }, Sync, Delete { on_mac: false, page: 6 }]
+cc b184abaa2dbe1ba36d14211cb936a675d40d2256a46b7efc83d3c9853b0e737b # shrinks to actions = [CreateSubPage { on_mac: false, parent: 5 }, Sync, Delete { on_mac: false, page: 0 }, Move { on_mac: true, page: 4, into: 2 }, CreateSubPage { on_mac: true, parent: 4 }]
+cc 407100eea0f2216b5d27984a24532ca1c268ea31e9f56d0a7eb18ebb850c0ede # shrinks to actions = [Move { on_mac: true, page: 5, into: 6 }, Type { on_mac: false, page: 0 }, CreateSubPage { on_mac: false, parent: 0 }, Trash { on_mac: false, page: 3 }, CreatePage { on_mac: false }, Move { on_mac: false, page: 6, into: 7 }]

@@ -1,7 +1,7 @@
 [package]
 name = "atelier-core"
 description = "The core of Atelier: data model and editing rules, with no user interface."
-version = "0.0.9"
+version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 # Never published on crates.io: the apps use it from git (see ADR 0002).
@@ -25,6 +25,18 @@ getrandom = "0.4.3"
 # The OS keychain: macOS Keychain, Linux Secret Service, Windows Credential
 # Manager.
 keyring = "4.2.0"
+# --- Sync packets (ADR 0083 §4): the same RustCrypto family, MIT OR
+# Apache-2.0.
+# Encrypts the packets two devices exchange (XChaCha20-Poly1305: a nonce
+# long enough to be drawn at random for every packet).
+chacha20poly1305 = "0.11.0"
+# Derives the sync keys from the workspace key (HKDF), each for one use.
+hkdf = "0.13.0"
+# Proves to another device that this one holds the workspace key, without
+# sending it (HMAC).
+hmac = "0.13.0"
+# The hash HKDF and HMAC are built on (SHA-256).
+sha2 = "0.11.1"
 # Wipes keys from memory when they are no longer needed.
 zeroize = { version = "1.9.1", features = ["derive"] }
 # SQLite with SQLCipher compiled in: the encrypted database of each workspace
@@ -40,8 +52,9 @@ unicode-segmentation = "1.12"
 # monday", month lengths, and today's date in the system time zone. By the
 # author of `regex`. Unlicense OR MIT.
 jiff = "1.0.2"
-# `serde`: ids can be saved like the rest of a page.
-uuid = { version = "1.18", features = ["v7", "serde"] }
+# `serde`: ids can be saved like the rest of a page. `v4`: random ids,
+# such as a Loro peer id per opening of a workspace.
+uuid = { version = "1.18", features = ["v4", "v7", "serde"] }
 # Reads the .zip archives other apps export, for the import (ADR 0024).
 # Only deflate, the compression those exports use, through `zlib-rs` (pure
 # Rust, no C library to build). MIT.
@@ -55,6 +68,11 @@ scraper = { version = "0.29.0", default-features = false }
 # Reads the JSON of canvas files, for the import (ADR 0024). MIT OR
 # Apache-2.0.
 serde_json = "1.0"
+# The CRDT that sync merges documents with (ADR 0082): a movable list for
+# the order of blocks and a map with one winner per key for their values.
+# Chosen over Automerge with a prototype. Used only by the `crdt` module.
+# MIT.
+loro = "1.21"
 
 # Dev-dependencies are only compiled for tests, examples and benchmarks:
 # they never end up in the apps.
@@ -77,7 +95,20 @@ harness = false
 name = "row_copies"
 harness = false
 
+[[bench]]
+name = "strokes"
+harness = false
+
+[[bench]]
+name = "history"
+harness = false
+
 # Dependencies are optimized even in test builds: the key hardening
 # (Argon2id) is deliberately slow, and would be very slow unoptimized.
 [profile.dev.package."*"]
 opt-level = 2
+
+# The repository holds two crates (ADR 0083 §2): the core, network-free,
+# and `atelier-sync`, the network.
+[workspace]
+members = ["atelier-sync"]

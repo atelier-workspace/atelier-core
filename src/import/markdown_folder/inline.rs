@@ -59,6 +59,9 @@ pub(super) struct Line {
     pub text: String,
     pub marks: Vec<TextMark>,
     pub embeds: Vec<Embed>,
+    /// Images shown from the web (`![](https://…)`): linked images, after
+    /// the line's text.
+    pub web_images: Vec<String>,
 }
 
 impl Line {
@@ -365,6 +368,10 @@ fn read_markdown_link(rest: &str, line: &mut Line, gathered: &mut Gathered) -> O
         .iter()
         .any(|scheme| address.starts_with(scheme));
     if web {
+        if image && let Ok(checked) = crate::page::check_image_address(address) {
+            line.web_images.push(checked);
+            return Some(closing);
+        }
         if image {
             gathered.note("an image on the web was kept as a link");
         }

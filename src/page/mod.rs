@@ -14,6 +14,7 @@
 //! - `groups`: several selected blocks at once (delete, duplicate, move,
 //!   indent, "Turn into…");
 //! - `appearance`: the page's icon and cover;
+//! - `whiteboard_embeds`: previews of whiteboards and scenes (ADR 0078);
 //! - `invariants`: the rules a page always respects, and how to check them.
 
 mod appearance;
@@ -25,19 +26,27 @@ mod groups;
 mod images;
 mod inline_objects;
 mod invariants;
+mod linked_images;
+mod media;
 mod mentions;
 mod styles;
+mod tables;
 mod tree;
+mod whiteboard_embeds;
 
 pub use appearance::{COVER_POSITION_MAX, CoverPattern, PageCover, PageIcon};
 pub use database_views::ViewBlock;
 pub use groups::BlockPlace;
 pub use invariants::InvariantError;
+pub use linked_images::{
+    ImageAddressError, MAX_IMAGE_ADDRESS_BYTES, check_image_address, image_address_in_text,
+};
 pub use styles::is_openable_address;
 
 use serde::{Deserialize, Serialize};
 
 use crate::block::{Block, BlockKind};
+use crate::caret::Caret;
 use crate::database::{Database, PagePropertiesValues};
 use crate::ids::DocumentId;
 
@@ -55,6 +64,7 @@ use crate::ids::DocumentId;
 /// - `blocks` is never empty, and `blocks[0]` is the only [`BlockKind::Title`].
 /// - No carriage return anywhere, and no line break in the title.
 /// - Blocks that hold no text (dividers, page blocks) have no text.
+/// - A table block holds its cells, and no other block holds a table.
 /// - Every block has its own id: no two blocks share one.
 /// - The blocks form a tree (see the `tree` module): the title is at depth
 ///   0, and a block is at most one level deeper than the block above it,
@@ -89,6 +99,12 @@ pub struct Page {
     pub trashed_at: Option<u64>,
     /// The cover image above the title, if any.
     pub cover: Option<PageCover>,
+    /// The web address the cover image comes from, when it was added from
+    /// a link (ADR 0080): the cover is then the light copy kept in the
+    /// workspace, shown until the picture from the address arrives.
+    /// `None` for any other cover, and never set without an image cover.
+    /// Added after `cover`: saved pages keep the order of the other fields.
+    pub cover_address: Option<String>,
     /// The values of the page's database properties, visible or hidden
     /// (ADR 0008). Saved apart from the blocks (`page_properties_values`
     /// table), so a database can show its rows without loading their
@@ -119,6 +135,7 @@ impl Page {
             database: None,
             trashed_at: None,
             cover: None,
+            cover_address: None,
             properties: PagePropertiesValues::new(),
         }
     }
@@ -159,11 +176,40 @@ impl Page {
         }
         numbered_siblings_above + 1
     }
+
+    /// `caret` brought back inside the page: on its last block if it was
+    /// past it, at the end of its block's text if it was past it, and on
+    /// a character boundary. Used when the page changed under the cursor
+    /// (changes received from another device).
+    pub fn caret_within(&self, caret: Caret) -> Caret {
+        let block = caret.block.min(self.blocks.len() - 1);
+        let text = &self.blocks[block].text;
+        let mut offset = caret.offset.min(text.len());
+        while !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        Caret::new(block, offset)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_caret_past_the_page_comes_back_inside() {
+        let page = Page::new("Garden");
+        assert_eq!(page.caret_within(Caret::new(5, 3)), Caret::new(1, 0));
+        assert_eq!(page.caret_within(Caret::new(0, 40)), Caret::new(0, 6));
+        assert_eq!(page.caret_within(Caret::new(0, 2)), Caret::new(0, 2));
+    }
+
+    #[test]
+    fn a_caret_inside_a_character_moves_to_its_start() {
+        let page = Page::from_blocks(vec![Block::new(BlockKind::Title, "Thé")]);
+        // "é" takes bytes 2 and 3.
+        assert_eq!(page.caret_within(Caret::new(0, 3)), Caret::new(0, 2));
+    }
     use crate::test_support::page_with;
 
     #[test]

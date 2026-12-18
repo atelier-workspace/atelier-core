@@ -279,17 +279,226 @@ fn an_html_export_is_a_site_with_an_index() {
     assert!(!trip.contains("<script"));
     let temples = read(folder.path(), "Trip to Kyoto/Temples.html");
     assert!(temples.contains("href=\"../style.css\""));
-    assert!(temples.contains("<a href=\"../Trip%20to%20Kyoto.html\">Trip to Kyoto</a>"));
+    assert!(
+        temples.contains("<a href=\"../Trip%20to%20Kyoto.html\">⛩️ Trip to Kyoto</a>"),
+        "the way back up, with the icons"
+    );
+    assert!(temples.contains("<span>Temples</span></nav>"), "{temples}");
     let dune = read(folder.path(), "Books/Dune.html");
     assert!(
-        dune.contains("<tr><th>Status</th><td>Read</td></tr>"),
+        dune.contains("<dt>Status</dt><dd><span class=\"chip opt-green\">Read</span></dd>"),
         "{dune}"
     );
     let index = read(folder.path(), "index.html");
-    assert!(index.contains("<a href=\"Books/Dune.html\">Dune</a>"));
+    assert!(index.contains(
+        "<a href=\"Books/Dune.html\"><span class=\"doc-icon\"></span>Dune<span class=\"kind\">Page</span></a>"
+    ));
+    assert!(index.contains("Books<span class=\"kind\">Database</span></a>"));
+    assert!(index.contains("Ideas<span class=\"kind\">Whiteboard</span></a>"));
+    assert!(
+        index.contains("Database</span></a>\n<ul>\n<li><a href=\"Books/Dune.html\">"),
+        "a database's rows are listed under it: {index}"
+    );
     assert!(read(folder.path(), "Ideas.html").contains("class=\"card\""));
-    assert!(read(folder.path(), "style.css").contains("--depth"));
+    assert!(read(folder.path(), "style.css").contains("prefers-color-scheme: dark"));
     check_links(folder.path());
+}
+
+#[test]
+fn an_html_database_page_draws_its_values() {
+    let mut sample = sample_workspace();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.books],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let books = read(folder.path(), "Books.html");
+    assert!(
+        books.contains("<tr><td class=\"row-title\"><a href=\"Books/Dune.html\">Dune</a></td><td><span class=\"chip opt-green\">Read</span></td><td class=\"number\"><span class=\"number\">9.5</span></td></tr>"),
+        "{books}"
+    );
+    assert!(books.contains("2 rows · <a href=\"Books.csv\">All rows and properties (CSV)</a>"));
+    check_links(folder.path());
+}
+
+#[test]
+fn an_html_view_block_draws_its_views_as_tabs() {
+    let mut sample = sample_workspace();
+    let (_, block) = sample
+        .workspace
+        .create_database_view(
+            sample.temples,
+            1,
+            ViewSource::Existing {
+                database: sample.books,
+                start: crate::workspace::ViewStart::NewView,
+            },
+        )
+        .unwrap();
+    let owner = crate::workspace::ViewsOwner::Block {
+        page: sample.temples,
+        block,
+        database: sample.books,
+    };
+    sample
+        .workspace
+        .edit_views(owner, |views| {
+            views.add_view(
+                "By status",
+                crate::database::ViewLayout::Board { group_by: None },
+            );
+            views.add_view("Covers", crate::database::ViewLayout::Gallery);
+            Ok(())
+        })
+        .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.trip, sample.books],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let temples = read(folder.path(), "Trip to Kyoto/Temples.html");
+    assert!(
+        temples.contains("<section class=\"database-view\">"),
+        "{temples}"
+    );
+    assert_eq!(
+        temples.matches("<input type=\"radio\"").count(),
+        3,
+        "one tab per view"
+    );
+    assert_eq!(temples.matches("<div class=\"view-panel\"").count(), 3);
+    assert!(
+        temples.contains("<td class=\"row-title\"><a href=\"../Books/Dune.html\">Dune</a></td>"),
+        "the table links to the rows' pages: {temples}"
+    );
+    assert!(
+        temples.contains("<header><span class=\"chip opt-green\">Read</span><span class=\"count\">1</span></header>"),
+        "a board column per option"
+    );
+    assert!(temples.contains("<div class=\"gallery-view\">"));
+    assert!(temples.contains("<div class=\"view-card\"><div class=\"card-cover\"></div>"));
+    assert!(!temples.contains("<script"));
+    check_links(folder.path());
+}
+
+#[test]
+fn an_html_gallery_card_shows_its_row_s_cover() {
+    let mut sample = sample_workspace();
+    let image = sample.workspace.add_image(IMAGE.to_vec()).unwrap();
+    sample.workspace.edit_page(sample.dune, |page| {
+        page.cover = Some(PageCover::centered(image));
+    });
+    let (_, block) = sample
+        .workspace
+        .create_database_view(
+            sample.temples,
+            1,
+            ViewSource::Existing {
+                database: sample.books,
+                start: crate::workspace::ViewStart::NewView,
+            },
+        )
+        .unwrap();
+    let owner = crate::workspace::ViewsOwner::Block {
+        page: sample.temples,
+        block,
+        database: sample.books,
+    };
+    sample
+        .workspace
+        .edit_views(owner, |views| {
+            views.add_view("Covers", crate::database::ViewLayout::Gallery);
+            Ok(())
+        })
+        .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.temples],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let temples = read(folder.path(), "Temples.html");
+    assert!(
+        temples
+            .contains("<div class=\"view-card\"><div class=\"card-cover\"><img src=\"attachments/"),
+        "the cover is written even though the row's page isn't exported: {temples}"
+    );
+    check_links(folder.path());
+}
+
+#[test]
+fn an_html_cover_is_a_band_showing_its_saved_part() {
+    let mut sample = sample_workspace();
+    let image = sample.workspace.add_image(IMAGE.to_vec()).unwrap();
+    sample.workspace.edit_page(sample.temples, |page| {
+        page.cover = Some(PageCover::Image {
+            image,
+            vertical_position: 25,
+        });
+    });
+    sample.workspace.edit_page(sample.trip, |page| {
+        page.cover = Some(PageCover::Pattern(crate::page::CoverPattern::DotGrid));
+    });
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.trip],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let temples = read(folder.path(), "Trip to Kyoto/Temples.html");
+    assert!(
+        temples.contains("<div class=\"cover\"><img src=\"../attachments/"),
+        "{temples}"
+    );
+    assert!(temples.contains("style=\"object-position: center 25%\"></div>\n<main>"));
+    let trip = read(folder.path(), "Trip to Kyoto.html");
+    assert!(trip.contains(
+        "<div class=\"cover dot-grid\"></div>\n<main>\n<div class=\"page-icon\">⛩️</div>"
+    ));
+}
+
+#[test]
+fn html_lists_and_toggles_are_nested_elements() {
+    let mut sample = sample_workspace();
+    sample.workspace.edit_page(sample.temples, |page| {
+        page.blocks
+            .push(Block::new(BlockKind::Numbered, "Fushimi Inari"));
+        let mut nested = Block::new(BlockKind::Numbered, "the gates");
+        nested.depth = 1;
+        page.blocks.push(nested);
+        page.blocks
+            .push(Block::new(BlockKind::Numbered, "Kinkaku-ji"));
+        page.blocks.push(Block::new(
+            BlockKind::Toggle { open: false },
+            "Opening hours",
+        ));
+        let mut hidden = Block::new(BlockKind::Paragraph, "9 to 5");
+        hidden.depth = 1;
+        page.blocks.push(hidden);
+    });
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.temples],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let temples = read(folder.path(), "Temples.html");
+    assert!(
+        temples.contains(
+            "<ol>\n<li>Fushimi Inari\n<div class=\"children\">\n<ol>\n<li>the gates</li>\n</ol>\n</div></li>\n<li>Kinkaku-ji</li>\n</ol>"
+        ),
+        "{temples}"
+    );
+    assert!(temples.contains(
+        "<details class=\"toggle\"><summary><span>Opening hours</span></summary><div class=\"children\">\n<p>9 to 5</p>\n</div></details>"
+    ));
 }
 
 #[test]
@@ -915,6 +1124,7 @@ fn markdown_kind() -> impl proptest::strategy::Strategy<Value = BlockKind> {
         Just(BlockKind::Divider),
         Just(BlockKind::Code),
         Just(BlockKind::Equation),
+        Just(BlockKind::Table),
     ]
 }
 
@@ -932,7 +1142,7 @@ proptest::proptest! {
         let mut blocks: Vec<Block> = lines
             .into_iter()
             .map(|(kind, text, depth)| {
-                let text = if kind == BlockKind::Divider { String::new() } else { text };
+                let text = if kind.has_text() { text } else { String::new() };
                 Block::new(kind, text).at_depth(depth)
             })
             .collect();
@@ -964,4 +1174,226 @@ proptest::proptest! {
         proptest::prop_assert_eq!(read_back[0].text.as_str(), "Exported");
         proptest::prop_assert_eq!(shape(&read_back[1..]), shape(&blocks));
     }
+}
+
+/// A board with everything that has text, an arrow between its two pages
+/// and a stroke, exported.
+#[test]
+fn a_boards_elements_are_exported_with_their_text_and_their_drawing() {
+    use crate::ids::ElementId;
+    use crate::text_table::TextTable;
+    use crate::whiteboard::{
+        CanvasRect, Connector, ConnectorEnd, ConnectorRoute, ElementKind, SHAPE_SIZE, Shape,
+        ShapeForm, Stroke, StrokePoint, StrokeTool, WhiteboardElement,
+    };
+    let mut workspace = Workspace::new();
+    let board = workspace.create_whiteboard("Ideas");
+    for (title, x) in [("Kyoto", 0.0), ("Osaka", 400.0)] {
+        workspace
+            .create_on_whiteboard(
+                board,
+                crate::workspace::DocumentKind::Page,
+                title,
+                CanvasPoint::new(x, 0.0),
+            )
+            .unwrap();
+    }
+    workspace.edit_whiteboard(board, |board| {
+        let held = |index: usize| ConnectorEnd::Attached {
+            element: board.elements[index].id,
+            side: None,
+        };
+        let mut arrow = Connector::new(held(0), held(1), ConnectorRoute::Straight, true);
+        arrow.label = "by train".to_string();
+        let mut shape = Shape::new(ShapeForm::Ellipse);
+        shape.text = "Eat <here>".to_string();
+        shape.font = crate::block::BlockFont::Serif;
+        let mut table = TextTable::new(2, 2);
+        table.set_cell(0, 0, "City");
+        table.set_cell(1, 1, "3 | 4");
+        table.has_header = true;
+        let below = CanvasRect::new(CanvasPoint::new(0.0, 200.0), SHAPE_SIZE);
+        for kind in [
+            ElementKind::Connector(arrow),
+            ElementKind::Shape(shape),
+            ElementKind::Table(table),
+        ] {
+            board.add_element(WhiteboardElement::new(kind, below));
+        }
+        board.add_stroke(Stroke {
+            id: ElementId::new(),
+            layer: 0,
+            tool: StrokeTool::Pen,
+            color: crate::database::OptionColor::Default,
+            width: 32,
+            started_at: 0,
+            points: vec![StrokePoint::new(CanvasPoint::new(5.0, 400.0), 0)],
+        });
+    });
+
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[board],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    assert_eq!(
+        read(folder.path(), "Ideas.md"),
+        "# Ideas\n\n- [Kyoto](Ideas/Kyoto.md)\n- [Osaka](Ideas/Osaka.md)\n\nEat <here>\n\n\
+         | City |  |\n| --- | --- |\n|  | 3 \\| 4 |\n\n\
+         - [Kyoto](Ideas/Kyoto.md) → [Osaka](Ideas/Osaka.md): by train\n"
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    export(&mut workspace, &[board], ExportFormat::Html, folder.path());
+    let html = read(folder.path(), "Ideas.html");
+    assert!(html.contains("<div class=\"shape-text serif\">Eat &lt;here&gt;"));
+    assert!(html.contains("by train"));
+    assert!(html.contains("<polygon "), "the shape");
+    assert!(html.contains("5,400 5,400"), "the dot");
+    assert!(html.contains("<th>City</th>"));
+}
+
+#[test]
+fn a_scene_in_a_page_is_exported_as_a_link_to_its_board() {
+    use crate::caret::Caret;
+    let mut workspace = Workspace::new();
+    let board = workspace.create_whiteboard("Ideas");
+    workspace
+        .create_on_whiteboard(
+            board,
+            crate::workspace::DocumentKind::Page,
+            "Kyoto",
+            CanvasPoint::default(),
+        )
+        .unwrap();
+    let scene = workspace
+        .edit_whiteboard(board, |board| {
+            let card = board.elements[0].id;
+            board.create_scene(&[card])
+        })
+        .flatten()
+        .unwrap();
+    let page = workspace.create_page("Trip");
+    workspace.edit_page(page, |page| {
+        page.insert_block_after(0, crate::block::BlockKind::Paragraph);
+        page.insert_scene(Caret::new(1, 0), board, scene);
+    });
+
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[page, board],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let text = read(folder.path(), "Trip.md");
+    assert!(text.contains("[Ideas - Scene 1](Ideas.md)"), "{text}");
+
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[page, board],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let html = read(folder.path(), "Trip.html");
+    assert!(html.contains("href=\"Ideas.html\">Ideas - Scene 1</a>"));
+}
+
+#[test]
+fn a_table_in_a_page_is_exported_with_its_heading() {
+    let mut block = Block::new(BlockKind::Table, "");
+    let table = block.table.as_mut().unwrap();
+    table.remove_row(2);
+    table.remove_column(2);
+    table.set_cell(0, 0, "City");
+    table.set_cell(1, 1, "<3>\nnights");
+    let after = Block::new(BlockKind::Paragraph, "After");
+    assert_eq!(
+        exported_page(vec![block.clone(), after]),
+        "# Notes\n\n| City |  |\n| --- | --- |\n|  | <3><br>nights |\n\nAfter\n"
+    );
+
+    let mut workspace = Workspace::new();
+    let page = workspace.create_page("Notes");
+    workspace.edit_page(page, |exported| exported.blocks.push(block));
+    let folder = tempfile::tempdir().unwrap();
+    export(&mut workspace, &[page], ExportFormat::Html, folder.path());
+    let html = read(folder.path(), "Notes.html");
+    assert!(html.contains("<th>City</th>"), "{html}");
+    assert!(html.contains("<td>&lt;3&gt;<br>nights</td>"), "{html}");
+}
+
+#[test]
+fn a_linked_image_is_exported_as_its_address_until_a_copy_exists() {
+    let address = "https://example.com/cat.jpg";
+    let mut linked = Block::new(
+        BlockKind::LinkedImage {
+            preview: None,
+            full: None,
+        },
+        address,
+    );
+    let markdown = exported_page(vec![linked.clone()]);
+    assert!(markdown.contains(&format!("![]({address})")), "{markdown}");
+
+    // With a copy in the workspace, the export holds the copy.
+    let mut workspace = Workspace::new();
+    let page = workspace.create_page("Notes");
+    let preview = workspace.add_image(IMAGE.to_vec()).unwrap();
+    linked.kind = BlockKind::LinkedImage {
+        preview: Some(preview),
+        full: None,
+    };
+    workspace.edit_page(page, |exported| exported.blocks.push(linked));
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[page],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let markdown = read(folder.path(), "Notes.md");
+    assert!(markdown.contains("![](attachments/image-"), "{markdown}");
+    assert!(!markdown.contains(address), "{markdown}");
+}
+
+#[test]
+fn images_added_one_after_the_other_get_names_of_their_own() {
+    let mut workspace = Workspace::new();
+    let page = workspace.create_page("Notes");
+    let images: Vec<AssetId> = ["one", "two", "three"]
+        .iter()
+        .map(|pixels| {
+            let mut bytes = IMAGE.to_vec();
+            bytes.extend_from_slice(pixels.as_bytes());
+            workspace.add_image(bytes).unwrap()
+        })
+        .collect();
+    workspace.edit_page(page, |exported| {
+        for image in &images {
+            exported
+                .blocks
+                .push(Block::new(BlockKind::Image { image: *image }, ""));
+        }
+    });
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[page],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let mut names: Vec<String> = std::fs::read_dir(folder.path().join("Export/attachments"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 3);
+    // Ids made one after the other share their start (it is a time): the
+    // names come from their random end, never from a "2" or "3" added to
+    // tell them apart.
+    assert!(names.iter().all(|name| !name.contains(' ')), "{names:?}");
 }

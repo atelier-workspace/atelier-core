@@ -13,11 +13,11 @@ program to run, only tests.
 
 | Area | Modules |
 |---|---|
-| Documents: pages and their blocks, databases, whiteboards | `page/`, `block/`, `database/`, `whiteboard/` |
+| Documents: pages and their blocks (simple tables, whiteboard previews), databases, whiteboards (elements, strokes, scenes) | `page/`, `block/`, `text_table.rs`, `database/`, `whiteboard/` |
 | The workspace: the index of documents, loading, editing, undo, the Bin, moving, "Collapse to page" | `workspace/` |
 | Saving: an encrypted SQLite database (SQLCipher), versioned formats, backups | `storage/` |
 | Keys: the recovery phrase, the system keychain | `crypto/` |
-| Search (FTS5), export (Markdown, CSV, HTML), import (Notion) | `search/`, `export/`, `import/` |
+| Search (FTS5), export (Markdown, CSV, HTML), import (Notion, Obsidian, AppFlowy, Anytype) | `search/`, `export/`, `import/` |
 
 How the parts work together, with diagrams:
 [how the core works](../atelier-docs/architecture/core.md). Every module:
