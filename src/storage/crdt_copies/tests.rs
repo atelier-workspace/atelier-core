@@ -547,6 +547,94 @@ fn the_copies_are_written_with_this_devices_peer_id() {
     // An open copy too: it opens again with the device's id.
     page.blocks[1].text = "Basil".into();
     save(&mut store, &page);
-    assert!(writers(&store, page.id).contains(&42));
+    let writer = 42 ^ draw_of(&store, page.id).unwrap();
+    assert!(writers(&store, page.id).contains(&writer));
+    assert_eq!(loro_copy(&store, &page), Some(page));
+}
+
+/// The draw saved with the copy of `document_id`.
+fn draw_of(store: &SqlitePageStore, document_id: DocumentId) -> Option<u64> {
+    saved_draw(store.connection(), document_id)
+        .unwrap()
+        .map(|draw| u64::from_le_bytes(draw.to_le_bytes()))
+}
+
+fn remove_for_good(store: &mut SqlitePageStore, document_id: DocumentId) {
+    store
+        .save_changes(&StoreChanges {
+            removed_documents: vec![document_id],
+            ..StoreChanges::default()
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_copy_keeps_its_writer_from_one_opening_to_the_next() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let device = DevicePeerId::new(42).unwrap();
+    let mut page = page_with(&["Tomatoes"]);
+    let mut store = SqlitePageStore::open(&path).unwrap();
+    store.write_copies_as(device);
+    save(&mut store, &page);
+    let draw = draw_of(&store, page.id);
+    drop(store);
+
+    let mut store = SqlitePageStore::open(&path).unwrap();
+    store.write_copies_as(device);
+    page.blocks[1].text = "Basil".into();
+    save(&mut store, &page);
+
+    assert_eq!(draw_of(&store, page.id), draw);
+    assert_eq!(writers(&store, page.id), vec![42 ^ draw.unwrap()]);
+}
+
+#[test]
+fn a_copy_started_again_writes_under_a_peer_id_never_used_in_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("workspace.db");
+    let device = DevicePeerId::new(42).unwrap();
+    let page = page_with(&["Tomatoes"]);
+    let mut store = SqlitePageStore::open(&path).unwrap();
+    store.write_copies_as(device);
+    save(&mut store, &page);
+    let first_writer = writers(&store, page.id);
+    remove_for_good(&mut store, page.id);
+    drop(store);
+
+    // Opened again: the removed copy is gone with the opening, and the
+    // page, written again, gets a copy from scratch.
+    let mut store = SqlitePageStore::open(&path).unwrap();
+    store.write_copies_as(device);
+    save(&mut store, &page);
+
+    let second_writer = writers(&store, page.id);
+    assert_eq!(second_writer.len(), 1);
+    assert!(!first_writer.contains(&second_writer[0]));
+    assert_eq!(loro_copy(&store, &page), Some(page));
+}
+
+#[test]
+fn a_document_back_after_its_removal_goes_on_with_its_copy() {
+    let mut store = SqlitePageStore::open_in_memory().unwrap();
+    store.write_copies_as(DevicePeerId::new(42).unwrap());
+    let mut page = page_with(&["Tomatoes"]);
+    save(&mut store, &page);
+    page.blocks[1].text = "Tomatoes and basil".into();
+    save(&mut store, &page);
+    let history = writers(&store, page.id);
+    let draw = draw_of(&store, page.id);
+    remove_for_good(&mut store, page.id);
+    assert_eq!(
+        saved_rows(store.connection(), page.id).unwrap().map(|_| ()),
+        None
+    );
+
+    // Brought back in the same opening (an undo).
+    page.blocks[1].text = "Tomatoes, basil and mint".into();
+    save(&mut store, &page);
+
+    assert_eq!(draw_of(&store, page.id), draw);
+    assert_eq!(writers(&store, page.id), history);
     assert_eq!(loro_copy(&store, &page), Some(page));
 }

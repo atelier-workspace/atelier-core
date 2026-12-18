@@ -414,3 +414,37 @@ proptest::proptest! {
         proptest::prop_assert_eq!(seen(&mut tablet), seen(&mut mac));
     }
 }
+
+#[test]
+fn a_page_brought_back_after_its_deletion_was_saved_reaches_the_other_device_whole() {
+    let mut mac = device(1);
+    let journal = mac.create_page("Journal");
+    // Many saves: the copy's first history numbers many of the Mac's
+    // changes, more than the new copy will.
+    for word in ["Sowed", " tomatoes", " in", " March", " and", " April"] {
+        type_at_end(&mut mac, journal, 1, word);
+        mac.save_changes().unwrap();
+    }
+    let mut tablet = device(2);
+    sync(&mut mac, &mut tablet);
+
+    // Deleted for good and saved: its copy goes. Undo brings it back, and
+    // its new copy is written from scratch.
+    let caret = PageCaret {
+        page: journal,
+        caret: Caret::new(1, 0),
+    };
+    mac.start_undo_step(caret, EditKind::Other);
+    mac.delete_page(journal);
+    mac.save_changes().unwrap();
+    mac.undo(caret);
+    mac.save_changes().unwrap();
+    type_at_end(&mut mac, journal, 1, " and basil");
+    sync(&mut mac, &mut tablet);
+
+    assert_eq!(
+        tablet.open_page(journal).unwrap().blocks[1].text,
+        "Sowed tomatoes in March and April and basil"
+    );
+    assert_eq!(seen(&mut tablet), seen(&mut mac));
+}

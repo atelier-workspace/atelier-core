@@ -14,15 +14,30 @@
 use rusqlite::{Transaction, params};
 
 use crate::page::Page;
-use crate::storage::crdt_copies::{self, CREATE_CRDT_COPIES, CopyWriter};
+use crate::storage::crdt_copies::{self, CopyWriter};
 use crate::storage::sqlite::{database_error, document_id_from_bytes};
 use crate::storage::{decode_page, decode_property_values};
 use crate::workspace::StoreError;
 
+/// The copies' tables as layout 19 made them: layout 23 adds
+/// `crdt_snapshots.writer_draw`.
+const CREATE_CRDT_COPIES_19: &str = "
+    CREATE TABLE crdt_snapshots (
+        document BLOB PRIMARY KEY,
+        snapshot BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE crdt_updates (
+        document BLOB NOT NULL,
+        sequence INTEGER NOT NULL,
+        changes BLOB NOT NULL,
+        PRIMARY KEY (document, sequence)
+    ) WITHOUT ROWID;
+";
+
 /// Runs the step.
 pub(super) fn run(transaction: &Transaction<'_>) -> Result<(), StoreError> {
     transaction
-        .execute_batch(CREATE_CRDT_COPIES)
+        .execute_batch(CREATE_CRDT_COPIES_19)
         .map_err(database_error)?;
     write_copies(transaction)
 }
@@ -33,7 +48,7 @@ fn write_copies(transaction: &Transaction<'_>) -> Result<(), StoreError> {
         .prepare("SELECT id FROM pages WHERE kind <> 'whiteboard'")
         .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
         .map_err(database_error)?;
-    let mut writer = CopyWriter::new();
+    let mut writer = CopyWriter::for_upgrade();
     // One page at a time: a workspace's text never sits whole in memory.
     for id in ids {
         let page = read_saved_page(transaction, &id)?;

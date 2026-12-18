@@ -126,8 +126,10 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 21: the Loro copy of the workspace's own document (its tree of
 ///   documents, name, settings and favourites), in the same tables;
 /// - 22: the Loro copies of databases and rows, merged by property, view
-///   and value.
-pub const SCHEMA_VERSION: u32 = 22;
+///   and value;
+/// - 23: `crdt_snapshots.writer_draw`: the number a copy's writer peer id
+///   is drawn with on this device.
+pub const SCHEMA_VERSION: u32 = 23;
 
 /// The version of the `favourites` row's format, its first two bytes
 /// (little-endian). Raised, with the layout, if the row's shape changes.

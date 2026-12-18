@@ -26,7 +26,7 @@ pub(super) fn run(transaction: &Transaction<'_>) -> Result<(), StoreError> {
         )
         .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
         .map_err(database_error)?;
-    let mut writer = CopyWriter::new();
+    let mut writer = CopyWriter::for_upgrade();
     for id in ids {
         let page = read_saved_page(transaction, &id)?;
         crdt_copies::remove_document(transaction, &mut writer, document_id_from_bytes(&id)?)?;
