@@ -1,0 +1,25 @@
+[package]
+name = "atelier-sync"
+description = "Atelier's sync over the local network: finds the workspace's other devices and exchanges their changes."
+version = "0.0.10"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+# Never published on crates.io: the apps use it from git (see ADR 0002).
+publish = false
+
+[dependencies]
+# What is exchanged: versions and changes, sealed into packets.
+atelier-core = { path = ".." }
+# Encrypted, authenticated connections between devices, each known by a
+# key pair (ADR 0083 §1). Relays stay off: nothing leaves the local
+# network. MIT OR Apache-2.0.
+iroh = "1.7"
+# Finds the workspace's devices on the local network by mDNS (ADR 0083
+# §1). MIT OR Apache-2.0.
+iroh-mdns-address-lookup = "0.6"
+# iroh's helpers for async streams: reads the devices mDNS finds, one at a
+# time. Already built for iroh. MIT OR Apache-2.0.
+n0-future = "0.3"
+# The async runtime iroh runs on, on a thread of its own (ADR 0083 §2).
+# MIT.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

@@ -61,6 +61,7 @@ mod settings;
 mod store;
 mod sync_copies;
 mod sync_exchange;
+mod sync_packet;
 mod trash;
 mod versions;
 mod whiteboard_embeds;
@@ -93,6 +94,7 @@ pub use store::{
 pub use sync_copies::{CopyDifference, ItemCounts, SyncCopyCheck, SyncCopyDifference};
 pub(crate) use sync_copies::{compare_copy, compare_whiteboard_copy};
 pub use sync_exchange::{ReceivedChanges, SyncChanges, SyncVersions};
+pub use sync_packet::{SYNC_PACKET_FORMAT_VERSION, SyncMessage, SyncPacketError};
 pub use versions::{WorkspaceUpgrade, WorkspaceVersions};
 pub(crate) use versions::{time_from_text, time_to_text};
 
@@ -102,6 +104,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::block::BlockKind;
+use crate::crypto::SyncKeys;
 use crate::database::PagePropertiesValues;
 use crate::dates::TextDate;
 use crate::ids::{AssetId, DocumentId};
@@ -536,6 +539,23 @@ impl Workspace {
     /// database opened outside a workspace folder, in tests).
     pub fn backup_source(&self) -> Result<Option<crate::BackupSource>, StoreError> {
         self.store.backup_source()
+    }
+
+    /// The keys this workspace's sync packets are sealed with, derived
+    /// from its key (ADR 0083 §4): every device that opened the workspace
+    /// with its recovery phrase gets the same.
+    ///
+    /// `Ok(None)` for a workspace that doesn't sync: one in memory, one
+    /// not encrypted (tests), or a read-only one (opened by an older
+    /// Atelier, it must not take changes in).
+    ///
+    /// Fails if the database can't be read, or has no workspace id.
+    pub fn sync_keys(&self) -> Result<Option<SyncKeys>, StoreError> {
+        Ok(self.store.backup_source()?.and_then(|source| {
+            source
+                .key()
+                .map(|key| SyncKeys::new(key, source.workspace_id()))
+        }))
     }
 
     /// Writes every change since the last save to the store, in one

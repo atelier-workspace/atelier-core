@@ -1,0 +1,241 @@
+//! One connection with another device (ADR 0083 §5 and §6).
+//!
+//! 1. **Hello**: each sends the version of the exchange and a challenge,
+//!    a number drawn for this connection only.
+//! 2. **Proof**: each answers the other's challenge with its proof that it
+//!    holds the workspace key ([`SyncKeys::proof`]). A device that can't
+//!    is refused: a stranger on the same network learns that an Atelier
+//!    device is there, and nothing more.
+//! 3. **Exchange**, in sealed packets: each sends its versions; each
+//!    answers versions with the changes the other lacks, and merges the
+//!    changes it receives. After every save, this device tells the other
+//!    ([`SyncMessage::ChangesSaved`]), which sends its versions again, and
+//!    gets what it lacks.
+
+use std::sync::Arc;
+
+use atelier_core::{PROOF_LENGTH, SyncKeys, SyncMessage};
+use iroh::endpoint::{Connection, SendStream};
+use tokio::sync::{broadcast, mpsc};
+
+use crate::frames::{read_frame, write_frame};
+use crate::service::{DeviceId, Refusal, Reply, Shared, SyncEvent, SyncRequest};
+
+/// The version of the exchange, in the hello.
+const EXCHANGE_VERSION: u16 = 1;
+
+/// The first bytes of a hello.
+const HELLO_MAGIC: &[u8; 4] = b"ATSH";
+
+/// The code a connection is closed with when the other device is refused.
+const REFUSED: u32 = 1;
+
+/// Why a connection ended.
+enum Ended {
+    /// The other device was refused.
+    Refused(Refusal),
+    /// The connection was lost, or the app stopped answering.
+    Lost,
+}
+
+/// Runs a connection until it ends, and tells the app how.
+pub(crate) async fn run_connection(shared: &Arc<Shared>, connection: Connection, dialed: bool) {
+    let device = DeviceId(connection.remote_id());
+    let mut connected = false;
+    let ended = exchange(shared, &connection, dialed, &mut connected).await;
+    if let Ended::Refused(refusal) = ended {
+        shared.refuse(device.0);
+        connection.close(REFUSED.into(), b"refused");
+        shared.tell(SyncEvent::Refused { device, refusal });
+    } else {
+        connection.close(0u32.into(), b"done");
+    }
+    if connected {
+        shared.tell(SyncEvent::Disconnected(device));
+    }
+}
+
+/// The hello, the proof, then the exchange, until the connection ends.
+async fn exchange(
+    shared: &Arc<Shared>,
+    connection: &Connection,
+    dialed: bool,
+    connected: &mut bool,
+) -> Ended {
+    let device = DeviceId(connection.remote_id());
+    let streams = if dialed {
+        connection.open_bi().await
+    } else {
+        connection.accept_bi().await
+    };
+    let Ok((mut send, mut recv)) = streams else {
+        return Ended::Lost;
+    };
+
+    // Hello.
+    let Ok(challenge) = SyncKeys::new_challenge() else {
+        return Ended::Lost;
+    };
+    if write_frame(&mut send, &hello(&challenge)).await.is_err() {
+        return Ended::Lost;
+    }
+    let their_challenge = match read_frame(&mut recv).await.map(|frame| read_hello(&frame)) {
+        Ok(Some(challenge)) => challenge,
+        Ok(None) => return Ended::Refused(Refusal::OtherProtocol),
+        Err(_) => return Ended::Lost,
+    };
+
+    // Proof.
+    let this_device = shared.endpoint.id();
+    let other_device = connection.remote_id();
+    let proof = shared.keys.proof(
+        this_device.as_bytes(),
+        other_device.as_bytes(),
+        &their_challenge,
+    );
+    if write_frame(&mut send, &proof).await.is_err() {
+        return Ended::Lost;
+    }
+    let their_proof = match read_frame(&mut recv).await {
+        Ok(proof) => proof,
+        // A device that can't prove it often just hangs up.
+        Err(_) => return Ended::Refused(Refusal::NotThisWorkspace),
+    };
+    if !shared.keys.is_proof(
+        &their_proof,
+        other_device.as_bytes(),
+        this_device.as_bytes(),
+        &challenge,
+    ) {
+        return Ended::Refused(Refusal::NotThisWorkspace);
+    }
+    *connected = true;
+    shared.tell(SyncEvent::Connected(device));
+
+    // The frames are read on a task of their own: reading one can't be
+    // stopped halfway, and this task waits for saves meanwhile.
+    let (frame_sender, mut frames) = mpsc::channel(4);
+    let reader = tokio::spawn(async move {
+        while let Ok(frame) = read_frame(&mut recv).await {
+            if frame_sender.send(frame).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut rounds = shared.rounds.subscribe();
+    let ended = async {
+        send_versions(shared, &mut send).await?;
+        loop {
+            tokio::select! {
+                frame = frames.recv() => match frame {
+                    Some(packet) => answer(shared, device, &mut send, &packet).await?,
+                    None => return Err(Ended::Lost),
+                },
+                round = rounds.recv() => match round {
+                    // Missed saves are caught up by one exchange.
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        send_message(shared, &mut send, &SyncMessage::ChangesSaved).await?;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Err(Ended::Lost),
+                },
+            }
+        }
+    }
+    .await;
+    reader.abort();
+    match ended {
+        Ok(()) => Ended::Lost,
+        Err(ended) => ended,
+    }
+}
+
+/// Sends this device's versions: the other answers with what this one
+/// lacks.
+async fn send_versions(shared: &Shared, send: &mut SendStream) -> Result<(), Ended> {
+    let (reply, versions) = Reply::new();
+    shared.tell(SyncEvent::Request(SyncRequest::Versions(reply)));
+    let versions = versions.await.map_err(|_| Ended::Lost)?;
+    send_message(shared, send, &SyncMessage::Versions(versions)).await
+}
+
+/// Answers a packet of the other device.
+async fn answer(
+    shared: &Shared,
+    device: DeviceId,
+    send: &mut SendStream,
+    packet: &[u8],
+) -> Result<(), Ended> {
+    let message = SyncMessage::open(packet, &shared.keys)
+        .map_err(|error| Ended::Refused(Refusal::Packet(error)))?;
+    match message {
+        SyncMessage::Versions(known) => {
+            let (reply, changes) = Reply::new();
+            shared.tell(SyncEvent::Request(SyncRequest::ChangesFor { known, reply }));
+            let changes = changes.await.map_err(|_| Ended::Lost)?;
+            if changes.is_empty() {
+                return Ok(());
+            }
+            send_message(shared, send, &SyncMessage::Changes(changes)).await
+        }
+        SyncMessage::Changes(changes) => {
+            let (reply, merged) = Reply::new();
+            shared.tell(SyncEvent::Request(SyncRequest::Receive {
+                from: device,
+                changes,
+                reply,
+            }));
+            merged.await.map_err(|_| Ended::Lost)
+        }
+        SyncMessage::ChangesSaved => send_versions(shared, send).await,
+    }
+}
+
+async fn send_message(
+    shared: &Shared,
+    send: &mut SendStream,
+    message: &SyncMessage,
+) -> Result<(), Ended> {
+    let packet = message.seal(&shared.keys).map_err(|_| Ended::Lost)?;
+    write_frame(send, &packet).await.map_err(|_| Ended::Lost)
+}
+
+/// A hello: its magic bytes, the version of the exchange, the challenge.
+fn hello(challenge: &[u8; PROOF_LENGTH]) -> Vec<u8> {
+    let mut hello = Vec::with_capacity(6 + PROOF_LENGTH);
+    hello.extend_from_slice(HELLO_MAGIC);
+    hello.extend_from_slice(&EXCHANGE_VERSION.to_be_bytes());
+    hello.extend_from_slice(challenge);
+    hello
+}
+
+/// The challenge of a hello, `None` if it isn't one of this version.
+fn read_hello(hello: &[u8]) -> Option<[u8; PROOF_LENGTH]> {
+    let rest = hello.strip_prefix(HELLO_MAGIC)?;
+    let (version, challenge) = rest.split_at_checked(2)?;
+    if version != EXCHANGE_VERSION.to_be_bytes() {
+        return None;
+    }
+    challenge.try_into().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hello_gives_back_its_challenge() {
+        assert_eq!(
+            read_hello(&hello(&[7; PROOF_LENGTH])),
+            Some([7; PROOF_LENGTH])
+        );
+    }
+
+    #[test]
+    fn a_hello_of_another_version_or_cut_short_is_refused() {
+        let mut other_version = hello(&[7; PROOF_LENGTH]);
+        other_version[5] += 1;
+        assert_eq!(read_hello(&other_version), None);
+        assert_eq!(read_hello(&hello(&[7; PROOF_LENGTH])[..20]), None);
+        assert_eq!(read_hello(b"hello"), None);
+    }
+}

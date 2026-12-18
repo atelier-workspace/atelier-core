@@ -25,6 +25,18 @@ getrandom = "0.4.3"
 # The OS keychain: macOS Keychain, Linux Secret Service, Windows Credential
 # Manager.
 keyring = "4.2.0"
+# --- Sync packets (ADR 0083 §4): the same RustCrypto family, MIT OR
+# Apache-2.0.
+# Encrypts the packets two devices exchange (XChaCha20-Poly1305: a nonce
+# long enough to be drawn at random for every packet).
+chacha20poly1305 = "0.11.0"
+# Derives the sync keys from the workspace key (HKDF), each for one use.
+hkdf = "0.13.0"
+# Proves to another device that this one holds the workspace key, without
+# sending it (HMAC).
+hmac = "0.13.0"
+# The hash HKDF and HMAC are built on (SHA-256).
+sha2 = "0.11.1"
 # Wipes keys from memory when they are no longer needed.
 zeroize = { version = "1.9.1", features = ["derive"] }
 # SQLite with SQLCipher compiled in: the encrypted database of each workspace
@@ -95,3 +107,8 @@ harness = false
 # (Argon2id) is deliberately slow, and would be very slow unoptimized.
 [profile.dev.package."*"]
 opt-level = 2
+
+# The repository holds two crates (ADR 0083 §2): the core, network-free,
+# and `atelier-sync`, the network.
+[workspace]
+members = ["atelier-sync"]
