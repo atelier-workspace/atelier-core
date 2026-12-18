@@ -286,7 +286,7 @@ fn an_html_export_is_a_site_with_an_index() {
     assert!(temples.contains("<span>Temples</span></nav>"), "{temples}");
     let dune = read(folder.path(), "Books/Dune.html");
     assert!(
-        dune.contains("<tr><th>Status</th><td>Read</td></tr>"),
+        dune.contains("<dt>Status</dt><dd><span class=\"chip opt-green\">Read</span></dd>"),
         "{dune}"
     );
     let index = read(folder.path(), "index.html");
@@ -297,6 +297,25 @@ fn an_html_export_is_a_site_with_an_index() {
     );
     assert!(read(folder.path(), "Ideas.html").contains("class=\"card\""));
     assert!(read(folder.path(), "style.css").contains("prefers-color-scheme: dark"));
+    check_links(folder.path());
+}
+
+#[test]
+fn an_html_database_page_draws_its_values() {
+    let mut sample = sample_workspace();
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut sample.workspace,
+        &[sample.books],
+        ExportFormat::Html,
+        folder.path(),
+    );
+    let books = read(folder.path(), "Books.html");
+    assert!(
+        books.contains("<tr><td class=\"row-title\"><a href=\"Books/Dune.html\">Dune</a></td><td><span class=\"chip opt-green\">Read</span></td><td class=\"number\"><span class=\"number\">9.5</span></td></tr>"),
+        "{books}"
+    );
+    assert!(books.contains("2 rows · <a href=\"Books.csv\">All rows and properties (CSV)</a>"));
     check_links(folder.path());
 }
 

@@ -73,9 +73,23 @@ main { max-width: calc(var(--page-width) + 48px); margin: 0 auto; padding: 0 24p
 h1.title { font-size: 40px; line-height: 1.2; font-weight: 700; margin: 12px 0 8px; letter-spacing: -0.01em; }
 main > h1.title:first-child { margin-top: 56px; }
 /* Properties of a row, under its title. */
-table.properties { border-collapse: collapse; width: 100%; margin: 16px 0 24px; font-size: 15px; }
-table.properties th { width: 30%; color: var(--muted); font-weight: 400; text-align: left; padding: 5px 12px 5px 0; vertical-align: top; }
-table.properties td { padding: 5px 0; }
+dl.properties { display: grid; grid-template-columns: minmax(120px, 30%) 1fr; gap: 2px 12px; margin: 16px 0 24px; padding-bottom: 16px; border-bottom: 1px solid var(--line-soft); font-size: 15px; }
+dl.properties dt { color: var(--muted); padding: 5px 0; }
+dl.properties dd { margin: 0; padding: 5px 0; }
+
+/* Values of properties: options as chips of their colour (the app's
+   OKLCH formula: the mode sets lightness and chroma, the option its hue). */
+.chip { display: inline-block; padding: 0 7px; border-radius: 4px; font-size: 14px; line-height: 22px; white-space: nowrap; background: oklch(var(--chip-l) calc(var(--chip-c) * var(--strength, 0)) var(--hue, 0)); color: oklch(var(--chip-text-l) calc(var(--chip-text-c) * var(--strength, 0)) var(--hue, 0)); }
+.chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.chip.status::before { content: "●"; font-size: 9px; vertical-align: 2px; margin-right: 5px; }
+.opt-brown { --hue: 50; --strength: 0.6; } .opt-orange { --hue: 60; --strength: 1; } .opt-yellow { --hue: 90; --strength: 1; }
+.opt-green { --hue: 150; --strength: 1; } .opt-blue { --hue: 240; --strength: 1; } .opt-purple { --hue: 310; --strength: 1; }
+.opt-pink { --hue: 350; --strength: 1; } .opt-red { --hue: 25; --strength: 1; }
+.checkbox { accent-color: var(--check); width: 16px; height: 16px; margin: 0; vertical-align: -3px; }
+.number { font-variant-numeric: tabular-nums; }
+td.number { text-align: right; }
+.view-footer { font-size: 13px; color: var(--muted); padding: 6px 0; }
+.view-footer a { color: var(--muted); }
 
 /* Blocks. Children sit inside their parent's element. */
 main > *, .children > * { margin-top: 2px; margin-bottom: 2px; }

@@ -8,6 +8,8 @@
 //! renderer).
 
 mod blocks;
+mod values;
+mod views;
 
 use crate::block::{Block, INLINE_OBJECT_CHARACTER, TextStyle};
 use crate::database::{Database, PagePropertiesValues};
@@ -18,11 +20,12 @@ use crate::text_table::TextTable;
 use crate::workspace::Workspace;
 
 use super::board_html::board;
-use super::markdown_files::view_table;
 use super::plan::{ExportPlan, PlannedDocument};
-use super::values::{ValueStyle, is_exported, value_text};
+use super::values::is_exported;
 use super::{DocumentContent, FileLinks};
 use blocks::BlockContext;
+use values::value_html;
+use views::ViewContext;
 
 /// The style sheet every page of an HTML export uses: the app's look
 /// (its "Blue" colours, light and dark, its fonts and spacing), and a
@@ -63,7 +66,7 @@ pub(super) fn document(
                 ));
             }
             if let Some(database) = database {
-                body.push_str(&properties_table(database, &page.properties));
+                body.push_str(&properties_list(database, &page.properties));
             }
             let context = BlockContext { workspace, links };
             body.push_str(&blocks::blocks_html(
@@ -82,7 +85,12 @@ pub(super) fn document(
                 "<h1 class=\"title\">{}</h1>\n",
                 escape(shown_title(title))
             ));
-            body.push_str(&database_table(workspace, plan, *id, database, links));
+            let context = ViewContext {
+                workspace,
+                plan,
+                links,
+            };
+            body.push_str(&database_table(&context, *id, database));
         }
         DocumentContent::Whiteboard(whiteboard) => {
             body.push_str(&icon(whiteboard.icon.as_ref()));
@@ -232,7 +240,7 @@ fn icon(icon: Option<&PageIcon>) -> String {
 }
 
 /// An emoji icon as text, escaped; empty for no icon or a symbol.
-fn icon_text(icon: Option<&PageIcon>) -> String {
+pub(super) fn icon_text(icon: Option<&PageIcon>) -> String {
     match icon {
         Some(PageIcon::Emoji(emoji)) => escape(emoji),
         _ => String::new(),
@@ -270,8 +278,9 @@ pub(super) fn page_link(workspace: &Workspace, links: &FileLinks, document: Docu
     }
 }
 
-/// The values of a row of `database`, under its title.
-fn properties_table(database: &Database, values: &PagePropertiesValues) -> String {
+/// The values of a row of `database`, under its title: each property's
+/// name, then its value as the app draws it.
+fn properties_list(database: &Database, values: &PagePropertiesValues) -> String {
     let source = database.source();
     let mut rows = String::new();
     for property in source.properties().iter().skip(1) {
@@ -280,47 +289,28 @@ fn properties_table(database: &Database, values: &PagePropertiesValues) -> Strin
         }
         let value = source.visible_value(values, property.id);
         rows.push_str(&format!(
-            "<tr><th>{}</th><td>{}</td></tr>\n",
+            "<dt>{}</dt><dd>{}</dd>\n",
             escape(&property.name),
-            escape(&value_text(property, value, ValueStyle::Reading))
+            value_html(property, value)
         ));
     }
     if rows.is_empty() {
         String::new()
     } else {
-        format!("<table class=\"properties\">\n{rows}</table>\n")
+        format!("<dl class=\"properties\">\n{rows}</dl>\n")
     }
 }
 
-/// A database's first view as a table, and a link to its CSV file.
-fn database_table(
-    workspace: &Workspace,
-    plan: &ExportPlan,
-    database_id: DocumentId,
-    database: &Database,
-    links: &FileLinks,
-) -> String {
-    let table = view_table(workspace, database_id, database);
-    let mut html = String::from("<table>\n<tr>");
-    for name in &table.header {
-        html.push_str(&format!("<th>{}</th>", escape(name)));
-    }
-    html.push_str("</tr>\n");
-    for (row, cells) in &table.rows {
-        html.push_str(&format!("<tr><td>{}</td>", document_link(links, *row)));
-        for cell in cells {
-            html.push_str(&format!("<td>{}</td>", escape(cell).replace('\n', "<br>")));
-        }
-        html.push_str("</tr>\n");
-    }
-    html.push_str("</table>\n");
-    if let Some(planned) = plan.document(database_id) {
-        html.push_str(&format!(
-            "<p><a href=\"{}\">All rows and properties (CSV)</a></p>\n",
-            escape(&links.csv(&planned.stem))
-        ));
-    }
-    html
+/// A database's own page: its first view as a table, and how many rows
+/// it shows.
+fn database_table(context: &ViewContext, database_id: DocumentId, database: &Database) -> String {
+    let view = database.views().first();
+    let row_count = views::rows_of(context, database_id, database, view).len();
+    format!(
+        "{}{}",
+        views::table_view(context, database_id, database, view),
+        views::view_footer(context, database_id, row_count)
+    )
 }
 
 /// The rows of a simple table, its heading in `<th>` cells.
