@@ -104,9 +104,9 @@ pub use ids::{
     ViewId, WorkspaceId,
 };
 pub use import::{
-    ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedColumn, ImportedDatabase,
-    ImportedDocument, ImportedIcon, ImportedKind, ImportedLayout, ImportedNote, ImportedPage,
-    ImportedProperty, ImportedRow, ImportedTree, ImportedView, closest_symbol,
+    ExportFiles, IMPORT_SYMBOLS, ImportError, ImportedBlock, ImportedColumn, ImportedCover,
+    ImportedDatabase, ImportedDocument, ImportedIcon, ImportedKind, ImportedLayout, ImportedNote,
+    ImportedPage, ImportedProperty, ImportedRow, ImportedTree, ImportedView, closest_symbol,
     read_database_content, read_page_content, read_page_export,
 };
 pub use internal_link::{
@@ -154,6 +154,6 @@ pub use workspace::{
     SYNC_PACKET_FORMAT_VERSION, SavedWhiteboard, StoreChanges, StoreError, StoredDocument,
     SyncChanges, SyncCopyCheck, SyncCopyDifference, SyncDevice, SyncDeviceChange, SyncDeviceId,
     SyncMessage, SyncPacketError, SyncVersions, TidyUp, UpcomingReminder, VersionId,
-    VersionSummary, ViewSource, ViewStart, ViewsOwner, Workspace, WorkspaceError,
+    VersionSummary, ViewSource, ViewStart, ViewsOwner, WebCover, Workspace, WorkspaceError,
     WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
 };
