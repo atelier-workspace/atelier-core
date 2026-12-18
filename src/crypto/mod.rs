@@ -32,7 +32,9 @@ use std::fmt;
 pub use key::{KEY_LENGTH, WorkspaceKey};
 pub use keys_file::{KEYS_FORMAT_VERSION, KeysFile};
 pub use phrase::{RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase};
-pub use sync_keys::{NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PROOF_LENGTH, SyncKeys};
+pub use sync_keys::{
+    DeviceSyncSecret, NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PROOF_LENGTH, SyncKeys,
+};
 pub use vault::{InsecureFileKeyVault, KeyVault, MemoryKeyVault, SystemKeyVault};
 
 /// Why a key could not be created, found or opened.

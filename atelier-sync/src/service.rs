@@ -9,7 +9,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use atelier_core::{
-    ReceivedChanges, StoreError, SyncChanges, SyncKeys, SyncPacketError, SyncVersions, Workspace,
+    DeviceSyncSecret, KeyVault, ReceivedChanges, StoreError, SyncChanges, SyncKeys,
+    SyncPacketError, SyncVersions, Workspace,
 };
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
@@ -28,14 +29,47 @@ const RECONNECT_EVERY: Duration = Duration::from_secs(20);
 pub struct SyncConfig {
     /// The workspace's sync keys ([`Workspace::sync_keys`]).
     pub keys: SyncKeys,
-    /// This device's secret for the workspace: 32 random bytes, kept in
-    /// the keychain, never in the workspace (ADR 0083 §3). Its public half
-    /// is the [`DeviceId`] other devices know this one by.
-    pub device_secret: [u8; 32],
+    /// This device's secret for the workspace
+    /// ([`KeyVault::device_sync_secret`](atelier_core::KeyVault::device_sync_secret)).
+    /// Its public half is the [`DeviceId`] other devices know this one by.
+    pub device_secret: DeviceSyncSecret,
     /// Whether to announce this device and find the others on the local
     /// network (mDNS). Off, it only connects to the devices given to
     /// [`SyncService::connect`]: the tests do so.
     pub local_network: bool,
+}
+
+impl SyncConfig {
+    /// The configuration of `workspace` on this device: its sync keys,
+    /// and this device's secret, kept in `vault` (drawn the first time).
+    ///
+    /// `Ok(None)` for a workspace that doesn't sync (in memory, not
+    /// encrypted, or read-only: see [`Workspace::sync_keys`]).
+    ///
+    /// # Errors
+    ///
+    /// Like the workspace if its database can't be read, and
+    /// [`StoreError::Key`] if the vault can't read or keep the secret.
+    pub fn for_workspace(
+        workspace: &Workspace,
+        vault: &mut dyn KeyVault,
+        local_network: bool,
+    ) -> Result<Option<Self>, StoreError> {
+        let Some(keys) = workspace.sync_keys()? else {
+            return Ok(None);
+        };
+        let Some(source) = workspace.backup_source()? else {
+            return Ok(None);
+        };
+        let device_secret = vault
+            .device_sync_secret(source.workspace_id())
+            .map_err(StoreError::Key)?;
+        Ok(Some(SyncConfig {
+            keys,
+            device_secret,
+            local_network,
+        }))
+    }
 }
 
 /// A device, known by the public half of its secret. Shown short.
@@ -402,7 +436,7 @@ async fn run(
 /// (nothing leaves the local network, ADR 0083 §1).
 async fn bind(config: &SyncConfig) -> Result<Endpoint, SyncError> {
     Endpoint::builder(presets::Minimal)
-        .secret_key(SecretKey::from_bytes(&config.device_secret))
+        .secret_key(SecretKey::from_bytes(config.device_secret.as_bytes()))
         .alpns(vec![SYNC_PROTOCOL.to_vec()])
         .relay_mode(RelayMode::Disabled)
         .bind()

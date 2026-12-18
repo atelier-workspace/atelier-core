@@ -84,8 +84,8 @@ pub use block::{
 pub use caret::Caret;
 pub use clipboard::{decode_blocks, decode_board_clip, encode_blocks, encode_board_clip};
 pub use crypto::{
-    InsecureFileKeyVault, KEY_LENGTH, KEYS_FORMAT_VERSION, KeyError, KeyVault, KeysFile,
-    MemoryKeyVault, NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PROOF_LENGTH,
+    DeviceSyncSecret, InsecureFileKeyVault, KEY_LENGTH, KEYS_FORMAT_VERSION, KeyError, KeyVault,
+    KeysFile, MemoryKeyVault, NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PROOF_LENGTH,
     RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SyncKeys, SystemKeyVault, WorkspaceKey,
 };
 pub use database::{

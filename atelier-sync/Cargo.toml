@@ -12,8 +12,10 @@ publish = false
 atelier-core = { path = ".." }
 # Encrypted, authenticated connections between devices, each known by a
 # key pair (ADR 0083 §1). Relays stay off: nothing leaves the local
-# network. MIT OR Apache-2.0.
-iroh = "1.7"
+# network. Default features minus `portmapper`, which asks the router to
+# open a port (UPnP, NAT-PMP), useless without relays, and `metrics`,
+# which nothing reads. MIT OR Apache-2.0.
+iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem", "fast-apple-datapath"] }
 # Finds the workspace's devices on the local network by mDNS (ADR 0083
 # §1). MIT OR Apache-2.0.
 iroh-mdns-address-lookup = "0.6"
@@ -23,3 +25,8 @@ n0-future = "0.3"
 # The async runtime iroh runs on, on a thread of its own (ADR 0083 §2).
 # MIT.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[dev-dependencies]
+# Workspace folders for the tests, deleted after them (already used by the
+# core's tests). MIT OR Apache-2.0.
+tempfile = "3"

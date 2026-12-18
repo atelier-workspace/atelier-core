@@ -191,6 +191,46 @@ impl SyncKeys {
     }
 }
 
+/// This device's secret for a workspace's sync: 32 random bytes, whose
+/// public half is the id other devices know this one by (ADR 0083 §3).
+/// Kept in the keychain ([`KeyVault::device_sync_secret`]), never in the
+/// workspace: a backup opened on another computer never brings it.
+///
+/// Wiped from memory when dropped, never printed.
+///
+/// [`KeyVault::device_sync_secret`]: super::KeyVault::device_sync_secret
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct DeviceSyncSecret([u8; KEY_LENGTH]);
+
+impl DeviceSyncSecret {
+    /// A new secret, from the operating system's random generator.
+    pub fn generate() -> Result<Self, KeyError> {
+        let mut secret = DeviceSyncSecret([0; KEY_LENGTH]);
+        random_bytes(&mut secret.0)?;
+        Ok(secret)
+    }
+
+    /// A secret read back from the keychain. Fails with
+    /// [`KeyError::Vault`] if the bytes don't have its length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, KeyError> {
+        let bytes: [u8; KEY_LENGTH] = bytes
+            .try_into()
+            .map_err(|_| KeyError::Vault("this device's sync secret is damaged".to_string()))?;
+        Ok(DeviceSyncSecret(bytes))
+    }
+
+    /// The secret's bytes, to keep it or to start the sync with.
+    pub fn as_bytes(&self) -> &[u8; KEY_LENGTH] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DeviceSyncSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DeviceSyncSecret(hidden)")
+    }
+}
+
 impl fmt::Debug for SyncKeys {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("SyncKeys(hidden)")

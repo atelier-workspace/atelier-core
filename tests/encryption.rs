@@ -4,9 +4,9 @@
 use std::path::Path;
 
 use atelier_core::{
-    DATABASE_FILE_NAME, DevicePeerId, DocumentId, KEYS_FILE_NAME, KeyError, KeyVault, KeysFile,
-    LockReason, MemoryKeyVault, OpenedFolder, RecoveryPhrase, SqlitePageStore, StoreError,
-    Workspace, WorkspaceId, WorkspaceKey, open_workspace_folder,
+    DATABASE_FILE_NAME, DevicePeerId, DeviceSyncSecret, DocumentId, KEYS_FILE_NAME, KeyError,
+    KeyVault, KeysFile, LockReason, MemoryKeyVault, OpenedFolder, RecoveryPhrase, SqlitePageStore,
+    StoreError, Workspace, WorkspaceId, WorkspaceKey, open_workspace_folder,
 };
 
 /// A new workspace in `folder`: returns it with its recovery phrase.
@@ -375,6 +375,14 @@ impl KeyVault for RefusingVault {
     }
 
     fn store_peer_id(&mut self, _: WorkspaceId, _: DevicePeerId) -> Result<(), KeyError> {
+        Err(KeyError::Vault("access denied".to_string()))
+    }
+
+    fn load_sync_secret(&self, _: WorkspaceId) -> Result<Option<DeviceSyncSecret>, KeyError> {
+        Err(KeyError::Vault("access denied".to_string()))
+    }
+
+    fn store_sync_secret(&mut self, _: WorkspaceId, _: &DeviceSyncSecret) -> Result<(), KeyError> {
         Err(KeyError::Vault("access denied".to_string()))
     }
 }
