@@ -31,8 +31,8 @@ mod frames;
 mod service;
 
 pub use service::{
-    Answered, DeviceAddress, DeviceId, Refusal, Reply, SyncConfig, SyncError, SyncEvent,
-    SyncRequest, SyncRole, SyncService,
+    Answered, DeviceAddress, DeviceId, Direction, Refusal, Reply, SyncConfig, SyncError, SyncEvent,
+    SyncRequest, SyncRole, SyncService, Transfer, Transferred,
 };
 
 /// The protocol two devices speak, named when they connect: a device that

@@ -53,6 +53,9 @@ pub struct SyncDevice {
     pub name: String,
     /// Whether it was removed: no device syncs with it any more.
     pub removed: bool,
+    /// When it was last connected to this device (seconds since 1970,
+    /// UTC), `None` if never: kept on this device only.
+    pub last_seen: Option<u64>,
 }
 
 /// A change of the list of devices, written into the workspace's document.
@@ -84,6 +87,11 @@ impl Workspace {
     /// Like the store, if the workspace's document can't be read.
     pub fn sync_devices(&self) -> Result<Vec<SyncDevice>, StoreError> {
         let mut devices = self.store.load_sync_devices()?;
+        let last_seen: std::collections::HashMap<SyncDeviceId, u64> =
+            self.store.load_sync_last_seen()?.into_iter().collect();
+        for device in &mut devices {
+            device.last_seen = last_seen.get(&device.id).copied();
+        }
         devices.sort_by(|first, second| {
             (first.name.is_empty(), first.name.to_lowercase(), first.id).cmp(&(
                 second.name.is_empty(),
@@ -144,6 +152,21 @@ impl Workspace {
             return Ok(());
         }
         self.write_device_change(SyncDeviceChange::Removed(id))
+    }
+
+    /// Keeps that the device `id` was connected to at `seen_at` (seconds
+    /// since 1970, UTC): when it connects, and when it goes. Kept on this
+    /// device only, never synced.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::ReadOnly`] for a read-only workspace, or like the
+    /// store if it can't write.
+    pub fn sync_device_seen(&mut self, id: SyncDeviceId, seen_at: u64) -> Result<(), StoreError> {
+        if self.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        self.store.save_sync_last_seen(id, seen_at)
     }
 
     fn write_device_change(&mut self, change: SyncDeviceChange) -> Result<(), StoreError> {

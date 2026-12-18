@@ -8,7 +8,9 @@ use atelier_core::{
     Block, BlockKind, DeviceSyncSecret, DocumentId, KEY_LENGTH, SqlitePageStore, SyncKeys,
     Workspace, WorkspaceId, WorkspaceKey,
 };
-use atelier_sync::{Refusal, SyncConfig, SyncEvent, SyncRole, SyncService};
+use atelier_sync::{
+    Direction, Refusal, SyncConfig, SyncEvent, SyncRole, SyncService, Transfer, Transferred,
+};
 
 /// How long a test waits for the devices before it fails.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -23,6 +25,10 @@ struct Device {
     found: Vec<WorkspaceId>,
     /// Whether another device said this one was removed.
     removed: bool,
+    /// The transfers that went through, in order.
+    transfers: Vec<Transfer>,
+    /// The transfers started and not done yet.
+    transferring: usize,
 }
 
 /// A device of the workspace `workspace_id` whose key is `[key_byte; 32]`,
@@ -55,6 +61,8 @@ fn device_on(role: SyncRole, key_byte: u8, secret_byte: u8, local_network: bool)
         refused: Vec::new(),
         found: Vec::new(),
         removed: false,
+        transfers: Vec::new(),
+        transferring: 0,
     }
 }
 
@@ -71,6 +79,11 @@ impl Device {
                 SyncEvent::Refused { refusal, .. } => self.refused.push(refusal),
                 SyncEvent::WorkspaceFound { workspace_id, .. } => self.found.push(workspace_id),
                 SyncEvent::ThisDeviceRemoved => self.removed = true,
+                SyncEvent::Transferring { .. } => self.transferring += 1,
+                SyncEvent::Transferred { transfer, .. } => {
+                    self.transferring -= 1;
+                    self.transfers.push(transfer);
+                }
             }
         }
     }
@@ -164,6 +177,45 @@ fn an_image_follows_its_page() {
     assert_eq!(
         tablet.workspace.asset(photo).as_deref(),
         Some(&photo_bytes[..])
+    );
+
+    // Both devices were told what went, and which way.
+    until(&mut mac, &mut tablet, |mac, tablet| {
+        mac.transferring == 0 && tablet.transferring == 0
+    });
+    let journal_changes = |transfer: &Transfer, direction| {
+        transfer.direction == direction
+            && matches!(&transfer.what, Transferred::Changes { documents, .. } if documents == &[journal])
+    };
+    let the_photo = |transfer: &Transfer, direction| {
+        transfer.direction == direction
+            && transfer.what
+                == Transferred::Asset {
+                    asset_id: photo,
+                    bytes: photo_bytes.len(),
+                }
+    };
+    assert!(
+        mac.transfers
+            .iter()
+            .any(|transfer| journal_changes(transfer, Direction::Sent))
+    );
+    assert!(
+        mac.transfers
+            .iter()
+            .any(|transfer| the_photo(transfer, Direction::Sent))
+    );
+    assert!(
+        tablet
+            .transfers
+            .iter()
+            .any(|transfer| journal_changes(transfer, Direction::Received))
+    );
+    assert!(
+        tablet
+            .transfers
+            .iter()
+            .any(|transfer| the_photo(transfer, Direction::Received))
     );
 }
 

@@ -511,6 +511,7 @@ fn read_devices(map: &LoroMap) -> Result<Vec<SyncDevice>, CrdtError> {
             id,
             name: String::new(),
             removed: false,
+            last_seen: None,
         });
         match field {
             "name" => device.name = read_field(map, &key)?.unwrap_or_default(),

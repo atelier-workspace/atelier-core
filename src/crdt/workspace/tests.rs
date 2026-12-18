@@ -451,11 +451,13 @@ fn a_name_given_on_one_device_and_a_removal_on_another_both_stay() {
             id: mac,
             name: "MacBook".to_string(),
             removed: false,
+            last_seen: None,
         },
         SyncDevice {
             id: linux,
             name: "Workshop PC".to_string(),
             removed: true,
+            last_seen: None,
         },
     ];
     assert_eq!(on_mac.read_workspace().unwrap().devices, expected);

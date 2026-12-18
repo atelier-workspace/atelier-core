@@ -78,6 +78,16 @@ impl SyncChanges {
         self.documents.len()
     }
 
+    /// The documents these changes are for, in order, leaving out the
+    /// workspace's own document: what the app lists as exchanged.
+    pub fn document_ids(&self) -> Vec<DocumentId> {
+        self.documents
+            .iter()
+            .map(|(document_id, _)| *document_id)
+            .filter(|document_id| !document_id.0.is_nil())
+            .collect()
+    }
+
     /// How many bytes of changes there are, to show progress.
     pub fn byte_count(&self) -> usize {
         self.documents
