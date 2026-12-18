@@ -27,7 +27,7 @@ use uuid::Uuid;
 use std::collections::HashMap;
 
 use crate::crdt::{
-    CrdtError, PageCrdt, TreeDocument, WhiteboardCrdt, WorkspaceChanges, WorkspaceCrdt,
+    CrdtError, PageCrdt, RawCopy, TreeDocument, WhiteboardCrdt, WorkspaceChanges, WorkspaceCrdt,
     WorkspaceTree,
 };
 use crate::ids::{DevicePeerId, DocumentId};
@@ -474,16 +474,54 @@ fn write_copy<C: LoroCopy>(
             Ok(())
         }
         Ok((crdt, Some(changes))) => {
-            connection
-                .execute(
-                    "INSERT INTO crdt_updates (document, sequence, changes)
-                     VALUES (?1, (SELECT coalesce(max(sequence), 0) + 1
-                                  FROM crdt_updates WHERE document = ?1), ?2)",
-                    params![id, changes],
-                )
-                .map_err(database_error)?;
+            add_update_row(connection, document_id, &changes)?;
             writer.keep(document_id, crdt.into_open(saved.update_count + 1));
             Ok(())
+        }
+    }
+}
+
+/// Saves one more row of changes of `document_id`'s copy.
+fn add_update_row(
+    connection: &Connection,
+    document_id: DocumentId,
+    changes: &[u8],
+) -> Result<(), StoreError> {
+    connection
+        .execute(
+            "INSERT INTO crdt_updates (document, sequence, changes)
+             VALUES (?1, (SELECT coalesce(max(sequence), 0) + 1
+                          FROM crdt_updates WHERE document = ?1), ?2)",
+            params![document_id.0.as_bytes(), changes],
+        )
+        .map(|_| ())
+        .map_err(database_error)
+}
+
+/// Saves what the copy of `document_id` gained by merging another
+/// device's changes: `gained` as one more row of changes after
+/// `update_count` rows, or the whole `copy` as its snapshot when the copy
+/// is new (`update_count` is `None`) or has enough rows. The copy open in
+/// `writer` is closed: it lacks those changes.
+pub(super) fn save_merged_copy(
+    connection: &Connection,
+    writer: &mut CopyWriter,
+    document_id: DocumentId,
+    copy: &RawCopy,
+    gained: &[u8],
+    update_count: Option<usize>,
+) -> Result<(), StoreError> {
+    writer.take(document_id);
+    match update_count {
+        Some(count) if count + 1 < UPDATES_BEFORE_COMPACTING => {
+            add_update_row(connection, document_id, gained)
+        }
+        _ => {
+            let snapshot = copy
+                .snapshot()
+                .map_err(|error| damaged(document_id, &error))?;
+            remove(connection, document_id)?;
+            save_snapshot(connection, document_id, &snapshot)
         }
     }
 }
@@ -539,6 +577,35 @@ fn open_copy<C: LoroCopy>(
     document_id: DocumentId,
     peer_id: u64,
 ) -> Result<Option<SavedCopy<C>>, StoreError> {
+    let Some(SavedRows { snapshot, updates }) = saved_rows(connection, document_id)? else {
+        return Ok(None);
+    };
+    let crdt = C::from_snapshot(&snapshot, peer_id).and_then(|mut crdt| {
+        for changes in &updates {
+            crdt.merge(changes)?;
+        }
+        Ok(crdt)
+    });
+    Ok(Some(SavedCopy {
+        crdt,
+        update_count: updates.len(),
+    }))
+}
+
+/// A document's copy as saved.
+pub(super) struct SavedRows {
+    /// Its whole Loro state when it was last folded.
+    pub(super) snapshot: Vec<u8>,
+    /// Its rows of changes since, in order.
+    pub(super) updates: Vec<Vec<u8>>,
+}
+
+/// The saved bytes of a document's copy, `None` if the document has no
+/// copy.
+pub(super) fn saved_rows(
+    connection: &Connection,
+    document_id: DocumentId,
+) -> Result<Option<SavedRows>, StoreError> {
     let id = document_id.0.as_bytes();
     let snapshot: Option<Vec<u8>> = connection
         .query_row(
@@ -559,16 +626,7 @@ fn open_copy<C: LoroCopy>(
         .map_err(database_error)?
         .collect::<Result<_, _>>()
         .map_err(database_error)?;
-    let crdt = C::from_snapshot(&snapshot, peer_id).and_then(|mut crdt| {
-        for changes in &updates {
-            crdt.merge(changes)?;
-        }
-        Ok(crdt)
-    });
-    Ok(Some(SavedCopy {
-        crdt,
-        update_count: updates.len(),
-    }))
+    Ok(Some(SavedRows { snapshot, updates }))
 }
 
 /// The page held by the Loro copy of `document_id`, `None` if it has no
@@ -593,7 +651,7 @@ pub(crate) fn load_page(
 
 /// Gives a database read from its copy the rows `workspace` (the
 /// workspace's copy) lists under it; none without a workspace's copy.
-fn fill_rows(page: &mut Page, workspace: Option<&WorkspaceTree>) {
+pub(super) fn fill_rows(page: &mut Page, workspace: Option<&WorkspaceTree>) {
     if let (Some(database), Some(workspace)) = (page.database.as_mut(), workspace) {
         for row in workspace.listed_under(Some(page.id)) {
             database.source_mut().add_row(row);
@@ -602,7 +660,7 @@ fn fill_rows(page: &mut Page, workspace: Option<&WorkspaceTree>) {
 }
 
 /// [`load_page`], leaving a database without its rows.
-fn load_page_without_rows(
+pub(super) fn load_page_without_rows(
     connection: &Connection,
     document_id: DocumentId,
 ) -> Result<Option<Page>, StoreError> {

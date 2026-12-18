@@ -35,6 +35,6 @@ mod whiteboard;
 mod workspace;
 
 pub(crate) use page::PageCrdt;
-pub(crate) use shared::CrdtError;
+pub(crate) use shared::{CopyVersion, CrdtError, Merged, RawCopy};
 pub(crate) use whiteboard::WhiteboardCrdt;
 pub(crate) use workspace::{TreeDocument, WorkspaceChanges, WorkspaceCrdt, WorkspaceTree};

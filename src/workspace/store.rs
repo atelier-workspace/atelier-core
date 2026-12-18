@@ -23,6 +23,7 @@ use super::page_history::{
     PrunableVersion, SavedState, VersionId, VersionSummary, archives_old_content, versions_to_prune,
 };
 use super::sync_copies::SyncCopyCheck;
+use super::sync_exchange::{ReceivedChanges, SyncChanges, SyncVersions};
 use super::versions::WorkspaceVersions;
 use crate::database::PagePropertiesValues;
 use crate::ids::{AssetId, DevicePeerId, DocumentId, WorkspaceId};
@@ -393,6 +394,35 @@ pub trait PageStore {
         let _ = peer_id;
     }
 
+    /// Which changes the saved copies hold of each document (see
+    /// [`Workspace::sync_versions`](crate::Workspace::sync_versions)). A
+    /// store that keeps no copies holds none.
+    fn sync_versions(&self) -> Result<SyncVersions, StoreError> {
+        Ok(SyncVersions::default())
+    }
+
+    /// The changes of the saved copies that a device at `known` lacks (see
+    /// [`Workspace::changes_for`](crate::Workspace::changes_for)). A store
+    /// that keeps no copies has none.
+    fn sync_changes_since(&self, known: &SyncVersions) -> Result<SyncChanges, StoreError> {
+        let _ = known;
+        Ok(SyncChanges::default())
+    }
+
+    /// Merges the changes another device sent into the saved copies, and
+    /// saves every document they changed as read back from its copy, in
+    /// one transaction, marked as saved at `saved_at` (see
+    /// [`Workspace::receive_changes`](crate::Workspace::receive_changes)).
+    /// A store that keeps no copies merges nothing.
+    fn apply_sync_changes(
+        &mut self,
+        changes: &SyncChanges,
+        saved_at: u64,
+    ) -> Result<ReceivedChanges, StoreError> {
+        let _ = (changes, saved_at);
+        Ok(ReceivedChanges::default())
+    }
+
     /// The documents whose searchable text holds every one of `words` (from
     /// [`search_words`](crate::search_words)) at the start of a word, most
     /// relevant first (ADR 0027). Documents in the Bin are included: the
@@ -555,6 +585,22 @@ impl PageStore for ReadOnlyStore {
 
     fn search_content(&self, words: &[String]) -> Result<Vec<DocumentId>, StoreError> {
         self.0.search_content(words)
+    }
+
+    fn sync_versions(&self) -> Result<SyncVersions, StoreError> {
+        self.0.sync_versions()
+    }
+
+    fn sync_changes_since(&self, known: &SyncVersions) -> Result<SyncChanges, StoreError> {
+        self.0.sync_changes_since(known)
+    }
+
+    fn apply_sync_changes(
+        &mut self,
+        _changes: &SyncChanges,
+        _saved_at: u64,
+    ) -> Result<ReceivedChanges, StoreError> {
+        Err(StoreError::ReadOnly)
     }
 
     fn load_searchable_text(

@@ -19,6 +19,8 @@
 //! rules. It costs one copy of the page per step; once blocks are a tree
 //! (ADR 0004, section 4), steps can copy only the blocks they change.
 
+use std::collections::HashSet;
+
 use super::{DocumentKind, Workspace};
 use crate::caret::Caret;
 use crate::ids::DocumentId;
@@ -139,6 +141,34 @@ impl UndoHistory {
     /// Whether there is a step to redo.
     pub(super) fn can_redo(&self) -> bool {
         !self.redo_steps.is_empty()
+    }
+
+    /// Forgets the steps that would put back one of `documents`, or the
+    /// list of top-level documents if `top_level_changed`: another device
+    /// changed them, and undoing would undo its changes too. The steps
+    /// before a forgotten one go with it: undoing them would skip it.
+    pub(super) fn forget_steps_touching(
+        &mut self,
+        documents: &HashSet<DocumentId>,
+        top_level_changed: bool,
+    ) {
+        let touches = |step: &UndoStep| {
+            (top_level_changed && step.root_documents.is_some())
+                || step
+                    .documents
+                    .iter()
+                    .any(|(document_id, _)| documents.contains(document_id))
+        };
+        if self.open_step.as_ref().is_some_and(touches) {
+            // The latest step: every one before it goes.
+            self.open_step = None;
+            self.undo_steps.clear();
+        } else if let Some(last_touching) = self.undo_steps.iter().rposition(touches) {
+            self.undo_steps.drain(..=last_touching);
+        }
+        if self.redo_steps.iter().any(touches) {
+            self.redo_steps.clear();
+        }
     }
 }
 

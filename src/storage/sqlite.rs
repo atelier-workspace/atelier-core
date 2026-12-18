@@ -66,15 +66,17 @@ use crate::storage::migrations::{
     APP_VERSION, READABLE_FROM_LAYOUT_ROW, STEPS, readable_from_layout,
 };
 use crate::storage::page_versions::{self, CREATE_PAGE_VERSIONS};
+use crate::storage::sync_exchange;
 use crate::storage::{
     decode_page, decode_page_repairing, decode_property_values, decode_strokes, decode_whiteboard,
     encode_page, encode_property_values, encode_strokes, encode_whiteboard,
 };
 use crate::whiteboard::{DocumentConnection, SceneName, Strokes, TileId, Whiteboard};
 use crate::workspace::{
-    Actor, AssetReader, DocumentKind, PageStore, ReadStoredAssets, SavedWhiteboard, StoreChanges,
-    StoreError, StoredDocument, SyncCopyCheck, TidyUp, VersionId, VersionSummary,
-    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, settings_from_bytes, time_from_text,
+    Actor, AssetReader, DocumentKind, PageStore, ReadStoredAssets, ReceivedChanges,
+    SavedWhiteboard, StoreChanges, StoreError, StoredDocument, SyncChanges, SyncCopyCheck,
+    SyncVersions, TidyUp, VersionId, VersionSummary, WorkspaceSettings, WorkspaceUpgrade,
+    WorkspaceVersions, settings_from_bytes, time_from_text,
 };
 
 /// The first bytes of a plain (unencrypted) SQLite file. An encrypted file
@@ -1015,6 +1017,28 @@ impl PageStore for SqlitePageStore {
         self.copies.use_peer_id(peer_id);
     }
 
+    fn sync_versions(&self) -> Result<SyncVersions, StoreError> {
+        sync_exchange::saved_versions(&self.connection)
+    }
+
+    fn sync_changes_since(&self, known: &SyncVersions) -> Result<SyncChanges, StoreError> {
+        sync_exchange::changes_since(&self.connection, known)
+    }
+
+    fn apply_sync_changes(
+        &mut self,
+        changes: &SyncChanges,
+        saved_at: u64,
+    ) -> Result<ReceivedChanges, StoreError> {
+        self.check_writable()?;
+        let applied = self.apply_in_one_transaction(changes, saved_at);
+        if applied.is_err() {
+            // The open Loro copies may hold what was rolled back.
+            self.copies.forget_open_copies();
+        }
+        applied
+    }
+
     fn check_sync_copies(&self, deadline: Instant) -> Result<SyncCopyCheck, StoreError> {
         crdt_copies::check_copies(
             &self.connection,
@@ -1123,6 +1147,60 @@ impl PageStore for SqlitePageStore {
 }
 
 impl SqlitePageStore {
+    /// Merges `changes` and saves what they changed, in one transaction
+    /// ([`PageStore::apply_sync_changes`]).
+    fn apply_in_one_transaction(
+        &mut self,
+        changes: &SyncChanges,
+        saved_at: u64,
+    ) -> Result<ReceivedChanges, StoreError> {
+        let transaction = self.connection.transaction().map_err(database_error)?;
+        let Some(merged) = sync_exchange::merge_changes(&transaction, &mut self.copies, changes)?
+        else {
+            transaction.commit().map_err(database_error)?;
+            return Ok(ReceivedChanges::default());
+        };
+        let store_changes = StoreChanges {
+            saved_pages: merged.pages.iter().collect(),
+            saved_whiteboards: merged
+                .whiteboards
+                .iter()
+                .map(|whiteboard| SavedWhiteboard {
+                    whiteboard,
+                    strokes_before: None,
+                })
+                .collect(),
+            removed_documents: merged.removed.clone(),
+            orders: merged
+                .orders
+                .iter()
+                .map(|(parent, listed)| (*parent, listed.as_slice()))
+                .collect(),
+            settings: merged.settings.as_ref(),
+            workspace_name: merged.name.as_deref(),
+            favourites: merged.favourites.as_deref(),
+            saved_assets: Vec::new(),
+            saved_at,
+            // The person, on another device.
+            saved_by: Actor::User,
+        };
+        write_changes(&transaction, &mut self.copies, &store_changes)?;
+        transaction.commit().map_err(database_error)?;
+        Ok(ReceivedChanges {
+            saved_documents: merged
+                .pages
+                .iter()
+                .map(|page| page.id)
+                .chain(merged.whiteboards.iter().map(|whiteboard| whiteboard.id))
+                .collect(),
+            removed_documents: merged.removed,
+            workspace_changed: !merged.orders.is_empty()
+                || merged.name.is_some()
+                || merged.settings.is_some()
+                || merged.favourites.is_some(),
+        })
+    }
+
     /// Saves `changes` in one transaction ([`PageStore::save_changes`]).
     fn save_changes_in_one_transaction(
         &mut self,
@@ -1131,271 +1209,274 @@ impl SqlitePageStore {
         // Everything happens in one transaction: if anything fails, nothing
         // is written (the transaction is rolled back when dropped).
         let transaction = self.connection.transaction().map_err(database_error)?;
-        {
-            // An image never changes: one already stored stays as it is.
-            let mut save_asset = transaction
-                .prepare_cached("INSERT OR IGNORE INTO assets (id, content) VALUES (?1, ?2)")
+        write_changes(&transaction, &mut self.copies, changes)?;
+        transaction.commit().map_err(database_error)
+    }
+}
+
+/// Writes `changes` with `connection`, inside a transaction the caller
+/// commits: a save, or the documents merged from another device.
+fn write_changes(
+    transaction: &rusqlite::Transaction<'_>,
+    copies: &mut CopyWriter,
+    changes: &StoreChanges<'_>,
+) -> Result<(), StoreError> {
+    // An image never changes: one already stored stays as it is.
+    let mut save_asset = transaction
+        .prepare_cached("INSERT OR IGNORE INTO assets (id, content) VALUES (?1, ?2)")
+        .map_err(database_error)?;
+    for (asset_id, bytes) in &changes.saved_assets {
+        save_asset
+            .execute(params![asset_id.0.as_bytes(), bytes])
+            .map_err(database_error)?;
+    }
+    if let Some(settings) = changes.settings {
+        transaction
+            .execute(
+                "INSERT INTO meta (name, value) VALUES ('settings', ?1)
+                     ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![encode_settings(settings)],
+            )
+            .map_err(database_error)?;
+    }
+    if let Some(workspace_name) = changes.workspace_name {
+        transaction
+            .execute(
+                "INSERT INTO meta (name, value) VALUES ('workspace_name', ?1)
+                     ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![workspace_name.as_bytes()],
+            )
+            .map_err(database_error)?;
+    }
+    if let Some(favourites) = changes.favourites {
+        transaction
+            .execute(
+                "INSERT INTO meta (name, value) VALUES ('favourites', ?1)
+                     ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![encode_favourites(favourites)],
+            )
+            .map_err(database_error)?;
+    }
+    let mut delete_page = transaction
+        .prepare_cached("DELETE FROM pages WHERE id = ?1")
+        .map_err(database_error)?;
+    let mut delete_content = transaction
+        .prepare_cached("DELETE FROM page_content WHERE id = ?1")
+        .map_err(database_error)?;
+    let mut delete_property_values = transaction
+        .prepare_cached("DELETE FROM page_properties_values WHERE id = ?1")
+        .map_err(database_error)?;
+    let mut delete_strokes = transaction
+        .prepare_cached("DELETE FROM whiteboard_strokes WHERE whiteboard = ?1")
+        .map_err(database_error)?;
+    for removed_id in &changes.removed_documents {
+        let id = removed_id.0.as_bytes();
+        remove_from_search(transaction, id)?;
+        delete_page.execute(params![id]).map_err(database_error)?;
+        delete_content
+            .execute(params![id])
+            .map_err(database_error)?;
+        delete_property_values
+            .execute(params![id])
+            .map_err(database_error)?;
+        delete_strokes
+            .execute(params![id])
+            .map_err(database_error)?;
+        page_versions::remove_all(transaction, *removed_id)?;
+        crdt_copies::remove_document(transaction, copies, *removed_id)?;
+    }
+
+    // A page keeps its position when saved again; new pages get 0
+    // until their parent's order is written below.
+    let mut save_page = transaction
+            .prepare_cached(
+                "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders, connections, scenes, saved_at, saved_by)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT (id) DO UPDATE SET
+                    kind = excluded.kind, parent = excluded.parent,
+                    title = excluded.title, icon = excluded.icon,
+                    trashed_at = excluded.trashed_at, mentions = excluded.mentions,
+                    cover = excluded.cover, block_assets = excluded.block_assets,
+                    view_blocks = excluded.view_blocks, made_in_a_page = excluded.made_in_a_page,
+                    reminders = excluded.reminders, connections = excluded.connections,
+                    scenes = excluded.scenes, saved_at = excluded.saved_at,
+                    saved_by = excluded.saved_by",
+            )
+            .map_err(database_error)?;
+    let mut save_content = transaction
+        .prepare_cached(
+            "INSERT INTO page_content (id, content) VALUES (?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET content = excluded.content",
+        )
+        .map_err(database_error)?;
+    let mut save_property_values = transaction
+        .prepare_cached(
+            "INSERT INTO page_properties_values (id, property_values) VALUES (?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET property_values = excluded.property_values",
+        )
+        .map_err(database_error)?;
+    let saved_at = i64::try_from(changes.saved_at).unwrap_or(i64::MAX);
+    let saved_by = changes.saved_by.to_stored_text();
+    for page in &changes.saved_pages {
+        let id = page.id.0.as_bytes();
+        let new_content = encode_page(page);
+        let new_property_values = if page.properties.entries().is_empty() {
+            Vec::new()
+        } else {
+            encode_property_values(&page.properties)
+        };
+        page_versions::archive_before_overwrite(
+            transaction,
+            page.id,
+            &new_content,
+            &new_property_values,
+            changes.saved_at,
+        )?;
+        save_page
+            .execute(params![
+                id,
+                kind_name(DocumentKind::of_page(page)),
+                page.parent.map(|parent| parent.0.as_bytes().to_vec()),
+                page.title(),
+                page.icon.as_ref().map(PageIcon::to_stored_text),
+                page.trashed_at
+                    .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
+                page.mentioned_pages()
+                    .iter()
+                    .flat_map(|mentioned| *mentioned.0.as_bytes())
+                    .collect::<Vec<u8>>(),
+                page.cover
+                    .and_then(PageCover::image)
+                    .map(|image| image.0.as_bytes().to_vec()),
+                page.block_assets()
+                    .iter()
+                    .flat_map(|asset| *asset.0.as_bytes())
+                    .collect::<Vec<u8>>(),
+                postcard::to_allocvec(&page.view_blocks())
+                    .expect("view blocks hold only ids and text"),
+                crate::workspace::made_in_a_page(page),
+                postcard::to_allocvec(&page.reminders()).expect("dates hold only numbers"),
+                postcard::to_allocvec(&Vec::<DocumentConnection>::new())
+                    .expect("an empty list can be encoded"),
+                postcard::to_allocvec(&Vec::<SceneName>::new())
+                    .expect("an empty list can be encoded"),
+                saved_at,
+                saved_by,
+            ])
+            .map_err(database_error)?;
+        save_content
+            .execute(params![id, new_content])
+            .map_err(database_error)?;
+        index_for_search(transaction, id, &SearchableText::of_page(page))?;
+        crdt_copies::write_page(transaction, copies, page)?;
+        if new_property_values.is_empty() {
+            delete_property_values
+                .execute(params![id])
                 .map_err(database_error)?;
-            for (asset_id, bytes) in &changes.saved_assets {
-                save_asset
-                    .execute(params![asset_id.0.as_bytes(), bytes])
-                    .map_err(database_error)?;
-            }
-            if let Some(settings) = changes.settings {
-                transaction
-                    .execute(
-                        "INSERT INTO meta (name, value) VALUES ('settings', ?1)
-                         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-                        params![encode_settings(settings)],
-                    )
-                    .map_err(database_error)?;
-            }
-            if let Some(workspace_name) = changes.workspace_name {
-                transaction
-                    .execute(
-                        "INSERT INTO meta (name, value) VALUES ('workspace_name', ?1)
-                         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-                        params![workspace_name.as_bytes()],
-                    )
-                    .map_err(database_error)?;
-            }
-            if let Some(favourites) = changes.favourites {
-                transaction
-                    .execute(
-                        "INSERT INTO meta (name, value) VALUES ('favourites', ?1)
-                         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-                        params![encode_favourites(favourites)],
-                    )
-                    .map_err(database_error)?;
-            }
-            let mut delete_page = transaction
-                .prepare_cached("DELETE FROM pages WHERE id = ?1")
+        } else {
+            save_property_values
+                .execute(params![id, new_property_values])
                 .map_err(database_error)?;
-            let mut delete_content = transaction
-                .prepare_cached("DELETE FROM page_content WHERE id = ?1")
-                .map_err(database_error)?;
-            let mut delete_property_values = transaction
-                .prepare_cached("DELETE FROM page_properties_values WHERE id = ?1")
-                .map_err(database_error)?;
-            let mut delete_strokes = transaction
-                .prepare_cached("DELETE FROM whiteboard_strokes WHERE whiteboard = ?1")
-                .map_err(database_error)?;
-            for removed_id in &changes.removed_documents {
-                let id = removed_id.0.as_bytes();
-                remove_from_search(&transaction, id)?;
-                delete_page.execute(params![id]).map_err(database_error)?;
-                delete_content
-                    .execute(params![id])
-                    .map_err(database_error)?;
-                delete_property_values
-                    .execute(params![id])
-                    .map_err(database_error)?;
+        }
+    }
+
+    let mut save_strokes = transaction
+        .prepare_cached(
+            "INSERT INTO whiteboard_strokes (whiteboard, tile_column, tile_row, content)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (whiteboard, tile_column, tile_row)
+                 DO UPDATE SET content = excluded.content",
+        )
+        .map_err(database_error)?;
+    let mut delete_tile = transaction
+        .prepare_cached(
+            "DELETE FROM whiteboard_strokes
+                 WHERE whiteboard = ?1 AND tile_column = ?2 AND tile_row = ?3",
+        )
+        .map_err(database_error)?;
+    for SavedWhiteboard {
+        whiteboard,
+        strokes_before,
+    } in &changes.saved_whiteboards
+    {
+        let id = whiteboard.id.0.as_bytes();
+        save_page
+            .execute(params![
+                id,
+                kind_name(DocumentKind::Whiteboard),
+                whiteboard.parent.map(|parent| parent.0.as_bytes().to_vec()),
+                whiteboard.title,
+                whiteboard.icon.as_ref().map(PageIcon::to_stored_text),
+                whiteboard
+                    .trashed_at
+                    .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
+                whiteboard
+                    .linked_documents()
+                    .iter()
+                    .flat_map(|linked| *linked.0.as_bytes())
+                    .collect::<Vec<u8>>(),
+                None::<Vec<u8>>,
+                whiteboard
+                    .assets()
+                    .iter()
+                    .flat_map(|asset| *asset.0.as_bytes())
+                    .collect::<Vec<u8>>(),
+                postcard::to_allocvec(&Vec::<crate::page::ViewBlock>::new())
+                    .expect("an empty list can be encoded"),
+                false,
+                postcard::to_allocvec(&Vec::<TextDate>::new())
+                    .expect("an empty list can be encoded"),
+                postcard::to_allocvec(&whiteboard.document_connections())
+                    .expect("connections hold only ids and text"),
+                postcard::to_allocvec(&whiteboard.scene_names())
+                    .expect("scene names hold only ids and text"),
+                saved_at,
+                saved_by,
+            ])
+            .map_err(database_error)?;
+        save_content
+            .execute(params![id, encode_whiteboard(whiteboard)])
+            .map_err(database_error)?;
+        index_for_search(transaction, id, &SearchableText::of_whiteboard(whiteboard))?;
+        crdt_copies::write_whiteboard(transaction, copies, whiteboard, *strokes_before)?;
+        let nothing_saved = Strokes::default();
+        let strokes_before = match strokes_before {
+            Some(strokes) => strokes,
+            None => {
                 delete_strokes
                     .execute(params![id])
                     .map_err(database_error)?;
-                page_versions::remove_all(&transaction, *removed_id)?;
-                crdt_copies::remove_document(&transaction, &mut self.copies, *removed_id)?;
+                &nothing_saved
             }
-
-            // A page keeps its position when saved again; new pages get 0
-            // until their parent's order is written below.
-            let mut save_page = transaction
-                .prepare_cached(
-                    "INSERT INTO pages (id, kind, parent, position, title, icon, trashed_at, mentions, cover, block_assets, view_blocks, made_in_a_page, reminders, connections, scenes, saved_at, saved_by)
-                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-                     ON CONFLICT (id) DO UPDATE SET
-                        kind = excluded.kind, parent = excluded.parent,
-                        title = excluded.title, icon = excluded.icon,
-                        trashed_at = excluded.trashed_at, mentions = excluded.mentions,
-                        cover = excluded.cover, block_assets = excluded.block_assets,
-                        view_blocks = excluded.view_blocks, made_in_a_page = excluded.made_in_a_page,
-                        reminders = excluded.reminders, connections = excluded.connections,
-                        scenes = excluded.scenes, saved_at = excluded.saved_at,
-                        saved_by = excluded.saved_by",
-                )
-                .map_err(database_error)?;
-            let mut save_content = transaction
-                .prepare_cached(
-                    "INSERT INTO page_content (id, content) VALUES (?1, ?2)
-                     ON CONFLICT (id) DO UPDATE SET content = excluded.content",
-                )
-                .map_err(database_error)?;
-            let mut save_property_values = transaction
-                .prepare_cached(
-                    "INSERT INTO page_properties_values (id, property_values) VALUES (?1, ?2)
-                     ON CONFLICT (id) DO UPDATE SET property_values = excluded.property_values",
-                )
-                .map_err(database_error)?;
-            let saved_at = i64::try_from(changes.saved_at).unwrap_or(i64::MAX);
-            let saved_by = changes.saved_by.to_stored_text();
-            for page in &changes.saved_pages {
-                let id = page.id.0.as_bytes();
-                let new_content = encode_page(page);
-                let new_property_values = if page.properties.entries().is_empty() {
-                    Vec::new()
-                } else {
-                    encode_property_values(&page.properties)
-                };
-                page_versions::archive_before_overwrite(
-                    &transaction,
-                    page.id,
-                    &new_content,
-                    &new_property_values,
-                    changes.saved_at,
-                )?;
-                save_page
-                    .execute(params![
-                        id,
-                        kind_name(DocumentKind::of_page(page)),
-                        page.parent.map(|parent| parent.0.as_bytes().to_vec()),
-                        page.title(),
-                        page.icon.as_ref().map(PageIcon::to_stored_text),
-                        page.trashed_at
-                            .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
-                        page.mentioned_pages()
-                            .iter()
-                            .flat_map(|mentioned| *mentioned.0.as_bytes())
-                            .collect::<Vec<u8>>(),
-                        page.cover
-                            .and_then(PageCover::image)
-                            .map(|image| image.0.as_bytes().to_vec()),
-                        page.block_assets()
-                            .iter()
-                            .flat_map(|asset| *asset.0.as_bytes())
-                            .collect::<Vec<u8>>(),
-                        postcard::to_allocvec(&page.view_blocks())
-                            .expect("view blocks hold only ids and text"),
-                        crate::workspace::made_in_a_page(page),
-                        postcard::to_allocvec(&page.reminders()).expect("dates hold only numbers"),
-                        postcard::to_allocvec(&Vec::<DocumentConnection>::new())
-                            .expect("an empty list can be encoded"),
-                        postcard::to_allocvec(&Vec::<SceneName>::new())
-                            .expect("an empty list can be encoded"),
-                        saved_at,
-                        saved_by,
-                    ])
-                    .map_err(database_error)?;
-                save_content
-                    .execute(params![id, new_content])
-                    .map_err(database_error)?;
-                index_for_search(&transaction, id, &SearchableText::of_page(page))?;
-                crdt_copies::write_page(&transaction, &mut self.copies, page)?;
-                if new_property_values.is_empty() {
-                    delete_property_values
-                        .execute(params![id])
-                        .map_err(database_error)?;
-                } else {
-                    save_property_values
-                        .execute(params![id, new_property_values])
-                        .map_err(database_error)?;
-                }
+        };
+        for (tile_id, tile) in whiteboard.strokes.changes_since(strokes_before) {
+            match tile {
+                Some(strokes) => save_strokes.execute(params![
+                    id,
+                    tile_id.column,
+                    tile_id.row,
+                    encode_strokes(&strokes)
+                ]),
+                None => delete_tile.execute(params![id, tile_id.column, tile_id.row]),
             }
-
-            let mut save_strokes = transaction
-                .prepare_cached(
-                    "INSERT INTO whiteboard_strokes (whiteboard, tile_column, tile_row, content)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT (whiteboard, tile_column, tile_row)
-                     DO UPDATE SET content = excluded.content",
-                )
-                .map_err(database_error)?;
-            let mut delete_tile = transaction
-                .prepare_cached(
-                    "DELETE FROM whiteboard_strokes
-                     WHERE whiteboard = ?1 AND tile_column = ?2 AND tile_row = ?3",
-                )
-                .map_err(database_error)?;
-            for SavedWhiteboard {
-                whiteboard,
-                strokes_before,
-            } in &changes.saved_whiteboards
-            {
-                let id = whiteboard.id.0.as_bytes();
-                save_page
-                    .execute(params![
-                        id,
-                        kind_name(DocumentKind::Whiteboard),
-                        whiteboard.parent.map(|parent| parent.0.as_bytes().to_vec()),
-                        whiteboard.title,
-                        whiteboard.icon.as_ref().map(PageIcon::to_stored_text),
-                        whiteboard
-                            .trashed_at
-                            .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
-                        whiteboard
-                            .linked_documents()
-                            .iter()
-                            .flat_map(|linked| *linked.0.as_bytes())
-                            .collect::<Vec<u8>>(),
-                        None::<Vec<u8>>,
-                        whiteboard
-                            .assets()
-                            .iter()
-                            .flat_map(|asset| *asset.0.as_bytes())
-                            .collect::<Vec<u8>>(),
-                        postcard::to_allocvec(&Vec::<crate::page::ViewBlock>::new())
-                            .expect("an empty list can be encoded"),
-                        false,
-                        postcard::to_allocvec(&Vec::<TextDate>::new())
-                            .expect("an empty list can be encoded"),
-                        postcard::to_allocvec(&whiteboard.document_connections())
-                            .expect("connections hold only ids and text"),
-                        postcard::to_allocvec(&whiteboard.scene_names())
-                            .expect("scene names hold only ids and text"),
-                        saved_at,
-                        saved_by,
-                    ])
-                    .map_err(database_error)?;
-                save_content
-                    .execute(params![id, encode_whiteboard(whiteboard)])
-                    .map_err(database_error)?;
-                index_for_search(&transaction, id, &SearchableText::of_whiteboard(whiteboard))?;
-                crdt_copies::write_whiteboard(
-                    &transaction,
-                    &mut self.copies,
-                    whiteboard,
-                    *strokes_before,
-                )?;
-                let nothing_saved = Strokes::default();
-                let strokes_before = match strokes_before {
-                    Some(strokes) => strokes,
-                    None => {
-                        delete_strokes
-                            .execute(params![id])
-                            .map_err(database_error)?;
-                        &nothing_saved
-                    }
-                };
-                for (tile_id, tile) in whiteboard.strokes.changes_since(strokes_before) {
-                    match tile {
-                        Some(strokes) => save_strokes.execute(params![
-                            id,
-                            tile_id.column,
-                            tile_id.row,
-                            encode_strokes(&strokes)
-                        ]),
-                        None => delete_tile.execute(params![id, tile_id.column, tile_id.row]),
-                    }
-                    .map_err(database_error)?;
-                }
-            }
-
-            let mut set_position = transaction
-                .prepare_cached("UPDATE pages SET position = ?1 WHERE id = ?2")
-                .map_err(database_error)?;
-            for (_, ordered_ids) in &changes.orders {
-                for (position, document_id) in ordered_ids.iter().enumerate() {
-                    let position = i64::try_from(position).unwrap_or(i64::MAX);
-                    set_position
-                        .execute(params![position, document_id.0.as_bytes()])
-                        .map_err(database_error)?;
-                }
-            }
+            .map_err(database_error)?;
         }
-        // Last: a new copy of the workspace reads the index as this save
-        // leaves it.
-        crdt_copies::write_workspace(&transaction, &mut self.copies, changes)?;
-        transaction.commit().map_err(database_error)
     }
+
+    let mut set_position = transaction
+        .prepare_cached("UPDATE pages SET position = ?1 WHERE id = ?2")
+        .map_err(database_error)?;
+    for (_, ordered_ids) in &changes.orders {
+        for (position, document_id) in ordered_ids.iter().enumerate() {
+            let position = i64::try_from(position).unwrap_or(i64::MAX);
+            set_position
+                .execute(params![position, document_id.0.as_bytes()])
+                .map_err(database_error)?;
+        }
+    }
+    // Last: a new copy of the workspace reads the index as this save
+    // leaves it.
+    crdt_copies::write_workspace(transaction, copies, changes)
 }
 
 /// The index of every document, by parent then place among its siblings.

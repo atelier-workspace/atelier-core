@@ -22,6 +22,7 @@ mod format;
 mod migrations;
 mod page_versions;
 mod sqlite;
+mod sync_exchange;
 
 pub use backup::{
     AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
