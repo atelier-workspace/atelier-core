@@ -134,6 +134,16 @@ impl ExportPlan {
         plan
     }
 
+    /// The documents asked for (those at the top of the export's tree), in
+    /// order.
+    pub(super) fn root_ids(&self) -> Vec<DocumentId> {
+        self.documents
+            .iter()
+            .filter(|document| document.depth == 0)
+            .map(|document| document.id)
+            .collect()
+    }
+
     /// The planned document `document`, `None` if it isn't exported.
     pub(super) fn document(&self, document: DocumentId) -> Option<&PlannedDocument> {
         self.position_of

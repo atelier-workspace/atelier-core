@@ -35,6 +35,12 @@ pub use folder::{
     OpenedWorkspace, PendingUpgrade, UpgradedWorkspace, open_workspace_folder,
 };
 
+mod atelier_file;
+pub use atelier_file::ATELIER_FILE_EXTENSION;
+pub(crate) use atelier_file::{
+    FORMAT_NAME, FormatVersions, MANIFEST_PATH, Manifest, ManifestAsset, ManifestDocument,
+    ManifestKind, asset_path, document_path,
+};
 pub use format::{
     PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, STROKES_FORMAT_VERSION,
     WHITEBOARD_FORMAT_VERSION, decode_page, decode_property_values, decode_strokes,
