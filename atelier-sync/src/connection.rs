@@ -25,12 +25,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use atelier_core::{AssetId, PROOF_LENGTH, SyncKeys, SyncMessage};
+use atelier_core::{AssetId, PROOF_LENGTH, SyncChanges, SyncKeys, SyncMessage};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::frames::{read_frame, write_frame};
-use crate::service::{DeviceId, Refusal, Reply, Shared, SyncEvent, SyncRequest, SyncRole};
+use crate::service::{
+    DeviceId, Direction, Refusal, Reply, Shared, SyncEvent, SyncRequest, SyncRole, Transfer,
+    Transferred,
+};
 
 /// The version of the exchange, in the hello.
 const EXCHANGE_VERSION: u16 = 1;
@@ -261,6 +264,7 @@ async fn ask_for_missing_assets(
 /// a thread of their own (a photo takes about 20 ms to read).
 async fn send_assets(
     shared: &Shared,
+    device: DeviceId,
     send: &mut SendStream,
     wanted: Vec<AssetId>,
 ) -> Result<(), Ended> {
@@ -274,10 +278,53 @@ async fn send_assets(
         // One that can't be read is left out: it is asked for again at the
         // next connection.
         if let Ok(Some(bytes)) = read {
-            send_message(shared, send, &SyncMessage::Asset(asset_id, bytes.to_vec())).await?;
+            let transfer = Transfer {
+                direction: Direction::Sent,
+                what: Transferred::Asset {
+                    asset_id,
+                    bytes: bytes.len(),
+                },
+            };
+            let message = SyncMessage::Asset(asset_id, bytes.to_vec());
+            transferring(
+                shared,
+                device,
+                transfer,
+                send_message(shared, send, &message),
+            )
+            .await?;
         }
     }
     Ok(())
+}
+
+/// Runs `work`, the transfer of `transfer` with `device`, between
+/// [`SyncEvent::Transferring`] and [`SyncEvent::Transferred`] (only
+/// told if it went through).
+async fn transferring<T>(
+    shared: &Shared,
+    device: DeviceId,
+    transfer: Transfer,
+    work: impl Future<Output = Result<T, Ended>>,
+) -> Result<T, Ended> {
+    shared.tell(SyncEvent::Transferring {
+        device,
+        transfer: transfer.clone(),
+    });
+    let done = work.await?;
+    shared.tell(SyncEvent::Transferred { device, transfer });
+    Ok(done)
+}
+
+/// What sending or receiving `changes` is, for the app.
+fn changes_transfer(direction: Direction, changes: &SyncChanges) -> Transfer {
+    Transfer {
+        direction,
+        what: Transferred::Changes {
+            documents: changes.document_ids(),
+            bytes: changes.byte_count(),
+        },
+    }
 }
 
 /// Answers a packet of the other device.
@@ -298,27 +345,49 @@ async fn answer(
             if changes.is_empty() {
                 return Ok(());
             }
-            send_message(shared, send, &SyncMessage::Changes(changes)).await
+            let transfer = changes_transfer(Direction::Sent, &changes);
+            let message = SyncMessage::Changes(changes);
+            transferring(
+                shared,
+                device,
+                transfer,
+                send_message(shared, send, &message),
+            )
+            .await
         }
         SyncMessage::Changes(changes) => {
+            let transfer = changes_transfer(Direction::Received, &changes);
             let (reply, merged) = Reply::new();
             shared.tell(SyncEvent::Request(SyncRequest::Receive {
                 from: device,
                 changes,
                 reply,
             }));
-            merged.await.map_err(|_| Ended::Lost)?;
+            transferring(shared, device, transfer, async {
+                merged.await.map_err(|_| Ended::Lost)
+            })
+            .await?;
             ask_for_missing_assets(shared, send, asked).await
         }
-        SyncMessage::WantAssets(wanted) => send_assets(shared, send, wanted).await,
+        SyncMessage::WantAssets(wanted) => send_assets(shared, device, send, wanted).await,
         SyncMessage::Asset(asset_id, bytes) => {
+            let transfer = Transfer {
+                direction: Direction::Received,
+                what: Transferred::Asset {
+                    asset_id,
+                    bytes: bytes.len(),
+                },
+            };
             let (reply, kept) = Reply::new();
             shared.tell(SyncEvent::Request(SyncRequest::ReceiveAsset {
                 asset_id,
                 bytes,
                 reply,
             }));
-            kept.await.map_err(|_| Ended::Lost)
+            transferring(shared, device, transfer, async {
+                kept.await.map_err(|_| Ended::Lost)
+            })
+            .await
         }
         SyncMessage::ChangesSaved => send_versions(shared, send).await,
         SyncMessage::Removed => {

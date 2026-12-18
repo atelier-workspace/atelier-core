@@ -9,11 +9,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use atelier_core::{
-    AssetId, DeviceSyncSecret, JoiningWorkspace, KeyError, KeyVault, PendingAsset, ReceivedChanges,
-    StoreError, SyncChanges, SyncDeviceId, SyncKeys, SyncPacketError, SyncVersions, Workspace,
-    WorkspaceId,
+    AssetId, DeviceSyncSecret, DocumentId, JoiningWorkspace, KeyError, KeyVault, PendingAsset,
+    ReceivedChanges, StoreError, SyncChanges, SyncDeviceId, SyncKeys, SyncPacketError,
+    SyncVersions, Workspace, WorkspaceId,
 };
-use iroh::endpoint::presets;
+use iroh::endpoint::{QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
@@ -24,7 +24,7 @@ use crate::{SERVICE_NAME, SYNC_PROTOCOL};
 
 /// How often the devices found on the network but not connected to are
 /// tried again.
-const RECONNECT_EVERY: Duration = Duration::from_secs(20);
+const RECONNECT_EVERY: Duration = Duration::from_secs(10);
 
 /// What the service needs to start.
 pub struct SyncConfig {
@@ -143,6 +143,22 @@ impl DeviceAddress {
     /// The device it reaches.
     pub fn device(&self) -> DeviceId {
         DeviceId(self.0.id)
+    }
+}
+
+/// An address given by hand, as the network layer writes it: for a
+/// device that isn't an Atelier service (the tests' stand-ins).
+impl From<EndpointAddr> for DeviceAddress {
+    fn from(address: EndpointAddr) -> Self {
+        DeviceAddress(address)
+    }
+}
+
+/// The address as the network layer writes it, to reach the device
+/// without a service (the tests' stand-ins).
+impl From<&DeviceAddress> for EndpointAddr {
+    fn from(address: &DeviceAddress) -> Self {
+        address.0.clone()
     }
 }
 
@@ -335,12 +351,66 @@ pub enum SyncEvent {
     /// (ADR 0087): the service stops syncing. The app marks it with
     /// [`Workspace::remove_sync_device`], so that it doesn't start again.
     ThisDeviceRemoved,
+    /// Changes or an asset start to go to, or come from, a connected
+    /// device: the app shows the sync as busy until
+    /// [`SyncEvent::Transferred`].
+    Transferring {
+        /// The other device.
+        device: DeviceId,
+        /// What goes, and which way.
+        transfer: Transfer,
+    },
+    /// What [`SyncEvent::Transferring`] announced went through: sent, or
+    /// received and kept.
+    Transferred {
+        /// The other device.
+        device: DeviceId,
+        /// What went, and which way.
+        transfer: Transfer,
+    },
     /// A device was refused (see [`Refusal`]).
     Refused {
         /// The device.
         device: DeviceId,
         /// Why.
         refusal: Refusal,
+    },
+}
+
+/// Which way a [`Transfer`] goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    /// From this device to the other.
+    Sent,
+    /// From the other device to this one.
+    Received,
+}
+
+/// What goes between two devices, for the app to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    /// Which way.
+    pub direction: Direction,
+    /// What.
+    pub what: Transferred,
+}
+
+/// What a [`Transfer`] carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Transferred {
+    /// Changes of these documents (the workspace's own document left out).
+    Changes {
+        /// The documents.
+        documents: Vec<DocumentId>,
+        /// The size of the changes, in bytes.
+        bytes: usize,
+    },
+    /// An image or a file.
+    Asset {
+        /// Its id.
+        asset_id: AssetId,
+        /// Its size, in bytes.
+        bytes: usize,
     },
 }
 
@@ -588,10 +658,29 @@ async fn bind(config: &SyncConfig) -> Result<Endpoint, SyncError> {
     Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::from_bytes(config.device_secret.as_bytes()))
         .alpns(vec![SYNC_PROTOCOL.to_vec()])
+        .transport_config(transport_config())
         .relay_mode(RelayMode::Disabled)
         .bind()
         .await
         .map_err(|error| SyncError(error.to_string()))
+}
+
+/// How often a connection checks the other device is still there.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(3);
+
+/// How long a silent device is waited for before its connection ends: a
+/// device that left the network shows as gone within that time (the
+/// default, 30 seconds, felt like the sync had hung).
+const LOST_AFTER: Duration = Duration::from_secs(12);
+
+/// The connections' settings: [`HEARTBEAT_EVERY`] and [`LOST_AFTER`].
+fn transport_config() -> QuicTransportConfig {
+    let builder = QuicTransportConfig::builder().keep_alive_interval(HEARTBEAT_EVERY);
+    match LOST_AFTER.try_into() {
+        Ok(lost_after) => builder.max_idle_timeout(Some(lost_after)),
+        Err(_) => builder,
+    }
+    .build()
 }
 
 /// Accepts the connections of other devices, each on a task of its own.

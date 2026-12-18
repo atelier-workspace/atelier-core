@@ -351,6 +351,20 @@ fn the_list_of_devices_reaches_every_computer() {
     );
     assert_eq!(names(&imac), names(&mac));
 
+    // When the iMac was last connected stays on the Mac only.
+    mac.sync_device_seen(imac_id, 1_800_000_000).unwrap();
+    send_changes(&mut mac, &mut imac);
+    let last_seen = |workspace: &Workspace, id| {
+        workspace
+            .sync_devices()
+            .unwrap()
+            .into_iter()
+            .find(|device| device.id == id)
+            .and_then(|device| device.last_seen)
+    };
+    assert_eq!(last_seen(&mac, imac_id), Some(1_800_000_000));
+    assert_eq!(last_seen(&imac, imac_id), None);
+
     // Removed on the Mac: the iMac learns it too.
     mac.remove_sync_device(imac_id).unwrap();
     send_changes(&mut mac, &mut imac);

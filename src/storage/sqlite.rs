@@ -131,6 +131,11 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 ///   is drawn with on this device.
 pub const SCHEMA_VERSION: u32 = 23;
 
+/// The start of the `meta` rows saying when a device of the workspace was
+/// last connected to this one: `seen/<its id in hexadecimal>`, holding
+/// the time as 8 bytes, little-endian (ADR 0088). Never synced.
+const LAST_SEEN_PREFIX: &str = "seen/";
+
 /// The version of the `favourites` row's format, its first two bytes
 /// (little-endian). Raised, with the layout, if the row's shape changes.
 const FAVOURITES_FORMAT_VERSION: u16 = 1;
@@ -957,6 +962,52 @@ impl PageStore for SqlitePageStore {
             )
             .optional()
             .map(|row| row.is_some())
+            .map_err(database_error)
+    }
+
+    fn load_sync_last_seen(
+        &self,
+    ) -> Result<Vec<(crate::workspace::SyncDeviceId, u64)>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT name, value FROM meta WHERE name LIKE 'seen/%'")
+            .map_err(database_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(database_error)?;
+        let mut seen = Vec::new();
+        for row in rows {
+            let (name, value) = row.map_err(database_error)?;
+            // A row that isn't one of ours is skipped: it is only shown.
+            let device = name
+                .strip_prefix(LAST_SEEN_PREFIX)
+                .and_then(crate::workspace::SyncDeviceId::from_hex);
+            let seen_at = <[u8; 8]>::try_from(value.as_slice()).map(u64::from_le_bytes);
+            if let (Some(device), Ok(seen_at)) = (device, seen_at) {
+                seen.push((device, seen_at));
+            }
+        }
+        Ok(seen)
+    }
+
+    fn save_sync_last_seen(
+        &mut self,
+        device: crate::workspace::SyncDeviceId,
+        seen_at: u64,
+    ) -> Result<(), StoreError> {
+        self.check_writable()?;
+        self.connection
+            .execute(
+                "INSERT INTO meta (name, value) VALUES (?1, ?2)
+                     ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![
+                    format!("{LAST_SEEN_PREFIX}{}", device.to_hex()),
+                    seen_at.to_le_bytes().to_vec()
+                ],
+            )
+            .map(|_| ())
             .map_err(database_error)
     }
 

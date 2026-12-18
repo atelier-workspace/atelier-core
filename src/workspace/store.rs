@@ -371,6 +371,22 @@ pub trait PageStore {
         Ok(self.load_asset(asset_id)?.is_some())
     }
 
+    /// When each device of the workspace was last connected to this one
+    /// (seconds since 1970, UTC), kept on this device only (ADR 0088). A
+    /// store that keeps none gives none.
+    fn load_sync_last_seen(&self) -> Result<Vec<(super::SyncDeviceId, u64)>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Keeps that the device `device` was connected to at `seen_at`.
+    fn save_sync_last_seen(
+        &mut self,
+        _device: super::SyncDeviceId,
+        _seen_at: u64,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Whether the workspace was joined from another device and waits for
     /// its pages (ADR 0086). The default store never does.
     fn is_waiting_for_its_pages(&self) -> Result<bool, StoreError> {

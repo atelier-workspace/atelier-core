@@ -448,3 +448,14 @@ fn a_page_brought_back_after_its_deletion_was_saved_reaches_the_other_device_who
     );
     assert_eq!(seen(&mut tablet), seen(&mut mac));
 }
+
+#[test]
+fn changes_name_the_documents_they_are_for_but_not_the_workspace() {
+    let (mut mac, journal) = garden_on_mac();
+    let tablet = device(2);
+    let changes = mac.changes_for(&tablet.sync_versions().unwrap()).unwrap();
+    let documents = changes.document_ids();
+    assert!(documents.contains(&journal));
+    assert!(documents.iter().all(|document_id| !document_id.0.is_nil()));
+    assert_eq!(documents.len() + 1, changes.document_count());
+}
