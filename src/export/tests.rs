@@ -1355,3 +1355,41 @@ fn a_linked_image_is_exported_as_its_address_until_a_copy_exists() {
     assert!(markdown.contains("![](attachments/image-"), "{markdown}");
     assert!(!markdown.contains(address), "{markdown}");
 }
+
+#[test]
+fn images_added_one_after_the_other_get_names_of_their_own() {
+    let mut workspace = Workspace::new();
+    let page = workspace.create_page("Notes");
+    let images: Vec<AssetId> = ["one", "two", "three"]
+        .iter()
+        .map(|pixels| {
+            let mut bytes = IMAGE.to_vec();
+            bytes.extend_from_slice(pixels.as_bytes());
+            workspace.add_image(bytes).unwrap()
+        })
+        .collect();
+    workspace.edit_page(page, |exported| {
+        for image in &images {
+            exported
+                .blocks
+                .push(Block::new(BlockKind::Image { image: *image }, ""));
+        }
+    });
+    let folder = tempfile::tempdir().unwrap();
+    export(
+        &mut workspace,
+        &[page],
+        ExportFormat::Markdown,
+        folder.path(),
+    );
+    let mut names: Vec<String> = std::fs::read_dir(folder.path().join("Export/attachments"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 3);
+    // Ids made one after the other share their start (it is a time): the
+    // names come from their random end, never from a "2" or "3" added to
+    // tell them apart.
+    assert!(names.iter().all(|name| !name.contains(' ')), "{names:?}");
+}
