@@ -17,7 +17,7 @@ use crate::ids::DocumentId;
 use crate::markdown::styled_text_with;
 use crate::page::{COVER_POSITION_MAX, CoverPattern, PageCover, PageIcon, is_openable_address};
 use crate::text_table::TextTable;
-use crate::workspace::Workspace;
+use crate::workspace::{DocumentKind, Workspace};
 
 use super::board_html::board;
 use super::plan::{ExportPlan, PlannedDocument};
@@ -131,7 +131,7 @@ pub(super) fn document(
 }
 
 /// The page listing every document of the export, as the tree they make:
-/// each one under the document holding it, with its icon.
+/// each one under the document holding it, with its icon and its kind.
 pub(super) fn index_page(plan: &ExportPlan) -> String {
     let mut body = String::from(
         "<main class=\"index\">\n<h1 class=\"title\">Atelier export</h1>\n<ul class=\"tree\">\n",
@@ -152,13 +152,14 @@ pub(super) fn index_page(plan: &ExportPlan) -> String {
         }
         open_depth = document.depth;
         body.push_str(&format!(
-            "<li><a href=\"{}\"><span class=\"doc-icon\">{}</span>{}</a>",
+            "<li><a href=\"{}\"><span class=\"doc-icon\">{}</span>{}<span class=\"kind\">{}</span></a>",
             escape(&super::plan::relative_link(
                 "index.html",
                 &format!("{}.html", document.stem)
             )),
             icon_text(document.icon.as_ref()),
-            escape(shown_title(&document.title))
+            escape(shown_title(&document.title)),
+            kind_name(document.kind)
         ));
     }
     if !plan.documents.is_empty() {
@@ -169,6 +170,15 @@ pub(super) fn index_page(plan: &ExportPlan) -> String {
     }
     body.push_str("</ul>\n</main>\n");
     web_page("Atelier export", "style.css", &body)
+}
+
+/// What a document is, as the index names it.
+fn kind_name(kind: DocumentKind) -> &'static str {
+    match kind {
+        DocumentKind::Page => "Page",
+        DocumentKind::Database => "Database",
+        DocumentKind::Whiteboard => "Whiteboard",
+    }
 }
 
 /// A whole web page around `body`.
