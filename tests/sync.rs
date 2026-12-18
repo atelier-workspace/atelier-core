@@ -317,3 +317,43 @@ fn only_an_asset_a_page_uses_and_this_computer_lacks_is_kept() {
     // Only what pages use is given to another device.
     assert_eq!(mac.assets_for(&[photo, stranger]).len(), 1);
 }
+
+#[test]
+fn the_list_of_devices_reaches_every_computer() {
+    let root = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (mut mac, phrase) = create(&root.path().join("mac"), &mut vault);
+    mac.save_changes().unwrap();
+    let mut imac = on_another_computer(&mac, &phrase, root.path(), &root.path().join("imac"));
+    let mac_id = atelier_core::SyncDeviceId([1; 32]);
+    let imac_id = atelier_core::SyncDeviceId([2; 32]);
+
+    assert!(mac.name_sync_device(mac_id, "  MacBook ").unwrap());
+    assert!(
+        !mac.name_sync_device(mac_id, "MacBook").unwrap(),
+        "already so"
+    );
+    assert!(imac.name_sync_device(imac_id, "iMac").unwrap());
+    send_changes(&mut mac, &mut imac);
+    send_changes(&mut imac, &mut mac);
+
+    let names = |workspace: &Workspace| -> Vec<(String, bool)> {
+        workspace
+            .sync_devices()
+            .unwrap()
+            .into_iter()
+            .map(|device| (device.name, device.removed))
+            .collect()
+    };
+    assert_eq!(
+        names(&mac),
+        [("iMac".to_string(), false), ("MacBook".to_string(), false)]
+    );
+    assert_eq!(names(&imac), names(&mac));
+
+    // Removed on the Mac: the iMac learns it too.
+    mac.remove_sync_device(imac_id).unwrap();
+    send_changes(&mut mac, &mut imac);
+    assert!(imac.is_sync_device_removed(imac_id).unwrap());
+    assert!(!imac.is_sync_device_removed(mac_id).unwrap());
+}

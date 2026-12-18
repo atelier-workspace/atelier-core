@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use atelier_core::{
     AssetId, DeviceSyncSecret, JoiningWorkspace, KeyError, KeyVault, PendingAsset, ReceivedChanges,
-    StoreError, SyncChanges, SyncKeys, SyncPacketError, SyncVersions, Workspace, WorkspaceId,
+    StoreError, SyncChanges, SyncDeviceId, SyncKeys, SyncPacketError, SyncVersions, Workspace,
+    WorkspaceId,
 };
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
@@ -54,6 +55,13 @@ pub enum SyncRole {
 }
 
 impl SyncConfig {
+    /// This device, as the workspace's list of devices knows it: known
+    /// before the service starts, to check it wasn't removed.
+    pub fn this_device(&self) -> SyncDeviceId {
+        let secret = SecretKey::from_bytes(self.device_secret.as_bytes());
+        SyncDeviceId(*secret.public().as_bytes())
+    }
+
     /// The configuration of `workspace` on this device: its sync keys,
     /// and this device's secret, kept in `vault` (drawn the first time).
     ///
@@ -108,6 +116,13 @@ impl SyncConfig {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DeviceId(pub(crate) EndpointId);
 
+impl DeviceId {
+    /// The device as the workspace's list of devices knows it.
+    pub fn sync_id(self) -> SyncDeviceId {
+        SyncDeviceId(*self.0.as_bytes())
+    }
+}
+
 impl fmt::Display for DeviceId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.0.fmt_short())
@@ -154,6 +169,9 @@ pub enum Refusal {
     /// It sent a packet this device refused: one of a newer Atelier, of
     /// another layout, or damaged.
     Packet(SyncPacketError),
+    /// It was removed from the workspace (ADR 0087): told so, then
+    /// refused.
+    Removed,
 }
 
 /// The answer the service waits for. Dropped without an answer, it tells
@@ -196,6 +214,15 @@ pub enum SyncRequest {
         changes: SyncChanges,
         /// Told once they are merged.
         reply: Reply<()>,
+    },
+    /// Whether `device` was removed from the workspace
+    /// ([`Workspace::is_sync_device_removed`]): asked once it proved it
+    /// holds the key.
+    IsRemoved {
+        /// The device.
+        device: DeviceId,
+        /// Where the answer goes.
+        reply: Reply<bool>,
     },
     /// The assets the documents use that this device lacks
     /// ([`Workspace::missing_assets`]): asked for after each merge.
@@ -255,6 +282,10 @@ impl SyncRequest {
                 reply.send(());
                 Ok(Answered::Changes(received))
             }
+            SyncRequest::IsRemoved { device, reply } => {
+                reply.send(workspace.is_sync_device_removed(device.sync_id())?);
+                Ok(Answered::Nothing)
+            }
             SyncRequest::MissingAssets(reply) => {
                 reply.send(workspace.missing_assets()?);
                 Ok(Answered::Nothing)
@@ -300,6 +331,10 @@ pub enum SyncEvent {
         /// The workspace's id.
         workspace_id: WorkspaceId,
     },
+    /// Another device of the workspace said this one was removed from it
+    /// (ADR 0087): the service stops syncing. The app marks it with
+    /// [`Workspace::remove_sync_device`], so that it doesn't start again.
+    ThisDeviceRemoved,
     /// A device was refused (see [`Refusal`]).
     Refused {
         /// The device.
@@ -314,6 +349,7 @@ enum Command {
     Connect(EndpointAddr),
     ChangesSaved,
     Address(oneshot::Sender<EndpointAddr>),
+    Remove(EndpointId),
     Stop,
 }
 
@@ -331,6 +367,9 @@ pub(crate) struct Shared {
     refused: Mutex<HashSet<EndpointId>>,
     /// The devices found on the network.
     found: Mutex<HashSet<EndpointId>>,
+    /// The devices removed while the service runs: a connection with one
+    /// ends.
+    pub(crate) removals: broadcast::Sender<EndpointId>,
 }
 
 impl Shared {
@@ -446,6 +485,15 @@ impl SyncService {
         let _ = self.commands.send(Command::ChangesSaved);
     }
 
+    /// Stops syncing with `device`, removed from the workspace
+    /// ([`Workspace::remove_sync_device`]): a connection with it is told
+    /// so, then ends, and it isn't connected to again.
+    pub fn remove(&self, device: SyncDeviceId) {
+        if let Ok(public_key) = iroh::PublicKey::from_bytes(&device.0) {
+            let _ = self.commands.send(Command::Remove(public_key));
+        }
+    }
+
     /// The next event, if there is one: the app calls it between frames.
     pub fn try_event(&self) -> Option<SyncEvent> {
         self.events.try_recv().ok()
@@ -489,6 +537,7 @@ async fn run(
         connected: Mutex::new(HashSet::new()),
         refused: Mutex::new(HashSet::new()),
         found: Mutex::new(HashSet::new()),
+        removals: broadcast::channel(16).0,
     });
     if config.local_network {
         match MdnsAddressLookup::builder()
@@ -522,6 +571,10 @@ async fn run(
             }
             Command::Address(reply) => {
                 let _ = reply.send(endpoint.addr());
+            }
+            Command::Remove(device) => {
+                shared.refuse(device);
+                let _ = shared.removals.send(device);
             }
             Command::Stop => break,
         }

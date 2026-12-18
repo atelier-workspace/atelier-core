@@ -25,7 +25,7 @@ use crate::storage::SCHEMA_VERSION;
 
 /// The version of the packets' format, raised whenever their header or
 /// the shape of a [`SyncMessage`] changes.
-pub const SYNC_PACKET_FORMAT_VERSION: u16 = 3;
+pub const SYNC_PACKET_FORMAT_VERSION: u16 = 4;
 
 /// The first bytes of every packet.
 const PACKET_MAGIC: &[u8; 4] = b"ATSY";
@@ -53,6 +53,9 @@ pub enum SyncMessage {
     WantAssets(Vec<AssetId>),
     /// An asset the receiver asked for, with its bytes.
     Asset(AssetId, Vec<u8>),
+    /// The receiver was removed from the workspace (ADR 0087): the sender
+    /// hangs up, and so will every device that knows it.
+    Removed,
 }
 
 /// Why a packet was refused.

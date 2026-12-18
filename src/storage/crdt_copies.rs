@@ -40,7 +40,7 @@ use crate::storage::sqlite::{
 use crate::whiteboard::{Strokes, Whiteboard};
 use crate::workspace::{
     CopyDifference, ItemCounts, StoreChanges, StoreError, SyncCopyCheck, SyncCopyDifference,
-    compare_copy, compare_whiteboard_copy,
+    SyncDeviceChange, compare_copy, compare_whiteboard_copy,
 };
 
 /// The tables of the Loro copies, apart so the upgrade to layout 19
@@ -352,20 +352,24 @@ pub(crate) fn write_workspace(
                 name: changes.workspace_name,
                 settings: changes.settings,
                 favourites: changes.favourites,
+                devices: changes.sync_devices,
             }),
             Writing::Whole => {
                 let saved = saved_workspace(connection)
                     .map_err(|error| CrdtError::Damaged(error.to_string()))?;
-                write_whole_workspace(crdt, &saved)
+                write_whole_workspace(crdt, &saved, changes.sync_devices)
             }
         },
     )
 }
 
-/// Writes all of `saved` into `crdt`.
+/// Writes all of `saved` into `crdt`, with this save's changes of the
+/// list of devices: that list is kept in the copy alone, so a new copy
+/// starts from them (and gets the rest from the other devices).
 fn write_whole_workspace(
     crdt: &mut WorkspaceCrdt,
     saved: &WorkspaceTree,
+    devices: &[SyncDeviceChange],
 ) -> Result<Option<Vec<u8>>, CrdtError> {
     let mut orders: Vec<(Option<DocumentId>, Vec<DocumentId>)> = vec![(None, Vec::new())];
     orders.extend(
@@ -399,6 +403,7 @@ fn write_whole_workspace(
         name: saved.name.as_deref(),
         settings: saved.settings.as_ref(),
         favourites: Some(&saved.favourites),
+        devices,
     })
 }
 
@@ -413,6 +418,7 @@ pub(crate) fn saved_workspace(connection: &Connection) -> Result<WorkspaceTree, 
         name: load_workspace_name_from(connection)?,
         settings: load_settings_from(connection)?,
         favourites: load_favourites_from(connection)?,
+        devices: Vec::new(),
     })
 }
 

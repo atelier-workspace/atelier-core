@@ -88,6 +88,7 @@ fn write_some(
         name: Some(&sidebar.name),
         settings: None,
         favourites: Some(&sidebar.favourites),
+        devices: &[],
     })
     .unwrap()
 }
@@ -410,4 +411,53 @@ proptest! {
             assert_holds(&crdt, &sidebar);
         }
     }
+}
+
+#[test]
+fn a_name_given_on_one_device_and_a_removal_on_another_both_stay() {
+    let mac = SyncDeviceId([1; 32]);
+    let linux = SyncDeviceId([2; 32]);
+    let mut on_mac = WorkspaceCrdt::new(LAPTOP).unwrap();
+    on_mac
+        .write_changes(&WorkspaceChanges {
+            devices: &[
+                SyncDeviceChange::Named(mac, "MacBook".to_string()),
+                SyncDeviceChange::Named(linux, "Desktop".to_string()),
+            ],
+            ..WorkspaceChanges::default()
+        })
+        .unwrap();
+    let mut on_linux = copied_to(&on_mac, TABLET);
+
+    let renamed = on_linux
+        .write_changes(&WorkspaceChanges {
+            devices: &[SyncDeviceChange::Named(linux, "Workshop PC".to_string())],
+            ..WorkspaceChanges::default()
+        })
+        .unwrap()
+        .unwrap();
+    let removed = on_mac
+        .write_changes(&WorkspaceChanges {
+            devices: &[SyncDeviceChange::Removed(linux)],
+            ..WorkspaceChanges::default()
+        })
+        .unwrap()
+        .unwrap();
+    on_mac.merge(&renamed).unwrap();
+    on_linux.merge(&removed).unwrap();
+
+    let expected = vec![
+        SyncDevice {
+            id: mac,
+            name: "MacBook".to_string(),
+            removed: false,
+        },
+        SyncDevice {
+            id: linux,
+            name: "Workshop PC".to_string(),
+            removed: true,
+        },
+    ];
+    assert_eq!(on_mac.read_workspace().unwrap().devices, expected);
+    assert_eq!(on_linux.read_workspace().unwrap().devices, expected);
 }

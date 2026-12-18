@@ -9,7 +9,10 @@
 //! 3. **About**: a device of the workspace tells which workspace it is
 //!    ([`SyncMessage::About`]). A device joining with the recovery phrase
 //!    ([`SyncRole::Joining`]) only waits for it, then hangs up (ADR 0086).
-//! 4. **Exchange**, in sealed packets: each sends its versions; each
+//! 4. **Removed?** A device removed from the workspace (ADR 0087) is told
+//!    so ([`SyncMessage::Removed`]) and refused; one removed while
+//!    connected too.
+//! 5. **Exchange**, in sealed packets: each sends its versions; each
 //!    answers versions with the changes the other lacks, and merges the
 //!    changes it receives. Then each asks for the assets (images, files)
 //!    its documents use and it lacks ([`SyncMessage::WantAssets`]), and
@@ -20,6 +23,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use atelier_core::{AssetId, PROOF_LENGTH, SyncKeys, SyncMessage};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -34,6 +38,9 @@ const EXCHANGE_VERSION: u16 = 1;
 /// The first bytes of a hello.
 const HELLO_MAGIC: &[u8; 4] = b"ATSH";
 
+/// How long a removed device is given to read that it was removed.
+const SAY_REMOVED_FOR: Duration = Duration::from_secs(2);
+
 /// The code a connection is closed with when the other device is refused.
 const REFUSED: u32 = 1;
 
@@ -43,6 +50,8 @@ enum Ended {
     Refused(Refusal),
     /// The connection was lost, or the app stopped answering.
     Lost,
+    /// The other device said this one was removed from the workspace.
+    ThisDeviceRemoved,
 }
 
 /// Runs a connection until it ends, and tells the app how.
@@ -119,6 +128,11 @@ async fn exchange(
     let SyncRole::Member(workspace_id) = shared.role else {
         return wait_for_about(shared, device, &mut recv).await;
     };
+    match is_removed(shared, device).await {
+        Ok(false) => {}
+        Ok(true) => return say_removed(shared, connection, &mut send).await,
+        Err(ended) => return ended,
+    }
     *connected = true;
     shared.tell(SyncEvent::Connected(device));
     if let Err(ended) = send_message(shared, &mut send, &SyncMessage::About(workspace_id)).await {
@@ -136,6 +150,7 @@ async fn exchange(
         }
     });
     let mut rounds = shared.rounds.subscribe();
+    let mut removals = shared.removals.subscribe();
     // The assets asked for on this connection: not asked for twice.
     let mut asked = HashSet::new();
     let ended = async {
@@ -155,6 +170,11 @@ async fn exchange(
                     }
                     Err(broadcast::error::RecvError::Closed) => return Err(Ended::Lost),
                 },
+                removed = removals.recv() => {
+                    if removed.is_ok_and(|removed| removed == device.0) {
+                        return Err(say_removed(shared, connection, &mut send).await);
+                    }
+                }
             }
         }
     }
@@ -164,6 +184,26 @@ async fn exchange(
         Ok(()) => Ended::Lost,
         Err(ended) => ended,
     }
+}
+
+/// Whether the app says `device` was removed from the workspace.
+async fn is_removed(shared: &Shared, device: DeviceId) -> Result<bool, Ended> {
+    let (reply, removed) = Reply::new();
+    shared.tell(SyncEvent::Request(SyncRequest::IsRemoved { device, reply }));
+    removed.await.map_err(|_| Ended::Lost)
+}
+
+/// Tells the other device it was removed from the workspace, and waits
+/// for it to hang up (closing first would lose the packet on the way),
+/// [`SAY_REMOVED_FOR`] at most.
+async fn say_removed(shared: &Shared, connection: &Connection, send: &mut SendStream) -> Ended {
+    if send_message(shared, send, &SyncMessage::Removed)
+        .await
+        .is_ok()
+    {
+        let _ = tokio::time::timeout(SAY_REMOVED_FOR, connection.closed()).await;
+    }
+    Ended::Refused(Refusal::Removed)
 }
 
 /// A joining device: reads the other's packets until it says which
@@ -281,6 +321,10 @@ async fn answer(
             kept.await.map_err(|_| Ended::Lost)
         }
         SyncMessage::ChangesSaved => send_versions(shared, send).await,
+        SyncMessage::Removed => {
+            shared.tell(SyncEvent::ThisDeviceRemoved);
+            Err(Ended::ThisDeviceRemoved)
+        }
         SyncMessage::About(workspace_id) => match shared.role {
             SyncRole::Member(this_workspace) if workspace_id != this_workspace => {
                 Err(Ended::Refused(Refusal::NotThisWorkspace))
