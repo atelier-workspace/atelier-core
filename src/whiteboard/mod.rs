@@ -571,6 +571,10 @@ impl fmt::Display for WhiteboardError {
 
 impl std::error::Error for WhiteboardError {}
 
+/// A stroke through some places, for the tests of other modules.
+#[cfg(test)]
+pub(crate) use strokes::tests::stroke_through;
+
 #[cfg(test)]
 mod tests {
     use super::*;

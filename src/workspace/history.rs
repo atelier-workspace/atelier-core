@@ -41,6 +41,18 @@ pub struct PageCaret {
     pub caret: Caret,
 }
 
+impl PageCaret {
+    /// Where an undo step on the whiteboard `board` takes the app back to:
+    /// the board itself (a whiteboard has no text cursor; the caret is at
+    /// its start).
+    pub fn on_whiteboard(board: DocumentId) -> Self {
+        Self {
+            page: board,
+            caret: Caret::new(0, 0),
+        }
+    }
+}
+
 /// Who made a change: the person at the keyboard, an import, or an agent
 /// (an assistant or an outside tool). It decides whose work an undo step
 /// holds, so the work of an agent can later be reviewed and undone apart from
@@ -195,6 +207,48 @@ impl Workspace {
     /// ```
     pub fn start_undo_step(&mut self, caret: PageCaret, kind: EditKind) {
         self.start_undo_step_as(Actor::User, caret, kind);
+    }
+
+    /// Starts the undo step of an action on the whiteboard `board`: undo
+    /// and redo then bring the app back to that board
+    /// ([`PageCaret::on_whiteboard`]). Each call is a step of its own; the
+    /// changes made until the next step starts (the moves of one drag, for
+    /// example) are undone together, ink and elements alike (ADR 0093).
+    ///
+    /// ```
+    /// use atelier_core::{CanvasOffset, CanvasPoint, PageCaret, Workspace};
+    ///
+    /// let mut workspace = Workspace::new();
+    /// let board = workspace.create_whiteboard("Plan");
+    /// let caret = PageCaret::on_whiteboard(board);
+    ///
+    /// workspace.start_whiteboard_undo_step(board);
+    /// workspace.edit_whiteboard(board, |board| board.title = "Ideas".into());
+    ///
+    /// assert!(workspace.can_undo());
+    /// assert_eq!(workspace.undo(caret), Some(caret));
+    /// assert_eq!(workspace.whiteboard(board).unwrap().title, "Plan");
+    /// assert!(workspace.can_redo());
+    /// ```
+    pub fn start_whiteboard_undo_step(&mut self, board: DocumentId) {
+        self.start_undo_step(PageCaret::on_whiteboard(board), EditKind::Other);
+    }
+
+    /// Whether [`Workspace::undo`] would undo something now: for an undo
+    /// button.
+    pub fn can_undo(&self) -> bool {
+        self.undo_actor().is_some()
+    }
+
+    /// Whether [`Workspace::redo`] would redo something now: for a redo
+    /// button. A change made since the last undo makes redo impossible.
+    pub fn can_redo(&self) -> bool {
+        let open_step_changed = self
+            .history
+            .open_step
+            .as_ref()
+            .is_some_and(|step| !step.changes_nothing());
+        self.history.can_redo() && !open_step_changed
     }
 
     /// Starts the undo step of an action made by `actor` (see
@@ -678,5 +732,59 @@ mod tests {
 
         workspace.undo(caret_at(page_id, 1, 2));
         assert_eq!(block_text(&workspace, page_id), "");
+    }
+
+    #[test]
+    fn a_whiteboard_step_undoes_ink_and_elements_together_and_a_drag_at_once() {
+        use crate::whiteboard::{
+            CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, ElementKind, Shape, ShapeForm,
+            WhiteboardElement,
+        };
+        let mut workspace = Workspace::new();
+        let board = workspace.create_whiteboard("Plan");
+        let caret = PageCaret::on_whiteboard(board);
+        assert!(!workspace.can_undo());
+
+        workspace.start_whiteboard_undo_step(board);
+        let shape = workspace
+            .edit_whiteboard(board, |board| {
+                let shape = board.add_element(WhiteboardElement::new(
+                    ElementKind::Shape(Shape::new(ShapeForm::Rectangle)),
+                    CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(100.0, 100.0)),
+                ));
+                board.add_stroke(crate::whiteboard::stroke_through(&[
+                    (10.0, 50.0),
+                    (90.0, 50.0),
+                ]));
+                shape
+            })
+            .unwrap();
+        // A drag: one step, many moves.
+        workspace.start_whiteboard_undo_step(board);
+        for _ in 0..5 {
+            workspace.edit_whiteboard(board, |board| {
+                board.move_carrying_ink(&[shape], CanvasOffset::new(10.0, 0.0))
+            });
+        }
+        let moved_board = workspace.whiteboard(board).unwrap().clone();
+        assert_eq!(moved_board.element(shape).unwrap().frame.origin.x, 50.0);
+        assert!(!workspace.can_redo());
+
+        assert_eq!(workspace.undo(caret), Some(caret));
+        let back = workspace.whiteboard(board).unwrap();
+        assert_eq!(back.element(shape).unwrap().frame.origin.x, 0.0);
+        let ink = back.strokes.iter().next().unwrap();
+        assert_eq!(ink.bounds().centre().x, 50.0, "the ink came back with it");
+        assert!(workspace.can_undo() && workspace.can_redo());
+
+        workspace.undo(caret);
+        let emptied = workspace.whiteboard(board).unwrap();
+        assert!(emptied.elements.is_empty() && emptied.strokes.is_empty());
+        assert!(!workspace.can_undo());
+
+        workspace.redo(caret);
+        workspace.redo(caret);
+        assert_eq!(workspace.whiteboard(board).unwrap(), &moved_board);
+        assert!(!workspace.can_redo());
     }
 }
