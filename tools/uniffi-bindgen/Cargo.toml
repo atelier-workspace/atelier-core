@@ -1,0 +1,14 @@
+[package]
+name = "uniffi-bindgen"
+description = "The UniFFI bindings generator, run on the Mac to write the Swift side of atelier-ffi (ADR 0093)."
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+# A crate of its own, so `atelier-ffi` doesn't carry the generator: it
+# reads the API from the compiled iOS library ("library mode").
+[dependencies]
+# MPL-2.0, like `atelier-ffi`'s, and the same version: the generator must
+# match the scaffolding it reads.
+uniffi = { version = "0.33", features = ["cli"] }

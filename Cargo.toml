@@ -108,7 +108,9 @@ harness = false
 [profile.dev.package."*"]
 opt-level = 2
 
-# The repository holds two crates (ADR 0083 §2): the core, network-free,
-# and `atelier-sync`, the network.
+# The repository holds the core, network-free, and crates around it:
+# `atelier-sync`, the network (ADR 0083 §2); `atelier-ffi`, the core for
+# the iPad app, and `tools/uniffi-bindgen`, which writes its Swift side
+# (ADR 0093). The core depends on none of them.
 [workspace]
-members = ["atelier-sync"]
+members = ["atelier-sync", "atelier-ffi", "tools/uniffi-bindgen"]

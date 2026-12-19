@@ -1,0 +1,272 @@
+//! The records that cross the boundary: small, plain copies of the core's
+//! values that the generated Swift code copies field by field. Only what
+//! is small crosses as records (elements, the tree); strokes cross as bytes
+//! ([`stroke_bytes`](crate::stroke_bytes)).
+//!
+//! Rectangles are `[x, y, width, height]` and paths `x, y` pairs, in
+//! board units: flat lists of floats are the cheapest to copy.
+
+use atelier_core::{
+    CanvasRect, DocumentId, DocumentKind, ElementRecord, ElementRecordKind, ShapeForm,
+};
+
+/// What a document is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DocumentTag {
+    /// A page.
+    Page,
+    /// A database.
+    Database,
+    /// A whiteboard.
+    Whiteboard,
+}
+
+impl From<DocumentKind> for DocumentTag {
+    fn from(kind: DocumentKind) -> Self {
+        match kind {
+            DocumentKind::Page => Self::Page,
+            DocumentKind::Database => Self::Database,
+            DocumentKind::Whiteboard => Self::Whiteboard,
+        }
+    }
+}
+
+/// One document of the workspace's tree, as the sidebar lists it.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct TreeEntry {
+    /// Its id.
+    pub id: String,
+    /// Its parent's id, `None` at the top level.
+    pub parent: Option<String>,
+    /// How deep it is: 0 at the top level.
+    pub depth: u32,
+    /// What it is.
+    pub kind: DocumentTag,
+    /// Its title, as typed (may be empty: show "Untitled").
+    pub title: String,
+}
+
+/// A whiteboard of the workspace, for a list of boards.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct BoardSummary {
+    /// Its document id.
+    pub id: String,
+    /// Its title.
+    pub title: String,
+}
+
+/// What opening a board found.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct BoardReport {
+    /// Its id.
+    pub id: String,
+    /// Its title.
+    pub title: String,
+    /// Elements on it (arrows included).
+    pub element_count: u64,
+    /// Strokes on it.
+    pub stroke_count: u64,
+    /// The time to open the board in the core (reading its tiles), in
+    /// milliseconds.
+    pub open_ms: f64,
+    /// The rectangle holding everything, empty for an empty board.
+    pub content_bounds: Vec<f32>,
+}
+
+/// What an element is, for the app to pick how to draw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ElementTag {
+    /// A sub-document's card.
+    Document,
+    /// A link to a document.
+    Link,
+    /// A shape with text (a sticky note is a filled yellow square).
+    Shape,
+    /// Free text.
+    Text,
+    /// A titled frame under other elements.
+    Section,
+    /// An arrow or a line.
+    Connector,
+    /// A table of text.
+    Table,
+    /// An image.
+    Image,
+    /// A file card.
+    File,
+}
+
+impl From<ElementRecordKind> for ElementTag {
+    fn from(kind: ElementRecordKind) -> Self {
+        match kind {
+            ElementRecordKind::Document => Self::Document,
+            ElementRecordKind::Link => Self::Link,
+            ElementRecordKind::Shape => Self::Shape,
+            ElementRecordKind::Text => Self::Text,
+            ElementRecordKind::Section => Self::Section,
+            ElementRecordKind::Connector => Self::Connector,
+            ElementRecordKind::Table => Self::Table,
+            ElementRecordKind::Image => Self::Image,
+            ElementRecordKind::File => Self::File,
+        }
+    }
+}
+
+/// One element of the board, ready to draw (the core's
+/// `ElementRecord`).
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct BoardElement {
+    /// Its id (also the id of the layer that draws it).
+    pub id: String,
+    /// What covers what (shared with the strokes).
+    pub layer: i64,
+    /// Its kind.
+    pub tag: ElementTag,
+    /// Its frame. For an arrow, the bounds of its path.
+    pub frame: Vec<f32>,
+    /// Its text: a shape's or a free text's, a section's title, a card's
+    /// document title, a file's name, an arrow's label; a table's cells,
+    /// one row a line, cells apart by tabs.
+    pub text: String,
+    /// Its colour, as the index of the board's palette (0 = default, the
+    /// order of the ten option colours).
+    pub color: u8,
+    /// A shape's form, as the index of the core's `ShapeForm::ALL`
+    /// (rectangle, ellipse, diamond, triangle up, triangle down, pill,
+    /// cylinder); 0 otherwise.
+    pub form: u8,
+    /// Whether a shape is tinted inside.
+    pub filled: bool,
+    /// The height of its text's letters, in board units.
+    pub font_size: f32,
+    /// The font: 0 sans, 1 serif, 2 mono.
+    pub font: u8,
+    /// An arrow's path, worked out by the core; empty for other kinds.
+    pub path: Vec<f32>,
+    /// An arrowhead at the start.
+    pub start_arrow: bool,
+    /// An arrowhead at the end.
+    pub end_arrow: bool,
+    /// The elements an arrow holds (start, end; empty strings for free
+    /// ends); empty for other kinds.
+    pub held: Vec<String>,
+    /// The document a card or a link shows.
+    pub document: Option<String>,
+}
+
+impl From<ElementRecord> for BoardElement {
+    fn from(record: ElementRecord) -> Self {
+        let text = match &record.table {
+            Some(table) => table
+                .rows()
+                .iter()
+                .map(|row| row.join("\t"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None => record.text,
+        };
+        let arrow = record.arrow.as_ref();
+        Self {
+            id: record.id.0.to_string(),
+            layer: record.layer,
+            tag: record.kind.into(),
+            frame: rect_values(record.frame),
+            text,
+            color: record.color.map_or(0, |color| color as u8),
+            form: record
+                .shape_form
+                .and_then(|form| ShapeForm::ALL.iter().position(|known| *known == form))
+                .unwrap_or(0) as u8,
+            filled: record.filled,
+            font_size: record.font_size,
+            font: record.font.map_or(0, |font| font as u8),
+            path: arrow
+                .map(|arrow| {
+                    arrow
+                        .path
+                        .iter()
+                        .flat_map(|point| [point.x, point.y])
+                        .collect()
+                })
+                .unwrap_or_default(),
+            start_arrow: arrow.is_some_and(|arrow| arrow.start_arrow),
+            end_arrow: arrow.is_some_and(|arrow| arrow.end_arrow),
+            held: arrow
+                .map(|arrow| {
+                    [arrow.start, arrow.end]
+                        .iter()
+                        .map(|end| end.map(|id| id.0.to_string()).unwrap_or_default())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            document: record.document.map(|id: DocumentId| id.0.to_string()),
+        }
+    }
+}
+
+/// A scene of the board.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct SceneInfo {
+    /// Its name.
+    pub name: String,
+    /// What it frames.
+    pub bounds: Vec<f32>,
+}
+
+/// What one change of the drawing did.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ChangeReport {
+    /// Strokes added.
+    pub added: u64,
+    /// Strokes replaced (same id).
+    pub replaced: u64,
+    /// Strokes removed.
+    pub removed: u64,
+    /// The layer of each stroke put, in order: the core picks it for a
+    /// stroke sent "in front".
+    pub layers: Vec<i64>,
+    /// The time to change the board, in microseconds.
+    pub edit_micros: u64,
+    /// The time to save (SQLite, encrypted), in microseconds.
+    pub save_micros: u64,
+}
+
+/// What a drag moves, known before it starts: the app moves the ink live.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MoveCarry {
+    /// The elements that move: those dragged and what their sections hold.
+    pub element_ids: Vec<String>,
+    /// The strokes that move: in a section dragged, or written on an
+    /// element dragged.
+    pub stroke_ids: Vec<String>,
+}
+
+/// What a step of a move did, for the app to redraw.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MoveReport {
+    /// The elements moved and the arrows that follow them, as they are now.
+    pub changed: Vec<BoardElement>,
+    /// The strokes moved with them.
+    pub moved_stroke_ids: Vec<String>,
+    /// The time the core took, in microseconds.
+    pub micros: u64,
+}
+
+/// What can be undone and redone now.
+#[derive(Clone, Copy, Debug, uniffi::Record)]
+pub struct UndoState {
+    /// Whether undo would change something.
+    pub can_undo: bool,
+    /// Whether redo would change something.
+    pub can_redo: bool,
+}
+
+/// `rect` as `[x, y, width, height]`.
+pub(crate) fn rect_values(rect: CanvasRect) -> Vec<f32> {
+    vec![
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ]
+}
