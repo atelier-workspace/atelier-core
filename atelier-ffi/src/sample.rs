@@ -206,6 +206,30 @@ fn fill_welcome_board(board: &mut Whiteboard) {
     if let Some(scene) = board.create_scene(&[section, title, monday, tuesday, note]) {
         board.rename_scene(scene, "This week");
     }
+    add_gesture_notes(board);
+}
+
+/// What the hands do on the iPad, as sticky notes under the rest of the
+/// welcome board (ADR 0093).
+fn add_gesture_notes(board: &mut Whiteboard) {
+    add_text(board, rect(0.0, 540.0, 420.0, 40.0), "How to use it");
+    let gestures = [
+        ("Write anywhere with the Pencil", OptionColor::Yellow),
+        (
+            "One finger moves around, two fingers zoom",
+            OptionColor::Blue,
+        ),
+        ("Tap to select, then drag", OptionColor::Green),
+        (
+            "Long-press the empty board for a lasso",
+            OptionColor::Purple,
+        ),
+        ("Tap with two fingers to undo", OptionColor::Pink),
+    ];
+    for (index, (text, color)) in gestures.into_iter().enumerate() {
+        let note = add_sticky_note(board, index as f32 * 200.0, 600.0, text);
+        board.change_element(note, |element| element.set_color(color));
+    }
 }
 
 /// The project map: a small diagram of four shapes.
@@ -363,6 +387,13 @@ mod tests {
         );
         assert!(welcome.strokes.len() >= 3);
         assert_eq!(welcome.scenes.len(), 1);
+        assert!(
+            welcome
+                .elements
+                .iter()
+                .any(|element| element.text() == Some("Tap with two fingers to undo")),
+            "the board teaches the gestures"
+        );
         welcome.validate().unwrap();
 
         let diamond = welcome
