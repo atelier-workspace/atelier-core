@@ -128,8 +128,9 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 22: the Loro copies of databases and rows, merged by property, view
 ///   and value;
 /// - 23: `crdt_snapshots.writer_draw`: the number a copy's writer peer id
-///   is drawn with on this device.
-pub const SCHEMA_VERSION: u32 = 23;
+///   is drawn with on this device;
+/// - 24: strokes format 2: what an inking engine computes (ADR 0093).
+pub const SCHEMA_VERSION: u32 = 24;
 
 /// The start of the `meta` rows saying when a device of the workspace was
 /// last connected to this one: `seen/<its id in hexadecimal>`, holding
@@ -2352,9 +2353,13 @@ mod tests {
             id: ElementId::new(),
             layer: 0,
             tool: StrokeTool::Pen,
-            color: crate::database::OptionColor::Blue,
+            color: crate::StrokeColor::Named(crate::database::OptionColor::Blue),
             width: 40,
-            started_at: 1_800_000_000_000,
+            started_at: 1_800_000_000_000.0 / 1000.0,
+            transform: None,
+            mask: None,
+            random_seed: 0,
+            engine: None,
             points: vec![
                 StrokePoint::new(crate::CanvasPoint::new(x, 0.0), 0),
                 StrokePoint::new(crate::CanvasPoint::new(x + 5.5, 3.0), 9),

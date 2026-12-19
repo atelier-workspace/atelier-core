@@ -36,8 +36,10 @@ pub use element::{
 };
 pub use geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, GRID_STEP};
 pub use outline::{ShapeOutline, arrowhead, path_middle};
+pub(crate) use strokes::saved::StrokeV1;
 pub use strokes::{
-    PenTilt, Stroke, StrokePoint, StrokeTool, Strokes, TILE_SIZE, Tile, TileId,
+    BrushPoint, EngineState, FULL_PRESSURE_FORCE, INKING_ENGINE_EDGE, MaskStep, PenTilt, Stroke,
+    StrokeColor, StrokePoint, StrokeTool, StrokeTransform, Strokes, TILE_SIZE, Tile, TileId,
     UNITS_PER_CANVAS_UNIT,
 };
 

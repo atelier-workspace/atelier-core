@@ -499,6 +499,19 @@ impl Whiteboard {
         id
     }
 
+    /// Puts `stroke` on the board as it is, its layer included: replaces
+    /// the stroke of the same id if there is one, adds it otherwise. What
+    /// an app with its own inking engine does when the engine changed or
+    /// cut a stroke (moved by the lasso, cut by the eraser, brought back by
+    /// undo). Returns whether a stroke was replaced. A stroke without
+    /// points is not added, and takes out the one it replaces.
+    pub fn put_stroke(&mut self, stroke: Stroke) -> bool {
+        let id = stroke.id;
+        let replaced = !self.strokes.take(|kept| kept.id == id).is_empty();
+        self.strokes.insert(stroke);
+        replaced
+    }
+
     /// Changes the element `id` with `change`, and returns what it returns.
     /// `None` if the board has no such element (a stroke is none).
     pub fn change_element<R>(
@@ -669,7 +682,9 @@ impl Whiteboard {
                 element.set_color(color);
             }
         }
-        self.strokes.change(ids, |stroke| stroke.color = color);
+        self.strokes.change(ids, |stroke| {
+            stroke.color = super::StrokeColor::Named(color)
+        });
     }
 
     /// Changes a table with `change` (add a row, remove a column…), its
@@ -931,9 +946,13 @@ mod tests {
             id: ElementId::new(),
             layer: 0,
             tool: StrokeTool::Pen,
-            color: OptionColor::Default,
+            color: crate::StrokeColor::Named(OptionColor::Default),
             width: 32,
-            started_at: 0,
+            started_at: 0.0 / 1000.0,
+            transform: None,
+            mask: None,
+            random_seed: 0,
+            engine: None,
             points: vec![
                 StrokePoint::new(CanvasPoint::new(x, y), 0),
                 StrokePoint::new(CanvasPoint::new(x + 10.0, y), 8),
@@ -994,6 +1013,29 @@ mod tests {
         let large = add_section(&mut board, rect(0.0, 0.0, 500.0, 500.0));
         board.reorder(&[large], LayerMove::ToFront);
         assert_eq!(order(&board), [large, small, square]);
+    }
+
+    #[test]
+    fn put_stroke_replaces_by_id_and_keeps_the_layer_given() {
+        let mut board = Whiteboard::new("Board");
+        let id = add_stroke(&mut board, 10.0, 10.0);
+        let mut moved = board.strokes.get(id).unwrap().as_ref().clone();
+        moved.transform = Some(crate::whiteboard::StrokeTransform {
+            matrix: [1.0, 0.0, 0.0, 1.0, 3000.0, 0.0],
+        });
+        moved.layer = 42;
+        assert!(board.put_stroke(moved));
+        assert_eq!(board.strokes.len(), 1);
+        let kept = board.strokes.get(id).unwrap();
+        assert_eq!(kept.layer, 42);
+        assert!(
+            board.strokes.is_valid(),
+            "it moved to the tile it is drawn in"
+        );
+        let mut piece = kept.as_ref().clone();
+        piece.id = ElementId::new();
+        assert!(!board.put_stroke(piece));
+        assert_eq!(board.strokes.len(), 2);
     }
 
     #[test]

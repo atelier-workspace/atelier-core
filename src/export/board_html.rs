@@ -10,7 +10,7 @@ use crate::database::OptionColor;
 use crate::text_table::TextTable;
 use crate::whiteboard::{
     CanvasPoint, CanvasRect, CanvasSize, Drawn, ElementKind, SECTION_TITLE_HEIGHT, Stroke,
-    StrokeTool, Whiteboard, WhiteboardElement, arrowhead, path_middle,
+    StrokeColor, StrokeTool, Whiteboard, WhiteboardElement, arrowhead, path_middle,
 };
 
 use super::FileLinks;
@@ -185,19 +185,43 @@ fn element(whiteboard: &Whiteboard, element: &WhiteboardElement, links: &FileLin
 
 /// A line drawn by hand.
 fn stroke(stroke: &Stroke) -> String {
-    let mut path: Vec<CanvasPoint> = stroke.points.iter().map(|point| point.place()).collect();
+    let mut path: Vec<CanvasPoint> = stroke
+        .points
+        .iter()
+        .map(|point| stroke.drawn_place(*point))
+        .collect();
     if let [only] = path[..] {
         // A dot: a line that goes nowhere shows its round ends.
         path.push(only);
     }
-    let opacity = match stroke.tool {
-        StrokeTool::Pen => "1",
-        StrokeTool::Highlighter => HIGHLIGHTER_OPACITY,
+    // Inks this export can't draw are drawn as a pen; a highlighter shows
+    // what is under it.
+    let opacity = match stroke.tool.drawn_as() {
+        StrokeTool::Highlighter | StrokeTool::Watercolor => HIGHLIGHTER_OPACITY,
+        _ => "1",
+    };
+    let color = match stroke.color {
+        StrokeColor::Named(named) => line_color(named).to_string(),
+        StrokeColor::Rgba {
+            red,
+            green,
+            blue,
+            alpha,
+        } => {
+            let byte = |component: f64| (component.clamp(0.0, 1.0) * 255.0).round() as u8;
+            format!(
+                "#{:02x}{:02x}{:02x}{:02x}",
+                byte(red),
+                byte(green),
+                byte(blue),
+                byte(alpha)
+            )
+        }
     };
     format!(
         "<polyline points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-opacity=\"{opacity}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n",
         points(&path),
-        line_color(stroke.color),
+        color,
         number(stroke.canvas_width()),
     )
 }

@@ -97,8 +97,13 @@ pub const PAGE_FORMAT_VERSION: u16 = 18;
 pub const WHITEBOARD_FORMAT_VERSION: u16 = 3;
 
 /// The version written in front of every saved tile of strokes (ADR 0068).
-/// Raised whenever the saved shape of a stroke changes.
-pub const STROKES_FORMAT_VERSION: u16 = 1;
+/// Raised whenever the saved shape of a stroke changes. Version 2 (the
+/// PencilKit spike): inks, free colours, brushes, transform, mask, columns.
+pub const STROKES_FORMAT_VERSION: u16 = 2;
+
+/// The first strokes format (ADR 0068), still read: today's strokes hold
+/// everything it held.
+const STROKES_FORMAT_VERSION_1: u16 = 1;
 
 /// The version written in front of every page's saved property values.
 pub const PROPERTY_VALUES_FORMAT_VERSION: u16 = 3;
@@ -294,6 +299,10 @@ pub fn decode_strokes(bytes: &[u8]) -> Result<Vec<Stroke>, PageFormatError> {
         .ok_or(PageFormatError::TooShort)?;
     match u16::from_le_bytes(*version) {
         STROKES_FORMAT_VERSION => decode_all(strokes),
+        STROKES_FORMAT_VERSION_1 => {
+            let old: Vec<crate::whiteboard::StrokeV1> = decode_all(strokes)?;
+            Ok(old.into_iter().map(Stroke::from).collect())
+        }
         unknown => Err(PageFormatError::UnknownVersion(unknown)),
     }
 }
@@ -736,24 +745,30 @@ mod tests {
     /// A stroke of two points with fixed ids, with everything a tablet
     /// gives.
     fn known_stroke() -> Stroke {
-        let point = |x, y, time| StrokePoint {
+        let point = |x: f32, y: f32, time: f32| StrokePoint {
             x,
             y,
             time,
-            pressure: Some(300),
+            force: Some(19),
             tilt: Some(PenTilt {
-                altitude: 60,
-                azimuth: 45,
+                altitude: 43690,
+                azimuth: 40959,
             }),
+            brush: None,
         };
         Stroke {
             id: ElementId(Uuid::from_u128(12)),
             layer: 3,
             tool: StrokeTool::Highlighter,
-            color: crate::database::OptionColor::Yellow,
+            color: crate::StrokeColor::Named(crate::database::OptionColor::Yellow),
             width: 200,
-            started_at: 1000,
-            points: vec![point(160, -32, 0), point(161, -30, 8)],
+            // 1000 ms after 1970, counted from 2001.
+            started_at: 1.0 - 978_307_200.0,
+            transform: None,
+            mask: None,
+            random_seed: 0,
+            engine: None,
+            points: vec![point(10.0, -2.0, 0.0), point(10.0625, -1.875, 0.008)],
         }
     }
 
@@ -821,8 +836,8 @@ mod tests {
     fn strokes_saved_then_read_back_are_identical() {
         let mut dot = known_stroke();
         dot.points.truncate(1);
-        dot.points[0].pressure = None;
-        dot.points[0].x = i32::MIN;
+        dot.points[0].force = None;
+        dot.points[0].x = -100_000_000.0;
         let strokes = [Arc::new(known_stroke()), Arc::new(dot)];
         let read = decode_strokes(&encode_strokes(&strokes)).unwrap();
         assert_eq!(
@@ -836,13 +851,162 @@ mod tests {
         assert!(decode_strokes(&cut).is_err());
     }
 
-    #[test]
-    fn the_saved_bytes_of_a_known_stroke_never_change() {
-        let hex: String = encode_strokes(&[Arc::new(known_stroke())])
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
+    /// A stroke as the iPad's inking engine draws it: every field set,
+    /// values that change from point to point as a hand's do.
+    fn engine_stroke(point_count: usize, finger: bool) -> Stroke {
+        use crate::whiteboard::{BrushPoint, EngineState, MaskStep, StrokeTransform};
+        let points = (0..point_count)
+            .map(|index| {
+                let step = index as f32;
+                StrokePoint {
+                    x: 312.418_3 + step * 2.731_9 + (step * 0.7).sin() * 3.1,
+                    y: 901.775_1 + (step * 0.31).cos() * 14.2,
+                    time: step * 0.011_7,
+                    force: Some(if finger {
+                        1000
+                    } else {
+                        1200 + (index as u32 * 37) % 900
+                    }),
+                    tilt: Some(PenTilt {
+                        altitude: if finger {
+                            65535
+                        } else {
+                            40000 + (index as u16 * 11) % 300
+                        },
+                        azimuth: if finger {
+                            32767
+                        } else {
+                            51000 + (index as u16 * 7) % 200
+                        },
+                    }),
+                    brush: Some(BrushPoint {
+                        width: 3.25 + (step * 0.2).sin() * 0.8,
+                        aspect: 1000,
+                        opacity: 32767,
+                        secondary_scale: 1.0,
+                        threshold: 0,
+                        lateral_jitter: 0,
+                    }),
+                }
+            })
             .collect();
-        assert_eq!(hex, KNOWN_STROKE_BYTES);
+        Stroke {
+            id: ElementId(Uuid::from_u128(77)),
+            layer: 9,
+            tool: StrokeTool::Other("com.example.ink.brand-new".to_string()),
+            color: crate::StrokeColor::Rgba {
+                red: 0.123_4,
+                green: 0.509,
+                blue: 0.929_8,
+                alpha: 0.75,
+            },
+            width: 65,
+            started_at: 1_800_000_000.123_456,
+            points,
+            transform: Some(StrokeTransform {
+                matrix: [1.0, 0.0, 0.0, 1.0, 40.123_456_789, -12.5],
+            }),
+            mask: Some(vec![
+                MaskStep::Move([203.49, 7.25]),
+                MaskStep::Line([203.49, 13.25]),
+                MaskStep::Cubic([1.0, 2.0], [3.0, 4.0], [158.25, 4.78]),
+                MaskStep::Close,
+            ]),
+            random_seed: 0xdead_beef,
+            engine: Some(EngineState {
+                path_id: Some(Uuid::from_u128(78)),
+                render_group: None,
+                grain_offset: Some([0.25, 1.5]),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_stroke_of_the_inking_engine_reads_back_bit_for_bit() {
+        let stroke = engine_stroke(60, false);
+        let read = decode_strokes(&encode_strokes(&[Arc::new(stroke.clone())])).unwrap();
+        assert_eq!(read, std::slice::from_ref(&stroke));
+        // Bit for bit, not only equal as floats.
+        for (before, after) in stroke.points.iter().zip(&read[0].points) {
+            assert_eq!(before.x.to_bits(), after.x.to_bits());
+            assert_eq!(before.time.to_bits(), after.time.to_bits());
+        }
+        assert_eq!(read[0].tool.engine_name(), "com.example.ink.brand-new");
+        assert_eq!(read[0].tool.drawn_as(), StrokeTool::Pen);
+    }
+
+    /// Prints the saved size per point of strokes of each kind, for the
+    /// spike's report (`cargo test saved_size -- --nocapture`).
+    #[test]
+    fn saved_size_per_point() {
+        let per_point = |stroke: &Stroke, empty: &Stroke| {
+            let bytes = encode_strokes(&[Arc::new(stroke.clone())]).len();
+            let header = encode_strokes(&[Arc::new(empty.clone())]).len();
+            (
+                bytes,
+                (bytes - header) as f64 / (stroke.points.len() - 1) as f64,
+            )
+        };
+        for (name, stroke) in [
+            ("engine, pencil", engine_stroke(200, false)),
+            ("engine, finger", engine_stroke(200, true)),
+        ] {
+            let mut one = stroke.clone();
+            one.points.truncate(1);
+            let (total, point) = per_point(&stroke, &one);
+            println!("{name}: {total} bytes for 200 points, {point:.2} bytes per point");
+        }
+        // The same line without brush: what a desktop stroke holds today.
+        let mut desktop = engine_stroke(200, false);
+        for point in &mut desktop.points {
+            point.brush = None;
+        }
+        let mut one = desktop.clone();
+        one.points.truncate(1);
+        let (total, point) = per_point(&desktop, &one);
+        println!("no brush, pressure and tilt: {total} bytes, {point:.2} bytes per point");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_stroke_reads_back_identical(
+            values in proptest::collection::vec(
+                (-1e6f32..1e6, -1e6f32..1e6, 0f32..100.0, proptest::option::of(0u32..60_000),
+                 proptest::option::of((proptest::prelude::any::<u16>(), proptest::prelude::any::<u16>())),
+                 proptest::option::of((0.01f32..200.0, 0u32..100_000, proptest::prelude::any::<u16>(), 0f64..10.0,
+                                       proptest::prelude::any::<u16>(), 0u32..60))),
+                1..40),
+        ) {
+            use crate::whiteboard::BrushPoint;
+            let mut stroke = engine_stroke(1, false);
+            // Brushes all or none, as the inking engine gives them.
+            let with_brush = values[0].5.is_some();
+            stroke.points = values.iter().map(|(x, y, time, force, tilt, brush)| StrokePoint {
+                x: *x, y: *y, time: *time, force: *force,
+                tilt: tilt.map(|(altitude, azimuth)| PenTilt { altitude, azimuth }),
+                brush: if with_brush {
+                    let (width, aspect, opacity, secondary_scale, threshold, lateral_jitter) =
+                        brush.unwrap_or((1.0, 1000, 32767, 1.0, 0, 0));
+                    Some(BrushPoint { width, aspect, opacity, secondary_scale, threshold, lateral_jitter })
+                } else { None },
+            }).collect();
+            let read = decode_strokes(&encode_strokes(&[Arc::new(stroke.clone())])).unwrap();
+            proptest::prop_assert_eq!(read, vec![stroke]);
+        }
+    }
+
+    #[test]
+    fn strokes_of_format_1_read_as_todays() {
+        let bytes: Vec<u8> = (0..KNOWN_STROKE_BYTES.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&KNOWN_STROKE_BYTES[index..index + 2], 16).unwrap())
+            .collect();
+        let read = decode_strokes(&bytes).unwrap();
+        // Pressure 300 of 65535, altitude 60° and azimuth 45° from the right.
+        assert_eq!(read, [known_stroke()]);
+        // Written again, they take today's format and read back the same.
+        let again = decode_strokes(&encode_strokes(&[Arc::new(read[0].clone())])).unwrap();
+        assert_eq!(again, read);
     }
 
     const KNOWN_STROKE_BYTES: &str = concat!(

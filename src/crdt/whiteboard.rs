@@ -36,7 +36,10 @@ const BOARD_FIELDS: &str = "fields";
 /// The version written in front of every element value.
 const ELEMENT_VALUE_FORMAT_VERSION: u16 = 1;
 /// The version written in front of every stroke value.
-const STROKE_VALUE_FORMAT_VERSION: u16 = 1;
+const STROKE_VALUE_FORMAT_VERSION: u16 = 2;
+/// The stroke values of strokes format 1 (ADR 0068), still read: a copy
+/// written by Atelier 0.1.0, or by a peer that hasn't upgraded, holds them.
+const STROKE_VALUE_FORMAT_VERSION_1: u16 = 1;
 /// The version written in front of the board's own fields.
 const BOARD_FIELDS_FORMAT_VERSION: u16 = 1;
 
@@ -158,7 +161,7 @@ impl WhiteboardCrdt {
             let loro::LoroValue::Binary(bytes) = value else {
                 return Err(CrdtError::Damaged(format!("the stroke {key} has no value")));
             };
-            let stroke: Stroke = decode_versioned(bytes, STROKE_VALUE_FORMAT_VERSION)?;
+            let stroke = decode_stroke_value(bytes)?;
             if key_of(stroke.id) != *key {
                 return Err(CrdtError::Damaged(format!(
                     "the value of {key} is another stroke's"
@@ -317,6 +320,17 @@ fn encode_board_fields(board: &Whiteboard) -> Vec<u8> {
         ..board.clone()
     };
     encode_versioned(BOARD_FIELDS_FORMAT_VERSION, &fields)
+}
+
+/// A stroke's value in a copy: today's format, or format 1, read as a
+/// stroke of today (ADR 0093).
+fn decode_stroke_value(bytes: &[u8]) -> Result<Stroke, CrdtError> {
+    if bytes.starts_with(&STROKE_VALUE_FORMAT_VERSION_1.to_le_bytes()) {
+        let old: crate::whiteboard::StrokeV1 =
+            decode_versioned(bytes, STROKE_VALUE_FORMAT_VERSION_1)?;
+        return Ok(Stroke::from(old));
+    }
+    decode_versioned(bytes, STROKE_VALUE_FORMAT_VERSION)
 }
 
 #[cfg(test)]

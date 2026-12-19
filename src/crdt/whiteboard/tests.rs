@@ -39,9 +39,13 @@ fn stroke_through(places: &[(f32, f32)]) -> Stroke {
         id: ElementId::new(),
         layer: 0,
         tool: StrokeTool::Pen,
-        color: OptionColor::Default,
+        color: crate::StrokeColor::Named(OptionColor::Default),
         width: 48,
-        started_at: 1_800_000_000_000,
+        started_at: 1_800_000_000_000.0 / 1000.0,
+        transform: None,
+        mask: None,
+        random_seed: 0,
+        engine: None,
         points: places
             .iter()
             .zip(0u32..)
@@ -360,4 +364,45 @@ proptest! {
             prop_assert_eq!(crdt.read_whiteboard(), Ok(as_read_back(&board)));
         }
     }
+}
+
+/// A stroke's value as Atelier 0.1.0 wrote it in a copy (strokes format 1):
+/// a highlighter of two points, with pressure and tilt.
+const STROKE_VALUE_OF_FORMAT_1: &str = concat!(
+    "0100",                               // stroke value format 1
+    "100000000000000000000000000000000c", // id (16 bytes)
+    "06",                                 // layer 3
+    "01",                                 // highlighter
+    "04",                                 // yellow
+    "c801",                               // 200 sixteenths wide
+    "e807",                               // started at 1000 ms
+    "02",                                 // two points
+    "c0023f0001ac02013c2d",               // 160 right, 32 up, at 0 ms
+    "02040801ac02013c2d",                 // 1 right, 2 down, 8 ms later
+);
+
+#[test]
+fn a_stroke_value_of_format_1_reads_as_a_stroke_of_today() {
+    let bytes: Vec<u8> = (0..STROKE_VALUE_OF_FORMAT_1.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&STROKE_VALUE_OF_FORMAT_1[index..index + 2], 16).unwrap())
+        .collect();
+    let stroke = decode_stroke_value(&bytes).unwrap();
+    assert_eq!(stroke.id, ElementId(uuid::Uuid::from_u128(12)));
+    assert_eq!(stroke.tool, StrokeTool::Highlighter);
+    assert_eq!(
+        stroke.color,
+        crate::whiteboard::StrokeColor::Named(OptionColor::Yellow)
+    );
+    let places: Vec<CanvasPoint> = stroke.points.iter().map(|point| point.place()).collect();
+    assert_eq!(
+        places,
+        [
+            CanvasPoint::new(10.0, -2.0),
+            CanvasPoint::new(10.0625, -1.875)
+        ]
+    );
+    // Written again, it takes today's version.
+    let again = encode_versioned(STROKE_VALUE_FORMAT_VERSION, &stroke);
+    assert_eq!(decode_stroke_value(&again).unwrap(), stroke);
 }

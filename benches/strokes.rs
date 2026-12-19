@@ -27,9 +27,13 @@ fn stroke(number: usize) -> Stroke {
         id: ElementId::new(),
         layer: 0,
         tool: StrokeTool::Pen,
-        color: OptionColor::Default,
+        color: atelier_core::StrokeColor::Named(OptionColor::Default),
         width: 32,
-        started_at: number as u64 * 600,
+        started_at: number as f64 * 0.6,
+        transform: None,
+        mask: None,
+        random_seed: 0,
+        engine: None,
         points: (0..POINTS_PER_STROKE)
             .map(|index| {
                 let along = index as f32 / 2.0;

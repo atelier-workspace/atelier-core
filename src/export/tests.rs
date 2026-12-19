@@ -1224,9 +1224,13 @@ fn a_boards_elements_are_exported_with_their_text_and_their_drawing() {
             id: ElementId::new(),
             layer: 0,
             tool: StrokeTool::Pen,
-            color: crate::database::OptionColor::Default,
+            color: crate::StrokeColor::Named(crate::database::OptionColor::Default),
             width: 32,
-            started_at: 0,
+            started_at: 0.0 / 1000.0,
+            transform: None,
+            mask: None,
+            random_seed: 0,
+            engine: None,
             points: vec![StrokePoint::new(CanvasPoint::new(5.0, 400.0), 0)],
         });
     });
