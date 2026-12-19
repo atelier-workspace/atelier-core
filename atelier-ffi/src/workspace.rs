@@ -16,16 +16,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use atelier_core::{
-    CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, DocumentId, DocumentKind, ElementId,
-    OpenedFolder, PageCaret, Whiteboard, Workspace, open_workspace_folder,
+    BlockFont, BoardText, BoardTextSize, CanvasOffset, CanvasPoint, CanvasRect, CanvasSize,
+    Connector, ConnectorEnd, ConnectorRoute, DOCUMENT_CARD_SIZE, DocumentCard, DocumentId,
+    DocumentKind, ElementId, ElementKind, OpenedFolder, OptionColor, PageCaret, SHAPE_SIZE, Shape,
+    ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement, Workspace, open_workspace_folder,
 };
 use uuid::Uuid;
 
 use crate::FfiError;
 use crate::core_thread::{CoreState, CoreThread};
 use crate::records::{
-    BoardElement, BoardReport, BoardSummary, ChangeReport, MoveCarry, MoveReport, SceneInfo,
-    TreeEntry, UndoState, rect_values,
+    BoardElement, BoardReport, BoardSummary, ChangeReport, MoveCarry, MoveReport, NewElement,
+    NewElementKind, SceneInfo, TreeEntry, UndoState, option_color, rect_values,
 };
 use crate::sample::fill_sample_workspace;
 use crate::stroke_bytes::{FRONT_LAYER, read_strokes, write_strokes};
@@ -370,6 +372,106 @@ impl AtelierWorkspace {
         self.with_board(move |_, board| id_strings(&board.elements_touching(area)))
     }
 
+    /// Adds an element, or a new document and its card, centred on a
+    /// board point and in front of everything, as one undo step, and
+    /// saves. Returns it as drawn.
+    pub fn add_element(&self, new: NewElement) -> Result<BoardElement, FfiError> {
+        let linked = if new.document_id.is_empty() {
+            None
+        } else {
+            Some(DocumentId(parse_id(&new.document_id)?))
+        };
+        if new.kind == NewElementKind::Link && linked.is_none() {
+            return Err(FfiError::Unsupported {
+                message: "a link card needs a document".to_string(),
+            });
+        }
+        self.core.run(move |state| {
+            let board_id = state.board_id.ok_or_else(board_gone)?;
+            state.workspace.start_whiteboard_undo_step(board_id);
+            let id = add_new_element(&mut state.workspace, board_id, &new, linked)?;
+            state.workspace.save_changes()?;
+            drawn_element(&state.workspace, board_id, id)
+        })?
+    }
+
+    /// Joins the elements `from` and `to` with an arrow (curved, an
+    /// arrowhead at `to`), as one undo step, and saves. Returns the arrow.
+    pub fn connect(&self, from: String, to: String) -> Result<BoardElement, FfiError> {
+        let from = ElementId(parse_id(&from)?);
+        let to = ElementId(parse_id(&to)?);
+        self.core.run(move |state| {
+            let board_id = state.board_id.ok_or_else(board_gone)?;
+            state.workspace.start_whiteboard_undo_step(board_id);
+            let held = |element| ConnectorEnd::Attached {
+                element,
+                side: None,
+            };
+            let id = state
+                .workspace
+                .edit_whiteboard(board_id, |board| {
+                    if board.element(from).is_none() || board.element(to).is_none() {
+                        return None;
+                    }
+                    Some(board.add_element(WhiteboardElement::new(
+                        ElementKind::Connector(Connector::new(
+                            held(from),
+                            held(to),
+                            ConnectorRoute::Curved,
+                            true,
+                        )),
+                        CanvasRect::default(),
+                    )))
+                })
+                .ok_or_else(board_gone)?
+                .ok_or_else(|| FfiError::Unsupported {
+                    message: "an arrow joins two elements of the board".to_string(),
+                })?;
+            state.workspace.save_changes()?;
+            drawn_element(&state.workspace, board_id, id)
+        })?
+    }
+
+    /// Sets the text of the element `id` (a shape's or a free text's text,
+    /// a section's title, an arrow's label: titles and labels stay on one
+    /// line) as one undo step, and saves. Returns the element as drawn, or
+    /// `None` if it holds no text of its own (a card shows its document's
+    /// title).
+    pub fn set_text(&self, id: String, text: String) -> Result<Option<BoardElement>, FfiError> {
+        let id = ElementId(parse_id(&id)?);
+        self.core.run(move |state| {
+            let board_id = state.board_id.ok_or_else(board_gone)?;
+            state.workspace.start_whiteboard_undo_step(board_id);
+            let changed = state
+                .workspace
+                .edit_whiteboard(board_id, |board| {
+                    board
+                        .change_element(id, |element| element.set_text(&text))
+                        .unwrap_or(false)
+                })
+                .ok_or_else(board_gone)?;
+            if !changed {
+                return Ok(None);
+            }
+            state.workspace.save_changes()?;
+            drawn_element(&state.workspace, board_id, id).map(Some)
+        })?
+    }
+
+    /// Takes the elements and strokes `ids` off the board, as one undo
+    /// step, and saves: an arrow they held stays, its end free where it
+    /// was; a sub-document's card sends its document to the Bin; a link
+    /// leaves its document alone.
+    pub fn remove(&self, ids: Vec<String>) -> Result<(), FfiError> {
+        let ids = parse_ids(&ids)?;
+        self.core.run(move |state| {
+            let board_id = state.board_id.ok_or_else(board_gone)?;
+            state.workspace.start_whiteboard_undo_step(board_id);
+            state.workspace.remove_from_whiteboard(board_id, &ids);
+            state.workspace.save_changes().map_err(FfiError::from)
+        })?
+    }
+
     /// Undoes the latest step, ink and elements alike, and saves. Returns
     /// whether something was undone: the app then reads the elements and
     /// strokes again.
@@ -441,6 +543,103 @@ impl AtelierWorkspace {
             Ok(read(workspace, board))
         })?
     }
+}
+
+/// The side of a new sticky note, in board units.
+const STICKY_NOTE_SIDE: f32 = 180.0;
+
+/// Adds the element `new` asks for to the board `board_id` (a document
+/// kind makes the document and its card), and returns its id.
+fn add_new_element(
+    workspace: &mut Workspace,
+    board_id: DocumentId,
+    new: &NewElement,
+    linked: Option<DocumentId>,
+) -> Result<ElementId, FfiError> {
+    let default_size = match new.kind {
+        NewElementKind::Shape => SHAPE_SIZE,
+        NewElementKind::StickyNote => CanvasSize::new(STICKY_NOTE_SIDE, STICKY_NOTE_SIDE),
+        NewElementKind::Text => TEXT_SIZE,
+        _ => DOCUMENT_CARD_SIZE,
+    };
+    let takes_a_size = matches!(
+        new.kind,
+        NewElementKind::Shape | NewElementKind::StickyNote | NewElementKind::Text
+    );
+    let size = if takes_a_size && new.width > 0.0 && new.height > 0.0 {
+        CanvasSize::new(new.width, new.height)
+    } else {
+        default_size
+    };
+    let origin = CanvasPoint::new(
+        new.centre_x - size.width / 2.0,
+        new.centre_y - size.height / 2.0,
+    );
+    let color = option_color(new.color);
+    let document_kind = match new.kind {
+        NewElementKind::Page => Some(DocumentKind::Page),
+        NewElementKind::Database => Some(DocumentKind::Database),
+        NewElementKind::Whiteboard => Some(DocumentKind::Whiteboard),
+        _ => None,
+    };
+    if let Some(kind) = document_kind {
+        let document = workspace
+            .create_on_whiteboard(board_id, kind, new.text.clone(), origin)
+            .ok_or_else(board_gone)?;
+        let board = workspace.whiteboard(board_id).ok_or_else(board_gone)?;
+        let card = board.card_of(document).ok_or_else(board_gone)?;
+        return Ok(board.elements[card].id);
+    }
+    let kind = match new.kind {
+        NewElementKind::StickyNote => {
+            let mut note = Shape::new(ShapeForm::Rectangle);
+            note.color = if color == OptionColor::Default {
+                OptionColor::Yellow
+            } else {
+                color
+            };
+            note.text = new.text.clone();
+            ElementKind::Shape(note)
+        }
+        NewElementKind::Text => ElementKind::Text(BoardText {
+            text: new.text.clone(),
+            size: BoardTextSize::Medium,
+            color,
+            font: BlockFont::Sans,
+        }),
+        NewElementKind::Link => {
+            ElementKind::Link(DocumentCard::new(linked.ok_or_else(board_gone)?))
+        }
+        _ => {
+            let form = ShapeForm::ALL
+                .get(usize::from(new.form))
+                .copied()
+                .unwrap_or(ShapeForm::Rectangle);
+            let mut shape = Shape::new(form);
+            shape.color = color;
+            shape.text = new.text.clone();
+            ElementKind::Shape(shape)
+        }
+    };
+    let frame = CanvasRect::new(origin, size);
+    workspace
+        .edit_whiteboard(board_id, |board| {
+            board.add_element(WhiteboardElement::new(kind, frame))
+        })
+        .ok_or_else(board_gone)
+}
+
+/// The element `id` of the board `board_id`, as drawn.
+fn drawn_element(
+    workspace: &Workspace,
+    board_id: DocumentId,
+    id: ElementId,
+) -> Result<BoardElement, FfiError> {
+    let board = workspace.whiteboard(board_id).ok_or_else(board_gone)?;
+    board
+        .element_record(id, |document| title_of(workspace, document))
+        .map(BoardElement::from)
+        .ok_or_else(board_gone)
 }
 
 /// Opens (or makes) the workspace in `folder`, on the core thread.

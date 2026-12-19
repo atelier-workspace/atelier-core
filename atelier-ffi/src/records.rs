@@ -270,3 +270,86 @@ pub(crate) fn rect_values(rect: CanvasRect) -> Vec<f32> {
         rect.size.height,
     ]
 }
+
+/// What kind of element the app asks to add.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum NewElementKind {
+    /// A shape of `form`, outlined in `color`.
+    Shape,
+    /// A sticky note: a square shape filled with `color` (yellow by
+    /// default).
+    StickyNote,
+    /// Free text.
+    Text,
+    /// A new page, shown as its card.
+    Page,
+    /// A new database, shown as its card.
+    Database,
+    /// A new whiteboard, shown as its card.
+    Whiteboard,
+    /// A link card to the existing document `document_id`.
+    Link,
+}
+
+/// An element the app asks to add, centred on a board point.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct NewElement {
+    /// What to add.
+    pub kind: NewElementKind,
+    /// Where its middle goes, in board units.
+    pub centre_x: f32,
+    /// Where its middle goes, in board units.
+    pub centre_y: f32,
+    /// Its width; 0 takes the kind's default size.
+    pub width: f32,
+    /// Its height; 0 takes the kind's default size.
+    pub height: f32,
+    /// A shape's form, as the index of the core's `ShapeForm::ALL`.
+    pub form: u8,
+    /// Its colour, as the index of the ten option colours.
+    pub color: u8,
+    /// Its text, or a new document's title.
+    pub text: String,
+    /// For a link card: the document it opens (empty otherwise).
+    pub document_id: String,
+}
+
+/// The ten option colours, by their index across the boundary (the order
+/// of `OptionColor`).
+pub const OPTION_COLORS: [atelier_core::OptionColor; 10] = {
+    use atelier_core::OptionColor;
+    [
+        OptionColor::Default,
+        OptionColor::Gray,
+        OptionColor::Brown,
+        OptionColor::Orange,
+        OptionColor::Yellow,
+        OptionColor::Green,
+        OptionColor::Blue,
+        OptionColor::Purple,
+        OptionColor::Pink,
+        OptionColor::Red,
+    ]
+};
+
+/// The colour of `index`; the default colour for an index out of range.
+pub fn option_color(index: u8) -> atelier_core::OptionColor {
+    OPTION_COLORS
+        .get(usize::from(index))
+        .copied()
+        .unwrap_or(atelier_core::OptionColor::Default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colour_indices_are_the_order_of_the_option_colours() {
+        for (index, color) in OPTION_COLORS.iter().enumerate() {
+            assert_eq!(*color as usize, index);
+            assert_eq!(option_color(index as u8), *color);
+        }
+        assert_eq!(option_color(200), atelier_core::OptionColor::Default);
+    }
+}

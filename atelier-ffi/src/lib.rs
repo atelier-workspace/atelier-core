@@ -41,7 +41,7 @@ pub mod workspace;
 pub use error::FfiError;
 pub use records::{
     BoardElement, BoardReport, BoardSummary, ChangeReport, DocumentTag, ElementTag, MoveCarry,
-    MoveReport, SceneInfo, TreeEntry, UndoState,
+    MoveReport, NewElement, NewElementKind, SceneInfo, TreeEntry, UndoState,
 };
 pub use vault::SecretStore;
 pub use workspace::AtelierWorkspace;

@@ -234,3 +234,106 @@ fn a_locked_workspace_says_so() {
         Err(FfiError::Locked)
     ));
 }
+
+#[test]
+fn the_app_adds_joins_retitles_and_removes_elements_each_one_undo_step() {
+    use atelier_ffi::{NewElement, NewElementKind};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let before = workspace.elements().unwrap().len();
+    let new = |kind, x: f32, text: &str, document_id: String| NewElement {
+        kind,
+        centre_x: x,
+        centre_y: 2000.0,
+        width: 0.0,
+        height: 0.0,
+        form: 2,
+        color: 0,
+        text: text.to_string(),
+        document_id,
+    };
+
+    let note = workspace
+        .add_element(new(
+            NewElementKind::StickyNote,
+            0.0,
+            "Buy seeds",
+            String::new(),
+        ))
+        .unwrap();
+    assert_eq!(note.tag, ElementTag::Shape);
+    assert_eq!(
+        note.color,
+        OptionColor::Yellow as u8,
+        "a sticky note is yellow"
+    );
+    assert!(note.filled);
+    assert_eq!(
+        note.frame[0] + note.frame[2] / 2.0,
+        0.0,
+        "centred on the point"
+    );
+    let diamond = workspace
+        .add_element(new(NewElementKind::Shape, 400.0, "Why?", String::new()))
+        .unwrap();
+    assert_eq!(diamond.form, 2);
+    let page = workspace
+        .add_element(new(NewElementKind::Page, 800.0, "Seed list", String::new()))
+        .unwrap();
+    assert_eq!(page.tag, ElementTag::Document);
+    assert_eq!(page.text, "Seed list");
+    let link = workspace
+        .add_element(new(
+            NewElementKind::Link,
+            1200.0,
+            "",
+            page.document.clone().unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(link.tag, ElementTag::Link);
+    assert!(matches!(
+        workspace.add_element(new(NewElementKind::Link, 0.0, "", String::new())),
+        Err(FfiError::Unsupported { .. })
+    ));
+
+    let arrow = workspace
+        .connect(note.id.clone(), diamond.id.clone())
+        .unwrap();
+    assert_eq!(arrow.tag, ElementTag::Connector);
+    assert_eq!(arrow.held, [note.id.clone(), diamond.id.clone()]);
+    let labelled = workspace
+        .set_text(arrow.id.clone(), "then\nask".into())
+        .unwrap();
+    assert_eq!(
+        labelled.unwrap().text,
+        "then ask",
+        "a label stays on one line"
+    );
+    assert!(
+        workspace
+            .set_text(page.id.clone(), "x".into())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(workspace.elements().unwrap().len(), before + 5);
+
+    // Removing the note leaves the arrow, its end free; undo brings the
+    // note back.
+    workspace.remove(vec![note.id.clone()]).unwrap();
+    let after_remove: Vec<String> = workspace
+        .elements()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert!(!after_remove.contains(&note.id) && after_remove.contains(&arrow.id));
+    assert!(workspace.undo().unwrap());
+    assert_eq!(workspace.elements().unwrap().len(), before + 5);
+    // Then each command alone: the label, the arrow, the link…
+    assert!(workspace.undo().unwrap());
+    assert_eq!(
+        element_with_text(&workspace.elements().unwrap(), "").tag,
+        ElementTag::Connector
+    );
+    assert!(workspace.undo().unwrap());
+    assert_eq!(workspace.elements().unwrap().len(), before + 4);
+}
