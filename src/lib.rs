@@ -137,15 +137,16 @@ pub use storage::{
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use text_table::{MAX_TABLE_SIDE, NEW_TABLE_SIZE, TextTable};
 pub use whiteboard::{
-    BoardClip, BoardText, BoardTextSize, BrushPoint, CARD_SPACING, CanvasOffset, CanvasPoint,
-    CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DATABASE_PREVIEW_SIZE,
-    DOCUMENT_CARD_SIZE, DOCUMENT_PREVIEW_SIZE, DocumentCard, DocumentConnection, DocumentDisplay,
-    Drawn, ElementKind, ElementSide, EngineState, FILE_CARD_SIZE, FULL_PRESSURE_FORCE, GRID_STEP,
+    ArrowRecord, BoardClip, BoardText, BoardTextSize, BrushPoint, CARD_SPACING, CanvasOffset,
+    CanvasPoint, CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute,
+    DATABASE_PREVIEW_SIZE, DOCUMENT_CARD_SIZE, DOCUMENT_PREVIEW_SIZE, DocumentCard,
+    DocumentConnection, DocumentDisplay, Drawn, ElementKind, ElementRecord, ElementRecordKind,
+    ElementSide, EngineState, FILE_CARD_SIZE, FULL_PRESSURE_FORCE, GRID_STEP, INK_OVERHANG,
     INKING_ENGINE_EDGE, LayerMove, MIN_ELEMENT_SIZE, MaskStep, NearbyAnchor, PenTilt, ResizeHandle,
     SECTION_SIZE, SECTION_TITLE_HEIGHT, SHAPE_SIZE, Scene, SceneName, Shape, ShapeForm,
     ShapeOutline, Stroke, StrokeColor, StrokePoint, StrokeTool, StrokeTransform, Strokes,
     TABLE_CELL_SIZE, TEXT_SIZE, TILE_SIZE, Tile, TileId, UNITS_PER_CANVAS_UNIT, Whiteboard,
-    WhiteboardElement, WhiteboardError, arrowhead, path_middle,
+    WhiteboardElement, WhiteboardError, arrowhead, path_middle, polygon_contains,
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, CopyDifference, DataSourceState, DocumentInfo,

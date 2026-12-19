@@ -405,7 +405,12 @@ impl Whiteboard {
 
     /// Whether `element` is touched at `point` (see
     /// [`element_at`](Self::element_at)).
-    fn is_touched(&self, element: &WhiteboardElement, point: CanvasPoint, margin: f32) -> bool {
+    pub(super) fn is_touched(
+        &self,
+        element: &WhiteboardElement,
+        point: CanvasPoint,
+        margin: f32,
+    ) -> bool {
         match &element.kind {
             ElementKind::Connector(_) => self.connector_path(element.id).is_some_and(|path| {
                 path.windows(2)

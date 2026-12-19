@@ -568,7 +568,7 @@ impl Strokes {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A stroke through `places`, one point every 10 ms.
