@@ -147,7 +147,7 @@ pub use whiteboard::{
     SceneName, Shape, ShapeForm, ShapeOutline, Stroke, StrokeColor, StrokePoint, StrokeTool,
     StrokeTransform, Strokes, TABLE_CELL_SIZE, TEXT_SIZE, TILE_SIZE, Tile, TileId,
     UNITS_PER_CANVAS_UNIT, Whiteboard, WhiteboardElement, WhiteboardError, arrowhead, path_middle,
-    polygon_contains,
+    polygon_contains, recognise_shape,
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, CopyDifference, DataSourceState, DocumentInfo,

@@ -551,3 +551,68 @@ fn a_new_pill_takes_the_cores_size_for_its_form() {
     assert_eq!(pill.frame[2..], [PILL_SIZE.width, PILL_SIZE.height]);
     assert_eq!(pill.frame[1], 3000.0 - PILL_SIZE.height / 2.0);
 }
+
+#[test]
+fn a_rectangle_drawn_by_hand_becomes_a_shape_in_one_undo_step() {
+    use atelier_ffi::recognise_shape;
+    let (_folder, _path, _secrets, workspace) = sample();
+    // A rectangle drawn round once, 300 by 150, at (2000, 3000).
+    let corners = [
+        (2000.0, 3000.0),
+        (2300.0, 3000.0),
+        (2300.0, 3150.0),
+        (2000.0, 3150.0),
+        (2000.0, 3000.0),
+    ];
+    let mut places = Vec::new();
+    for pair in corners.windows(2) {
+        for step in 0..12 {
+            let t = step as f32 / 12.0;
+            let (from, to): ((f32, f32), (f32, f32)) = (pair[0], pair[1]);
+            places.push((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t));
+        }
+    }
+    let stroke = drawn_stroke(&places);
+    workspace
+        .apply_change(write_strokes([&stroke]), Vec::new())
+        .unwrap();
+    let before = workspace.elements().unwrap().len();
+
+    let flat: Vec<f32> = places.iter().flat_map(|(x, y)| [*x, *y]).collect();
+    let found = recognise_shape(flat).unwrap();
+    assert_eq!(found.form, 0, "a rectangle");
+    assert_eq!(
+        [found.x, found.y, found.width, found.height],
+        [2000.0, 3000.0, 300.0, 150.0]
+    );
+    assert_eq!(recognise_shape(vec![0.0, 0.0, 300.0, 10.0]), None);
+
+    let shape = workspace
+        .replace_stroke_with_shape(
+            stroke.id.0.to_string(),
+            found.form,
+            found.x,
+            found.y,
+            found.width,
+            found.height,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(shape.tag, ElementTag::Shape);
+    assert_eq!(shape.frame, [2000.0, 3000.0, 300.0, 150.0]);
+    assert_eq!(workspace.elements().unwrap().len(), before + 1);
+    let ink_left = workspace.load_strokes().unwrap();
+
+    // Once traded, the stroke is gone: a second trade does nothing.
+    assert!(
+        workspace
+            .replace_stroke_with_shape(stroke.id.0.to_string(), 0, 0.0, 0.0, 10.0, 10.0)
+            .unwrap()
+            .is_none()
+    );
+
+    // One undo brings the stroke back and takes the shape away.
+    assert!(workspace.undo().unwrap());
+    assert_eq!(workspace.elements().unwrap().len(), before);
+    assert!(workspace.load_strokes().unwrap().len() > ink_left.len());
+}

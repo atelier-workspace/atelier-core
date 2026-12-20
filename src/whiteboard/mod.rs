@@ -13,7 +13,8 @@
 //! - `editing`: moving, resizing, ordering, copying, scenes;
 //! - `geometry`: points, sizes and rectangles of the canvas;
 //! - `records`: what a renderer needs to draw the elements (ADR 0093);
-//! - `picking`: what a lasso, a finger or a move takes (ADR 0093).
+//! - `picking`: what a lasso, a finger or a move takes (ADR 0093);
+//! - `recognise`: a shape drawn by hand becoming a real shape (ADR 0093).
 
 mod connector;
 mod editing;
@@ -21,6 +22,7 @@ mod element;
 mod geometry;
 mod outline;
 mod picking;
+mod recognise;
 mod records;
 mod strokes;
 
@@ -41,6 +43,7 @@ pub use element::{
 pub use geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, GRID_STEP};
 pub use outline::{ShapeOutline, arrowhead, path_middle};
 pub use picking::{INK_OVERHANG, INK_SHARE_ON_ELEMENT, polygon_contains};
+pub use recognise::recognise_shape;
 pub use records::{ArrowRecord, ElementRecord, ElementRecordKind};
 pub(crate) use strokes::saved::StrokeV1;
 pub use strokes::{

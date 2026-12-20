@@ -34,6 +34,7 @@ mod core_thread;
 pub mod error;
 pub mod records;
 pub mod sample;
+pub mod shapes;
 pub mod stroke_bytes;
 pub mod vault;
 pub mod workspace;
@@ -43,5 +44,6 @@ pub use records::{
     BoardElement, BoardReport, BoardSummary, ChangeReport, DocumentTag, ElementTag, MoveCarry,
     MoveReport, NewElement, NewElementKind, SceneInfo, Side, TreeEntry, UndoState,
 };
+pub use shapes::{RecognisedShape, recognise_shape};
 pub use vault::SecretStore;
 pub use workspace::AtelierWorkspace;

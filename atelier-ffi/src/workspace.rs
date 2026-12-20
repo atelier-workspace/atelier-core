@@ -539,6 +539,52 @@ impl AtelierWorkspace {
         })?
     }
 
+    /// Trades the stroke `stroke_id` for a shape of the form `form` (the
+    /// index of the core's `ShapeForm::ALL`) in the frame `x`, `y`,
+    /// `width`, `height`, as one undo step, and saves: what a shape drawn
+    /// by hand becomes ([`recognise_shape`](crate::recognise_shape)).
+    /// Returns the shape, or `None` if the board has no such stroke or the
+    /// frame can't be drawn.
+    pub fn replace_stroke_with_shape(
+        &self,
+        stroke_id: String,
+        form: u8,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> Result<Option<BoardElement>, FfiError> {
+        let stroke = ElementId(parse_id(&stroke_id)?);
+        let form = ShapeForm::ALL
+            .get(usize::from(form))
+            .copied()
+            .unwrap_or(ShapeForm::Rectangle);
+        let frame = CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(width, height));
+        self.core.run(move |state| {
+            let board_id = state.board_id.ok_or_else(board_gone)?;
+            let board = state
+                .workspace
+                .whiteboard(board_id)
+                .ok_or_else(board_gone)?;
+            if board.strokes.get(stroke).is_none() || !frame.is_drawable() {
+                return Ok(None);
+            }
+            state.workspace.start_whiteboard_undo_step(board_id);
+            state.workspace.remove_from_whiteboard(board_id, &[stroke]);
+            let id = state
+                .workspace
+                .edit_whiteboard(board_id, |board| {
+                    board.add_element(WhiteboardElement::new(
+                        ElementKind::Shape(Shape::new(form)),
+                        frame,
+                    ))
+                })
+                .ok_or_else(board_gone)?;
+            state.workspace.save_changes()?;
+            drawn_element(&state.workspace, board_id, id).map(Some)
+        })?
+    }
+
     /// Takes the elements and strokes `ids` off the board, as one undo
     /// step, and saves: an arrow they held stays, its end free where it
     /// was; a sub-document's card sends its document to the Bin; a link
