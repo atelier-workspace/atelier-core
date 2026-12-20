@@ -674,3 +674,57 @@ fn a_filled_rectangle_is_no_sticky_note_but_the_samples_notes_are() {
         "the welcome board's gesture notes are notes"
     );
 }
+
+#[test]
+fn a_workspace_saved_by_atelier_0_1_0_is_backed_up_upgraded_and_opened() {
+    use atelier_core::{
+        KeyVault, MemoryKeyVault, OpenedFolder, OpenedWorkspace, RecoveryPhrase,
+        open_workspace_folder,
+    };
+    let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/workspaces/v0.1.0");
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("Workspace");
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["workspace.db", "keys"] {
+        std::fs::copy(golden.join(name), folder.join(name)).unwrap();
+    }
+
+    // Its key, as the Keychain would hold it after joining with the phrase.
+    let phrase = std::fs::read_to_string(golden.join("phrase.txt")).unwrap();
+    let phrase = RecoveryPhrase::parse(phrase.trim()).unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let OpenedFolder::Locked(mut locked) = open_workspace_folder(&folder, &mut vault).unwrap()
+    else {
+        panic!("the golden workspace's key is on no device");
+    };
+    let OpenedWorkspace::NeedsUpgrade(pending) = locked.unlock(&phrase, &mut vault).unwrap() else {
+        panic!("a workspace of 0.1.0 needs an upgrade");
+    };
+    let id = pending.workspace_id();
+    drop(pending);
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets
+        .write_secret(
+            format!("workspace-{}", id.0),
+            vault.load(id).unwrap().unwrap().as_bytes().to_vec(),
+        )
+        .unwrap();
+
+    let workspace =
+        AtelierWorkspace::open(folder.to_string_lossy().to_string(), secrets.clone()).unwrap();
+    assert!(!workspace.tree().unwrap().is_empty());
+    assert_eq!(workspace.new_recovery_phrase().unwrap(), None);
+    let backups = root.path().join("Backups").join(id.0.to_string());
+    assert_eq!(
+        std::fs::read_dir(&backups).unwrap().count(),
+        1,
+        "one backup from before the upgrade"
+    );
+    drop(workspace);
+
+    // Opened again, it is in today's layout: nothing more to upgrade.
+    let again = AtelierWorkspace::open(folder.to_string_lossy().to_string(), secrets).unwrap();
+    assert!(!again.tree().unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
+}

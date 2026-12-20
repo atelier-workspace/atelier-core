@@ -11,16 +11,17 @@
 //! [`end_move`]: AtelierWorkspace::end_move
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use atelier_core::{
-    BlockFont, BoardText, BoardTextSize, CanvasOffset, CanvasPoint, CanvasRect, CanvasSize,
-    Connector, ConnectorEnd, ConnectorRoute, DOCUMENT_CARD_SIZE, DocumentCard, DocumentId,
-    DocumentKind, ElementId, ElementKind, ElementSide, OpenedFolder, OptionColor, PageCaret, Scene,
-    SceneId, Shape, ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement, Workspace,
-    open_workspace_folder,
+    BackupFolder, BlockFont, BoardText, BoardTextSize, CanvasOffset, CanvasPoint, CanvasRect,
+    CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DOCUMENT_CARD_SIZE, DocumentCard,
+    DocumentId, DocumentKind, ElementId, ElementKind, ElementSide, OpenedFolder, OptionColor,
+    PageCaret, Scene, SceneId, Shape, ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement,
+    Workspace, WorkspaceId, open_workspace_folder,
 };
 use uuid::Uuid;
 
@@ -48,9 +49,13 @@ impl AtelierWorkspace {
     /// empty folder gets a new, empty workspace: its recovery phrase is
     /// then in [`new_recovery_phrase`](Self::new_recovery_phrase).
     ///
+    /// A workspace saved by an older Atelier is backed up (in `Backups`,
+    /// next to `folder`) and upgraded first (ADR 0037): it can take a
+    /// moment for a large workspace.
+    ///
     /// Fails with [`FfiError::Locked`] if the key is not in `secrets`, and
     /// with [`FfiError::Unsupported`] for a folder this version can't open
-    /// as it is (saved by another version, or its database missing).
+    /// (saved by a newer Atelier, or its database missing).
     #[uniffi::constructor]
     pub fn open(folder: String, secrets: Arc<dyn SecretStore>) -> Result<Arc<Self>, FfiError> {
         Self::start(folder, secrets, false)
@@ -806,9 +811,19 @@ fn open_folder(
                 message: "the workspace's database is missing".to_string(),
             });
         }
-        OpenedFolder::NeedsUpgrade(_) | OpenedFolder::Newer(_) => {
+        OpenedFolder::NeedsUpgrade(pending) => {
+            // ADR 0037: backed up, upgraded in one transaction, then opened.
+            let backups = backups_of(&folder, pending.workspace_id());
+            let upgraded = pending
+                .upgrade(&backups, SystemTime::now())
+                .map_err(|failed| FfiError::Store {
+                    message: format!("the workspace could not be upgraded: {}", failed.error),
+                })?;
+            (upgraded.open()?, None)
+        }
+        OpenedFolder::Newer(_) => {
             return Err(FfiError::Unsupported {
-                message: "the workspace was saved by another version of Atelier".to_string(),
+                message: "the workspace was saved by a newer version of Atelier".to_string(),
             });
         }
     };
@@ -818,6 +833,19 @@ fn open_folder(
         moving: None,
         new_phrase,
     })
+}
+
+/// Where the backups of the workspace `workspace_id` in `folder` go:
+/// `Backups/<id>` next to the workspace folder (in the app's own data, as
+/// the desktop keeps them in its data folder).
+fn backups_of(folder: &Path, workspace_id: WorkspaceId) -> BackupFolder {
+    BackupFolder::new(
+        folder
+            .parent()
+            .unwrap_or(folder)
+            .join("Backups")
+            .join(workspace_id.0.to_string()),
+    )
 }
 
 /// Loads the board `board_id` if needed, and returns it.
