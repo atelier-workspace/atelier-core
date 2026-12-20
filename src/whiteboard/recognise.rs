@@ -37,6 +37,10 @@ const MOST_STRAY: f32 = 0.06;
 /// How much closer than every other form the winner must be.
 const CLEAR_WIN: f32 = 1.3;
 
+/// How much longer than its other side an ellipse's longer side must be
+/// to stay an ellipse: a rounder one was meant as a circle.
+const OVAL_ASPECT: f32 = 1.35;
+
 /// How many points stand for an ellipse's outline.
 const ELLIPSE_POINTS: usize = 64;
 
@@ -51,7 +55,10 @@ const RECOGNISED_FORMS: [ShapeForm; 5] = [
 
 /// The shape a hand drawing through `points` stands for, and the frame
 /// to give it (the drawing's bounds): a rectangle, an ellipse, a diamond
-/// or a triangle. `None` when unsure: an open line, a scribble, a word.
+/// or a triangle. A nearly round drawing gives a perfect circle (a square
+/// frame on the drawing's centre); only a clearly oval one stays an
+/// ellipse (its longer side at least 1.35 times the other). `None` when
+/// unsure: an open line, a scribble, a word.
 ///
 /// ```
 /// use atelier_core::{CanvasPoint, ShapeForm, recognise_shape};
@@ -122,7 +129,21 @@ pub fn recognise_shape(points: &[CanvasPoint]) -> Option<(ShapeForm, CanvasRect)
     if best_stray > MOST_STRAY || runner_up < CLEAR_WIN * best_stray {
         return None;
     }
+    if best == ShapeForm::Ellipse && width.max(height) < OVAL_ASPECT * width.min(height) {
+        return Some((best, circle_in(frame)));
+    }
     Some((best, frame))
+}
+
+/// The square with the same centre as `frame` and the mean of its sides:
+/// the circle a nearly round drawing was meant to be.
+fn circle_in(frame: CanvasRect) -> CanvasRect {
+    let side = (frame.size.width + frame.size.height) / 2.0;
+    let centre = frame.centre();
+    CanvasRect::new(
+        CanvasPoint::new(centre.x - side / 2.0, centre.y - side / 2.0),
+        super::geometry::CanvasSize::new(side, side),
+    )
 }
 
 /// The closed outline a drawing of `form` in `frame` should follow. A
@@ -347,6 +368,40 @@ mod tests {
             let (found, frame) = recognise_shape(&points)
                 .unwrap_or_else(|| panic!("{form:?} not recognised"));
             prop_assert_eq!(found, form);
+            if form != ShapeForm::Ellipse {
+                prop_assert!((frame.size.width - width).abs() < 0.1 * width);
+                prop_assert!((frame.size.height - height).abs() < 0.1 * height);
+            }
+        }
+
+        #[test]
+        fn a_nearly_round_drawing_becomes_a_perfect_circle(
+            width in 60.0f32..400.0,
+            aspect in 0.85f32..1.18,
+            start in 0.0f32..1.0,
+            noise in noise(0.03),
+        ) {
+            let height = width * aspect;
+            let points = drawn(ShapeForm::Ellipse, width, height, start, 0.03, &noise);
+            let (found, frame) = recognise_shape(&points).unwrap();
+            prop_assert_eq!(found, ShapeForm::Ellipse);
+            prop_assert_eq!(frame.size.width, frame.size.height);
+            let bounds = CanvasRect::around(points.iter().copied()).unwrap();
+            prop_assert!(frame.centre().distance_to(bounds.centre()) < 0.01);
+        }
+
+        #[test]
+        fn a_clearly_oval_drawing_stays_an_ellipse(
+            width in 60.0f32..400.0,
+            aspect in 1.6f32..2.5,
+            tall in any::<bool>(),
+            start in 0.0f32..1.0,
+            noise in noise(0.02),
+        ) {
+            let (width, height) = if tall { (width, width * aspect) } else { (width * aspect, width) };
+            let points = drawn(ShapeForm::Ellipse, width, height, start, 0.03, &noise);
+            let (found, frame) = recognise_shape(&points).unwrap();
+            prop_assert_eq!(found, ShapeForm::Ellipse);
             prop_assert!((frame.size.width - width).abs() < 0.1 * width);
             prop_assert!((frame.size.height - height).abs() < 0.1 * height);
         }
