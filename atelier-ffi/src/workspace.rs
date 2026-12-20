@@ -18,9 +18,9 @@ use std::time::Instant;
 use atelier_core::{
     BlockFont, BoardText, BoardTextSize, CanvasOffset, CanvasPoint, CanvasRect, CanvasSize,
     Connector, ConnectorEnd, ConnectorRoute, DOCUMENT_CARD_SIZE, DocumentCard, DocumentId,
-    DocumentKind, ElementId, ElementKind, ElementSide, OpenedFolder, OptionColor, PageCaret,
-    SHAPE_SIZE, Scene, SceneId, Shape, ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement,
-    Workspace, open_workspace_folder,
+    DocumentKind, ElementId, ElementKind, ElementSide, OpenedFolder, OptionColor, PageCaret, Scene,
+    SceneId, Shape, ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement, Workspace,
+    open_workspace_folder,
 };
 use uuid::Uuid;
 
@@ -649,8 +649,12 @@ fn add_new_element(
     new: &NewElement,
     linked: Option<DocumentId>,
 ) -> Result<ElementId, FfiError> {
+    let form = ShapeForm::ALL
+        .get(usize::from(new.form))
+        .copied()
+        .unwrap_or(ShapeForm::Rectangle);
     let default_size = match new.kind {
-        NewElementKind::Shape => SHAPE_SIZE,
+        NewElementKind::Shape => form.default_size(),
         NewElementKind::StickyNote => CanvasSize::new(STICKY_NOTE_SIDE, STICKY_NOTE_SIDE),
         NewElementKind::Text => TEXT_SIZE,
         _ => DOCUMENT_CARD_SIZE,
@@ -704,10 +708,6 @@ fn add_new_element(
             ElementKind::Link(DocumentCard::new(linked.ok_or_else(board_gone)?))
         }
         _ => {
-            let form = ShapeForm::ALL
-                .get(usize::from(new.form))
-                .copied()
-                .unwrap_or(ShapeForm::Rectangle);
             let mut shape = Shape::new(form);
             shape.color = color;
             shape.text = new.text.clone();

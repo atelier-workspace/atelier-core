@@ -35,8 +35,8 @@ pub use editing::{
 };
 pub use element::{
     BoardText, BoardTextSize, DATABASE_PREVIEW_SIZE, DOCUMENT_CARD_SIZE, DOCUMENT_PREVIEW_SIZE,
-    DocumentCard, DocumentDisplay, ElementKind, FILE_CARD_SIZE, MIN_ELEMENT_SIZE, SECTION_SIZE,
-    SHAPE_SIZE, Shape, ShapeForm, TABLE_CELL_SIZE, TEXT_SIZE, WhiteboardElement,
+    DocumentCard, DocumentDisplay, ElementKind, FILE_CARD_SIZE, MIN_ELEMENT_SIZE, PILL_SIZE,
+    SECTION_SIZE, SHAPE_SIZE, Shape, ShapeForm, TABLE_CELL_SIZE, TEXT_SIZE, WhiteboardElement,
 };
 pub use geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, GRID_STEP};
 pub use outline::{ShapeOutline, arrowhead, path_middle};
@@ -652,11 +652,23 @@ mod tests {
     }
 
     #[test]
+    fn a_new_pill_is_wider_than_tall_and_other_forms_are_square() {
+        let pill = ShapeForm::Pill.default_size();
+        assert!(pill.width > pill.height);
+        for form in ShapeForm::ALL {
+            if form != ShapeForm::Pill {
+                assert_eq!(form.default_size(), SHAPE_SIZE);
+            }
+        }
+    }
+
+    #[test]
     fn the_default_sizes_fall_on_the_grid() {
         for size in [
             DOCUMENT_CARD_SIZE,
             DOCUMENT_PREVIEW_SIZE,
             SHAPE_SIZE,
+            PILL_SIZE,
             DATABASE_PREVIEW_SIZE,
             TEXT_SIZE,
             SECTION_SIZE,

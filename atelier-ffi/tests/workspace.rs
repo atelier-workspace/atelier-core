@@ -525,3 +525,29 @@ fn the_app_makes_and_renames_scenes_each_one_undo_step() {
     assert!(workspace.undo().unwrap());
     assert_eq!(workspace.scenes().unwrap().len(), before);
 }
+
+#[test]
+fn a_new_pill_takes_the_cores_size_for_its_form() {
+    use atelier_core::{PILL_SIZE, ShapeForm};
+    use atelier_ffi::{NewElement, NewElementKind};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let pill_form = ShapeForm::ALL
+        .iter()
+        .position(|form| *form == ShapeForm::Pill)
+        .unwrap() as u8;
+    let pill = workspace
+        .add_element(NewElement {
+            kind: NewElementKind::Shape,
+            centre_x: 0.0,
+            centre_y: 3000.0,
+            width: 0.0,
+            height: 0.0,
+            form: pill_form,
+            color: 0,
+            text: String::new(),
+            document_id: String::new(),
+        })
+        .unwrap();
+    assert_eq!(pill.frame[2..], [PILL_SIZE.width, PILL_SIZE.height]);
+    assert_eq!(pill.frame[1], 3000.0 - PILL_SIZE.height / 2.0);
+}

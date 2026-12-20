@@ -23,6 +23,9 @@ pub const DOCUMENT_PREVIEW_SIZE: CanvasSize = CanvasSize::new(486.0, 594.0);
 /// The size of a new shape.
 pub const SHAPE_SIZE: CanvasSize = CanvasSize::new(144.0, 144.0);
 
+/// The size of a new pill: as wide as a shape, a few grid steps high.
+pub const PILL_SIZE: CanvasSize = CanvasSize::new(144.0, 54.0);
+
 /// The size of a cell of a new table, and of the rows and columns added.
 /// The element's frame is shared out: its rows have the same height.
 pub const TABLE_CELL_SIZE: CanvasSize = CanvasSize::new(144.0, 36.0);
@@ -199,6 +202,15 @@ impl ShapeForm {
         ShapeForm::Pill,
         ShapeForm::Cylinder,
     ];
+
+    /// The size of a new shape of this form: [`SHAPE_SIZE`], but a pill
+    /// is wider than tall ([`PILL_SIZE`]), or it would look like a circle.
+    pub fn default_size(self) -> CanvasSize {
+        match self {
+            ShapeForm::Pill => PILL_SIZE,
+            _ => SHAPE_SIZE,
+        }
+    }
 
     /// The part of `frame` where the shape's text fits: a diamond or a
     /// triangle has less room than its frame.
