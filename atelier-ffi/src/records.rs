@@ -271,6 +271,31 @@ pub(crate) fn rect_values(rect: CanvasRect) -> Vec<f32> {
     ]
 }
 
+/// A side of an element, where an arrow holds (the core's
+/// `ElementSide`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Side {
+    /// The top edge.
+    Top,
+    /// The right edge.
+    Right,
+    /// The bottom edge.
+    Bottom,
+    /// The left edge.
+    Left,
+}
+
+impl From<Side> for atelier_core::ElementSide {
+    fn from(side: Side) -> Self {
+        match side {
+            Side::Top => Self::Top,
+            Side::Right => Self::Right,
+            Side::Bottom => Self::Bottom,
+            Side::Left => Self::Left,
+        }
+    }
+}
+
 /// What kind of element the app asks to add.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum NewElementKind {

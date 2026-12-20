@@ -296,7 +296,7 @@ fn the_app_adds_joins_retitles_and_removes_elements_each_one_undo_step() {
     ));
 
     let arrow = workspace
-        .connect(note.id.clone(), diamond.id.clone())
+        .connect(note.id.clone(), diamond.id.clone(), None)
         .unwrap();
     assert_eq!(arrow.tag, ElementTag::Connector);
     assert_eq!(arrow.held, [note.id.clone(), diamond.id.clone()]);
@@ -336,4 +336,36 @@ fn the_app_adds_joins_retitles_and_removes_elements_each_one_undo_step() {
     );
     assert!(workspace.undo().unwrap());
     assert_eq!(workspace.elements().unwrap().len(), before + 4);
+}
+
+#[test]
+fn an_arrow_pulled_from_a_side_stays_on_it_wherever_the_new_shape_lands() {
+    use atelier_ffi::{NewElement, NewElementKind, Side};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let shape_at = |x: f32, y: f32| NewElement {
+        kind: NewElementKind::Shape,
+        centre_x: x,
+        centre_y: y,
+        width: 100.0,
+        height: 100.0,
+        form: 0,
+        color: 0,
+        text: String::new(),
+        document_id: String::new(),
+    };
+    let first = workspace.add_element(shape_at(0.0, 3000.0)).unwrap();
+    // The sibling lands on the left, but the arrow was pulled from the
+    // bottom handle.
+    let sibling = workspace.add_element(shape_at(-400.0, 3000.0)).unwrap();
+
+    let pulled = workspace
+        .connect(first.id.clone(), sibling.id.clone(), Some(Side::Bottom))
+        .unwrap();
+    let start = (pulled.path[0], pulled.path[1]);
+    assert_eq!(start, (0.0, 3050.0), "the middle of the bottom edge");
+
+    let facing = workspace
+        .connect(first.id.clone(), sibling.id.clone(), None)
+        .unwrap();
+    assert_eq!((facing.path[0], facing.path[1]), (-50.0, 3000.0));
 }

@@ -18,8 +18,9 @@ use std::time::Instant;
 use atelier_core::{
     BlockFont, BoardText, BoardTextSize, CanvasOffset, CanvasPoint, CanvasRect, CanvasSize,
     Connector, ConnectorEnd, ConnectorRoute, DOCUMENT_CARD_SIZE, DocumentCard, DocumentId,
-    DocumentKind, ElementId, ElementKind, OpenedFolder, OptionColor, PageCaret, SHAPE_SIZE, Shape,
-    ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement, Workspace, open_workspace_folder,
+    DocumentKind, ElementId, ElementKind, ElementSide, OpenedFolder, OptionColor, PageCaret,
+    SHAPE_SIZE, Shape, ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement, Workspace,
+    open_workspace_folder,
 };
 use uuid::Uuid;
 
@@ -27,7 +28,7 @@ use crate::FfiError;
 use crate::core_thread::{CoreState, CoreThread};
 use crate::records::{
     BoardElement, BoardReport, BoardSummary, ChangeReport, MoveCarry, MoveReport, NewElement,
-    NewElementKind, SceneInfo, TreeEntry, UndoState, option_color, rect_values,
+    NewElementKind, SceneInfo, Side, TreeEntry, UndoState, option_color, rect_values,
 };
 use crate::sample::fill_sample_workspace;
 use crate::stroke_bytes::{FRONT_LAYER, read_strokes, write_strokes};
@@ -397,14 +398,26 @@ impl AtelierWorkspace {
 
     /// Joins the elements `from` and `to` with an arrow (curved, an
     /// arrowhead at `to`), as one undo step, and saves. Returns the arrow.
-    pub fn connect(&self, from: String, to: String) -> Result<BoardElement, FfiError> {
+    /// `from_side` holds its start on that side of `from` (the handle it
+    /// was pulled from), wherever `to` is; `None` lets the core pick the
+    /// side facing `to`. Its end on `to` always faces `from`.
+    pub fn connect(
+        &self,
+        from: String,
+        to: String,
+        from_side: Option<Side>,
+    ) -> Result<BoardElement, FfiError> {
         let from = ElementId(parse_id(&from)?);
         let to = ElementId(parse_id(&to)?);
         self.core.run(move |state| {
             let board_id = state.board_id.ok_or_else(board_gone)?;
             state.workspace.start_whiteboard_undo_step(board_id);
-            let held = |element| ConnectorEnd::Attached {
-                element,
+            let start = ConnectorEnd::Attached {
+                element: from,
+                side: from_side.map(ElementSide::from),
+            };
+            let end = ConnectorEnd::Attached {
+                element: to,
                 side: None,
             };
             let id = state
@@ -415,8 +428,8 @@ impl AtelierWorkspace {
                     }
                     Some(board.add_element(WhiteboardElement::new(
                         ElementKind::Connector(Connector::new(
-                            held(from),
-                            held(to),
+                            start,
+                            end,
                             ConnectorRoute::Curved,
                             true,
                         )),
