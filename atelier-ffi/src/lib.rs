@@ -44,6 +44,6 @@ pub use records::{
     BoardElement, BoardReport, BoardSummary, ChangeReport, DocumentTag, ElementTag, MoveCarry,
     MoveReport, NewElement, NewElementKind, SceneInfo, Side, TreeEntry, UndoState,
 };
-pub use shapes::{RecognisedShape, recognise_shape};
+pub use shapes::{FormOutline, RecognisedShape, form_outline, recognise_shape};
 pub use vault::SecretStore;
 pub use workspace::AtelierWorkspace;

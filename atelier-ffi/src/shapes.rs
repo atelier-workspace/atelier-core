@@ -1,8 +1,9 @@
 //! Shapes drawn by hand: the core says which shape a drawing stands for
-//! (its `recognise_shape`), and the app then trades the stroke for it
+//! (its `recognise_shape`), gives the lines of the perfect shape to show
+//! meanwhile ([`form_outline`]), and the app then trades the stroke for it
 //! ([`AtelierWorkspace::replace_stroke_with_shape`](crate::AtelierWorkspace::replace_stroke_with_shape)).
 
-use atelier_core::{CanvasPoint, ShapeForm};
+use atelier_core::{CanvasPoint, CanvasRect, CanvasSize, ShapeForm};
 
 /// The shape a hand drawing stands for.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -39,4 +40,77 @@ pub fn recognise_shape(points: Vec<f32>) -> Option<RecognisedShape> {
         width: frame.size.width,
         height: frame.size.height,
     })
+}
+
+/// The lines of a shape, as `BoardElement` gives them (`outline`,
+/// `inner_line`).
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FormOutline {
+    /// The edge, closed: its last point joins its first; x, y pairs in
+    /// board units.
+    pub edge: Vec<f32>,
+    /// A line drawn inside, open (a cylinder's lid); empty when none.
+    pub inner_line: Vec<f32>,
+}
+
+/// The lines a shape of the form `form` (the index of the core's
+/// `ShapeForm::ALL`, a rectangle when unknown) has in the frame `x`, `y`,
+/// `width`, `height`: the same lines a shape on the board is drawn with.
+/// The app draws with them the perfect shape a hand drawing is about to
+/// become, and the stroke it can become instead.
+#[uniffi::export]
+pub fn form_outline(form: u8, x: f32, y: f32, width: f32, height: f32) -> FormOutline {
+    let form = ShapeForm::ALL
+        .get(usize::from(form))
+        .copied()
+        .unwrap_or(ShapeForm::Rectangle);
+    let frame = CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(width, height));
+    let outline = form.outline(frame);
+    FormOutline {
+        edge: point_values(&outline.edge),
+        inner_line: outline
+            .inner_line
+            .as_deref()
+            .map(point_values)
+            .unwrap_or_default(),
+    }
+}
+
+/// `points` as x, y pairs.
+fn point_values(points: &[CanvasPoint]) -> Vec<f32> {
+    points.iter().flat_map(|point| [point.x, point.y]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forms_outline_is_the_one_its_shapes_are_drawn_with() {
+        let frame = CanvasRect::new(CanvasPoint::new(10.0, 20.0), CanvasSize::new(120.0, 80.0));
+        for (index, form) in ShapeForm::ALL.iter().enumerate() {
+            let lines = form_outline(index as u8, 10.0, 20.0, 120.0, 80.0);
+            let outline = form.outline(frame);
+            assert_eq!(lines.edge, point_values(&outline.edge));
+            assert_eq!(
+                lines.inner_line.is_empty(),
+                outline.inner_line.is_none(),
+                "{form:?}"
+            );
+        }
+        let cylinder = ShapeForm::ALL
+            .iter()
+            .position(|form| *form == ShapeForm::Cylinder)
+            .unwrap();
+        assert!(
+            !form_outline(cylinder as u8, 0.0, 0.0, 100.0, 100.0)
+                .inner_line
+                .is_empty()
+        );
+        assert_eq!(
+            form_outline(200, 0.0, 0.0, 100.0, 50.0),
+            form_outline(0, 0.0, 0.0, 100.0, 50.0),
+            "an unknown form is a rectangle"
+        );
+    }
 }
