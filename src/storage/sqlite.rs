@@ -130,7 +130,9 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 23: `crdt_snapshots.writer_draw`: the number a copy's writer peer id
 ///   is drawn with on this device;
 /// - 24: strokes format 2: what an inking engine computes (ADR 0093).
-pub const SCHEMA_VERSION: u32 = 24;
+/// - 25: sticky notes are shapes of their own form; no row changes, but an
+///   older Atelier can't read a board holding one (ADR 0093).
+pub const SCHEMA_VERSION: u32 = 25;
 
 /// The start of the `meta` rows saying when a device of the workspace was
 /// last connected to this one: `seen/<its id in hexadecimal>`, holding

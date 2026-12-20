@@ -406,3 +406,27 @@ fn a_stroke_value_of_format_1_reads_as_a_stroke_of_today() {
     let again = encode_versioned(STROKE_VALUE_FORMAT_VERSION, &stroke);
     assert_eq!(decode_stroke_value(&again).unwrap(), stroke);
 }
+
+#[test]
+fn a_sticky_note_is_written_and_read_back_as_a_note() {
+    use crate::storage::{decode_whiteboard, encode_whiteboard};
+    use crate::whiteboard::{
+        CanvasPoint, CanvasRect, ElementKind, STICKY_NOTE_SIZE, Shape, ShapeForm,
+    };
+
+    let mut board = sample_board();
+    let mut note = Shape::new(ShapeForm::StickyNote);
+    note.text = "Call back".into();
+    board.add_element(crate::whiteboard::WhiteboardElement::new(
+        ElementKind::Shape(note),
+        CanvasRect::new(CanvasPoint::new(400.0, 400.0), STICKY_NOTE_SIZE),
+    ));
+
+    assert_eq!(
+        written(&board, LAPTOP).read_whiteboard(),
+        Ok(as_read_back(&board))
+    );
+    let saved = encode_whiteboard(&board);
+    let strokes = board.strokes.clone();
+    assert_eq!(decode_whiteboard(&saved, strokes), Ok(board));
+}

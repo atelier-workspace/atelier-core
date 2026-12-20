@@ -42,6 +42,7 @@ mod layout_21;
 mod layout_22;
 mod layout_23;
 mod layout_24;
+mod layout_25;
 
 use std::time::SystemTime;
 
@@ -158,6 +159,11 @@ pub(crate) const STEPS: &[MigrationStep] = &[
         from: 23,
         keeps_older_readers: false,
         run: layout_24::run,
+    },
+    MigrationStep {
+        from: 24,
+        keeps_older_readers: false,
+        run: layout_25::run,
     },
 ];
 

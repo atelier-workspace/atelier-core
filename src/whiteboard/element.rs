@@ -26,6 +26,9 @@ pub const SHAPE_SIZE: CanvasSize = CanvasSize::new(144.0, 144.0);
 /// The size of a new pill: as wide as a shape, a few grid steps high.
 pub const PILL_SIZE: CanvasSize = CanvasSize::new(144.0, 54.0);
 
+/// The size of a new sticky note.
+pub const STICKY_NOTE_SIZE: CanvasSize = CanvasSize::new(180.0, 180.0);
+
 /// The size of a cell of a new table, and of the rows and columns added.
 /// The element's frame is shared out: its rows have the same height.
 pub const TABLE_CELL_SIZE: CanvasSize = CanvasSize::new(144.0, 36.0);
@@ -189,6 +192,10 @@ pub enum ShapeForm {
     Pill,
     /// A cylinder: a store of data in a diagram.
     Cylinder,
+    /// A sticky note: a square of colour holding a few words, drawn like
+    /// a rectangle and told apart from a filled one (ADR 0093). Not in
+    /// [`ALL`](Self::ALL): notes have their own tool.
+    StickyNote,
 }
 
 impl ShapeForm {
@@ -204,10 +211,12 @@ impl ShapeForm {
     ];
 
     /// The size of a new shape of this form: [`SHAPE_SIZE`], but a pill
-    /// is wider than tall ([`PILL_SIZE`]), or it would look like a circle.
+    /// is wider than tall ([`PILL_SIZE`]), or it would look like a circle,
+    /// and a sticky note is a little larger ([`STICKY_NOTE_SIZE`]).
     pub fn default_size(self) -> CanvasSize {
         match self {
             ShapeForm::Pill => PILL_SIZE,
+            ShapeForm::StickyNote => STICKY_NOTE_SIZE,
             _ => SHAPE_SIZE,
         }
     }
@@ -226,7 +235,7 @@ impl ShapeForm {
     pub fn text_area(self, frame: CanvasRect) -> CanvasRect {
         // Left, top, width and height of the area, as shares of the frame.
         let (left, top, width, height) = match self {
-            ShapeForm::Rectangle => (0.06, 0.06, 0.88, 0.88),
+            ShapeForm::Rectangle | ShapeForm::StickyNote => (0.06, 0.06, 0.88, 0.88),
             ShapeForm::Ellipse => (0.15, 0.15, 0.7, 0.7),
             ShapeForm::Diamond => (0.25, 0.25, 0.5, 0.5),
             ShapeForm::TriangleUp => (0.25, 0.5, 0.5, 0.45),

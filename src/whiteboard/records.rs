@@ -28,7 +28,8 @@ pub enum ElementRecordKind {
     Document,
     /// A link to a document that lives elsewhere.
     Link,
-    /// A shape with text inside (a sticky note is a filled shape).
+    /// A shape with text inside (a sticky note is a shape of the form
+    /// `ShapeForm::StickyNote`).
     Shape,
     /// Text written right on the board.
     Text,

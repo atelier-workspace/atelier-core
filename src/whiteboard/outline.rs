@@ -59,7 +59,9 @@ impl ShapeForm {
         };
         let shortest = frame.size.width.min(frame.size.height);
         let edge = match self {
-            ShapeForm::Rectangle => rounded_rectangle(frame, CORNER_RADIUS.min(shortest / 2.0)),
+            ShapeForm::Rectangle | ShapeForm::StickyNote => {
+                rounded_rectangle(frame, CORNER_RADIUS.min(shortest / 2.0))
+            }
             ShapeForm::Pill => rounded_rectangle(frame, shortest / 2.0),
             ShapeForm::Ellipse => arc(
                 frame.centre(),
