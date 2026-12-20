@@ -542,13 +542,16 @@ impl AtelierWorkspace {
     /// Trades the stroke `stroke_id` for a shape of the form `form` (the
     /// index of the core's `ShapeForm::ALL`) in the frame `x`, `y`,
     /// `width`, `height`, as one undo step, and saves: what a shape drawn
-    /// by hand becomes ([`recognise_shape`](crate::recognise_shape)).
-    /// Returns the shape, or `None` if the board has no such stroke or the
-    /// frame can't be drawn.
+    /// by hand becomes ([`recognise_shape`](crate::recognise_shape)). The
+    /// shape is an outline only, in the colour `color` (an index as
+    /// `BoardElement.color`). Returns the shape, or `None` if the board
+    /// has no such stroke or the frame can't be drawn.
+    #[allow(clippy::too_many_arguments)]
     pub fn replace_stroke_with_shape(
         &self,
         stroke_id: String,
         form: u8,
+        color: u8,
         x: f32,
         y: f32,
         width: f32,
@@ -574,10 +577,10 @@ impl AtelierWorkspace {
             let id = state
                 .workspace
                 .edit_whiteboard(board_id, |board| {
-                    board.add_element(WhiteboardElement::new(
-                        ElementKind::Shape(Shape::new(form)),
-                        frame,
-                    ))
+                    let mut shape = Shape::new(form);
+                    shape.color = option_color(color);
+                    shape.filled = false;
+                    board.add_element(WhiteboardElement::new(ElementKind::Shape(shape), frame))
                 })
                 .ok_or_else(board_gone)?;
             state.workspace.save_changes()?;

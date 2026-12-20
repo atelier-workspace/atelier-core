@@ -591,6 +591,7 @@ fn a_rectangle_drawn_by_hand_becomes_a_shape_in_one_undo_step() {
         .replace_stroke_with_shape(
             stroke.id.0.to_string(),
             found.form,
+            3,
             found.x,
             found.y,
             found.width,
@@ -600,13 +601,15 @@ fn a_rectangle_drawn_by_hand_becomes_a_shape_in_one_undo_step() {
         .unwrap();
     assert_eq!(shape.tag, ElementTag::Shape);
     assert_eq!(shape.frame, [2000.0, 3000.0, 300.0, 150.0]);
+    assert_eq!(shape.color, 3);
+    assert!(!shape.filled, "an outline only");
     assert_eq!(workspace.elements().unwrap().len(), before + 1);
     let ink_left = workspace.load_strokes().unwrap();
 
     // Once traded, the stroke is gone: a second trade does nothing.
     assert!(
         workspace
-            .replace_stroke_with_shape(stroke.id.0.to_string(), 0, 0.0, 0.0, 10.0, 10.0)
+            .replace_stroke_with_shape(stroke.id.0.to_string(), 0, 0, 0.0, 0.0, 10.0, 10.0)
             .unwrap()
             .is_none()
     );
