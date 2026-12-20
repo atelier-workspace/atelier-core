@@ -58,6 +58,71 @@ pub fn classify_stroke(points: &[CanvasPoint]) -> StrokeKind {
     }
 }
 
+/// How far apart the points of a refined stroke are, in canvas units: close
+/// enough for an inking engine to keep the line smooth.
+const REFINED_SPACING: f32 = 2.0;
+
+/// A bow smaller than this share of a line's length is not meant: the
+/// line is made straight.
+const STRAIGHT_BELOW: f32 = 0.02;
+
+/// A stroke cleaned up: what it was taken for, and the clean line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefinedStroke {
+    /// What the drawing was taken for.
+    pub kind: StrokeKind,
+    /// The clean line, from where the pen started to where it ended, a
+    /// point about every 2 units.
+    pub path: Vec<CanvasPoint>,
+}
+
+/// The clean version of the drawing through `points`, or `None` when it
+/// stands for nothing ([`StrokeKind::Other`]). A line keeps its ends; a
+/// nearly straight one is made straight, a bowed one keeps its bow.
+pub fn refine_stroke(points: &[CanvasPoint]) -> Option<RefinedStroke> {
+    if classify_stroke(points) != StrokeKind::Line {
+        return None;
+    }
+    let fit = LineFit::of(points)?;
+    let (start, end) = (*points.first()?, *points.last()?);
+    let bow = if fit.bow.abs() < STRAIGHT_BELOW * fit.length {
+        0.0
+    } else {
+        fit.bow
+    };
+    Some(RefinedStroke {
+        kind: StrokeKind::Line,
+        path: bowed_path(start, end, bow),
+    })
+}
+
+/// The path from `start` to `end` that bows `bow` units to the left of the
+/// way it goes at its middle (a parabola), a point about every
+/// [`REFINED_SPACING`]. Both ends are exactly `start` and `end`.
+fn bowed_path(start: CanvasPoint, end: CanvasPoint, bow: f32) -> Vec<CanvasPoint> {
+    let length = start.distance_to(end);
+    let (normal_x, normal_y) = ((start.y - end.y) / length, (end.x - start.x) / length);
+    // The pen is fastest at the ends of a bow, where the path is steepest:
+    // the step count follows that speed, so no step is longer than the
+    // spacing.
+    let fastest = length.hypot(4.0 * bow);
+    let steps = ((fastest / REFINED_SPACING).ceil() as usize).max(1);
+    (0..=steps)
+        .map(|step| match step {
+            0 => start,
+            last if last == steps => end,
+            _ => {
+                let share = step as f32 / steps as f32;
+                let lift = 4.0 * bow * share * (1.0 - share);
+                CanvasPoint::new(
+                    start.x + (end.x - start.x) * share + normal_x * lift,
+                    start.y + (end.y - start.y) * share + normal_y * lift,
+                )
+            }
+        })
+        .collect()
+}
+
 /// How a stroke sits against the straight line between its two ends: each
 /// point as a share along it and a distance across it, and the steady bow
 /// that fits those distances best.
@@ -219,6 +284,52 @@ mod tests {
         assert_eq!(classify_stroke(&drawn), StrokeKind::Other);
     }
 
+    fn spacing_of(path: &[CanvasPoint]) -> f32 {
+        path.windows(2)
+            .map(|pair| pair[0].distance_to(pair[1]))
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_refined_straight_line_keeps_its_ends_and_is_straight() {
+        let drawn = along(40, |t| {
+            (50.0 + 300.0 * t, 80.0 + 12.0 * t + (t * 40.0).sin())
+        });
+        let refined = refine_stroke(&drawn).unwrap();
+        assert_eq!(refined.kind, StrokeKind::Line);
+        assert_eq!(refined.path.first(), drawn.first());
+        assert_eq!(refined.path.last(), drawn.last());
+        let (start, end) = (drawn[0], drawn[39]);
+        for point in &refined.path {
+            assert!(point.distance_to_segment(start, end) < 0.01, "{point:?}");
+        }
+        assert!(spacing_of(&refined.path) <= 2.1);
+    }
+
+    #[test]
+    fn a_refined_curved_line_keeps_its_bow() {
+        let drawn = along(40, |t| (300.0 * t, 40.0 * 4.0 * t * (1.0 - t)));
+        let refined = refine_stroke(&drawn).unwrap();
+        let middle = refined.path[refined.path.len() / 2];
+        assert!((middle.y - 40.0).abs() < 2.0, "{middle:?}");
+        assert!((middle.x - 150.0).abs() < 3.0, "{middle:?}");
+        assert_eq!(refined.path.first(), drawn.first());
+        assert_eq!(refined.path.last(), drawn.last());
+    }
+
+    #[test]
+    fn a_hardly_bowed_line_is_made_straight() {
+        let drawn = along(40, |t| (300.0 * t, 3.0 * 4.0 * t * (1.0 - t)));
+        let refined = refine_stroke(&drawn).unwrap();
+        assert!(refined.path.iter().all(|point| point.y.abs() < 0.01));
+    }
+
+    #[test]
+    fn nothing_is_refined_when_the_stroke_stands_for_nothing() {
+        let drawn = along(60, |t| (200.0 * t, 60.0 * (t * 37.0).sin()));
+        assert_eq!(refine_stroke(&drawn), None);
+    }
+
     proptest! {
         #[test]
         fn a_noisy_straight_stroke_is_a_line_whatever_its_place_angle_and_size(
@@ -234,6 +345,43 @@ mod tests {
                 CanvasPoint::new(centre.0 + along * cos - across * sin, centre.1 + along * sin + across * cos)
             }).collect();
             prop_assert_eq!(classify_stroke(&drawn), StrokeKind::Line);
+        }
+
+        #[test]
+        fn refining_a_refined_line_changes_nothing_that_matters(
+            length in 60.0f32..800.0,
+            bow in -0.25f32..0.25,
+            angle in 0.0f32..std::f32::consts::TAU,
+            noise in proptest::collection::vec(-0.01f32..0.01, 40),
+        ) {
+            let (cos, sin) = (angle.cos(), angle.sin());
+            let drawn: Vec<CanvasPoint> = noise.iter().enumerate().map(|(index, wobble)| {
+                let t = index as f32 / 39.0;
+                let along = t * length;
+                let across = (4.0 * bow * t * (1.0 - t) + wobble) * length;
+                CanvasPoint::new(along * cos - across * sin, along * sin + across * cos)
+            }).collect();
+            let once = refine_stroke(&drawn).unwrap();
+            prop_assert!(once.path.iter().all(|point| point.is_finite()));
+            prop_assert_eq!(once.path.first(), drawn.first());
+            prop_assert_eq!(once.path.last(), drawn.last());
+            prop_assert!(spacing_of(&once.path) <= 2.1);
+            let twice = refine_stroke(&once.path).unwrap();
+            prop_assert_eq!(twice.kind, StrokeKind::Line);
+            prop_assert_eq!(twice.path.len(), once.path.len());
+            for (first, second) in once.path.iter().zip(&twice.path) {
+                prop_assert!(first.distance_to(*second) < 0.05 * length / 100.0 + 0.5);
+            }
+        }
+
+        #[test]
+        fn refining_never_panics_and_only_gives_finite_points(
+            points in proptest::collection::vec((-1.0e6f32..1.0e6, -1.0e6f32..1.0e6), 0..200),
+        ) {
+            let drawn: Vec<CanvasPoint> = points.iter().map(|(x, y)| CanvasPoint::new(*x, *y)).collect();
+            if let Some(refined) = refine_stroke(&drawn) {
+                prop_assert!(refined.path.iter().all(|point| point.is_finite()));
+            }
         }
 
         #[test]
