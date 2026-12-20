@@ -394,12 +394,14 @@ impl AtelierWorkspace {
     /// arrowhead at `to`), as one undo step, and saves. Returns the arrow.
     /// `from_side` holds its start on that side of `from` (the handle it
     /// was pulled from), wherever `to` is; `None` lets the core pick the
-    /// side facing `to`. Its end on `to` always faces `from`.
+    /// side facing `to`. `to_side` does the same for its end on `to` (the
+    /// connection point it snapped to); `None` faces `from`.
     pub fn connect(
         &self,
         from: String,
         to: String,
         from_side: Option<Side>,
+        to_side: Option<Side>,
     ) -> Result<BoardElement, FfiError> {
         let from = ElementId(parse_id(&from)?);
         let to = ElementId(parse_id(&to)?);
@@ -412,7 +414,7 @@ impl AtelierWorkspace {
             };
             let end = ConnectorEnd::Attached {
                 element: to,
-                side: None,
+                side: to_side.map(ElementSide::from),
             };
             let id = state
                 .workspace

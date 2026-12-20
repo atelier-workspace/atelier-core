@@ -296,7 +296,7 @@ fn the_app_adds_joins_retitles_and_removes_elements_each_one_undo_step() {
     ));
 
     let arrow = workspace
-        .connect(note.id.clone(), diamond.id.clone(), None)
+        .connect(note.id.clone(), diamond.id.clone(), None, None)
         .unwrap();
     assert_eq!(arrow.tag, ElementTag::Connector);
     assert_eq!(arrow.held, [note.id.clone(), diamond.id.clone()]);
@@ -359,13 +359,34 @@ fn an_arrow_pulled_from_a_side_stays_on_it_wherever_the_new_shape_lands() {
     let sibling = workspace.add_element(shape_at(-400.0, 3000.0)).unwrap();
 
     let pulled = workspace
-        .connect(first.id.clone(), sibling.id.clone(), Some(Side::Bottom))
+        .connect(
+            first.id.clone(),
+            sibling.id.clone(),
+            Some(Side::Bottom),
+            None,
+        )
         .unwrap();
     let start = (pulled.path[0], pulled.path[1]);
     assert_eq!(start, (0.0, 3050.0), "the middle of the bottom edge");
 
+    // The end snapped to the top of the sibling, though it faces the right.
+    let snapped = workspace
+        .connect(
+            first.id.clone(),
+            sibling.id.clone(),
+            Some(Side::Bottom),
+            Some(Side::Top),
+        )
+        .unwrap();
+    let end = snapped.path.len() - 2;
+    assert_eq!(
+        (snapped.path[end], snapped.path[end + 1]),
+        (-400.0, 2950.0),
+        "the middle of the top edge"
+    );
+
     let facing = workspace
-        .connect(first.id.clone(), sibling.id.clone(), None)
+        .connect(first.id.clone(), sibling.id.clone(), None, None)
         .unwrap();
     assert_eq!((facing.path[0], facing.path[1]), (-50.0, 3000.0));
 }
@@ -408,7 +429,7 @@ fn shapes_and_arrowheads_come_with_the_lines_the_desktop_draws() {
     assert!(rectangle.inner_line.is_empty(), "only a cylinder has a lid");
 
     let arrow = workspace
-        .connect(cylinder.id.clone(), rectangle.id.clone(), None)
+        .connect(cylinder.id.clone(), rectangle.id.clone(), None, None)
         .unwrap();
     assert!(arrow.outline.is_empty());
     assert!(
@@ -442,7 +463,7 @@ fn a_resize_moves_the_arrows_held_and_undo_takes_it_back() {
     let left = workspace.add_element(shape_at(0.0)).unwrap();
     let right = workspace.add_element(shape_at(400.0)).unwrap();
     let arrow = workspace
-        .connect(left.id.clone(), right.id.clone(), None)
+        .connect(left.id.clone(), right.id.clone(), None, None)
         .unwrap();
     // Before: the arrow ends on the right shape's left edge, x = 350.
     assert_eq!(arrow.path[arrow.path.len() - 2], 350.0);
