@@ -19,8 +19,8 @@ use atelier_core::{
     BlockFont, BoardText, BoardTextSize, CanvasOffset, CanvasPoint, CanvasRect, CanvasSize,
     Connector, ConnectorEnd, ConnectorRoute, DOCUMENT_CARD_SIZE, DocumentCard, DocumentId,
     DocumentKind, ElementId, ElementKind, ElementSide, OpenedFolder, OptionColor, PageCaret,
-    SHAPE_SIZE, Shape, ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement, Workspace,
-    open_workspace_folder,
+    SHAPE_SIZE, Scene, SceneId, Shape, ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement,
+    Workspace, open_workspace_folder,
 };
 use uuid::Uuid;
 
@@ -165,13 +165,7 @@ impl AtelierWorkspace {
             board
                 .scenes
                 .iter()
-                .map(|scene| SceneInfo {
-                    name: scene.name.clone(),
-                    bounds: board
-                        .bounds_of_all(&scene.elements)
-                        .map(rect_values)
-                        .unwrap_or_default(),
-                })
+                .map(|scene| scene_info(board, scene))
                 .collect()
         })
     }
@@ -471,6 +465,80 @@ impl AtelierWorkspace {
         })?
     }
 
+    /// Gives the element `id` a new frame (`x`, `y` its top-left corner),
+    /// as one undo step, and saves: what resizes a shape, a note, a text
+    /// or a card. The arrows it holds follow (read the elements again).
+    /// Returns the element as drawn, or `None` if it has no frame of its
+    /// own (an arrow) or the frame can't be drawn (a negative or endless size).
+    pub fn set_frame(
+        &self,
+        id: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> Result<Option<BoardElement>, FfiError> {
+        let id = ElementId(parse_id(&id)?);
+        let frame = CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(width, height));
+        self.core.run(move |state| {
+            let board_id = state.board_id.ok_or_else(board_gone)?;
+            state.workspace.start_whiteboard_undo_step(board_id);
+            let changed = state
+                .workspace
+                .edit_whiteboard(board_id, |board| board.set_frame(id, frame))
+                .ok_or_else(board_gone)?;
+            if !changed {
+                return Ok(None);
+            }
+            state.workspace.save_changes()?;
+            drawn_element(&state.workspace, board_id, id).map(Some)
+        })?
+    }
+
+    /// Makes a scene of the elements and strokes `ids`, last in the list
+    /// and named "Scene 1", "Scene 2"…, as one undo step, and saves.
+    /// `None` if none of them is on the board.
+    pub fn create_scene(&self, ids: Vec<String>) -> Result<Option<SceneInfo>, FfiError> {
+        let ids = parse_ids(&ids)?;
+        self.core.run(move |state| {
+            let board_id = state.board_id.ok_or_else(board_gone)?;
+            state.workspace.start_whiteboard_undo_step(board_id);
+            let made = state
+                .workspace
+                .edit_whiteboard(board_id, |board| {
+                    let id = board.create_scene(&ids)?;
+                    board.scene(id).map(|scene| scene_info(board, scene))
+                })
+                .ok_or_else(board_gone)?;
+            if made.is_some() {
+                state.workspace.save_changes()?;
+            }
+            Ok(made)
+        })?
+    }
+
+    /// Renames the scene `id`, on one line, as one undo step, and saves.
+    /// An empty name keeps the one it has. Returns the scene, or `None` if
+    /// the board has no such scene.
+    pub fn rename_scene(&self, id: String, name: String) -> Result<Option<SceneInfo>, FfiError> {
+        let id = SceneId(parse_id(&id)?);
+        self.core.run(move |state| {
+            let board_id = state.board_id.ok_or_else(board_gone)?;
+            state.workspace.start_whiteboard_undo_step(board_id);
+            let renamed = state
+                .workspace
+                .edit_whiteboard(board_id, |board| {
+                    board.rename_scene(id, &name);
+                    board.scene(id).map(|scene| scene_info(board, scene))
+                })
+                .ok_or_else(board_gone)?;
+            if renamed.is_some() {
+                state.workspace.save_changes()?;
+            }
+            Ok(renamed)
+        })?
+    }
+
     /// Takes the elements and strokes `ids` off the board, as one undo
     /// step, and saves: an arrow they held stays, its end free where it
     /// was; a sub-document's card sends its document to the Bin; a link
@@ -555,6 +623,18 @@ impl AtelierWorkspace {
             let board = workspace.whiteboard(board_id).ok_or_else(board_gone)?;
             Ok(read(workspace, board))
         })?
+    }
+}
+
+/// `scene` of `board`, for the app.
+fn scene_info(board: &Whiteboard, scene: &Scene) -> SceneInfo {
+    SceneInfo {
+        id: scene.id.0.to_string(),
+        name: scene.name.clone(),
+        bounds: board
+            .bounds_of_all(&scene.elements)
+            .map(rect_values)
+            .unwrap_or_default(),
     }
 }
 

@@ -250,6 +250,8 @@ fn point_values(points: &[CanvasPoint]) -> Vec<f32> {
 /// A scene of the board.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct SceneInfo {
+    /// Its id.
+    pub id: String,
     /// Its name.
     pub name: String,
     /// What it frames.

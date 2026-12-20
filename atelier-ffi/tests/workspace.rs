@@ -423,3 +423,105 @@ fn shapes_and_arrowheads_come_with_the_lines_the_desktop_draws() {
     assert_eq!(arrow.end_head, flat(&arrowhead(&path).unwrap()));
     assert_eq!(&arrow.end_head[2..4], &arrow.path[arrow.path.len() - 2..]);
 }
+
+#[test]
+fn a_resize_moves_the_arrows_held_and_undo_takes_it_back() {
+    use atelier_ffi::{NewElement, NewElementKind};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let shape_at = |x: f32| NewElement {
+        kind: NewElementKind::Shape,
+        centre_x: x,
+        centre_y: 3000.0,
+        width: 100.0,
+        height: 100.0,
+        form: 0,
+        color: 0,
+        text: String::new(),
+        document_id: String::new(),
+    };
+    let left = workspace.add_element(shape_at(0.0)).unwrap();
+    let right = workspace.add_element(shape_at(400.0)).unwrap();
+    let arrow = workspace
+        .connect(left.id.clone(), right.id.clone(), None)
+        .unwrap();
+    // Before: the arrow ends on the right shape's left edge, x = 350.
+    assert_eq!(arrow.path[arrow.path.len() - 2], 350.0);
+
+    let resized = workspace
+        .set_frame(right.id.clone(), 250.0, 2950.0, 300.0, 100.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resized.frame, [250.0, 2950.0, 300.0, 100.0]);
+    let elements = workspace.elements().unwrap();
+    let followed = elements
+        .iter()
+        .find(|element| element.id == arrow.id)
+        .unwrap();
+    assert_eq!(followed.path[followed.path.len() - 2], 250.0);
+
+    // An arrow has no frame of its own, and a frame must be drawable.
+    assert!(
+        workspace
+            .set_frame(arrow.id.clone(), 0.0, 0.0, 10.0, 10.0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        workspace
+            .set_frame(right.id.clone(), 0.0, 0.0, -10.0, 10.0)
+            .unwrap()
+            .is_none()
+    );
+
+    assert!(workspace.undo().unwrap());
+    let elements = workspace.elements().unwrap();
+    let back = elements
+        .iter()
+        .find(|element| element.id == right.id)
+        .unwrap();
+    assert_eq!(back.frame, [350.0, 2950.0, 100.0, 100.0]);
+}
+
+#[test]
+fn the_app_makes_and_renames_scenes_each_one_undo_step() {
+    let (_folder, _path, _secrets, workspace) = sample();
+    let before = workspace.scenes().unwrap().len();
+    let decide = element_with_text(&workspace.elements().unwrap(), "Decide?").clone();
+
+    let scene = workspace
+        .create_scene(vec![decide.id.clone()])
+        .unwrap()
+        .unwrap();
+    assert!(scene.name.starts_with("Scene "));
+    assert_eq!(scene.bounds, decide.frame);
+    assert_eq!(workspace.scenes().unwrap().len(), before + 1);
+
+    let renamed = workspace
+        .rename_scene(scene.id.clone(), "The\nchoice".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.name, "The choice");
+    assert_eq!(
+        workspace.scenes().unwrap().last().unwrap().name,
+        "The choice"
+    );
+
+    let nowhere = uuid::Uuid::now_v7().to_string();
+    assert!(
+        workspace
+            .create_scene(vec![nowhere.clone()])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        workspace
+            .rename_scene(nowhere, "x".into())
+            .unwrap()
+            .is_none()
+    );
+
+    assert!(workspace.undo().unwrap());
+    assert_eq!(workspace.scenes().unwrap().last().unwrap().name, scene.name);
+    assert!(workspace.undo().unwrap());
+    assert_eq!(workspace.scenes().unwrap().len(), before);
+}
