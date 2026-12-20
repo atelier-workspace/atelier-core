@@ -403,6 +403,37 @@ impl WhiteboardElement {
         }
     }
 
+    /// Changes the outline of a shape, and says whether it changed. Only
+    /// a basic shape takes a new form: any other element, a sticky note
+    /// (a note stays a note, ADR 0093) and a form already worn change
+    /// nothing, and a shape never becomes a sticky note.
+    pub fn set_shape_form(&mut self, new_form: ShapeForm) -> bool {
+        match &mut self.kind {
+            ElementKind::Shape(shape)
+                if shape.form != ShapeForm::StickyNote
+                    && new_form != ShapeForm::StickyNote
+                    && shape.form != new_form =>
+            {
+                shape.form = new_form;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Tints the inside of a shape or lets the board show through, and
+    /// says whether it changed. Any other element changes nothing; a
+    /// sticky note takes it like any shape.
+    pub fn set_shape_filled(&mut self, filled: bool) -> bool {
+        match &mut self.kind {
+            ElementKind::Shape(shape) if shape.filled != filled => {
+                shape.filled = filled;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The colour chosen for this element, `None` for one that has none.
     pub fn color(&self) -> Option<OptionColor> {
         match &self.kind {

@@ -728,3 +728,149 @@ fn a_workspace_saved_by_atelier_0_1_0_is_backed_up_upgraded_and_opened() {
     assert!(!again.tree().unwrap().is_empty());
     assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
 }
+
+#[test]
+fn the_app_changes_form_fill_and_colour_of_shapes_each_one_undo_step() {
+    use atelier_ffi::{NewElement, NewElementKind};
+    let (_folder, path, secrets, workspace) = sample();
+    let new = |kind, x: f32, text: &str| NewElement {
+        kind,
+        centre_x: x,
+        centre_y: 4000.0,
+        width: 0.0,
+        height: 0.0,
+        form: 0,
+        color: 0,
+        text: text.to_string(),
+        document_id: String::new(),
+    };
+    let left = workspace
+        .add_element(new(NewElementKind::Shape, 0.0, "Left"))
+        .unwrap();
+    let right = workspace
+        .add_element(new(NewElementKind::Shape, 400.0, "Right"))
+        .unwrap();
+    let note = workspace
+        .add_element(new(NewElementKind::StickyNote, 800.0, "Note"))
+        .unwrap();
+    let label = workspace
+        .add_element(new(NewElementKind::Text, 1200.0, "Free text"))
+        .unwrap();
+    let arrow = workspace
+        .connect(left.id.clone(), right.id.clone(), None, None)
+        .unwrap();
+    let ids = vec![left.id.clone(), note.id.clone(), label.id.clone()];
+
+    // Form: only the shape changes, as one undo step.
+    let changed = workspace.set_shape_form(ids.clone(), 6).unwrap();
+    assert_eq!(changed.len(), 1, "a note and a text keep their form");
+    assert_eq!(changed[0].id, left.id);
+    assert_eq!(changed[0].form, 6);
+    assert_eq!(changed[0].frame, left.frame);
+    assert_eq!(changed[0].text, "Left");
+    assert!(!changed[0].inner_line.is_empty(), "a cylinder has its lid");
+    assert!(
+        workspace.set_shape_form(ids.clone(), 6).unwrap().is_empty(),
+        "the form is already worn"
+    );
+    assert!(matches!(
+        workspace.set_shape_form(ids.clone(), 99),
+        Err(FfiError::Unsupported { .. })
+    ));
+    let arrows_still_held = workspace
+        .elements()
+        .unwrap()
+        .into_iter()
+        .find(|element| element.id == arrow.id)
+        .unwrap();
+    assert_eq!(arrows_still_held.held, [left.id.clone(), right.id.clone()]);
+    assert!(!arrows_still_held.path.is_empty());
+
+    // Fill: a note takes it too.
+    let emptied = workspace.set_shape_filled(ids.clone(), false).unwrap();
+    assert_eq!(emptied.len(), 2);
+    assert!(emptied.iter().all(|element| !element.filled));
+
+    // Colour: shapes and texts, as one step.
+    let coloured = workspace
+        .set_color(ids.clone(), OptionColor::Red as u8)
+        .unwrap();
+    assert_eq!(coloured.elements.len(), 3);
+    assert!(
+        coloured
+            .elements
+            .iter()
+            .all(|element| element.color == OptionColor::Red as u8)
+    );
+    assert!(coloured.stroke_ids.is_empty());
+
+    // Each call is one undo step.
+    assert!(workspace.undo().unwrap());
+    let elements = workspace.elements().unwrap();
+    let shape = |id: &str| elements.iter().find(|element| element.id == id).unwrap();
+    assert_eq!(shape(&left.id).color, 0);
+    assert!(!shape(&left.id).filled, "undo took back the colour only");
+    assert!(workspace.undo().unwrap());
+    assert!(
+        workspace
+            .elements()
+            .unwrap()
+            .iter()
+            .all(|element| element.id != left.id || element.filled)
+    );
+    assert!(workspace.undo().unwrap());
+    let elements = workspace.elements().unwrap();
+    assert_eq!(
+        elements
+            .iter()
+            .find(|element| element.id == left.id)
+            .unwrap()
+            .form,
+        0
+    );
+    assert!(workspace.redo().unwrap());
+    workspace.save().unwrap();
+
+    // The change survives reopening.
+    drop(workspace);
+    let reopened = AtelierWorkspace::open(path, secrets).unwrap();
+    let welcome = reopened
+        .boards()
+        .unwrap()
+        .into_iter()
+        .find(|board| board.title == "Welcome board")
+        .unwrap();
+    reopened.open_whiteboard(welcome.id).unwrap();
+    let elements = reopened.elements().unwrap();
+    assert_eq!(
+        elements
+            .iter()
+            .find(|element| element.id == left.id)
+            .unwrap()
+            .form,
+        6
+    );
+}
+
+#[test]
+fn colouring_a_selection_with_ink_says_which_strokes_changed() {
+    let (_folder, _path, _secrets, workspace) = sample();
+    let stroke = drawn_stroke(&[(0.0, 5000.0), (50.0, 5010.0), (100.0, 5020.0)]);
+    let stroke_id = stroke.id.0.to_string();
+    workspace
+        .apply_change(write_strokes([&stroke]), Vec::new())
+        .unwrap();
+
+    let report = workspace
+        .set_color(vec![stroke_id.clone()], OptionColor::Green as u8)
+        .unwrap();
+    assert!(report.elements.is_empty());
+    assert_eq!(report.stroke_ids, vec![stroke_id.clone()]);
+    let bytes = workspace.strokes_in(-10.0, 4990.0, 200.0, 100.0).unwrap();
+    let strokes = read_strokes(&bytes).unwrap();
+    assert_eq!(
+        strokes[0].color,
+        StrokeColor::Named(OptionColor::Green),
+        "the ink has its new colour"
+    );
+}

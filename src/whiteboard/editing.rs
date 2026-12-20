@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Whiteboard;
 use super::connector::{ConnectorEnd, ElementSide, connector_path};
-use super::element::{ElementKind, MIN_ELEMENT_SIZE, WhiteboardElement};
+use super::element::{ElementKind, MIN_ELEMENT_SIZE, ShapeForm, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize};
 use super::strokes::Stroke;
 use crate::database::OptionColor;
@@ -692,6 +692,38 @@ impl Whiteboard {
         });
     }
 
+    /// Gives the shapes among `ids` the outline `form`, and returns the
+    /// ones that changed, in the board's order. What is no shape (an arrow,
+    /// a text, a card, a stroke, an unknown id) and sticky notes are left
+    /// alone, and a shape never becomes a sticky note. Frame, text,
+    /// colour and layer stay: the arrows held by a shape keep following
+    /// it, as they hold the element and not its outline.
+    pub fn set_shape_form(&mut self, ids: &[ElementId], form: ShapeForm) -> Vec<ElementId> {
+        self.change_shapes(ids, |element| element.set_shape_form(form))
+    }
+
+    /// Tints the inside of the shapes among `ids` (`filled`) or lets the
+    /// board show through, and returns the ones that changed. Same rules
+    /// as [`set_shape_form`](Self::set_shape_form), except that a sticky
+    /// note takes it.
+    pub fn set_shape_filled(&mut self, ids: &[ElementId], filled: bool) -> Vec<ElementId> {
+        self.change_shapes(ids, |element| element.set_shape_filled(filled))
+    }
+
+    /// Applies `change` to the elements among `ids`, and returns the ids
+    /// of those it reported as changed.
+    fn change_shapes(
+        &mut self,
+        ids: &[ElementId],
+        mut change: impl FnMut(&mut WhiteboardElement) -> bool,
+    ) -> Vec<ElementId> {
+        self.elements
+            .iter_mut()
+            .filter(|element| ids.contains(&element.id))
+            .filter_map(|element| change(element).then_some(element.id))
+            .collect()
+    }
+
     /// Changes a table with `change` (add a row, remove a column…), its
     /// cells keeping their size: the element grows or shrinks with them.
     /// `None` if the element isn't a table.
@@ -1278,5 +1310,176 @@ mod tests {
         assert!(!board.move_by(&[square], CanvasOffset::new(f32::INFINITY, 0.0)));
         assert!(!board.move_by(&[ElementId::new()], CanvasOffset::new(1.0, 0.0)));
         assert_eq!(board, before);
+    }
+
+    fn shape_of(board: &Whiteboard, id: ElementId) -> Shape {
+        match &board.element(id).unwrap().kind {
+            ElementKind::Shape(shape) => shape.clone(),
+            other => panic!("not a shape: {other:?}"),
+        }
+    }
+
+    fn add_note(board: &mut Whiteboard) -> ElementId {
+        board.add_element(WhiteboardElement::new(
+            ElementKind::Shape(Shape::new(ShapeForm::StickyNote)),
+            rect(300.0, 0.0, 180.0, 180.0),
+        ))
+    }
+
+    #[test]
+    fn changing_the_form_of_shapes_leaves_everything_else_as_it_was() {
+        let mut board = Whiteboard::new("Plan");
+        let square = add_square(&mut board, 0.0, 0.0);
+        board.change_element(square, |element| {
+            element.set_text("Hello");
+            element.set_color(OptionColor::Blue);
+        });
+        let before = board.element(square).unwrap().clone();
+
+        let changed = board.set_shape_form(&[square], ShapeForm::Diamond);
+
+        assert_eq!(changed, vec![square]);
+        let after = board.element(square).unwrap();
+        assert_eq!(shape_of(&board, square).form, ShapeForm::Diamond);
+        assert_eq!(after.frame, before.frame);
+        assert_eq!(after.layer, before.layer);
+        assert_eq!(after.text(), Some("Hello"));
+        assert_eq!(after.color(), Some(OptionColor::Blue));
+    }
+
+    #[test]
+    fn only_shapes_take_a_new_form_and_a_sticky_note_stays_a_note() {
+        let mut board = Whiteboard::new("Plan");
+        let square = add_square(&mut board, 0.0, 0.0);
+        let other_square = add_square(&mut board, 200.0, 0.0);
+        let section = add_section(&mut board, rect(0.0, 400.0, 300.0, 300.0));
+        let arrow = add_arrow(&mut board, square, other_square);
+        let note = add_note(&mut board);
+        let unknown = ElementId::new();
+        let before = board.clone();
+
+        let changed = board.set_shape_form(
+            &[square, section, arrow, note, unknown],
+            ShapeForm::Cylinder,
+        );
+
+        assert_eq!(changed, vec![square]);
+        assert_eq!(shape_of(&board, note).form, ShapeForm::StickyNote);
+        assert_eq!(board.element(section), before.element(section));
+        assert_eq!(board.element(arrow), before.element(arrow));
+        assert_eq!(board.element(other_square), before.element(other_square));
+    }
+
+    #[test]
+    fn a_shape_never_becomes_a_sticky_note_and_an_unchanged_form_changes_nothing() {
+        let mut board = Whiteboard::new("Plan");
+        let square = add_square(&mut board, 0.0, 0.0);
+        let before = board.clone();
+
+        assert!(
+            board
+                .set_shape_form(&[square], ShapeForm::StickyNote)
+                .is_empty()
+        );
+        assert!(
+            board
+                .set_shape_form(&[square], ShapeForm::Rectangle)
+                .is_empty()
+        );
+        assert_eq!(board, before);
+    }
+
+    #[test]
+    fn filling_or_emptying_shapes_skips_what_is_no_shape() {
+        let mut board = Whiteboard::new("Plan");
+        let square = add_square(&mut board, 0.0, 0.0);
+        let section = add_section(&mut board, rect(0.0, 400.0, 300.0, 300.0));
+        let note = add_note(&mut board);
+        assert!(shape_of(&board, square).filled);
+
+        assert_eq!(
+            board.set_shape_filled(&[square, section, note], false),
+            vec![square, note]
+        );
+        assert!(!shape_of(&board, square).filled);
+        assert!(board.set_shape_filled(&[square], false).is_empty());
+        assert_eq!(board.set_shape_filled(&[square], true), vec![square]);
+        assert!(shape_of(&board, square).filled);
+    }
+
+    #[test]
+    fn arrows_held_by_a_shape_follow_it_when_its_form_changes() {
+        let mut board = Whiteboard::new("Plan");
+        let left = add_square(&mut board, 0.0, 0.0);
+        let right = add_square(&mut board, 400.0, 0.0);
+        let arrow = add_arrow(&mut board, left, right);
+
+        board.set_shape_form(&[left, right], ShapeForm::Ellipse);
+
+        let connector = board.element(arrow).unwrap().connector().unwrap();
+        assert_eq!(connector.start.element(), Some(left));
+        assert_eq!(connector.end.element(), Some(right));
+        let path = board
+            .connector_path(arrow)
+            .expect("the arrow still has a path");
+        assert!(path.len() >= 2);
+        assert!(
+            path.iter()
+                .all(|point| point.x.is_finite() && point.y.is_finite())
+        );
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn any_form() -> impl Strategy<Value = ShapeForm> {
+            proptest::sample::select(ShapeForm::ALL.to_vec())
+        }
+
+        proptest! {
+            #[test]
+            fn changing_the_form_never_changes_id_frame_text_colour_or_count(
+                forms in proptest::collection::vec(any_form(), 1..6),
+                picks in proptest::collection::vec(any::<bool>(), 4),
+                filled in any::<bool>(),
+            ) {
+                let mut board = Whiteboard::new("Plan");
+                let ids: Vec<ElementId> = (0..4)
+                    .map(|index| add_square(&mut board, index as f32 * 150.0, 0.0))
+                    .collect();
+                for (index, id) in ids.iter().enumerate() {
+                    board.change_element(*id, |element| {
+                        element.set_text(&format!("text {index}"));
+                        element.set_color(OptionColor::Green);
+                    });
+                }
+                let before = board.clone();
+                let targets: Vec<ElementId> = ids
+                    .iter()
+                    .zip(&picks)
+                    .filter(|(_, picked)| **picked)
+                    .map(|(id, _)| *id)
+                    .collect();
+
+                for form in forms {
+                    board.set_shape_form(&targets, form);
+                    board.set_shape_filled(&targets, filled);
+                }
+
+                prop_assert_eq!(board.elements.len(), before.elements.len());
+                for (after, original) in board.elements.iter().zip(&before.elements) {
+                    prop_assert_eq!(after.id, original.id);
+                    prop_assert_eq!(after.frame, original.frame);
+                    prop_assert_eq!(after.layer, original.layer);
+                    prop_assert_eq!(after.text(), original.text());
+                    prop_assert_eq!(after.color(), original.color());
+                    prop_assert_eq!(after.font(), original.font());
+                    if !targets.contains(&after.id) {
+                        prop_assert_eq!(after, original);
+                    }
+                }
+            }
+        }
     }
 }

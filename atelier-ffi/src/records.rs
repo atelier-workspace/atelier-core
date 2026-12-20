@@ -302,6 +302,17 @@ pub struct MoveReport {
     pub micros: u64,
 }
 
+/// What colouring a selection changed.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ColourReport {
+    /// The elements that have a colour (shapes, texts, sections, arrows),
+    /// as drawn now.
+    pub elements: Vec<BoardElement>,
+    /// The strokes of the selection, now of the new colour: the app reads
+    /// them again (`strokes_in`).
+    pub stroke_ids: Vec<String>,
+}
+
 /// What can be undone and redone now.
 #[derive(Clone, Copy, Debug, uniffi::Record)]
 pub struct UndoState {

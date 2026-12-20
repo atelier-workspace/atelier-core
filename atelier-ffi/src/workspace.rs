@@ -28,8 +28,8 @@ use uuid::Uuid;
 use crate::FfiError;
 use crate::core_thread::{CoreState, CoreThread};
 use crate::records::{
-    BoardElement, BoardReport, BoardSummary, ChangeReport, MoveCarry, MoveReport, NewElement,
-    NewElementKind, SceneInfo, Side, TreeEntry, UndoState, option_color, rect_values,
+    BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport, MoveCarry, MoveReport,
+    NewElement, NewElementKind, SceneInfo, Side, TreeEntry, UndoState, option_color, rect_values,
 };
 use crate::sample::fill_sample_workspace;
 use crate::stroke_bytes::{FRONT_LAYER, read_strokes, write_strokes};
@@ -472,6 +472,89 @@ impl AtelierWorkspace {
         })?
     }
 
+    /// Gives the shapes among `ids` the form `form` (the index of the
+    /// core's `ShapeForm::ALL`), as one undo step, and saves. What is no
+    /// shape (an arrow, a text, a card, ink) and sticky notes are left
+    /// alone; the arrows a shape holds keep following it. Returns the
+    /// shapes that changed, as drawn (their outline is new); empty when
+    /// none did, and then nothing is saved. An unknown form fails with
+    /// [`FfiError::Unsupported`].
+    pub fn set_shape_form(
+        &self,
+        ids: Vec<String>,
+        form: u8,
+    ) -> Result<Vec<BoardElement>, FfiError> {
+        let ids = parse_ids(&ids)?;
+        let form = ShapeForm::ALL
+            .get(usize::from(form))
+            .copied()
+            .ok_or_else(|| FfiError::Unsupported {
+                message: "unknown shape form".to_string(),
+            })?;
+        self.change_shapes(ids, move |board, ids| board.set_shape_form(ids, form))
+    }
+
+    /// Tints the inside of the shapes among `ids` (`filled`) or lets the
+    /// board show through, as one undo step, and saves. Same rules as
+    /// [`set_shape_form`](Self::set_shape_form); a sticky note takes it
+    /// too.
+    pub fn set_shape_filled(
+        &self,
+        ids: Vec<String>,
+        filled: bool,
+    ) -> Result<Vec<BoardElement>, FfiError> {
+        let ids = parse_ids(&ids)?;
+        self.change_shapes(ids, move |board, ids| board.set_shape_filled(ids, filled))
+    }
+
+    /// Gives the elements and strokes `ids` a colour (the index of the
+    /// ten option colours), as one undo step, and saves. An element
+    /// without a colour (a card, an image) is left alone. The report
+    /// holds the elements as drawn and the strokes the app reads again.
+    pub fn set_color(&self, ids: Vec<String>, color: u8) -> Result<ColourReport, FfiError> {
+        let ids = parse_ids(&ids)?;
+        let color = option_color(color);
+        self.core.run(move |state| {
+            let board_id = state.board_id.ok_or_else(board_gone)?;
+            state.workspace.start_whiteboard_undo_step(board_id);
+            let (element_ids, stroke_ids) = state
+                .workspace
+                .edit_whiteboard(board_id, |board| {
+                    let element_ids: Vec<ElementId> = board
+                        .elements
+                        .iter()
+                        .filter(|element| ids.contains(&element.id) && element.color().is_some())
+                        .map(|element| element.id)
+                        .collect();
+                    let stroke_ids: Vec<ElementId> = ids
+                        .iter()
+                        .copied()
+                        .filter(|id| board.strokes.get(*id).is_some())
+                        .collect();
+                    if !element_ids.is_empty() || !stroke_ids.is_empty() {
+                        board.set_color(&ids, color);
+                    }
+                    (element_ids, stroke_ids)
+                })
+                .ok_or_else(board_gone)?;
+            if element_ids.is_empty() && stroke_ids.is_empty() {
+                return Ok(ColourReport {
+                    elements: Vec::new(),
+                    stroke_ids: Vec::new(),
+                });
+            }
+            state.workspace.save_changes()?;
+            let elements = element_ids
+                .iter()
+                .map(|id| drawn_element(&state.workspace, board_id, *id))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ColourReport {
+                elements,
+                stroke_ids: id_strings(&stroke_ids),
+            })
+        })?
+    }
+
     /// Gives the element `id` a new frame (`x`, `y` its top-left corner),
     /// as one undo step, and saves: what resizes a shape, a note, a text
     /// or a card. The arrows it holds follow (read the elements again).
@@ -665,6 +748,31 @@ impl AtelierWorkspace {
         let core =
             CoreThread::start(move || open_folder(PathBuf::from(folder), secrets, with_sample))?;
         Ok(Arc::new(Self { core }))
+    }
+
+    /// Runs `change` on the open board as one undo step, saves when it
+    /// returned ids, and returns those elements as drawn.
+    fn change_shapes(
+        &self,
+        ids: Vec<ElementId>,
+        change: impl FnOnce(&mut Whiteboard, &[ElementId]) -> Vec<ElementId> + Send + 'static,
+    ) -> Result<Vec<BoardElement>, FfiError> {
+        self.core.run(move |state| {
+            let board_id = state.board_id.ok_or_else(board_gone)?;
+            state.workspace.start_whiteboard_undo_step(board_id);
+            let changed = state
+                .workspace
+                .edit_whiteboard(board_id, |board| change(board, &ids))
+                .ok_or_else(board_gone)?;
+            if changed.is_empty() {
+                return Ok(Vec::new());
+            }
+            state.workspace.save_changes()?;
+            changed
+                .iter()
+                .map(|id| drawn_element(&state.workspace, board_id, *id))
+                .collect()
+        })?
     }
 
     /// Runs `read` on the open board, on the core thread.
