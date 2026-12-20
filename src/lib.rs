@@ -145,9 +145,9 @@ pub use whiteboard::{
     INK_SHARE_ON_ELEMENT, INKING_ENGINE_EDGE, LayerMove, MIN_ELEMENT_SIZE, MaskStep, NearbyAnchor,
     PILL_SIZE, PenTilt, ResizeHandle, SECTION_SIZE, SECTION_TITLE_HEIGHT, SHAPE_SIZE,
     STICKY_NOTE_SIZE, Scene, SceneName, Shape, ShapeForm, ShapeOutline, Stroke, StrokeColor,
-    StrokePoint, StrokeTool, StrokeTransform, Strokes, TABLE_CELL_SIZE, TEXT_SIZE, TILE_SIZE, Tile,
-    TileId, UNITS_PER_CANVAS_UNIT, Whiteboard, WhiteboardElement, WhiteboardError, arrowhead,
-    path_middle, polygon_contains, recognise_shape,
+    StrokeKind, StrokePoint, StrokeTool, StrokeTransform, Strokes, TABLE_CELL_SIZE, TEXT_SIZE,
+    TILE_SIZE, Tile, TileId, UNITS_PER_CANVAS_UNIT, Whiteboard, WhiteboardElement, WhiteboardError,
+    arrowhead, classify_stroke, path_middle, polygon_contains, recognise_shape,
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, CopyDifference, DataSourceState, DocumentInfo,

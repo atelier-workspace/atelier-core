@@ -14,7 +14,8 @@
 //! - `geometry`: points, sizes and rectangles of the canvas;
 //! - `records`: what a renderer needs to draw the elements (ADR 0093);
 //! - `picking`: what a lasso, a finger or a move takes (ADR 0093);
-//! - `recognise`: a shape drawn by hand becoming a real shape (ADR 0093).
+//! - `recognise`: a shape drawn by hand becoming a real shape (ADR 0093);
+//! - `refine`: an open stroke cleaned up: line, wave, arrow (ADR 0094).
 
 mod connector;
 mod editing;
@@ -24,6 +25,7 @@ mod outline;
 mod picking;
 mod recognise;
 mod records;
+mod refine;
 mod strokes;
 
 use std::collections::{HashMap, HashSet};
@@ -46,6 +48,7 @@ pub use outline::{ShapeOutline, arrowhead, path_middle};
 pub use picking::{INK_OVERHANG, INK_SHARE_ON_ELEMENT, polygon_contains};
 pub use recognise::recognise_shape;
 pub use records::{ArrowRecord, ElementRecord, ElementRecordKind};
+pub use refine::{StrokeKind, classify_stroke};
 pub(crate) use strokes::saved::StrokeV1;
 pub use strokes::{
     BrushPoint, EngineState, FULL_PRESSURE_FORCE, INKING_ENGINE_EDGE, MaskStep, PenTilt, Stroke,
