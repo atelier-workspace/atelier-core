@@ -369,3 +369,57 @@ fn an_arrow_pulled_from_a_side_stays_on_it_wherever_the_new_shape_lands() {
         .unwrap();
     assert_eq!((facing.path[0], facing.path[1]), (-50.0, 3000.0));
 }
+
+#[test]
+fn shapes_and_arrowheads_come_with_the_lines_the_desktop_draws() {
+    use atelier_core::{CanvasPoint, CanvasRect, CanvasSize, ShapeForm, arrowhead};
+    use atelier_ffi::{NewElement, NewElementKind};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let shape = |form: u8, x: f32| NewElement {
+        kind: NewElementKind::Shape,
+        centre_x: x,
+        centre_y: 3000.0,
+        width: 120.0,
+        height: 80.0,
+        form,
+        color: 0,
+        text: String::new(),
+        document_id: String::new(),
+    };
+    let flat = |points: &[CanvasPoint]| -> Vec<f32> {
+        points.iter().flat_map(|point| [point.x, point.y]).collect()
+    };
+    let cylinder_form = ShapeForm::ALL
+        .iter()
+        .position(|form| *form == ShapeForm::Cylinder)
+        .unwrap() as u8;
+    let cylinder = workspace.add_element(shape(cylinder_form, 0.0)).unwrap();
+    let frame = CanvasRect::new(
+        CanvasPoint::new(cylinder.frame[0], cylinder.frame[1]),
+        CanvasSize::new(cylinder.frame[2], cylinder.frame[3]),
+    );
+    let outline = ShapeForm::Cylinder.outline(frame);
+    assert_eq!(cylinder.outline, flat(&outline.edge));
+    assert_eq!(cylinder.inner_line, flat(&outline.inner_line.unwrap()));
+    assert!(cylinder.start_head.is_empty() && cylinder.end_head.is_empty());
+
+    let rectangle = workspace.add_element(shape(0, 400.0)).unwrap();
+    assert!(!rectangle.outline.is_empty());
+    assert!(rectangle.inner_line.is_empty(), "only a cylinder has a lid");
+
+    let arrow = workspace
+        .connect(cylinder.id.clone(), rectangle.id.clone(), None)
+        .unwrap();
+    assert!(arrow.outline.is_empty());
+    assert!(
+        arrow.start_head.is_empty(),
+        "an arrow points at its end only"
+    );
+    let path: Vec<CanvasPoint> = arrow
+        .path
+        .chunks(2)
+        .map(|pair| CanvasPoint::new(pair[0], pair[1]))
+        .collect();
+    assert_eq!(arrow.end_head, flat(&arrowhead(&path).unwrap()));
+    assert_eq!(&arrow.end_head[2..4], &arrow.path[arrow.path.len() - 2..]);
+}

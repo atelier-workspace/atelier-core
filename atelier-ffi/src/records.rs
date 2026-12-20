@@ -7,7 +7,8 @@
 //! board units: flat lists of floats are the cheapest to copy.
 
 use atelier_core::{
-    CanvasRect, DocumentId, DocumentKind, ElementRecord, ElementRecordKind, ShapeForm,
+    CanvasPoint, CanvasRect, DocumentId, DocumentKind, ElementRecord, ElementRecordKind, ShapeForm,
+    arrowhead,
 };
 
 /// What a document is.
@@ -143,6 +144,18 @@ pub struct BoardElement {
     pub font: u8,
     /// An arrow's path, worked out by the core; empty for other kinds.
     pub path: Vec<f32>,
+    /// A shape's edge as the desktop draws it (round corners and tips),
+    /// closed: its last point joins its first; x, y pairs in board units.
+    /// Empty for other kinds.
+    pub outline: Vec<f32>,
+    /// A line drawn inside a shape, open (the front of a cylinder's lid);
+    /// empty when it has none.
+    pub inner_line: Vec<f32>,
+    /// The arrowhead at an arrow's start, an open V (side, tip, side);
+    /// empty when it has none.
+    pub start_head: Vec<f32>,
+    /// The arrowhead at an arrow's end, like `start_head`.
+    pub end_head: Vec<f32>,
     /// An arrowhead at the start.
     pub start_arrow: bool,
     /// An arrowhead at the end.
@@ -166,6 +179,26 @@ impl From<ElementRecord> for BoardElement {
             None => record.text,
         };
         let arrow = record.arrow.as_ref();
+        let outline = record.shape_form.map(|form| form.outline(record.frame));
+        let head = |at_start: bool| -> Vec<f32> {
+            let Some(arrow) = arrow else {
+                return Vec::new();
+            };
+            if !(if at_start {
+                arrow.start_arrow
+            } else {
+                arrow.end_arrow
+            }) {
+                return Vec::new();
+            }
+            let head = if at_start {
+                let backwards: Vec<CanvasPoint> = arrow.path.iter().rev().copied().collect();
+                arrowhead(&backwards)
+            } else {
+                arrowhead(&arrow.path)
+            };
+            head.map(|points| point_values(&points)).unwrap_or_default()
+        };
         Self {
             id: record.id.0.to_string(),
             layer: record.layer,
@@ -181,14 +214,19 @@ impl From<ElementRecord> for BoardElement {
             font_size: record.font_size,
             font: record.font.map_or(0, |font| font as u8),
             path: arrow
-                .map(|arrow| {
-                    arrow
-                        .path
-                        .iter()
-                        .flat_map(|point| [point.x, point.y])
-                        .collect()
-                })
+                .map(|arrow| point_values(&arrow.path))
                 .unwrap_or_default(),
+            outline: outline
+                .as_ref()
+                .map(|outline| point_values(&outline.edge))
+                .unwrap_or_default(),
+            inner_line: outline
+                .as_ref()
+                .and_then(|outline| outline.inner_line.as_deref())
+                .map(point_values)
+                .unwrap_or_default(),
+            start_head: head(true),
+            end_head: head(false),
             start_arrow: arrow.is_some_and(|arrow| arrow.start_arrow),
             end_arrow: arrow.is_some_and(|arrow| arrow.end_arrow),
             held: arrow
@@ -202,6 +240,11 @@ impl From<ElementRecord> for BoardElement {
             document: record.document.map(|id: DocumentId| id.0.to_string()),
         }
     }
+}
+
+/// `points` as x, y pairs.
+fn point_values(points: &[CanvasPoint]) -> Vec<f32> {
+    points.iter().flat_map(|point| [point.x, point.y]).collect()
 }
 
 /// A scene of the board.
