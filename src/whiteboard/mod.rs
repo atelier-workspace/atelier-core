@@ -40,7 +40,7 @@ pub use element::{
 };
 pub use geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, GRID_STEP};
 pub use outline::{ShapeOutline, arrowhead, path_middle};
-pub use picking::{INK_OVERHANG, polygon_contains};
+pub use picking::{INK_OVERHANG, INK_SHARE_ON_ELEMENT, polygon_contains};
 pub use records::{ArrowRecord, ElementRecord, ElementRecordKind};
 pub(crate) use strokes::saved::StrokeV1;
 pub use strokes::{

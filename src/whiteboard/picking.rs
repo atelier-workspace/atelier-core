@@ -14,10 +14,15 @@ use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect};
 use super::strokes::Stroke;
 use crate::ids::ElementId;
 
-/// How far a stroke written on an element may stick out of the element's
-/// frame and still belong to it, in canvas units: handwriting overflows a
-/// little.
-pub const INK_OVERHANG: f32 = 24.0;
+/// How far outside an element's frame a stroke's line still counts as
+/// written on it, in canvas units: the pen lands a little past the edge.
+pub const INK_OVERHANG: f32 = 8.0;
+
+/// The share of a stroke's line that must lie on an element (its frame
+/// grown by [`INK_OVERHANG`]) for the stroke to belong to it: a word
+/// written on a sticky note goes with it even when a letter's tail runs
+/// past the edge.
+pub const INK_SHARE_ON_ELEMENT: f32 = 0.75;
 
 /// Whether `point` is inside the closed polygon `polygon` (its last point
 /// joins its first). A polygon of fewer than three points holds nothing.
@@ -111,9 +116,10 @@ impl Whiteboard {
         })
     }
 
-    /// The strokes written on the element `id`: in front of it, and lying
-    /// on its frame (their middle inside, sticking out by at most
-    /// [`INK_OVERHANG`]). They belong to it and move with it. A section
+    /// The strokes written on the element `id`: in front of it, with most
+    /// of their line on its frame ([`INK_SHARE_ON_ELEMENT`] of its length
+    /// inside the frame grown by [`INK_OVERHANG`]). They belong to it and
+    /// move with it. A section
     /// holds what lies in it its own way (see
     /// [`section_contents`](Self::section_contents)), and an arrow holds
     /// no ink: both give nothing here.
@@ -124,15 +130,11 @@ impl Whiteboard {
         if element.is_section() || element.connector().is_some() {
             return Vec::new();
         }
-        let frame = element.frame;
-        let reach = frame.grown_by(INK_OVERHANG);
+        let reach = element.frame.grown_by(INK_OVERHANG);
         self.strokes
             .iter()
             .filter(|stroke| stroke.layer > element.layer)
-            .filter(|stroke| {
-                let bounds = stroke.bounds();
-                frame.contains(bounds.centre()) && reach.contains_rect(bounds)
-            })
+            .filter(|stroke| share_inside(stroke, reach) >= INK_SHARE_ON_ELEMENT)
             .map(|stroke| stroke.id)
             .collect()
     }
@@ -196,6 +198,62 @@ fn back_to_front(first: &Stroke, second: &Stroke) -> std::cmp::Ordering {
     (first.layer.cmp(&second.layer))
         .then(first.started_at.total_cmp(&second.started_at))
         .then(first.id.cmp(&second.id))
+}
+
+/// The share of `stroke`'s line, by length, that lies inside `area`, from
+/// 0 to 1. A stroke with no length (a dot) counts its points.
+fn share_inside(stroke: &Stroke, area: CanvasRect) -> f32 {
+    let places: Vec<CanvasPoint> = stroke
+        .points
+        .iter()
+        .map(|point| stroke.drawn_place(*point))
+        .collect();
+    let (mut total, mut inside) = (0.0, 0.0);
+    for piece in places.windows(2) {
+        total += piece[0].distance_to(piece[1]);
+        inside += length_inside(piece[0], piece[1], area);
+    }
+    if total > 0.0 {
+        return inside / total;
+    }
+    if places.is_empty() {
+        return 0.0;
+    }
+    let held = places.iter().filter(|place| area.contains(**place)).count();
+    held as f32 / places.len() as f32
+}
+
+/// How long the part of the segment from `start` to `end` inside `area`
+/// is (the segment clipped to the rectangle).
+fn length_inside(start: CanvasPoint, end: CanvasPoint, area: CanvasRect) -> f32 {
+    let (dx, dy) = (end.x - start.x, end.y - start.y);
+    // The segment is start + t·(dx, dy) for t in 0..=1; each edge of the
+    // rectangle cuts the range of t that stays on its inner side.
+    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    let edges = [
+        (-dx, start.x - area.origin.x),
+        (dx, area.right() - start.x),
+        (-dy, start.y - area.origin.y),
+        (dy, area.bottom() - start.y),
+    ];
+    for (towards, room) in edges {
+        if towards == 0.0 {
+            if room < 0.0 {
+                return 0.0;
+            }
+            continue;
+        }
+        let t = room / towards;
+        if towards < 0.0 {
+            low = low.max(t);
+        } else {
+            high = high.min(t);
+        }
+    }
+    if high <= low {
+        return 0.0;
+    }
+    (high - low) * start.distance_to(end)
 }
 
 #[cfg(test)]
@@ -337,6 +395,41 @@ mod tests {
         );
         assert_eq!(board.strokes.get(beside).unwrap().bounds().centre().y, 50.0);
         assert_eq!(board.strokes.get(under).unwrap().bounds().centre().y, 50.0);
+    }
+
+    #[test]
+    fn ink_mostly_on_a_shape_moves_with_it_even_with_a_tail_outside() {
+        let mut board = Whiteboard::new("Plan");
+        let note = add_shape(&mut board, rect(0.0, 0.0, 200.0, 100.0));
+        // A word across the note, its last letter's tail running 20 past
+        // the right edge: nine tenths on the note.
+        let word = add_ink(&mut board, &[(20.0, 50.0), (190.0, 50.0), (220.0, 50.0)]);
+        // Half on the note, half beside it.
+        let half = add_ink(&mut board, &[(150.0, 20.0), (250.0, 20.0)]);
+        // Just beside the note, never on it.
+        let beside = add_ink(&mut board, &[(215.0, 10.0), (215.0, 90.0)]);
+        // A dot on the note.
+        let dot = add_ink(&mut board, &[(100.0, 80.0)]);
+
+        assert_eq!(board.ink_on(note), [word, dot]);
+        assert!(board.move_carrying_ink(&[note], CanvasOffset::new(0.0, 300.0)));
+        assert_eq!(board.strokes.get(word).unwrap().bounds().centre().y, 350.0);
+        assert_eq!(board.strokes.get(half).unwrap().bounds().centre().y, 20.0);
+        assert_eq!(board.strokes.get(beside).unwrap().bounds().centre().y, 50.0);
+    }
+
+    #[test]
+    fn the_share_of_a_line_inside_a_rectangle_is_measured_by_length() {
+        let area = rect(0.0, 0.0, 100.0, 100.0);
+        let length = |a: (f32, f32), b: (f32, f32)| {
+            length_inside(CanvasPoint::new(a.0, a.1), CanvasPoint::new(b.0, b.1), area)
+        };
+        assert_eq!(length((10.0, 10.0), (90.0, 10.0)), 80.0);
+        assert_eq!(length((-50.0, 50.0), (150.0, 50.0)), 100.0);
+        assert_eq!(length((50.0, 50.0), (50.0, 250.0)), 50.0);
+        assert_eq!(length((200.0, 0.0), (300.0, 100.0)), 0.0);
+        assert_eq!(length((150.0, 50.0), (150.0, 60.0)), 0.0);
+        assert!((length((-10.0, -10.0), (110.0, 110.0)) - 100.0 * 2f32.sqrt()).abs() < 1e-3);
     }
 
     #[test]
