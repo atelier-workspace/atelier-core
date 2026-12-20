@@ -267,6 +267,8 @@ fn the_app_adds_joins_retitles_and_removes_elements_each_one_undo_step() {
         "a sticky note is yellow"
     );
     assert!(note.filled);
+    assert!(note.is_sticky_note);
+    assert_eq!(note.frame[2..], [180.0, 180.0]);
     assert_eq!(
         note.frame[0] + note.frame[2] / 2.0,
         0.0,
@@ -639,4 +641,36 @@ fn a_rectangle_drawn_by_hand_becomes_a_shape_in_one_undo_step() {
     assert!(workspace.undo().unwrap());
     assert_eq!(workspace.elements().unwrap().len(), before);
     assert!(workspace.load_strokes().unwrap().len() > ink_left.len());
+}
+
+#[test]
+fn a_filled_rectangle_is_no_sticky_note_but_the_samples_notes_are() {
+    use atelier_ffi::{NewElement, NewElementKind};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let blue = workspace
+        .add_element(NewElement {
+            kind: NewElementKind::Shape,
+            centre_x: 0.0,
+            centre_y: 3000.0,
+            width: 0.0,
+            height: 0.0,
+            form: 0,
+            color: OptionColor::Blue as u8,
+            text: String::new(),
+            document_id: String::new(),
+        })
+        .unwrap();
+    assert!(blue.filled);
+    assert!(
+        !blue.is_sticky_note,
+        "a filled blue rectangle stays a shape"
+    );
+
+    let elements = workspace.elements().unwrap();
+    assert!(
+        elements
+            .iter()
+            .any(|element| element.is_sticky_note && element.text.contains("undo")),
+        "the welcome board's gesture notes are notes"
+    );
 }

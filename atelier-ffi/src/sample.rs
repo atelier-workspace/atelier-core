@@ -254,9 +254,9 @@ fn rect(x: f32, y: f32, width: f32, height: f32) -> CanvasRect {
     CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(width, height))
 }
 
-/// A sticky note: a filled yellow square with text.
+/// A sticky note: a yellow square with text.
 fn add_sticky_note(board: &mut Whiteboard, x: f32, y: f32, text: &str) -> ElementId {
-    let mut shape = Shape::new(ShapeForm::Rectangle);
+    let mut shape = Shape::new(ShapeForm::StickyNote);
     shape.color = OptionColor::Yellow;
     shape.text = text.to_string();
     board.add_element(WhiteboardElement::new(

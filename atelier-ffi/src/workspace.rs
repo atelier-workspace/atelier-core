@@ -689,9 +689,6 @@ fn scene_info(board: &Whiteboard, scene: &Scene) -> SceneInfo {
     }
 }
 
-/// The side of a new sticky note, in board units.
-const STICKY_NOTE_SIDE: f32 = 180.0;
-
 /// Adds the element `new` asks for to the board `board_id` (a document
 /// kind makes the document and its card), and returns its id.
 fn add_new_element(
@@ -706,7 +703,7 @@ fn add_new_element(
         .unwrap_or(ShapeForm::Rectangle);
     let default_size = match new.kind {
         NewElementKind::Shape => form.default_size(),
-        NewElementKind::StickyNote => CanvasSize::new(STICKY_NOTE_SIDE, STICKY_NOTE_SIDE),
+        NewElementKind::StickyNote => ShapeForm::StickyNote.default_size(),
         NewElementKind::Text => TEXT_SIZE,
         _ => DOCUMENT_CARD_SIZE,
     };
@@ -740,7 +737,7 @@ fn add_new_element(
     }
     let kind = match new.kind {
         NewElementKind::StickyNote => {
-            let mut note = Shape::new(ShapeForm::Rectangle);
+            let mut note = Shape::new(ShapeForm::StickyNote);
             note.color = if color == OptionColor::Default {
                 OptionColor::Yellow
             } else {

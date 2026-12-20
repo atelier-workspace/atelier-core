@@ -134,10 +134,14 @@ pub struct BoardElement {
     pub color: u8,
     /// A shape's form, as the index of the core's `ShapeForm::ALL`
     /// (rectangle, ellipse, diamond, triangle up, triangle down, pill,
-    /// cylinder); 0 otherwise.
+    /// cylinder); 0 otherwise, and for a sticky note.
     pub form: u8,
     /// Whether a shape is tinted inside.
     pub filled: bool,
+    /// Whether it is a sticky note (a shape of the core's
+    /// `ShapeForm::StickyNote`, not a filled rectangle); its `form` is
+    /// then 0, as it is drawn like a rectangle.
+    pub is_sticky_note: bool,
     /// The height of its text's letters, in board units.
     pub font_size: f32,
     /// The font: 0 sans, 1 serif, 2 mono.
@@ -211,6 +215,7 @@ impl From<ElementRecord> for BoardElement {
                 .and_then(|form| ShapeForm::ALL.iter().position(|known| *known == form))
                 .unwrap_or(0) as u8,
             filled: record.filled,
+            is_sticky_note: record.shape_form == Some(ShapeForm::StickyNote),
             font_size: record.font_size,
             font: record.font.map_or(0, |font| font as u8),
             path: arrow
