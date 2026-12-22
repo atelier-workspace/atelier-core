@@ -1,5 +1,5 @@
 //! The sync with the workspace's other devices, for the iPad app (ADR 0083,
-//! ADR 0098).
+//! ADR 0099).
 //!
 //! `atelier-sync` does the work, on threads of its own. It asks for the
 //! workspace, which lives on the core thread: each event wakes that thread

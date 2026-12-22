@@ -1,5 +1,5 @@
 //! Devices the app finds itself, as the iPad does with the system's
-//! Bonjour (ADR 0098): the service is told who is there, and connects.
+//! Bonjour (ADR 0099): the service is told who is there, and connects.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};

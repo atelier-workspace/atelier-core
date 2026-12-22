@@ -17,7 +17,7 @@ atelier-core = { path = ".." }
 # which nothing reads. MIT OR Apache-2.0.
 iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem", "fast-apple-datapath"] }
 # Announces this device and finds the others on the local network by mDNS
-# (ADR 0098). A whole DNS-SD responder, that the iPad's Bonjour can ask for
+# (ADR 0099). A whole DNS-SD responder, that the iPad's Bonjour can ask for
 # an address; on a thread of its own, with no async runtime. Default
 # features minus `logging`. MIT OR Apache-2.0.
 mdns-sd = { version = "0.23", default-features = false, features = ["async"] }

@@ -16,7 +16,7 @@ crate-type = ["staticlib", "lib"]
 [dependencies]
 # The core, through its public API only, like the desktop app.
 atelier-core = { path = ".." }
-# The sync with the workspace's other devices (ADR 0083, ADR 0098).
+# The sync with the workspace's other devices (ADR 0083, ADR 0099).
 atelier-sync = { path = "../atelier-sync" }
 # Generates the C functions and the Swift side from `#[uniffi::export]`
 # annotations (proc-macros, no interface file). Mozilla, MPL-2.0
