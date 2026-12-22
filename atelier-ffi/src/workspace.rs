@@ -17,12 +17,12 @@ use std::time::Instant;
 use std::time::SystemTime;
 
 use atelier_core::{
-    BackupFolder, BlockFont, BoardText, BoardTextSize, CalendarDate, CanvasOffset, CanvasPoint,
-    CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DOCUMENT_CARD_SIZE,
-    DocumentCard, DocumentId, DocumentKind, ElementId, ElementKind, ElementSide, OpenedFolder,
-    OpenedWorkspace, OptionColor, PageCaret, PendingUpgrade, RecoveryPhrase, Scene, SceneId, Shape,
-    ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement, Workspace, WorkspaceId,
-    open_workspace_folder,
+    AssetId, BackupFolder, BlockFont, BoardText, BoardTextSize, CalendarDate, CanvasOffset,
+    CanvasPoint, CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute,
+    DOCUMENT_CARD_SIZE, DocumentCard, DocumentId, DocumentKind, ElementId, ElementKind,
+    ElementSide, OpenedFolder, OpenedWorkspace, OptionColor, PageCaret, PendingUpgrade,
+    RecoveryPhrase, Scene, SceneId, Shape, ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement,
+    Workspace, WorkspaceId, open_workspace_folder,
 };
 use uuid::Uuid;
 
@@ -172,6 +172,17 @@ impl AtelierWorkspace {
             let page = workspace.page(page_id).ok_or_else(page_gone)?;
             Ok(page_content(workspace, page, CalendarDate::today()))
         })?
+    }
+
+    /// The bytes of an image or a file of the workspace, `None` if it has
+    /// no such asset. A large one takes a moment: it is read on the calling
+    /// thread, so the other calls don't wait for it.
+    pub fn asset(&self, id: String) -> Result<Option<Vec<u8>>, FfiError> {
+        let asset_id = AssetId(parse_id(&id)?);
+        let pending = self
+            .core
+            .run(move |state| state.workspace.pending_asset(asset_id))?;
+        Ok(pending.read()?.map(|bytes| bytes.to_vec()))
     }
 
     /// Opens the whiteboard `id` and makes it the one every board call

@@ -90,3 +90,13 @@ fn only_a_page_can_be_read_as_one() {
         Err(FfiError::Unsupported { .. })
     ));
 }
+
+#[test]
+fn an_asset_that_is_not_there_reads_as_nothing() {
+    let (_folder, workspace) = sample();
+    assert_eq!(
+        workspace.asset(uuid::Uuid::new_v4().to_string()).unwrap(),
+        None
+    );
+    assert!(workspace.asset("not an id".to_string()).is_err());
+}
