@@ -16,7 +16,9 @@
 //! - `records`: what a renderer needs to draw the elements (ADR 0093);
 //! - `picking`: what a lasso, a finger or a move takes (ADR 0093);
 //! - `recognise`: a shape drawn by hand becoming a real shape (ADR 0093);
-//! - `refine`: an open stroke cleaned up: line, wave, arrow (ADR 0094).
+//! - `refine`: an open stroke cleaned up: line, wave, arrow (ADR 0094);
+//! - `siblings`: another element like one, beside it, joined by an arrow
+//!   (ADR 0102).
 
 mod connector;
 mod editing;
@@ -28,6 +30,7 @@ mod picking;
 mod recognise;
 mod records;
 mod refine;
+mod siblings;
 mod strokes;
 
 use std::collections::{HashMap, HashSet};
@@ -54,6 +57,7 @@ pub use records::{ArrowRecord, ElementRecord, ElementRecordKind};
 pub use refine::{
     ArrowHead, RefinedStroke, StrokeKind, Wave, classify_stroke, refine_stroke, wave_path,
 };
+pub use siblings::SIBLING_GAP;
 pub(crate) use strokes::saved::StrokeV1;
 pub use strokes::{
     BrushPoint, EngineState, FULL_PRESSURE_FORCE, INKING_ENGINE_EDGE, MaskStep, PenTilt, Stroke,

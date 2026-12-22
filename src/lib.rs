@@ -144,11 +144,11 @@ pub use whiteboard::{
     ElementSide, EngineState, FILE_CARD_SIZE, FULL_PRESSURE_FORCE, GRID_STEP, HeldTip,
     INK_OVERHANG, INK_SHARE_ON_ELEMENT, INKING_ENGINE_EDGE, LayerMove, MIN_ELEMENT_SIZE, MaskStep,
     NearbyAnchor, PILL_SIZE, PenTilt, RefinedStroke, ResizeHandle, SECTION_SIZE,
-    SECTION_TITLE_HEIGHT, SHAPE_SIZE, STICKY_NOTE_SIZE, Scene, SceneName, Shape, ShapeForm,
-    ShapeOutline, Stroke, StrokeColor, StrokeKind, StrokePoint, StrokeTool, StrokeTransform,
-    Strokes, TABLE_CELL_SIZE, TEXT_SIZE, TILE_SIZE, Tile, TileId, UNITS_PER_CANVAS_UNIT, Wave,
-    Whiteboard, WhiteboardElement, WhiteboardError, arrowhead, classify_stroke, path_middle,
-    polygon_contains, recognise_shape, refine_stroke, wave_path,
+    SECTION_TITLE_HEIGHT, SHAPE_SIZE, SIBLING_GAP, STICKY_NOTE_SIZE, Scene, SceneName, Shape,
+    ShapeForm, ShapeOutline, Stroke, StrokeColor, StrokeKind, StrokePoint, StrokeTool,
+    StrokeTransform, Strokes, TABLE_CELL_SIZE, TEXT_SIZE, TILE_SIZE, Tile, TileId,
+    UNITS_PER_CANVAS_UNIT, Wave, Whiteboard, WhiteboardElement, WhiteboardError, arrowhead,
+    classify_stroke, path_middle, polygon_contains, recognise_shape, refine_stroke, wave_path,
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, CopyDifference, DataSourceState, DocumentInfo,
