@@ -25,17 +25,21 @@ pub struct ArrowHead {
 }
 
 /// The shortest shaft, in canvas units.
-const SHORTEST_SHAFT: f32 = 48.0;
+const SHORTEST_SHAFT: f32 = 16.0;
 /// The shortest branch, in canvas units.
-const SHORTEST_BARB: f32 = 8.0;
+const SHORTEST_BARB: f32 = 4.0;
 /// The shortest branch, as a share of the shaft.
 const SHORTEST_BARB_SHARE: f32 = 0.06;
 /// The longest branch, as a share of the shaft: longer is not a head.
-const LONGEST_BARB_SHARE: f32 = 0.5;
+const LONGEST_BARB_SHARE: f32 = 0.9;
+/// The largest head, as the mean branch over the shaft.
+const LARGEST_HEAD_SHARE: f32 = 0.75;
+/// How far to the side each branch ends at least, as a share of the shaft.
+const LEAST_CLEAR_OF_SHAFT: f32 = 0.035;
 /// The angles a branch can make with the shaft, in degrees.
-const BARB_ANGLES: (f32, f32) = (15.0, 65.0);
+const BARB_ANGLES: (f32, f32) = (10.0, 70.0);
 /// How many times longer one branch can be than the other.
-const MOST_LOPSIDED: f32 = 2.0;
+const MOST_LOPSIDED: f32 = 2.5;
 /// The distance between the lines that fill a head.
 const HATCH_SPACING: f32 = 1.5;
 /// The most lines a head is filled with.
@@ -198,13 +202,16 @@ impl Frame {
 fn shaft_line(ink: &[CanvasPoint], tail_end: CanvasPoint, head_end: CanvasPoint) -> Option<Frame> {
     let mut line = Frame::towards(tail_end, head_end)?;
     for _ in 0..3 {
-        let places: Vec<f32> = ink.iter().map(|point| line.place(*point).0).collect();
-        let low = places.iter().copied().fold(f32::INFINITY, f32::min);
-        let high = places.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let places: Vec<(f32, f32)> = ink.iter().map(|point| line.place(*point)).collect();
+        let low = places.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        let high = places.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
         let shaft: Vec<CanvasPoint> = ink
             .iter()
             .zip(&places)
-            .filter(|(_, along)| **along <= low + 0.55 * (high - low))
+            // Ink far to the side is a long branch, not the shaft.
+            .filter(|(_, (along, beside))| {
+                *along <= low + 0.55 * (high - low) && beside.abs() <= 0.2 * (high - low)
+            })
             .map(|(point, _)| *point)
             .collect();
         let count = shaft.len() as f32;
@@ -254,6 +261,7 @@ fn candidate(
     ink: &[CanvasPoint],
     tail_end: CanvasPoint,
     head_end: CanvasPoint,
+    curved: bool,
 ) -> Option<Candidate> {
     let line = shaft_line(ink, tail_end, head_end)?;
     let farthest_along = |sign: f32| {
@@ -262,8 +270,12 @@ fn candidate(
         })
     };
     let tip = farthest_along(1.0)?;
-    // The shaft starts where the ink starts, on the shaft's line.
-    let start = farthest_along(-1.0)?;
+    // The shaft starts at the ink farthest from the tip: the branches are
+    // shorter than the shaft.
+    let start = ink
+        .iter()
+        .copied()
+        .max_by(|one, other| tip.distance_to(*one).total_cmp(&tip.distance_to(*other)))?;
     let chord = Frame::towards(start, tip)?;
     let length = start.distance_to(tip);
     if length < SHORTEST_SHAFT {
@@ -288,7 +300,7 @@ fn candidate(
     } else {
         0.0
     };
-    if bow.abs() < STRAIGHT_BELOW * length {
+    if !curved || bow.abs() < STRAIGHT_BELOW * length {
         bow = 0.0;
     }
     if bow.abs() > 0.3 * length {
@@ -304,6 +316,23 @@ fn candidate(
         y: back_y / norm,
     };
 
+    // The shaft as a handful of points: enough to compare with, however
+    // long it is.
+    let shaft: Vec<CanvasPoint> = (0..=SHAFT_SAMPLES)
+        .map(|step| {
+            let share = step as f32 / SHAFT_SAMPLES as f32;
+            let lift = 4.0 * bow * share * (1.0 - share);
+            chord.point(share * length, lift)
+        })
+        .collect();
+    let off_shaft = |point: CanvasPoint| {
+        shaft
+            .windows(2)
+            .map(|piece| point.distance_to_segment(piece[0], piece[1]))
+            .fold(f32::INFINITY, f32::min)
+    };
+    let clear = 3.0f32.max(LEAST_CLEAR_OF_SHAFT * length);
+
     // Each branch reaches the farthest ink on its side, behind the tip.
     let shortest = SHORTEST_BARB.max(SHORTEST_BARB_SHARE * length);
     let mut branches: [Option<Branch>; 2] = [None, None];
@@ -317,7 +346,8 @@ fn candidate(
             continue;
         }
         let branch = &mut branches[usize::from(beside < 0.0)];
-        if branch.is_none_or(|found| reach > found.length) {
+        // The shaft's own wobble is not a branch.
+        if branch.is_none_or(|found| reach > found.length) && off_shaft(*point) > clear {
             *branch = Some(Branch {
                 length: reach,
                 spread,
@@ -332,6 +362,9 @@ fn candidate(
         return None;
     }
     let size = (one.length + other.length) / 2.0;
+    if size > LARGEST_HEAD_SHARE * length {
+        return None;
+    }
     let corner = |branch: Branch, side: f32| {
         back.point(
             branch.length * branch.spread.cos(),
@@ -360,22 +393,13 @@ fn candidate(
             })
             .collect::<Vec<_>>()
     };
-    // The shaft as a handful of points: enough to compare with, however
-    // long it is.
-    let shaft: Vec<CanvasPoint> = (0..=SHAFT_SAMPLES)
-        .map(|step| {
-            let share = step as f32 / SHAFT_SAMPLES as f32;
-            let lift = 4.0 * bow * share * (1.0 - share);
-            chord.point(share * length, lift)
-        })
-        .collect();
     // Up to where the head starts: a shaft may stop at its back.
     let behind_head = (shaft.len() as f32 * (1.0 - size / length)).max(2.0) as usize;
     let shaft_uncovered = uncovered(&shaft[..behind_head.min(shaft.len())]);
     let branches_uncovered =
         drawn_corners.map(|corner| uncovered(&segment(tip, corner, (0.0, 0.9))));
-    let near_shaft = 3.0f32.max(0.025 * length);
-    let near_branch = 3.0f32.max(0.14 * size);
+    let near_shaft = 5.5f32.max(0.02 * length);
+    let near_branch = 3.0f32.max(0.22 * size);
     if shaft_uncovered > near_shaft || branches_uncovered.iter().any(|apart| *apart > near_branch) {
         return None;
     }
@@ -409,8 +433,8 @@ fn candidate(
     let mean = strays.iter().sum::<f32>() / strays.len() as f32;
     strays.sort_by(f32::total_cmp);
     let most = strays[strays.len() * 97 / 100];
-    let mean_allowed = 3.0f32.max(0.008 * length + 0.05 * size);
-    let most_allowed = 7.0f32.max(0.025 * length + 0.15 * size);
+    let mean_allowed = 2.5f32.max(0.015 * length + 0.08 * size);
+    let most_allowed = 6.0f32.max(0.04 * length + 0.25 * size);
     if mean > mean_allowed || most > most_allowed {
         return None;
     }
@@ -427,7 +451,10 @@ fn candidate(
         && lopsided <= 1.35
         && (one.spread - other.spread).abs().to_degrees() <= 12.0
         && mean <= 0.6 * mean_allowed;
-    let apart = shaft_uncovered / near_shaft
+    // A head is small beside its shaft: of two ways round, the one with
+    // the shorter branches is the likelier.
+    let apart = 4.0 * size / length
+        + shaft_uncovered / near_shaft
         + (branches_uncovered[0] + branches_uncovered[1]) / near_branch
         + mean / mean_allowed;
     Some(Candidate {
@@ -461,9 +488,13 @@ pub(super) fn fit_arrow(points: &[CanvasPoint]) -> Option<ArrowFit> {
     }
     let ink = ink_of(points);
     let (one, other) = farthest_pair(&ink)?;
-    // Either end may be the head's.
-    [candidate(&ink, one, other), candidate(&ink, other, one)]
+    // Either end may be the head's, and the shaft curved or straight: a
+    // large head can make a straight shaft look bowed.
+    [(one, other), (other, one)]
         .into_iter()
+        .flat_map(|(tail_end, head_end)| {
+            [true, false].map(|curved| candidate(&ink, tail_end, head_end, curved))
+        })
         .flatten()
         .min_by(|first, second| first.apart.total_cmp(&second.apart))
         .map(|found| found.fit)
