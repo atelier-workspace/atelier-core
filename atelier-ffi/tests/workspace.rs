@@ -998,38 +998,40 @@ fn an_arrows_end_pulled_again_moves_without_a_second_arrow() {
 }
 
 #[test]
-fn an_arrow_pulled_between_joined_shapes_moves_the_one_they_have() {
+fn two_shapes_take_several_arrows_by_other_sides() {
     use atelier_ffi::Side;
     let (_folder, _path, _secrets, workspace) = sample();
     let (left, right, _) = two_shapes_and_ink(&workspace);
-    let first = workspace
-        .connect(left.id.clone(), right.id.clone(), None, None)
-        .unwrap();
+    let connect = |from: &str, to: &str, side: Side, to_side: Side| {
+        workspace
+            .connect(from.into(), to.into(), Some(side), Some(to_side))
+            .unwrap()
+    };
+    let first = connect(&left.id, &right.id, Side::Bottom, Side::Bottom);
     let count = workspace.elements().unwrap().len();
 
-    // Pulled back from the other shape: the same arrow, the same way round.
-    let moved = workspace
-        .connect(
-            right.id.clone(),
-            left.id.clone(),
-            Some(Side::Bottom),
-            Some(Side::Top),
-        )
-        .unwrap();
-    assert_eq!(moved.id, first.id);
-    assert_eq!(moved.held, vec![left.id.clone(), right.id.clone()]);
-    assert_ne!(end_of(&moved), end_of(&first));
-    assert_eq!(workspace.elements().unwrap().len(), count);
+    // Back from another side to another side: a second arrow.
+    let back = connect(&right.id, &left.id, Side::Top, Side::Top);
+    assert_ne!(back.id, first.id);
+    assert_eq!(back.held, vec![right.id.clone(), left.id.clone()]);
+    let kept = element_of(&workspace, &first.id).unwrap();
+    assert_eq!(end_of(&kept), end_of(&first));
+    assert_eq!(workspace.elements().unwrap().len(), count + 1);
 
-    // One undo step: the arrow is back where it was, not gone.
-    workspace.undo().unwrap();
-    let elements = workspace.elements().unwrap();
-    let back = elements.iter().find(|element| element.id == first.id);
-    assert_eq!(end_of(back.unwrap()), end_of(&first));
+    // On the same two points, the arrow there is enough.
+    let same = connect(&right.id, &left.id, Side::Bottom, Side::Bottom);
+    assert_eq!(same.id, first.id);
+    assert_eq!(same.held, vec![left.id.clone(), right.id.clone()]);
+    assert_eq!(workspace.elements().unwrap().len(), count + 1);
+
+    // It made no undo step: one undo takes the second arrow back.
+    assert!(workspace.undo().unwrap());
+    assert!(element_of(&workspace, &back.id).is_none());
+    assert!(element_of(&workspace, &first.id).is_some());
 }
 
 #[test]
-fn an_end_moved_onto_a_joined_shape_leaves_one_arrow() {
+fn an_end_moved_onto_the_points_of_an_arrow_leaves_one() {
     use atelier_ffi::{ArrowTarget, ArrowTip};
     let (_folder, _path, _secrets, workspace) = sample();
     let (left, right, ink) = two_shapes_and_ink(&workspace);
