@@ -25,6 +25,8 @@
 //! - [`stroke_bytes`]: strokes cross the boundary as bytes in a versioned
 //!   layout, never as records; Swift turns them into PencilKit strokes,
 //!   each keeping its Atelier id as its `PKStroke.id`.
+//! - [`PairingJoin`]: getting a workspace from a device that allows it,
+//!   without its recovery phrase ([`pairing`]).
 //! - [`WorkspaceDraft`] and [`WorkspaceOnDevice`]: the workspaces kept on
 //!   the iPad ([`library`]).
 //! - [`PageContent`]: a page, ready to draw, read-only ([`page`]).
@@ -41,6 +43,7 @@ pub mod error;
 pub mod join;
 pub mod library;
 pub mod page;
+pub mod pairing;
 pub mod records;
 mod refine;
 pub mod sample;
@@ -61,6 +64,7 @@ pub use page::{
     BlockAlign, BlockContent, BlockTarget, CoverImage, DocumentIcon, PageBlock, PageContent,
     PageFont, RunKind, TableRow, TargetKind, TextRun,
 };
+pub use pairing::{PairingJoin, PairingUpdate};
 pub use records::{
     ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport,
     ConnectionPoint, DocumentTag, ElementTag, HeldArrow, MoveCarry, MoveReport, NewElement,

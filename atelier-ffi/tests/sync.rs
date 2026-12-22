@@ -14,9 +14,9 @@ use atelier_core::{
 };
 use atelier_ffi::stroke_bytes::{FRONT_LAYER, read_strokes, write_strokes};
 use atelier_ffi::{
-    AtelierWorkspace, FfiError, JoinListener, NewElement, NewElementKind, ReceivedDocuments,
-    SecretStore, SyncAnnouncement, SyncListener, SyncState, SyncStatus, WorkspaceJoin,
-    phrase_words,
+    AtelierWorkspace, FfiError, JoinListener, NewElement, NewElementKind, PairingJoin,
+    PairingUpdate, ReceivedDocuments, SecretStore, SyncAnnouncement, SyncListener, SyncState,
+    SyncStatus, WorkspaceJoin, phrase_words,
 };
 
 /// How long a test waits for the devices before it fails.
@@ -24,6 +24,17 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 struct MemorySecrets(Mutex<HashMap<String, Vec<u8>>>);
+
+impl MemorySecrets {
+    /// The sync secrets kept, one per workspace.
+    fn sync_secrets(&self) -> Vec<Vec<u8>> {
+        let kept = self.0.lock().unwrap();
+        kept.iter()
+            .filter(|(account, _)| account.starts_with("sync-secret-"))
+            .map(|(_, secret)| secret.clone())
+            .collect()
+    }
+}
 
 impl SecretStore for MemorySecrets {
     fn read_secret(&self, account: String) -> Result<Option<Vec<u8>>, FfiError> {
@@ -444,4 +455,95 @@ fn a_lost_key_comes_back_with_the_phrase() {
 fn a_word_is_offered_from_its_first_letters() {
     assert_eq!(phrase_words("Gard".to_string(), 3), ["garden"]);
     assert_eq!(phrase_words("a".to_string(), 3).len(), 3);
+}
+
+/// An iPad keeping its keys in `secrets`, told where the Mac is, that asked
+/// it for the workspace and was allowed.
+fn paired(
+    mac: &Device,
+    mac_announced: &SyncAnnouncement,
+    secrets: Arc<MemorySecrets>,
+) -> Arc<PairingJoin> {
+    let (sender, _woken) = channel();
+    let pairing = PairingJoin::start(secrets.clone(), Arc::new(Woken(Mutex::new(sender)))).unwrap();
+    pairing.device_found(mac_announced.name.clone(), here(), mac_announced.port);
+    let id = loop_until(&pairing, |update| match update {
+        PairingUpdate::Found { id, .. } => Some(id),
+        _ => None,
+    });
+    pairing.ask(id, "iPad".to_string());
+    let code = loop_until(&pairing, |update| match update {
+        PairingUpdate::Code { code } => Some(code),
+        _ => None,
+    });
+    until("the Mac is asked", || {
+        !mac.heard.requests.lock().unwrap().is_empty()
+    });
+    let (request, name, shown) = mac.heard.requests.lock().unwrap().remove(0);
+    assert_eq!((name.as_str(), shown), ("iPad", code));
+    mac.workspace.answer_pairing(request, true).unwrap();
+    loop_until(&pairing, |update| {
+        (update == PairingUpdate::Allowed).then_some(())
+    });
+    pairing
+}
+
+/// The first update `wanted` makes something of.
+fn loop_until<Found>(
+    pairing: &PairingJoin,
+    wanted: impl Fn(PairingUpdate) -> Option<Found>,
+) -> Found {
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < PATIENCE, "the pairing went nowhere");
+        match pairing.next_update() {
+            Some(update) => {
+                if let Some(found) = wanted(update) {
+                    return found;
+                }
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+#[test]
+fn a_paired_ipad_gets_the_documents_without_the_phrase() {
+    let temporary = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let workspace =
+        AtelierWorkspace::open_sample(folder_in(temporary.path(), "Mac"), secrets.clone()).unwrap();
+    let mac = Device::new(workspace, secrets, "MacBook");
+    let mac_announced = mac.start_sync().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let pairing = paired(&mac, &mac_announced, secrets.clone());
+
+    let workspace = pairing
+        .confirm(folder_in(temporary.path(), "iPad"), Vec::new())
+        .unwrap();
+    let ipad = Device::new(workspace, secrets, "iPad");
+    connect(&mac, &mac_announced, &ipad);
+
+    until("the documents arrive", || {
+        !ipad.workspace.is_waiting_for_documents().unwrap()
+    });
+    assert_eq!(
+        ipad.workspace.tree().unwrap().len(),
+        mac.workspace.tree().unwrap().len()
+    );
+}
+
+#[test]
+fn a_paired_device_that_holds_the_workspace_syncs_again_as_a_new_one() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (mac, ipad) = mac_and_ipad(temporary.path());
+    let mac_announced = mac.start_sync().unwrap();
+    let earlier = ipad.secrets.sync_secrets();
+    let pairing = paired(&mac, &mac_announced, ipad.secrets.clone());
+
+    pairing.rejoin(ipad.workspace.clone()).unwrap();
+
+    assert_ne!(ipad.secrets.sync_secrets(), earlier);
+    connect(&mac, &mac_announced, &ipad);
+    assert!(!ipad.workspace.tree().unwrap().is_empty());
 }
