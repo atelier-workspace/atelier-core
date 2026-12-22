@@ -143,3 +143,26 @@ fn a_triangle_started_below_the_shaft_is_a_filled_head() {
         (252., 146.),
     ]);
 }
+
+/// A ">" drawn ahead of the shaft, with no line across its back: an open
+/// head, not a triangle.
+#[test]
+fn a_chevron_drawn_ahead_of_the_shaft_is_an_open_head() {
+    let shaft = [(0., 0.), (150., 4.), (270., 0.)];
+    let chevrons: [&[(f32, f32)]; 4] = [
+        &[(270., -40.), (335., 0.), (270., 40.)],
+        &[(270., 40.), (335., 0.), (270., -40.)],
+        // Longer than wide.
+        &[(265., -28.), (345., 2.), (265., 30.)],
+        &[(255., -45.), (320., -2.), (258., 42.)],
+    ];
+    for chevron in chevrons {
+        let mut corners = shaft.to_vec();
+        corners.extend_from_slice(chevron);
+        let refined = refine_stroke(&traced(&corners)).expect("refined");
+        assert_eq!(refined.kind, StrokeKind::Arrow, "{chevron:?}");
+        let head = refined.head.expect("a head");
+        assert!(!head.filled, "{chevron:?}");
+        assert!(head.tip.x > 310.0, "{head:?}");
+    }
+}

@@ -142,12 +142,16 @@ pub(super) fn fit_arrow(points: &[CanvasPoint]) -> Option<ArrowFit> {
 const LEAVING_THE_SHAFT: f32 = 55.0;
 /// The largest head drawn ahead of its shaft, as a share of the shaft.
 const LARGEST_HEAD_AHEAD: f32 = 0.6;
-/// How near its own line a triangle's outline ends to count as closed, as a
+/// How near the drawing passes to the middle of each branch of a head, as a
 /// share of the head's size.
-const CLOSED_WITHIN: f32 = 0.45;
+const BRANCH_DRAWN_WITHIN: f32 = 0.15;
+/// How near the drawing passes to the back of a head for that side to count
+/// as drawn, as a share of the head's narrower half.
+const BACK_DRAWN_WITHIN: f32 = 0.25;
 
-/// A filled arrow drawn as a shaft, then a triangle ahead of it: the shaft
-/// stops at the base of the head, not at its tip.
+/// An arrow drawn as a shaft, then its head ahead of it: the shaft stops at
+/// the back of the head, not at its tip. A triangle gives a filled head, a
+/// ">" an open one.
 fn fit_shaft_to_base(points: &[CanvasPoint]) -> Option<ArrowFit> {
     let tail = *points.first()?;
     // The shaft ends where the pen first turns sharply away from it.
@@ -211,7 +215,9 @@ fn fit_shaft_to_base(points: &[CanvasPoint]) -> Option<ArrowFit> {
         || size > LARGEST_HEAD_AHEAD * fit.length
         || narrow < shortest.max(0.25 * ahead)
         || right_width.max(left_width) > MOST_LOPSIDED * narrow
-        // The two corners stay at the back of the head.
+        // The head has some length, and the two corners stay at its back.
+        || ahead < 0.5 * right_width.max(left_width)
+        || places[right].0.min(places[left].0) < -0.5 * ahead
         || places[right].0.max(places[left].0) > 0.6 * ahead
     {
         return None;
@@ -224,16 +230,26 @@ fn fit_shaft_to_base(points: &[CanvasPoint]) -> Option<ArrowFit> {
                     > HEAD_STRAY * size
             })
     });
-    // The outline comes back on itself: its end is near what was drawn
-    // well before it, or near the shaft.
-    let last = *head.last()?;
-    let earlier = &points[..base_index + head.len() * 3 / 4];
-    let closed = earlier
-        .windows(2)
-        .any(|pair| last.distance_to_segment(pair[0], pair[1]) <= CLOSED_WITHIN * size);
-    if strays || !closed {
+    if strays {
         return None;
     }
+    let drawn = |from: CanvasPoint, to: CanvasPoint, share: f32, within: f32| {
+        let place = between(from, to, share);
+        head.windows(2)
+            .any(|pair| place.distance_to_segment(pair[0], pair[1]) <= within)
+    };
+    // Both branches run from a corner to the point.
+    let near_branch = BRANCH_DRAWN_WITHIN * size;
+    if !drawn(corners[0], corners[1], 0.5, near_branch)
+        || !drawn(corners[0], corners[2], 0.5, near_branch)
+    {
+        return None;
+    }
+    // A triangle has its back drawn too, on both sides of the shaft; a ">"
+    // is open there.
+    let filled = [0.3, 0.7]
+        .into_iter()
+        .all(|share| drawn(corners[1], corners[2], share, BACK_DRAWN_WITHIN * narrow));
 
     let half_width = (right_width + left_width) / 2.0;
     let tip = CanvasPoint::new(base.x + x * ahead, base.y + y * ahead);
@@ -251,7 +267,7 @@ fn fit_shaft_to_base(points: &[CanvasPoint]) -> Option<ArrowFit> {
         head: ArrowHead {
             tip,
             barbs: [corner(first_side), corner(-first_side)],
-            filled: true,
+            filled,
             sure: right_width.max(left_width) <= 1.35 * narrow,
         },
     })

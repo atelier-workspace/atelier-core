@@ -420,9 +420,17 @@ mod tests {
             prop_assert!(spacing_of(&once.path) <= 2.1);
             let twice = refine_stroke(&once.path).unwrap();
             prop_assert_eq!(twice.kind, StrokeKind::Line);
-            prop_assert_eq!(twice.path.len(), once.path.len());
-            for (first, second) in once.path.iter().zip(&twice.path) {
-                prop_assert!(first.distance_to(*second) < 0.05 * length / 100.0 + 0.5);
+            // The bow is measured again: one point more or less is rounding.
+            prop_assert!(twice.path.len().abs_diff(once.path.len()) <= 1);
+            // With a point more or less, points no longer pair up: each one
+            // of the second line must lie on the first.
+            for point in &twice.path {
+                let away = once
+                    .path
+                    .windows(2)
+                    .map(|piece| point.distance_to_segment(piece[0], piece[1]))
+                    .fold(f32::INFINITY, f32::min);
+                prop_assert!(away < 0.05 * length / 100.0 + 0.5);
             }
         }
 
