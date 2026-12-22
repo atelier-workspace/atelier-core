@@ -25,6 +25,7 @@
 //! - [`stroke_bytes`]: strokes cross the boundary as bytes in a versioned
 //!   layout, never as records; Swift turns them into PencilKit strokes,
 //!   each keeping its Atelier id as its `PKStroke.id`.
+//! - [`PageContent`]: a page, ready to draw, read-only ([`page`]).
 //! - [`BoardElement`]: an element, ready to draw (an arrow with the path
 //!   the core routes), and the other records ([`records`]).
 //! - [`sample`]: the sample workspace of the first prototype.
@@ -36,6 +37,7 @@ uniffi::setup_scaffolding!();
 mod core_thread;
 pub mod error;
 pub mod join;
+pub mod page;
 pub mod records;
 mod refine;
 pub mod sample;
@@ -47,6 +49,10 @@ pub mod workspace;
 
 pub use error::FfiError;
 pub use join::{JoinListener, WorkspaceJoin, phrase_words};
+pub use page::{
+    BlockAlign, BlockContent, BlockTarget, CoverImage, DocumentIcon, PageBlock, PageContent,
+    PageFont, RunKind, TableRow, TargetKind, TextRun,
+};
 pub use records::{
     ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport,
     ConnectionPoint, DocumentTag, ElementTag, HeldArrow, MoveCarry, MoveReport, NewElement,

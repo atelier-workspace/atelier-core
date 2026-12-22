@@ -17,16 +17,18 @@ use std::time::Instant;
 use std::time::SystemTime;
 
 use atelier_core::{
-    BackupFolder, BlockFont, BoardText, BoardTextSize, CanvasOffset, CanvasPoint, CanvasRect,
-    CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DOCUMENT_CARD_SIZE, DocumentCard,
-    DocumentId, DocumentKind, ElementId, ElementKind, ElementSide, OpenedFolder, OpenedWorkspace,
-    OptionColor, PageCaret, PendingUpgrade, RecoveryPhrase, Scene, SceneId, Shape, ShapeForm,
-    TEXT_SIZE, Whiteboard, WhiteboardElement, Workspace, WorkspaceId, open_workspace_folder,
+    BackupFolder, BlockFont, BoardText, BoardTextSize, CalendarDate, CanvasOffset, CanvasPoint,
+    CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DOCUMENT_CARD_SIZE,
+    DocumentCard, DocumentId, DocumentKind, ElementId, ElementKind, ElementSide, OpenedFolder,
+    OpenedWorkspace, OptionColor, PageCaret, PendingUpgrade, RecoveryPhrase, Scene, SceneId, Shape,
+    ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement, Workspace, WorkspaceId,
+    open_workspace_folder,
 };
 use uuid::Uuid;
 
 use crate::FfiError;
 use crate::core_thread::{CoreState, CoreThread};
+use crate::page::{PageContent, page_content};
 use crate::records::{
     ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport,
     ConnectionPoint, HeldArrow, MoveCarry, MoveReport, NewElement, NewElementKind, SceneInfo, Side,
@@ -145,6 +147,31 @@ impl AtelierWorkspace {
                 })
                 .collect()
         })
+    }
+
+    /// The page `id` as the app draws it (see [`page`](crate::page)).
+    /// Reading it changes nothing.
+    ///
+    /// Fails with [`FfiError::Unsupported`] for a database or a
+    /// whiteboard, and with [`FfiError::Store`] for a page that is gone, in
+    /// the Bin, or can't be read.
+    pub fn page(&self, id: String) -> Result<PageContent, FfiError> {
+        let page_id = DocumentId(parse_id(&id)?);
+        self.core.run(move |state| {
+            let workspace = &mut state.workspace;
+            let kind = workspace.info(page_id).map(|info| info.kind);
+            if kind.is_none() || workspace.is_in_trash(page_id) {
+                return Err(page_gone());
+            }
+            if kind != Some(DocumentKind::Page) {
+                return Err(FfiError::Unsupported {
+                    message: "this document is not a page".to_string(),
+                });
+            }
+            workspace.open_page(page_id).ok_or_else(page_gone)?;
+            let page = workspace.page(page_id).ok_or_else(page_gone)?;
+            Ok(page_content(workspace, page, CalendarDate::today()))
+        })?
     }
 
     /// Opens the whiteboard `id` and makes it the one every board call
@@ -1141,6 +1168,13 @@ fn parse_id(id: &str) -> Result<Uuid, FfiError> {
 
 fn parse_ids(ids: &[String]) -> Result<Vec<ElementId>, FfiError> {
     ids.iter().map(|id| parse_id(id).map(ElementId)).collect()
+}
+
+/// The error when a page is gone, in the Bin, or can't be read.
+fn page_gone() -> FfiError {
+    FfiError::Store {
+        message: "this page is gone, or in the Bin".to_string(),
+    }
 }
 
 /// The error when no board is open, or it is gone.
