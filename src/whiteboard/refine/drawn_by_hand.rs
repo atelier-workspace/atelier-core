@@ -166,3 +166,191 @@ fn a_chevron_drawn_ahead_of_the_shaft_is_an_open_head() {
         assert!(head.tip.x > 310.0, "{head:?}");
     }
 }
+
+/// The same open arrow, traced in whatever order the hand likes: what
+/// counts is what it looks like.
+#[test]
+fn an_arrow_is_recognised_however_it_is_traced() {
+    let tail = (0., 0.);
+    let tip = (300., 0.);
+    let up = (255., -38.);
+    let down = (258., 36.);
+    let orders: [(&str, &[(f32, f32)]); 6] = [
+        ("shaft, up, tip, down", &[tail, tip, up, tip, down]),
+        (
+            "shaft, up, back through the tip",
+            &[tail, tip, up, tip, down, tip],
+        ),
+        ("head first", &[up, tip, down, tip, tail]),
+        (
+            "from the head's end to the tail",
+            &[up, tip, down, (290., 8.), tip, tail],
+        ),
+        ("chevron from its top", &[tail, (288., 0.), up, tip, down]),
+        (
+            "chevron then back",
+            &[tail, (270., 0.), down, tip, up, (262., -30.)],
+        ),
+    ];
+    for (name, corners) in orders {
+        let refined = refine_stroke(&traced(corners)).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(refined.kind, StrokeKind::Arrow, "{name}");
+        let head = refined.head.expect("a head");
+        assert!(!head.filled, "{name}");
+        assert!(head.tip.x > 285.0, "{name}: {head:?}");
+    }
+}
+
+/// Small arrows as they are drawn in a hurry: short shafts, long or rounded
+/// branches, one longer than the other. Each at three sizes, since a board
+/// unit depends on the zoom they were drawn at.
+#[test]
+fn quick_small_arrows_are_arrows_at_any_size() {
+    let arrows: [(&str, &[(f32, f32)]); 11] = [
+        (
+            "long lower branch",
+            &[
+                (594., 352.),
+                (655., 350.),
+                (640., 338.),
+                (630., 332.),
+                (655., 350.),
+                (613., 384.),
+            ],
+        ),
+        (
+            "dipping",
+            &[
+                (737., 189.),
+                (760., 190.),
+                (812., 198.),
+                (800., 182.),
+                (786., 170.),
+                (812., 198.),
+                (786., 219.),
+            ],
+        ),
+        (
+            "plain",
+            &[
+                (893., 190.),
+                (990., 185.),
+                (961., 163.),
+                (990., 185.),
+                (951., 217.),
+            ],
+        ),
+        (
+            "short head",
+            &[
+                (561., 280.),
+                (642., 271.),
+                (605., 252.),
+                (642., 271.),
+                (612., 286.),
+            ],
+        ),
+        (
+            "rounded",
+            &[
+                (798., 295.),
+                (888., 297.),
+                (862., 275.),
+                (845., 263.),
+                (888., 297.),
+                (875., 312.),
+                (858., 320.),
+            ],
+        ),
+        (
+            "flat and long",
+            &[
+                (325., 410.),
+                (455., 405.),
+                (430., 391.),
+                (398., 387.),
+                (455., 405.),
+                (435., 419.),
+                (410., 423.),
+            ],
+        ),
+        (
+            "looped",
+            &[
+                (0., 466.),
+                (100., 466.),
+                (88., 453.),
+                (56., 449.),
+                (100., 466.),
+                (85., 483.),
+                (57., 490.),
+            ],
+        ),
+        (
+            "even",
+            &[
+                (127., 575.),
+                (233., 574.),
+                (178., 551.),
+                (233., 574.),
+                (188., 590.),
+            ],
+        ),
+        (
+            "narrow hook",
+            &[
+                (590., 560.),
+                (640., 557.),
+                (682., 562.),
+                (662., 552.),
+                (640., 549.),
+                (680., 552.),
+                (693., 562.),
+                (680., 575.),
+                (655., 580.),
+            ],
+        ),
+        (
+            "small chevron",
+            &[
+                (835., 416.),
+                (933., 413.),
+                (887., 399.),
+                (933., 413.),
+                (894., 431.),
+            ],
+        ),
+        (
+            "large",
+            &[
+                (150., 920.),
+                (200., 918.),
+                (312., 908.),
+                (248., 878.),
+                (312., 908.),
+                (248., 953.),
+            ],
+        ),
+    ];
+    let mut missed = Vec::new();
+    for (name, corners) in arrows {
+        for scale in [1.0, 0.6, 0.35] {
+            let scaled: Vec<(f32, f32)> = corners
+                .iter()
+                .map(|(x, y)| (x * scale, y * scale))
+                .collect();
+            let points = traced(&scaled);
+            // Every one of them points to the right.
+            let right = scaled.iter().map(|point| point.0).fold(0.0, f32::max);
+            let open = refine_stroke(&points).is_some_and(|refined| {
+                refined
+                    .head
+                    .is_some_and(|head| !head.filled && head.tip.x > right - 20.0 * scale)
+            });
+            if !open || crate::whiteboard::recognise_shape(&points).is_some() {
+                missed.push(format!("{name} x{scale}"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}

@@ -47,6 +47,9 @@ pub use records::{
     NewElementKind, SceneInfo, Side, TreeEntry, UndoState,
 };
 pub use refine::{RefinedDrawing, RefinedKind, WaveMeasures, refine_stroke, wave_line};
-pub use shapes::{FormOutline, RecognisedShape, form_outline, recognise_shape};
+pub use shapes::{
+    DraggedFrame, FormOutline, GrabbedFrame, RecognisedShape, drag_frame, form_outline,
+    recognise_shape,
+};
 pub use vault::SecretStore;
 pub use workspace::AtelierWorkspace;

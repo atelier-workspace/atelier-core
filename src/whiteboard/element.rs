@@ -221,6 +221,25 @@ impl ShapeForm {
         }
     }
 
+    /// The frame a shape in `frame` takes when it goes from this form to
+    /// `new_form`: the natural proportions of the new form (those of
+    /// [`default_size`](Self::default_size)), around the same centre, as
+    /// large compared with its default size as `frame` was compared with
+    /// this form's. No side gets under [`MIN_ELEMENT_SIZE`].
+    fn frame_as(self, frame: CanvasRect, new_form: ShapeForm) -> CanvasRect {
+        let surface = |size: CanvasSize| size.width * size.height;
+        let natural = new_form.default_size();
+        let scale = (frame.area() / surface(self.default_size())).sqrt();
+        let shortest_side = natural.width.min(natural.height);
+        let scale = scale.max(MIN_ELEMENT_SIZE / shortest_side);
+        let size = CanvasSize::new(natural.width * scale, natural.height * scale);
+        let centre = frame.centre();
+        CanvasRect::new(
+            CanvasPoint::new(centre.x - size.width / 2.0, centre.y - size.height / 2.0),
+            size,
+        )
+    }
+
     /// The part of `frame` where the shape's text fits: a diamond or a
     /// triangle has less room than its frame.
     ///
@@ -407,6 +426,10 @@ impl WhiteboardElement {
     /// a basic shape takes a new form: any other element, a sticky note
     /// (a note stays a note, ADR 0093) and a form already worn change
     /// nothing, and a shape never becomes a sticky note.
+    ///
+    /// The frame follows the form: the shape takes the natural proportions
+    /// of `new_form` around the same centre, at about the size it had, even
+    /// if it had been stretched.
     pub fn set_shape_form(&mut self, new_form: ShapeForm) -> bool {
         match &mut self.kind {
             ElementKind::Shape(shape)
@@ -414,6 +437,7 @@ impl WhiteboardElement {
                     && new_form != ShapeForm::StickyNote
                     && shape.form != new_form =>
             {
+                self.frame = shape.form.frame_as(self.frame, new_form);
                 shape.form = new_form;
                 true
             }

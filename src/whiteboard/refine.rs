@@ -67,11 +67,12 @@ pub fn classify_stroke(points: &[CanvasPoint]) -> StrokeKind {
     if points.len() < FEWEST_POINTS || points.iter().any(|point| !point.is_finite()) {
         return StrokeKind::Other;
     }
-    if fit_arrow(points).is_some() {
-        return StrokeKind::Arrow;
-    }
+    // A wave first: its rules are the stricter ones.
     if fit_wave(points).is_some() {
         return StrokeKind::Wave;
+    }
+    if fit_arrow(points).is_some() {
+        return StrokeKind::Arrow;
     }
     match LineFit::of(points) {
         Some(fit) if fit.is_steady() => StrokeKind::Line,
