@@ -1029,6 +1029,42 @@ fn an_arrow_pulled_between_joined_shapes_moves_the_one_they_have() {
 }
 
 #[test]
+fn an_end_moved_onto_a_joined_shape_leaves_one_arrow() {
+    use atelier_ffi::{ArrowTarget, ArrowTip};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let (left, right, ink) = two_shapes_and_ink(&workspace);
+    let connect = |to: &str| {
+        workspace
+            .connect(left.id.clone(), to.to_string(), None, None)
+            .unwrap()
+            .id
+    };
+    let (there, moved) = (connect(&right.id), connect(&ink));
+    workspace.set_text(there.clone(), "maybe".into()).unwrap();
+    let onto_right = || ArrowTarget::Held {
+        id: right.id.clone(),
+        side: None,
+    };
+    let arrow = workspace
+        .rebind_connector_end(moved.clone(), ArrowTip::End, onto_right())
+        .unwrap()
+        .unwrap();
+    assert_eq!((&arrow.id, arrow.text.as_str()), (&moved, "maybe"));
+    assert!(element_of(&workspace, &there).is_none());
+
+    // One undo step brings both back as they were.
+    assert!(workspace.undo().unwrap());
+    assert_eq!(element_of(&workspace, &there).unwrap().text, "maybe");
+    assert_eq!(element_of(&workspace, &moved).unwrap().text, "");
+
+    // Two labels: neither is lost, the end stays where it was.
+    workspace.set_text(moved.clone(), "then".into()).unwrap();
+    let refused = workspace.rebind_connector_end(moved.clone(), ArrowTip::End, onto_right());
+    assert!(refused.unwrap().is_none());
+    assert_eq!(element_of(&workspace, &moved).unwrap().held[1], ink);
+}
+
+#[test]
 fn an_arrow_joins_ink_and_follows_it() {
     use atelier_ffi::Side;
     let (_folder, _path, _secrets, workspace) = sample();

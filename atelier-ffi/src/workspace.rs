@@ -470,8 +470,10 @@ impl AtelierWorkspace {
     /// undo step, and saves: what pulling again on an arrow's end does. The
     /// arrow stays the same one (id, label, colour, route, other end).
     /// Returns it as drawn, or `None`, with nothing changed, if it is no
-    /// arrow of the board or `target` can't hold one (something missing, a
-    /// section, an arrow, no point of the board).
+    /// arrow of the board, if `target` can't hold one (something missing, a
+    /// section, an arrow, no point of the board), or if an arrow with
+    /// another label already joins the two. One without a label, or with
+    /// the same one, goes instead: read the elements again.
     pub fn rebind_connector_end(
         &self,
         connector: String,
