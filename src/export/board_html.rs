@@ -38,7 +38,7 @@ pub(super) fn board(whiteboard: &Whiteboard, links: &FileLinks) -> String {
     };
     // A section's title is above its frame.
     let bounds = bounds.grown_by(MARGIN + SECTION_TITLE_HEIGHT);
-    let paths = whiteboard.connector_paths();
+    let paths = whiteboard.drawn_connector_paths();
     let mut html = format!(
         "<div class=\"board\">\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"{} {} {} {}\">\n",
         bounds.size.width.round(),
