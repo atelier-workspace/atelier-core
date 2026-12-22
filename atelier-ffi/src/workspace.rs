@@ -441,9 +441,9 @@ impl AtelierWorkspace {
     /// or something that isn't on the board. To move the end of an arrow
     /// that exists, see [`rebind_connector_end`](Self::rebind_connector_end).
     ///
-    /// If an arrow already joins the two, either way round, no second one
-    /// is added: it moves to these sides and keeps its id, direction, label
-    /// and colour. The arrow returned then replaces the one drawn.
+    /// Two shapes can have several arrows, by other sides. If one already
+    /// joins the same two sides, either way round, no second one is added
+    /// over it: nothing changes, and it is the one returned.
     ///
     /// `from_side` holds its start on that side of `from` (the handle it
     /// was pulled from), wherever `to` is; `None` lets the core pick the
@@ -488,8 +488,10 @@ impl AtelierWorkspace {
     /// undo step, and saves: what pulling again on an arrow's end does. The
     /// arrow stays the same one (id, label, colour, route, other end).
     /// Returns it as drawn, or `None`, with nothing changed, if it is no
-    /// arrow of the board or `target` can't hold one (something missing, a
-    /// section, an arrow, no point of the board).
+    /// arrow of the board, if `target` can't hold one (something missing, a
+    /// section, an arrow, no point of the board), or if an arrow with
+    /// another label already joins the same two sides. One without a label,
+    /// or with the same one, goes instead: read the elements again.
     pub fn rebind_connector_end(
         &self,
         connector: String,
