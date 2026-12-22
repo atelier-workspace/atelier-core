@@ -187,7 +187,11 @@ impl ResizeHandle {
             // The axis that follows has the same smallest length.
             let shortest = frame.size.width.min(frame.size.height);
             let growth = pulled.max(MIN_ELEMENT_SIZE / shortest);
-            size = CanvasSize::new(frame.size.width * growth, frame.size.height * growth);
+            // Rounding can take the shortest side just under the minimum.
+            size = CanvasSize::new(
+                (frame.size.width * growth).max(MIN_ELEMENT_SIZE),
+                (frame.size.height * growth).max(MIN_ELEMENT_SIZE),
+            );
         }
         let start = |pull: i8, low: f32, high: f32, length: f32| match pull {
             -1 => high - length,
@@ -1314,6 +1318,17 @@ mod tests {
         // Pulled to nothing, the shortest side stops at the smallest size.
         let smallest = ResizeHandle::Right.drag(frame, CanvasPoint::new(-900.0, 0.0), true);
         assert_eq!(smallest.size, CanvasSize::new(36.0, MIN_ELEMENT_SIZE));
+    }
+
+    #[test]
+    fn rounding_never_takes_a_side_under_the_smallest_size() {
+        // 567.6294 * (18.0 / 567.6294) is just under 18.0 in `f32`.
+        let frame = rect(0.0, 0.0, 604.23987, 567.6294);
+        let pointer = CanvasPoint::new(0.0, 1028.168);
+        let (guided, kept) = ResizeHandle::TopRight.drag_guided(frame, pointer, None);
+        assert!(kept);
+        assert_eq!(guided.size.height, MIN_ELEMENT_SIZE);
+        assert!(guided.size.width >= MIN_ELEMENT_SIZE);
     }
 
     #[test]
