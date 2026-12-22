@@ -318,8 +318,8 @@ fn the_app_adds_joins_retitles_and_removes_elements_each_one_undo_step() {
     );
     assert_eq!(workspace.elements().unwrap().len(), before + 5);
 
-    // Removing the note leaves the arrow, its end free; undo brings the
-    // note back.
+    // Removing the note leaves the arrow, which has a label, its end free;
+    // undo brings the note back.
     workspace.remove(vec![note.id.clone()]).unwrap();
     let after_remove: Vec<String> = workspace
         .elements()
@@ -873,4 +873,311 @@ fn colouring_a_selection_with_ink_says_which_strokes_changed() {
         StrokeColor::Named(OptionColor::Green),
         "the ink has its new colour"
     );
+}
+
+/// Two rectangles 100 by 100 far from the sample's own elements, centred
+/// at x = 0 and x = 400, and the stroke drawn below them, whose bounds are
+/// 100 by 100 too, centred at (0, 3400).
+fn two_shapes_and_ink(workspace: &AtelierWorkspace) -> (BoardElement, BoardElement, String) {
+    use atelier_ffi::{NewElement, NewElementKind};
+    let shape_at = |x: f32| {
+        workspace
+            .add_element(NewElement {
+                kind: NewElementKind::Shape,
+                centre_x: x,
+                centre_y: 3000.0,
+                width: 100.0,
+                height: 100.0,
+                form: 0,
+                color: 0,
+                text: String::new(),
+                document_id: String::new(),
+            })
+            .unwrap()
+    };
+    let ink = drawn_stroke(&[(-48.5, 3351.5), (48.5, 3448.5)]);
+    workspace
+        .apply_change(write_strokes([&ink]), Vec::new())
+        .unwrap();
+    (shape_at(0.0), shape_at(400.0), ink.id.0.to_string())
+}
+
+fn element_of(workspace: &AtelierWorkspace, id: &str) -> Option<BoardElement> {
+    let elements = workspace.elements().unwrap();
+    elements.into_iter().find(|element| element.id == id)
+}
+
+fn end_of(arrow: &BoardElement) -> (f32, f32) {
+    let last = arrow.path.len() - 2;
+    (arrow.path[last], arrow.path[last + 1])
+}
+
+#[test]
+fn an_arrows_end_pulled_again_moves_without_a_second_arrow() {
+    use atelier_ffi::{ArrowTarget, ArrowTip, HeldArrow, Side};
+    let (folder, path, secrets, workspace) = sample();
+    let (left, right, ink) = two_shapes_and_ink(&workspace);
+    let arrow = workspace
+        .connect(left.id.clone(), right.id.clone(), None, None)
+        .unwrap();
+    workspace.set_text(arrow.id.clone(), "then".into()).unwrap();
+    let count = workspace.elements().unwrap().len();
+
+    // The end is found where it is drawn, though it chose no side.
+    let held = workspace
+        .connector_end_at(right.id.clone(), Side::Left)
+        .unwrap();
+    assert_eq!(
+        held,
+        Some(HeldArrow {
+            connector: arrow.id.clone(),
+            tip: ArrowTip::End
+        })
+    );
+    let at_the_top = workspace.connector_end_at(right.id.clone(), Side::Top);
+    assert_eq!(at_the_top.unwrap(), None);
+
+    let onto_ink = ArrowTarget::Held {
+        id: ink.clone(),
+        side: Some(Side::Top),
+    };
+    let moved = workspace
+        .rebind_connector_end(arrow.id.clone(), ArrowTip::End, onto_ink)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (moved.id.as_str(), moved.text.as_str()),
+        (&*arrow.id, "then")
+    );
+    assert_eq!(moved.held, [left.id.clone(), ink.clone()]);
+    assert_eq!(end_of(&moved), (0.0, 3350.0));
+    assert_eq!(workspace.elements().unwrap().len(), count);
+
+    let let_go = workspace
+        .rebind_connector_end(
+            arrow.id.clone(),
+            ArrowTip::Start,
+            ArrowTarget::Point {
+                x: 700.0,
+                y: 3300.0,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(let_go.held, [String::new(), ink.clone()]);
+    assert_eq!(&let_go.path[..2], [700.0, 3300.0]);
+
+    // Refused: an arrow, something unknown, and what is no arrow.
+    let on = |id: &str| ArrowTarget::Held {
+        id: id.to_string(),
+        side: None,
+    };
+    for (connector, target) in [
+        (&arrow.id, on(&arrow.id)),
+        (&arrow.id, on(&ElementId::new().0.to_string())),
+        (&left.id, on(&right.id)),
+    ] {
+        let refused = workspace.rebind_connector_end(connector.clone(), ArrowTip::End, target);
+        assert!(refused.unwrap().is_none());
+    }
+
+    // Each was an undo step of its own, and saved.
+    assert!(workspace.undo().unwrap());
+    let undone = element_of(&workspace, &arrow.id).unwrap();
+    assert_eq!(undone.held, [left.id.clone(), ink.clone()]);
+    drop(workspace);
+    let reopened = AtelierWorkspace::open(path, secrets).unwrap();
+    let board = reopened.boards().unwrap().into_iter();
+    let board = board.into_iter().find(|b| b.title == "Welcome board");
+    reopened.open_whiteboard(board.unwrap().id).unwrap();
+    assert_eq!(
+        element_of(&reopened, &arrow.id).unwrap().held,
+        [left.id, ink]
+    );
+    drop(folder);
+}
+
+#[test]
+fn an_arrow_pulled_between_joined_shapes_moves_the_one_they_have() {
+    use atelier_ffi::Side;
+    let (_folder, _path, _secrets, workspace) = sample();
+    let (left, right, _) = two_shapes_and_ink(&workspace);
+    let first = workspace
+        .connect(left.id.clone(), right.id.clone(), None, None)
+        .unwrap();
+    let count = workspace.elements().unwrap().len();
+
+    // Pulled back from the other shape: the same arrow, the same way round.
+    let moved = workspace
+        .connect(
+            right.id.clone(),
+            left.id.clone(),
+            Some(Side::Bottom),
+            Some(Side::Top),
+        )
+        .unwrap();
+    assert_eq!(moved.id, first.id);
+    assert_eq!(moved.held, vec![left.id.clone(), right.id.clone()]);
+    assert_ne!(end_of(&moved), end_of(&first));
+    assert_eq!(workspace.elements().unwrap().len(), count);
+
+    // One undo step: the arrow is back where it was, not gone.
+    workspace.undo().unwrap();
+    let elements = workspace.elements().unwrap();
+    let back = elements.iter().find(|element| element.id == first.id);
+    assert_eq!(end_of(back.unwrap()), end_of(&first));
+}
+
+#[test]
+fn an_arrow_joins_ink_and_follows_it() {
+    use atelier_ffi::Side;
+    let (_folder, _path, _secrets, workspace) = sample();
+    let (left, _, ink) = two_shapes_and_ink(&workspace);
+    let near = workspace.anchors_near(0.0, 3345.0, 20.0, None).unwrap();
+    assert_eq!(near.len(), 1);
+    assert_eq!((near[0].holder.as_str(), near[0].side), (&*ink, Side::Top));
+    assert_eq!((near[0].x, near[0].y), (0.0, 3350.0));
+    let without_it = workspace.anchors_near(0.0, 3345.0, 20.0, Some(ink.clone()));
+    assert!(without_it.unwrap().is_empty());
+
+    let arrow = workspace
+        .connect(left.id.clone(), ink.clone(), None, None)
+        .unwrap();
+    assert_eq!(end_of(&arrow), (0.0, 3350.0));
+
+    // Dragged by the core, then moved by the app's own inking engine.
+    let report = workspace
+        .move_elements(vec![ink.clone()], 0.0, 100.0)
+        .unwrap();
+    assert_eq!(report.changed.len(), 1);
+    assert_eq!(end_of(&report.changed[0]), (0.0, 3450.0));
+    let strokes = read_strokes(&workspace.load_strokes().unwrap()).unwrap();
+    let mut stroke = strokes
+        .into_iter()
+        .find(|stroke| stroke.id.0.to_string() == ink)
+        .unwrap();
+    for point in &mut stroke.points {
+        point.y += 50.0;
+    }
+    // Said to be both removed and put: it is replaced, its arrow stays.
+    let report = workspace
+        .apply_change(write_strokes([&stroke]), vec![ink.clone()])
+        .unwrap();
+    assert!(report.arrows_changed);
+    assert_eq!((report.added, report.replaced, report.removed), (0, 1, 0));
+    let followed = element_of(&workspace, &arrow.id).unwrap();
+    assert_eq!(end_of(&followed), (0.0, 3500.0));
+
+    // Ink that holds nothing changes no arrow.
+    let other = drawn_stroke(&[(900.0, 3000.0), (910.0, 3000.0)]);
+    let report = workspace
+        .apply_change(write_strokes([&other]), Vec::new())
+        .unwrap();
+    assert!(!report.arrows_changed);
+}
+
+#[test]
+fn an_arrow_joins_neither_a_section_nor_an_arrow() {
+    let (_folder, _path, _secrets, workspace) = sample();
+    let (left, right, _) = two_shapes_and_ink(&workspace);
+    let arrow = workspace
+        .connect(left.id.clone(), right.id.clone(), None, None)
+        .unwrap();
+    let section = workspace
+        .elements()
+        .unwrap()
+        .into_iter()
+        .find(|element| element.tag == ElementTag::Section)
+        .unwrap();
+    let count = workspace.elements().unwrap().len();
+    for holder in [arrow.id, section.id] {
+        assert!(matches!(
+            workspace.connect(left.id.clone(), holder, None, None),
+            Err(FfiError::Unsupported { .. })
+        ));
+    }
+    assert_eq!(workspace.elements().unwrap().len(), count);
+}
+
+#[test]
+fn an_arrow_goes_with_what_held_it_in_the_same_undo_step() {
+    use atelier_ffi::{NewElement, NewElementKind};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let (left, right, ink) = two_shapes_and_ink(&workspace);
+    let third = workspace
+        .add_element(NewElement {
+            kind: NewElementKind::Shape,
+            centre_x: -400.0,
+            centre_y: 3000.0,
+            width: 100.0,
+            height: 100.0,
+            form: 0,
+            color: 0,
+            text: String::new(),
+            document_id: String::new(),
+        })
+        .unwrap();
+    let join = |from: &str, to: &str, label: &str| {
+        let arrow = workspace
+            .connect(from.to_string(), to.to_string(), None, None)
+            .unwrap();
+        workspace.set_text(arrow.id.clone(), label.into()).unwrap();
+        arrow.id
+    };
+    let (plain, labelled) = (
+        join(&left.id, &right.id, ""),
+        join(&third.id, &right.id, "then"),
+    );
+    let on_ink = join(&left.id, &ink, "");
+    let before = workspace.elements().unwrap().len();
+    let has = |id: &str| element_of(&workspace, id).is_some();
+
+    workspace.remove(vec![right.id.clone()]).unwrap();
+    assert!(!has(&plain) && has(&labelled) && has(&on_ink));
+    let freed = element_of(&workspace, &labelled).unwrap();
+    assert_eq!(freed.held, [third.id.clone(), String::new()]);
+    assert_eq!(end_of(&freed), (350.0, 3000.0));
+    assert!(workspace.undo().unwrap());
+    assert_eq!(workspace.elements().unwrap().len(), before);
+
+    // The eraser takes the ink: its arrow goes with it.
+    let report = workspace
+        .apply_change(write_strokes([]), vec![ink.clone()])
+        .unwrap();
+    assert!(report.arrows_changed);
+    assert!(!has(&on_ink));
+    assert!(workspace.undo().unwrap());
+    assert!(has(&on_ink));
+
+    // A whole selection, an arrow among it: one step too.
+    workspace
+        .remove(vec![
+            left.id.clone(),
+            right.id.clone(),
+            third.id.clone(),
+            plain.clone(),
+        ])
+        .unwrap();
+    assert!(!has(&plain) && !has(&labelled) && !has(&on_ink));
+    assert!(workspace.undo().unwrap());
+    assert_eq!(workspace.elements().unwrap().len(), before);
+}
+
+#[test]
+fn a_stroke_that_becomes_a_shape_hands_its_arrows_over() {
+    let (_folder, _path, _secrets, workspace) = sample();
+    let (left, _, ink) = two_shapes_and_ink(&workspace);
+    let arrow = workspace
+        .connect(left.id.clone(), ink.clone(), None, None)
+        .unwrap();
+    let shape = workspace
+        .replace_stroke_with_shape(ink.clone(), 0, 0, -50.0, 3350.0, 100.0, 100.0)
+        .unwrap()
+        .unwrap();
+    let moved = element_of(&workspace, &arrow.id).unwrap();
+    assert_eq!(moved.held, [left.id.clone(), shape.id]);
+    assert_eq!(moved.path, arrow.path);
+    assert!(workspace.undo().unwrap());
+    let undone = element_of(&workspace, &arrow.id).unwrap();
+    assert_eq!(undone.held, [left.id, ink]);
 }
