@@ -1,14 +1,16 @@
 //! Arrows and lines on a whiteboard: what they join, and the path they
 //! take (ADR 0067).
 //!
-//! An end is held by an element, and follows it, or lies at a point of the
-//! canvas. The path is never saved: it is worked out from the ends each
-//! time, the same way on every device.
+//! An end is held by an element or a stroke, and follows it, or lies at a
+//! point of the canvas (what holds, and what doesn't: see `holding`). The
+//! path is never saved: it is worked out from the ends each time, the same
+//! way on every device.
 
 use serde::{Deserialize, Serialize};
 
 use super::element::{ElementKind, ShapeForm, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect};
+use super::strokes::Stroke;
 use crate::database::OptionColor;
 use crate::ids::ElementId;
 
@@ -67,7 +69,8 @@ impl Connector {
         }
     }
 
-    /// Whether one of its ends is held by `element`.
+    /// Whether one of its ends is held by `element` (or by the stroke of
+    /// that id).
     pub fn is_attached_to(&self, element: ElementId) -> bool {
         self.start.element() == Some(element) || self.end.element() == Some(element)
     }
@@ -78,9 +81,9 @@ impl Connector {
 pub enum ConnectorEnd {
     /// At a point of the canvas.
     Free(CanvasPoint),
-    /// Held by an element, which it follows.
+    /// Held by an element or a stroke, which it follows.
     Attached {
-        /// The element.
+        /// The element, or the stroke: they share the same ids.
         element: ElementId,
         /// The side it is held by; `None` picks the side facing the other
         /// end, again each time one of them moves.
@@ -89,7 +92,7 @@ pub enum ConnectorEnd {
 }
 
 impl ConnectorEnd {
-    /// The element holding this end, if one does.
+    /// The element or the stroke holding this end, if one does.
     pub fn element(self) -> Option<ElementId> {
         match self {
             ConnectorEnd::Free(_) => None,
@@ -170,11 +173,11 @@ impl WhiteboardElement {
     }
 }
 
-/// What an arrow's path needs to know of the element holding one of its
-/// ends.
+/// What an arrow's path needs to know of the element or the stroke holding
+/// one of its ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Holder {
-    /// The element's frame.
+    /// An element's frame, or the rectangle a stroke covers.
     pub(super) frame: CanvasRect,
     /// How far inside the frame its left and right anchors are.
     side_inset: f32,
@@ -208,6 +211,15 @@ impl From<&WhiteboardElement> for Holder {
             } else {
                 0.0
             },
+        }
+    }
+}
+
+impl From<&Stroke> for Holder {
+    fn from(stroke: &Stroke) -> Self {
+        Self {
+            frame: stroke.bounds(),
+            side_inset: 0.0,
         }
     }
 }

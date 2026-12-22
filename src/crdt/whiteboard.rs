@@ -12,7 +12,7 @@ use std::sync::Arc;
 use loro::LoroMap;
 
 use crate::ids::ElementId;
-use crate::whiteboard::{ElementKind, Stroke, Strokes, Whiteboard, WhiteboardElement};
+use crate::whiteboard::{CanvasPoint, ElementKind, Stroke, Strokes, Whiteboard, WhiteboardElement};
 
 use super::shared::{
     CrdtError, SyncDocument, binary_value, decode_versioned, encode_versioned, loro_error,
@@ -25,6 +25,11 @@ const ELEMENT_ORDER: &str = "elements";
 const ELEMENT_VALUES: &str = "element_values";
 /// The Loro map holding each stroke's value, by stroke id.
 const STROKE_VALUES: &str = "strokes";
+/// The Loro map holding where each stroke taken out last was, by stroke
+/// id: the centre of its bounds. An element taken out keeps its value, a
+/// stroke doesn't, and another device may hold an arrow by it (ADR 0095).
+/// A copy without this map reads as before.
+const STROKE_LAST_PLACES: &str = "stroke_last_places";
 /// The Loro map holding the board's own fields.
 const BOARD: &str = "board";
 /// The key of the board's own fields in [`BOARD`]: title, icon, place,
@@ -38,6 +43,8 @@ const STROKE_VALUE_FORMAT_VERSION: u16 = 2;
 /// The stroke values of strokes format 1 (ADR 0068), still read: a copy
 /// written by Atelier 0.1.0, or by a peer that hasn't upgraded, holds them.
 const STROKE_VALUE_FORMAT_VERSION_1: u16 = 1;
+/// The version written in front of a stroke's last place.
+const LAST_PLACE_FORMAT_VERSION: u16 = 1;
 /// The version written in front of the board's own fields.
 const BOARD_FIELDS_FORMAT_VERSION: u16 = 1;
 
@@ -85,7 +92,8 @@ impl WhiteboardCrdt {
     /// compares every stroke.
     ///
     /// A stroke taken out is deleted from its map: if another device
-    /// changed it meanwhile, the later of the two wins.
+    /// changed it meanwhile, the later of the two wins. Where it last was
+    /// is kept, for the arrows another device may hold by it.
     pub(crate) fn write_whiteboard(
         &mut self,
         board: &Whiteboard,
@@ -114,7 +122,12 @@ impl WhiteboardCrdt {
             )?;
         }
 
-        write_strokes(&document.get_map(STROKE_VALUES), board, strokes_before)?;
+        write_strokes(
+            &document.get_map(STROKE_VALUES),
+            &document.get_map(STROKE_LAST_PLACES),
+            board,
+            strokes_before,
+        )?;
         self.sync.changes_since(&version_before)
     }
 
@@ -125,10 +138,10 @@ impl WhiteboardCrdt {
     /// as the board does when the user takes elements out
     /// (`Whiteboard::remove`), without writing the repair:
     ///
-    /// - an arrow held by an element taken out on another device goes, unless
-    ///   it has a label: its end is then freed at the centre of where its
-    ///   holder last was. One that lost what held both its ends goes
-    ///   (`Connector::outlives_its_holders`);
+    /// - an arrow held by an element or a stroke taken out on another
+    ///   device goes, unless it has a label: its end is then freed at the
+    ///   centre of where its holder last was. One that lost what held both
+    ///   its ends goes (`Connector::outlives_its_holders`);
     /// - scenes forget what is gone, and a scene left empty goes;
     /// - a document placed twice (two devices placed the same one) keeps
     ///   its first card.
@@ -170,7 +183,11 @@ impl WhiteboardCrdt {
         }
         board.strokes = Strokes::from_strokes(strokes);
 
-        settle_arrows_of_missing_holders(&mut board, &element_values)?;
+        let last_places = LastPlaces {
+            element_values,
+            stroke_places: document.get_map(STROKE_LAST_PLACES),
+        };
+        settle_arrows_of_missing_holders(&mut board, &last_places)?;
         let present: HashSet<ElementId> = board
             .elements
             .iter()
@@ -189,9 +206,10 @@ impl WhiteboardCrdt {
 
 /// Writes the strokes of `board` into `strokes_map`: those of the tiles
 /// changed since `strokes_before`, or all of them, and deletes the ones
-/// taken out.
+/// taken out, noting in `last_places_map` where they were.
 fn write_strokes(
     strokes_map: &LoroMap,
+    last_places_map: &LoroMap,
     board: &Whiteboard,
     strokes_before: Option<&Strokes>,
 ) -> Result<(), CrdtError> {
@@ -230,10 +248,43 @@ fn write_strokes(
         // A stroke moved to another tile is not deleted: landing in a tile
         // changes that tile, so the stroke was written above.
         if !kept.contains(&key) {
+            // Read from the copy, as `strokes_before` may be unknown. Bytes
+            // this version can't read are deleted all the same.
+            let last = binary_value(strokes_map.get(&key))
+                .and_then(|bytes| decode_stroke_value(&bytes).ok());
+            if let Some(stroke) = last {
+                write_value(
+                    last_places_map,
+                    &key,
+                    encode_versioned(LAST_PLACE_FORMAT_VERSION, &stroke.bounds().centre()),
+                )?;
+            }
             strokes_map.delete(&key).map_err(loro_error)?;
         }
     }
     Ok(())
+}
+
+/// Where what was taken out of a board last was, as its document keeps it.
+struct LastPlaces {
+    /// Every element's value, those taken out too.
+    element_values: LoroMap,
+    /// The places of the strokes taken out.
+    stroke_places: LoroMap,
+}
+
+impl LastPlaces {
+    /// The centre of the element or the stroke `id` where it last was,
+    /// `None` if this document never had it.
+    fn of(&self, id: ElementId) -> Result<Option<CanvasPoint>, CrdtError> {
+        let key = key_of(id);
+        if let Some(element) = element_at(&self.element_values, &key)? {
+            return Ok(Some(element.frame.centre()));
+        }
+        binary_value(self.stroke_places.get(&key))
+            .map(|place| decode_versioned(&place, LAST_PLACE_FORMAT_VERSION))
+            .transpose()
+    }
 }
 
 /// Does to the arrows held by what is no longer on the board (taken out on
@@ -241,7 +292,7 @@ fn write_strokes(
 /// `Connector::outlives_its_holders`.
 fn settle_arrows_of_missing_holders(
     board: &mut Whiteboard,
-    element_values: &LoroMap,
+    last_places: &LastPlaces,
 ) -> Result<(), CrdtError> {
     let mut missing: HashSet<ElementId> = board
         .elements
@@ -253,6 +304,11 @@ fn settle_arrows_of_missing_holders(
     for element in &board.elements {
         if element.connector().is_none() {
             missing.remove(&element.id);
+        }
+    }
+    if !missing.is_empty() {
+        for stroke in board.strokes.iter() {
+            missing.remove(&stroke.id);
         }
     }
     if missing.is_empty() {
@@ -269,8 +325,7 @@ fn settle_arrows_of_missing_holders(
             let Some(holder) = end.element().filter(|holder| missing.contains(holder)) else {
                 continue;
             };
-            *lost_place =
-                element_at(element_values, &key_of(holder))?.map(|last| last.frame.centre());
+            *lost_place = last_places.of(holder)?;
             if lost_place.is_none() {
                 // Never written here: nowhere to leave the end.
                 gone.insert(element.id);

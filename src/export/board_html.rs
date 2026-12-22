@@ -38,6 +38,7 @@ pub(super) fn board(whiteboard: &Whiteboard, links: &FileLinks) -> String {
     };
     // A section's title is above its frame.
     let bounds = bounds.grown_by(MARGIN + SECTION_TITLE_HEIGHT);
+    let paths = whiteboard.connector_paths();
     let mut html = format!(
         "<div class=\"board\">\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"{} {} {} {}\">\n",
         bounds.size.width.round(),
@@ -51,7 +52,8 @@ pub(super) fn board(whiteboard: &Whiteboard, links: &FileLinks) -> String {
         match drawn {
             Drawn::Stroke(drawn_stroke) => html.push_str(&stroke(drawn_stroke)),
             Drawn::Element(drawn_element) => {
-                html.push_str(&element(whiteboard, drawn_element, links));
+                let path = paths.get(&drawn_element.id);
+                html.push_str(&element(drawn_element, path, links));
             }
         }
     }
@@ -59,8 +61,12 @@ pub(super) fn board(whiteboard: &Whiteboard, links: &FileLinks) -> String {
     html
 }
 
-/// One element of the board.
-fn element(whiteboard: &Whiteboard, element: &WhiteboardElement, links: &FileLinks) -> String {
+/// One element of the board; `path` is an arrow's.
+fn element(
+    element: &WhiteboardElement,
+    path: Option<&Vec<CanvasPoint>>,
+    links: &FileLinks,
+) -> String {
     let frame = element.frame;
     match &element.kind {
         ElementKind::Document(card) | ElementKind::Link(card) => html_at(
@@ -121,7 +127,7 @@ fn element(whiteboard: &Whiteboard, element: &WhiteboardElement, links: &FileLin
             escape(title)
         ),
         ElementKind::Connector(connector) => {
-            let Some(mut path) = whiteboard.connector_path(element.id) else {
+            let Some(mut path) = path.cloned() else {
                 return String::new();
             };
             let color = line_color(connector.color);

@@ -1401,3 +1401,50 @@ fn images_added_one_after_the_other_get_names_of_their_own() {
     // tell them apart.
     assert!(names.iter().all(|name| !name.contains(' ')), "{names:?}");
 }
+
+/// An arrow held by ink is drawn from the middle of the ink's side.
+#[test]
+fn an_arrow_held_by_ink_is_exported() {
+    use crate::ids::ElementId;
+    use crate::whiteboard::{
+        CanvasRect, Connector, ConnectorEnd, ConnectorRoute, ElementKind, Stroke, StrokePoint,
+        StrokeTool, WhiteboardElement,
+    };
+    let mut workspace = Workspace::new();
+    let board = workspace.create_whiteboard("Ideas");
+    workspace.edit_whiteboard(board, |board| {
+        let ink = board.add_stroke(Stroke {
+            id: ElementId::new(),
+            layer: 0,
+            tool: StrokeTool::Pen,
+            color: crate::StrokeColor::Named(crate::database::OptionColor::Default),
+            width: 32,
+            started_at: 0.0,
+            transform: None,
+            mask: None,
+            random_seed: 0,
+            engine: None,
+            points: vec![
+                StrokePoint::new(CanvasPoint::new(1.0, 1.0), 0),
+                StrokePoint::new(CanvasPoint::new(99.0, 99.0), 8),
+            ],
+        });
+        let arrow = Connector::new(
+            ConnectorEnd::Attached {
+                element: ink,
+                side: None,
+            },
+            ConnectorEnd::Free(CanvasPoint::new(300.0, 50.0)),
+            ConnectorRoute::Straight,
+            false,
+        );
+        board.add_element(WhiteboardElement::new(
+            ElementKind::Connector(arrow),
+            CanvasRect::default(),
+        ));
+    });
+    let folder = tempfile::tempdir().unwrap();
+    export(&mut workspace, &[board], ExportFormat::Html, folder.path());
+    let html = read(folder.path(), "Ideas.html");
+    assert!(html.contains("points=\"100,50 300,50\""), "{html}");
+}

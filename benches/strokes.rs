@@ -8,13 +8,17 @@
 use std::hint::black_box;
 
 use atelier_core::{
-    CanvasPoint, CanvasRect, CanvasSize, Caret, DocumentId, EditKind, ElementId, OptionColor,
-    PageCaret, SqlitePageStore, Stroke, StrokePoint, StrokeTool, Workspace,
+    CanvasPoint, CanvasRect, CanvasSize, Caret, Connector, ConnectorEnd, ConnectorRoute,
+    DocumentId, EditKind, ElementId, ElementKind, OptionColor, PageCaret, SqlitePageStore, Stroke,
+    StrokePoint, StrokeTool, WhiteboardElement, Workspace,
 };
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 
 /// Strokes on the board: many pages of handwriting.
 const STROKE_COUNT: usize = 20_000;
+
+/// Arrows held by strokes at both ends.
+const INK_ARROW_COUNT: usize = 200;
 
 /// Points in each stroke: half a second of a pen at 120 Hz.
 const POINTS_PER_STROKE: usize = 60;
@@ -86,6 +90,32 @@ fn strokes(criterion: &mut Criterion) {
             CanvasSize::new(800.0, 600.0),
         );
         bencher.iter(|| black_box(whiteboard.elements_touching(rect)));
+    });
+    group.bench_function("find where an arrow can hold", |bencher| {
+        let place = CanvasPoint::new(3000.0, 1500.0);
+        bencher.iter(|| black_box(whiteboard.anchors_near(place, 48.0, None)));
+    });
+    // The worst case: every arrow is held by ink at both ends.
+    let mut joined = whiteboard.clone();
+    let ink: Vec<ElementId> = joined.strokes.iter().map(|stroke| stroke.id).collect();
+    for number in 0..INK_ARROW_COUNT {
+        let held = |index: usize| ConnectorEnd::Attached {
+            element: ink[index],
+            side: None,
+        };
+        let arrow = Connector::new(
+            held(number * 7),
+            held(ink.len() - 1 - number * 7),
+            ConnectorRoute::Curved,
+            true,
+        );
+        joined.add_element(WhiteboardElement::new(
+            ElementKind::Connector(arrow),
+            CanvasRect::default(),
+        ));
+    }
+    group.bench_function("route every arrow held by ink", |bencher| {
+        bencher.iter(|| black_box(joined.connector_paths()));
     });
     drop(workspace);
     group.bench_function("open the board", |bencher| {

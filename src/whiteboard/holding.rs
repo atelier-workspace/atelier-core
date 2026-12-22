@@ -1,5 +1,10 @@
-//! What holds the ends of the arrows (ADR 0095): which elements can, where
-//! on them, and changing what holds an end.
+//! What holds the ends of the arrows (ADR 0095): which elements and strokes
+//! can, where on them, changing what holds an end, and what becomes of an
+//! arrow whose holder goes.
+//!
+//! An end names its holder by its id. Elements and strokes share the same
+//! ids, so both hold an arrow the same way, and nothing more is saved for a
+//! stroke.
 
 use std::collections::{HashMap, HashSet};
 
@@ -7,6 +12,7 @@ use super::Whiteboard;
 use super::connector::{Connector, ConnectorEnd, ElementSide, Holder, connector_path, placed_ends};
 use super::element::{ElementKind, WhiteboardElement};
 use super::geometry::{CanvasPoint, CanvasRect};
+use super::strokes::Stroke;
 use crate::ids::ElementId;
 
 /// One of the two ends of an arrow, wherever it lies (see [`ConnectorEnd`]
@@ -39,11 +45,20 @@ pub(super) fn can_hold(element: &WhiteboardElement) -> bool {
     !element.is_section() && element.connector().is_none()
 }
 
-/// What holds the arrows among `arrows`, by id, found in `elements`.
-fn holders_of<'board>(
+/// What holds the arrows among `arrows`, by id, found in `elements` first,
+/// then in `strokes`.
+///
+/// A board may have thousands of strokes and few arrows held by one: the
+/// strokes are gone over once, whatever the number of arrows, until every
+/// holder is found, and not at all when elements hold them all.
+fn holders_of<'board, Strokes>(
     arrows: impl IntoIterator<Item = &'board WhiteboardElement>,
     elements: &[WhiteboardElement],
-) -> HashMap<ElementId, Holder> {
+    strokes: impl FnOnce() -> Strokes,
+) -> HashMap<ElementId, Holder>
+where
+    Strokes: Iterator<Item = &'board Stroke>,
+{
     let mut missing: HashSet<ElementId> = arrows
         .into_iter()
         .filter_map(WhiteboardElement::connector)
@@ -59,19 +74,36 @@ fn holders_of<'board>(
             holders.insert(element.id, Holder::from(element));
         }
     }
+    if missing.is_empty() {
+        return holders;
+    }
+    for stroke in strokes() {
+        if missing.remove(&stroke.id) {
+            holders.insert(stroke.id, Holder::from(stroke));
+            if missing.is_empty() {
+                break;
+            }
+        }
+    }
     holders
 }
 
-/// The paths of the arrows among `arrows`, held by some of `elements`.
-pub(super) fn paths_of_arrows<'board>(
-    arrows: impl IntoIterator<Item = &'board WhiteboardElement>,
+/// The paths of the arrows among `arrows`, held by some of `elements` and
+/// `strokes`.
+pub(super) fn paths_of_arrows<'board, Arrows, Strokes>(
+    arrows: Arrows,
     elements: &[WhiteboardElement],
-) -> ArrowPaths {
+    strokes: impl FnOnce() -> Strokes,
+) -> ArrowPaths
+where
+    Arrows: IntoIterator<Item = &'board WhiteboardElement>,
+    Strokes: Iterator<Item = &'board Stroke>,
+{
     let arrows: Vec<&WhiteboardElement> = arrows
         .into_iter()
         .filter(|element| element.connector().is_some())
         .collect();
-    let holders = holders_of(arrows.iter().copied(), elements);
+    let holders = holders_of(arrows.iter().copied(), elements, strokes);
     arrows
         .into_iter()
         .filter_map(|arrow| {
@@ -139,24 +171,33 @@ impl Whiteboard {
         &'board self,
         arrows: impl IntoIterator<Item = &'board WhiteboardElement>,
     ) -> ArrowPaths {
-        paths_of_arrows(arrows, &self.elements)
+        paths_of_arrows(arrows, &self.elements, || {
+            self.strokes.iter().map(|stroke| stroke.as_ref())
+        })
     }
 
-    /// Whether `id` can hold the end of an arrow: an element of the board
-    /// that is neither a section nor an arrow.
+    /// Whether `id` can hold the end of an arrow: a stroke of the board, or
+    /// an element that is neither a section nor an arrow.
     pub fn can_hold_arrow(&self, id: ElementId) -> bool {
-        self.element(id).is_some_and(can_hold)
+        match self.element(id) {
+            Some(element) => can_hold(element),
+            None => self.strokes.get(id).is_some(),
+        }
     }
 
     /// Where an arrow holds on `side` of an element
-    /// ([`WhiteboardElement::anchor`]). `None` for what holds no arrow.
+    /// ([`WhiteboardElement::anchor`]) or of a stroke (the middle of that
+    /// side of the rectangle it covers). `None` for what holds no arrow.
     pub fn anchor_of(&self, id: ElementId, side: ElementSide) -> Option<CanvasPoint> {
-        let holder = self.element(id).filter(|element| can_hold(element))?;
+        let holder = match self.element(id) {
+            Some(element) => can_hold(element).then(|| Holder::from(element))?,
+            None => Holder::from(self.strokes.get(id)?.as_ref()),
+        };
         Some(holder.anchor(side))
     }
 
     /// Moves the end `tip` of the arrow `connector` to `target`: another
-    /// element, another side of the one holding it, or a free
+    /// element or stroke, another side of the one holding it, or a free
     /// point. The arrow stays the same one: its id, its other end, label,
     /// colour, route, arrowheads, layer and scenes don't change.
     ///
@@ -265,7 +306,7 @@ impl Whiteboard {
         }
     }
 
-    /// The end of an arrow held on `side` of the element
+    /// The end of an arrow held on `side` of the element or stroke
     /// `holder`, `None` if there is none: what a pull from that anchor
     /// takes hold of, to give to
     /// [`rebind_connector_end`](Self::rebind_connector_end).
@@ -282,7 +323,9 @@ impl Whiteboard {
                     .is_some_and(|connector| connector.is_attached_to(holder))
             })
         };
-        let holders = holders_of(arrows(), &self.elements);
+        let holders = holders_of(arrows(), &self.elements, || {
+            self.strokes.iter().map(|stroke| stroke.as_ref())
+        });
         arrows()
             .filter_map(|arrow| {
                 let connector = arrow.connector()?;
@@ -301,6 +344,37 @@ impl Whiteboard {
             })
             .max_by_key(|(layer, id, _)| (*layer, *id))
             .map(|(_, connector, tip)| HeldTip { connector, tip })
+    }
+
+    /// Trades the stroke `stroke` for `element`, put in front of
+    /// everything: what a shape drawn by hand becomes. The arrows the
+    /// stroke held hold the element, by the same side. Returns the
+    /// element's id; `None`, with nothing changed, if the board has no such
+    /// stroke or `element` can't hold an arrow.
+    pub fn replace_stroke_with_element(
+        &mut self,
+        stroke: ElementId,
+        element: WhiteboardElement,
+    ) -> Option<ElementId> {
+        self.strokes.get(stroke)?;
+        if !can_hold(&element) {
+            return None;
+        }
+        let new_holder = self.add_element(element);
+        for element in &mut self.elements {
+            let ElementKind::Connector(connector) = &mut element.kind else {
+                continue;
+            };
+            for end in [&mut connector.start, &mut connector.end] {
+                if let ConnectorEnd::Attached { element: held, .. } = end
+                    && *held == stroke
+                {
+                    *held = new_holder;
+                }
+            }
+        }
+        self.remove(&[stroke]);
+        Some(new_holder)
     }
 }
 
@@ -541,13 +615,14 @@ mod tests {
     #[test]
     fn a_new_arrow_is_added_where_none_joins_the_two() {
         let (mut board, left, right, joining) = joined_squares();
-        let third = board.add_element(square(400.0, 400.0));
-        let new = pulled(on(left, None), on(third, None));
-        let to_third = board.add_connector(new.clone()).unwrap();
-        assert_ne!(to_third, joining);
-        assert_eq!(arrow(&board, to_third), &new);
-        let back = pulled(on(third, None), on(left, Some(ElementSide::Top)));
-        assert_eq!(board.add_connector(back), Some(to_third));
+        let ink = board.add_stroke(drawing(400.0, 400.0));
+        let new = pulled(on(left, None), on(ink, None));
+        let to_ink = board.add_connector(new.clone()).unwrap();
+        assert_ne!(to_ink, joining);
+        assert_eq!(arrow(&board, to_ink), &new);
+        // A stroke is joined by one arrow too.
+        let back = pulled(on(ink, None), on(left, Some(ElementSide::Top)));
+        assert_eq!(board.add_connector(back), Some(to_ink));
         // Free ends join nothing, and an arrow around one element is not
         // one that leaves it.
         let loose = pulled(on(left, None), free(0.0, 900.0));
@@ -655,6 +730,226 @@ mod tests {
         assert!(!board.remove_document_cards(&[kyoto, osaka]));
     }
 
+    // --- Ink ------------------------------------------------------------------
+
+    /// A square at the origin and a drawing on its right, joined by an
+    /// arrow from the square.
+    fn square_and_ink() -> (Whiteboard, ElementId, ElementId, ElementId) {
+        let mut board = Whiteboard::new("Plan");
+        let left = board.add_element(square(0.0, 0.0));
+        let ink = board.add_stroke(drawing(400.0, 0.0));
+        let joining = join(&mut board, on(left, None), on(ink, None));
+        (board, left, ink, joining)
+    }
+
+    #[test]
+    fn a_stroke_holds_an_arrow_by_the_middles_of_its_bounds() {
+        let (mut board, left, ink, joining) = square_and_ink();
+        let ends = |board: &Whiteboard| {
+            let path = board.connector_path(joining).unwrap();
+            (path[0], path[path.len() - 1])
+        };
+        assert_eq!(board.validate(), Ok(()));
+        assert_eq!(
+            ends(&board),
+            (CanvasPoint::new(100.0, 50.0), CanvasPoint::new(400.0, 50.0))
+        );
+        assert_eq!(
+            board.bounds_of(joining),
+            CanvasRect::around([CanvasPoint::new(100.0, 50.0), CanvasPoint::new(400.0, 50.0)])
+        );
+        // It follows the ink, and the side facing the other end with it.
+        board.move_by(&[ink], CanvasOffset::new(-400.0, 400.0));
+        assert_eq!(
+            ends(&board),
+            (CanvasPoint::new(50.0, 100.0), CanvasPoint::new(50.0, 400.0))
+        );
+        for (side, place) in [
+            (ElementSide::Top, CanvasPoint::new(50.0, 400.0)),
+            (ElementSide::Right, CanvasPoint::new(100.0, 450.0)),
+            (ElementSide::Bottom, CanvasPoint::new(50.0, 500.0)),
+            (ElementSide::Left, CanvasPoint::new(0.0, 450.0)),
+        ] {
+            assert!(board.rebind_connector_end(joining, ConnectorTip::End, on(ink, Some(side))));
+            assert_eq!(ends(&board).1, place);
+            assert_eq!(board.anchor_of(ink, side), Some(place));
+            assert_eq!(
+                board.connector_end_at(ink, side).map(|held| held.tip),
+                Some(ConnectorTip::End)
+            );
+        }
+        assert_eq!(board.anchor_of(joining, ElementSide::Top), None);
+        assert_eq!(
+            board.anchor_of(left, ElementSide::Top),
+            Some(CanvasPoint::new(50.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn every_way_to_look_at_the_board_sees_an_arrow_held_by_ink() {
+        let (mut board, left, ink, joining) = square_and_ink();
+        let on_the_line = CanvasPoint::new(250.0, 50.0);
+        assert_eq!(board.element_at(on_the_line, 4.0), Some(joining));
+        assert_eq!(board.touched_at(on_the_line, 4.0), Some(joining));
+        let around_it = CanvasRect::new(CanvasPoint::new(200.0, 40.0), CanvasSize::new(20.0, 20.0));
+        assert_eq!(board.elements_touching(around_it), [joining]);
+        let lasso = [(90.0, 40.0), (410.0, 40.0), (410.0, 60.0), (90.0, 60.0)]
+            .map(|(x, y)| CanvasPoint::new(x, y));
+        assert_eq!(board.inside_lasso(&lasso), [joining]);
+        let path = board.connector_path(joining).unwrap();
+        assert_eq!(board.connector_paths()[&joining], path);
+        let records = board.element_records(|_| None);
+        let record = records.iter().find(|record| record.id == joining).unwrap();
+        assert_eq!(
+            Some(record),
+            board.element_record(joining, |_| None).as_ref()
+        );
+        assert_eq!(record.arrow.as_ref().unwrap().path, path);
+        assert_eq!(record.arrow.as_ref().unwrap().end, Some(ink));
+        let frame = board.add_element(section(110.0, 0.0));
+        assert_eq!(board.section_contents(frame), [joining]);
+        assert_eq!(
+            board.bounds_of_all(&[left, joining]),
+            Some(CanvasRect::new(
+                CanvasPoint::default(),
+                CanvasSize::new(400.0, 100.0)
+            ))
+        );
+    }
+
+    #[test]
+    fn erased_ink_takes_its_arrow_unless_it_has_a_label() {
+        let (mut board, _, ink, joining) = square_and_ink();
+        board.remove(&[ink]);
+        assert!(board.element(joining).is_none());
+
+        let (mut board, _, ink, joining) = square_and_ink();
+        label(&mut board, joining, "this one");
+        board.remove(&[ink]);
+        assert_eq!(arrow(&board, joining).end, free(400.0, 50.0));
+        assert_eq!(board.validate(), Ok(()));
+
+        let (mut board, left, ink, joining) = square_and_ink();
+        label(&mut board, joining, "this one");
+        board.remove(&[ink, left]);
+        assert!(board.elements.is_empty());
+    }
+
+    #[test]
+    fn a_stroke_put_back_under_its_id_keeps_its_arrow_and_an_empty_one_loses_it() {
+        let (mut board, _, ink, joining) = square_and_ink();
+        let mut moved = drawing(400.0, 300.0);
+        moved.id = ink;
+        board.put_stroke(moved);
+        assert_eq!(arrow(&board, joining).end, on(ink, None));
+        assert_eq!(
+            board.connector_path(joining).unwrap().last(),
+            Some(&CanvasPoint::new(400.0, 350.0))
+        );
+        let mut emptied = drawing(0.0, 0.0);
+        emptied.id = ink;
+        emptied.points.clear();
+        board.create_scene(&[ink]);
+        assert!(board.put_stroke(emptied));
+        assert!(board.element(joining).is_none());
+        assert_eq!(board.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_shape_made_from_a_stroke_takes_its_arrows() {
+        let (mut board, left, ink, joining) = square_and_ink();
+        board.rebind_connector_end(
+            joining,
+            ConnectorTip::End,
+            on(ink, Some(ElementSide::Bottom)),
+        );
+        let shape = board
+            .replace_stroke_with_element(ink, square(400.0, 0.0))
+            .unwrap();
+        assert!(board.strokes.is_empty());
+        assert_eq!(
+            arrow(&board, joining).end,
+            on(shape, Some(ElementSide::Bottom))
+        );
+        assert_eq!(arrow(&board, joining).start, on(left, None));
+        assert_eq!(board.validate(), Ok(()));
+        let before = board.clone();
+        assert_eq!(
+            board.replace_stroke_with_element(ink, square(0.0, 0.0)),
+            None
+        );
+        assert_eq!(board, before);
+    }
+
+    #[test]
+    fn an_arrow_copied_with_its_ink_holds_the_copy() {
+        let (board, left, ink, joining) = square_and_ink();
+        let clip = board.copy(&[left, ink, joining]);
+        assert_eq!(
+            clip.bounds(),
+            Some(CanvasRect::new(
+                CanvasPoint::default(),
+                CanvasSize::new(500.0, 100.0)
+            ))
+        );
+        let mut other = Whiteboard::new("Other");
+        let pasted = other.paste(&clip, CanvasOffset::new(10.0, 0.0), |_| None);
+        assert_eq!(pasted.len(), 3);
+        let copy = other.strokes.iter().next().unwrap().id;
+        assert_ne!(copy, ink);
+        let copied_arrow = other.elements.iter().find_map(WhiteboardElement::connector);
+        assert_eq!(copied_arrow.unwrap().end, on(copy, None));
+        assert_eq!(other.validate(), Ok(()));
+
+        // Without its ink, it keeps its place; its bounds count the arrow.
+        let clip = board.copy(&[joining]);
+        assert_eq!(clip.bounds(), board.bounds_of(joining));
+        let clip = board.copy(&[ink, joining]);
+        assert_eq!(clip.bounds().unwrap().origin, CanvasPoint::new(100.0, 0.0));
+    }
+
+    #[test]
+    fn ink_offers_its_sides_to_an_arrow_near_it() {
+        let mut board = Whiteboard::new("Plan");
+        let ink = board.add_stroke(drawing(0.0, 0.0));
+        let near = board.anchors_near(CanvasPoint::new(105.0, 50.0), 20.0, None);
+        assert_eq!(near.len(), 1);
+        assert_eq!((near[0].element, near[0].side), (ink, ElementSide::Right));
+        assert_eq!(near[0].place, CanvasPoint::new(100.0, 50.0));
+        assert!(
+            board
+                .anchors_near(CanvasPoint::new(105.0, 50.0), 20.0, Some(ink))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_board_with_an_arrow_held_by_ink_is_saved_in_the_format_it_had() {
+        use crate::storage::{decode_whiteboard, encode_whiteboard};
+        let (board, left, ink, _) = square_and_ink();
+        let saved = encode_whiteboard(&board);
+        assert_eq!(
+            decode_whiteboard(&saved, board.strokes.clone()),
+            Ok(board.clone())
+        );
+        // The bytes are those of an arrow held by an element, but the id.
+        let mut held_by_element = board.clone();
+        for element in &mut held_by_element.elements {
+            if let ElementKind::Connector(connector) = &mut element.kind {
+                connector.end = on(left, None);
+            }
+        }
+        let (by_ink, by_element) = (saved, encode_whiteboard(&held_by_element));
+        assert_eq!(by_ink.len(), by_element.len());
+        let ink_id = ink.0.as_bytes().as_slice();
+        let place = by_ink
+            .windows(ink_id.len())
+            .position(|bytes| bytes == ink_id)
+            .unwrap();
+        assert_eq!(by_ink[..place], by_element[..place]);
+        assert_eq!(by_ink[place + 16..], by_element[place + 16..]);
+    }
+
     // --- Whatever is done -----------------------------------------------------
 
     /// One change, picking among what the board has.
@@ -663,6 +958,8 @@ mod tests {
         Join(prop::sample::Index, prop::sample::Index, Option<u8>, bool),
         Rebind(prop::sample::Index, prop::sample::Index, bool, Option<u8>),
         Remove(Vec<prop::sample::Index>),
+        EmptyStroke(prop::sample::Index),
+        BecomeShape(prop::sample::Index),
     }
 
     fn any_change() -> impl Strategy<Value = Change> {
@@ -674,6 +971,8 @@ mod tests {
             3 => (index(), index(), any::<bool>(), side())
                 .prop_map(|(arrow, to, at_start, side)| Change::Rebind(arrow, to, at_start, side)),
             2 => proptest::collection::vec(index(), 1..3).prop_map(Change::Remove),
+            1 => index().prop_map(Change::EmptyStroke),
+            1 => index().prop_map(Change::BecomeShape),
         ]
     }
 
@@ -701,6 +1000,7 @@ mod tests {
                     .filter(|element| element.connector().is_some())
                     .map(|element| element.id)
                     .collect();
+                let inks: Vec<ElementId> = board.strokes.iter().map(|stroke| stroke.id).collect();
                 match change {
                     Change::Join(from, to, side, labelled) if !all.is_empty() => {
                         let (from, to) = (*from.get(&all), *to.get(&all));
@@ -751,6 +1051,15 @@ mod tests {
                         let picked: Vec<ElementId> =
                             picked.iter().map(|index| *index.get(&all)).collect();
                         board.remove(&picked);
+                    }
+                    Change::EmptyStroke(ink) if !inks.is_empty() => {
+                        let mut emptied = drawing(0.0, 0.0);
+                        emptied.id = *ink.get(&inks);
+                        emptied.points.clear();
+                        board.put_stroke(emptied);
+                    }
+                    Change::BecomeShape(ink) if !inks.is_empty() => {
+                        board.replace_stroke_with_element(*ink.get(&inks), square(0.0, 0.0));
                     }
                     _ => {}
                 }

@@ -60,9 +60,9 @@ pub struct ArrowRecord {
     pub start_arrow: bool,
     /// Whether its end has an arrowhead.
     pub end_arrow: bool,
-    /// The element its start holds, `None` for a free end.
+    /// The element or the stroke holding its start, `None` for a free end.
     pub start: Option<ElementId>,
-    /// The element its end holds, `None` for a free end.
+    /// The element or the stroke holding its end, `None` for a free end.
     pub end: Option<ElementId>,
 }
 
@@ -134,8 +134,8 @@ impl Whiteboard {
     }
 
     /// The records of the elements among `ids`, in the board's order: what
-    /// an app draws again after a change. Looks for
-    /// what holds the arrows once.
+    /// an app draws again after a change. Goes over the strokes once at
+    /// most, whatever the number of arrows held by one.
     pub fn element_records_among(
         &self,
         ids: &[ElementId],

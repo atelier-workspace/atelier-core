@@ -86,8 +86,8 @@ pub const CENTRE_PATCH_SIZE: CanvasOffset = CanvasOffset { x: 600.0, y: 400.0 };
 ///   itself;
 /// - every element has an id of its own, a finite place and size, and every
 ///   table is whole;
-/// - every arrow's end held by an element names one of the board that isn't
-///   an arrow;
+/// - every arrow's end that is held names an element of the board that
+///   isn't an arrow, or a stroke of the board;
 /// - every scene holds elements or strokes of the board, each once, and at
 ///   least one;
 /// - the strokes are in their tiles (see `strokes`).
@@ -431,7 +431,7 @@ impl Whiteboard {
         }
         let mut documents_seen = HashSet::new();
         let mut ids_seen = HashSet::new();
-        let mut holders = HashSet::new();
+        let mut arrows = HashSet::new();
         for (index, element) in self.elements.iter().enumerate() {
             let is_whole =
                 match &element.kind {
@@ -450,8 +450,8 @@ impl Whiteboard {
             if !ids_seen.insert(element.id) {
                 return Err(WhiteboardError::IdUsedTwice(element.id));
             }
-            if element.connector().is_none() {
-                holders.insert(element.id);
+            if element.connector().is_some() {
+                arrows.insert(element.id);
             }
             if element.shown_document() == Some(self.id) {
                 return Err(WhiteboardError::CardOfItself(index));
@@ -462,6 +462,14 @@ impl Whiteboard {
                 return Err(WhiteboardError::DocumentPlacedTwice(document));
             }
         }
+        if !self.strokes.is_valid() {
+            return Err(WhiteboardError::MisplacedStroke);
+        }
+        for stroke in self.strokes.iter() {
+            if !ids_seen.insert(stroke.id) {
+                return Err(WhiteboardError::IdUsedTwice(stroke.id));
+            }
+        }
         for connector in self
             .elements
             .iter()
@@ -469,18 +477,10 @@ impl Whiteboard {
         {
             for end in [connector.start, connector.end] {
                 if let Some(holder) = end.element()
-                    && !holders.contains(&holder)
+                    && (!ids_seen.contains(&holder) || arrows.contains(&holder))
                 {
                     return Err(WhiteboardError::MissingElement(holder));
                 }
-            }
-        }
-        if !self.strokes.is_valid() {
-            return Err(WhiteboardError::MisplacedStroke);
-        }
-        for stroke in self.strokes.iter() {
-            if !ids_seen.insert(stroke.id) {
-                return Err(WhiteboardError::IdUsedTwice(stroke.id));
             }
         }
         for scene in &self.scenes {

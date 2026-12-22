@@ -236,53 +236,103 @@ fn merged(board: &Whiteboard, on_laptop: &Whiteboard, on_tablet: &Whiteboard) ->
     merged
 }
 
-/// Two shapes 400 units apart.
-fn two_holders() -> (Whiteboard, ElementId, ElementId) {
+/// Two holders of arrows 400 units apart: shapes, or strokes.
+fn two_holders(are_strokes: bool) -> (Whiteboard, ElementId, ElementId) {
     let mut board = Whiteboard::new("Trip ideas");
-    let [kyoto, osaka] = [0.0, 400.0].map(|x| board.add_element(shape_at(x, 0.0)));
+    let [kyoto, osaka] = [0.0, 400.0].map(|x| match are_strokes {
+        false => board.add_element(shape_at(x, 0.0)),
+        true => board.add_stroke(stroke_through(&[(x, 0.0), (x + 100.0, 60.0)])),
+    });
     (board, kyoto, osaka)
 }
 
 #[test]
 fn an_arrow_whose_holder_went_elsewhere_goes_or_stays_with_its_label() {
-    let (board, kyoto, osaka) = two_holders();
-    let mut on_laptop = board.clone();
-    on_laptop.remove(&[kyoto]);
-    let mut on_tablet = board.clone();
-    on_tablet.add_element(arrow_between(kyoto, osaka));
-    on_tablet.add_element(labelled(arrow_between(kyoto, osaka), "  "));
-    let kept = on_tablet.add_element(labelled(arrow_between(osaka, kyoto), "back"));
+    for are_strokes in [false, true] {
+        let (board, kyoto, osaka) = two_holders(are_strokes);
+        let mut on_laptop = board.clone();
+        on_laptop.remove(&[kyoto]);
+        let mut on_tablet = board.clone();
+        on_tablet.add_element(arrow_between(kyoto, osaka));
+        on_tablet.add_element(labelled(arrow_between(kyoto, osaka), "  "));
+        let kept = on_tablet.add_element(labelled(arrow_between(osaka, kyoto), "back"));
 
-    let merged = merged(&board, &on_laptop, &on_tablet);
+        let merged = merged(&board, &on_laptop, &on_tablet);
 
-    let arrows: Vec<&WhiteboardElement> = merged
-        .elements
-        .iter()
-        .filter(|element| element.connector().is_some())
-        .collect();
-    assert_eq!(arrows.len(), 1);
-    assert_eq!(arrows[0].id, kept);
-    let connector = arrows[0].connector().unwrap();
-    assert_eq!(connector.start.element(), Some(osaka));
-    assert_eq!(
-        connector.end,
-        ConnectorEnd::Free(board.bounds_of(kyoto).unwrap().centre()),
-        "where it last was"
-    );
+        let arrows: Vec<&WhiteboardElement> = merged
+            .elements
+            .iter()
+            .filter(|element| element.connector().is_some())
+            .collect();
+        assert_eq!(arrows.len(), 1, "strokes: {are_strokes}");
+        assert_eq!(arrows[0].id, kept);
+        let connector = arrows[0].connector().unwrap();
+        assert_eq!(connector.start.element(), Some(osaka));
+        assert_eq!(
+            connector.end,
+            ConnectorEnd::Free(board.bounds_of(kyoto).unwrap().centre()),
+            "where it last was"
+        );
+    }
 }
 
 #[test]
 fn an_arrow_that_lost_both_its_holders_goes_even_with_a_label() {
-    let (board, kyoto, osaka) = two_holders();
+    for are_strokes in [false, true] {
+        let (board, kyoto, osaka) = two_holders(are_strokes);
+        let mut on_laptop = board.clone();
+        on_laptop.remove(&[kyoto, osaka]);
+        let mut on_tablet = board.clone();
+        on_tablet.add_element(arrow_between(kyoto, osaka));
+        on_tablet.add_element(labelled(arrow_between(kyoto, osaka), "then"));
+
+        let merged = merged(&board, &on_laptop, &on_tablet);
+        assert_eq!(merged.elements, Vec::new());
+        assert!(merged.strokes.is_empty());
+    }
+}
+
+#[test]
+fn an_arrow_held_by_a_stroke_is_read_back_and_follows_it() {
+    let (mut board, kyoto, osaka) = two_holders(true);
+    let arrow = board.add_element(arrow_between(kyoto, osaka));
     let mut on_laptop = board.clone();
-    on_laptop.remove(&[kyoto, osaka]);
+    on_laptop.move_by(&[kyoto], crate::whiteboard::CanvasOffset::new(0.0, 3000.0));
     let mut on_tablet = board.clone();
-    on_tablet.add_element(arrow_between(kyoto, osaka));
-    on_tablet.add_element(labelled(arrow_between(kyoto, osaka), "then"));
+    on_tablet.change_element(arrow, |arrow| arrow.set_text("then"));
 
     let merged = merged(&board, &on_laptop, &on_tablet);
-    assert_eq!(merged.elements, Vec::new());
-    assert!(merged.strokes.is_empty());
+    assert_eq!(
+        merged.connector_path(arrow),
+        on_laptop.connector_path(arrow)
+    );
+    assert_eq!(merged.element(arrow).unwrap().text(), Some("then"));
+}
+
+#[test]
+fn the_last_place_of_a_stroke_is_where_it_was_when_erased() {
+    let (board, kyoto, osaka) = two_holders(true);
+    let mut laptop = written(&board, LAPTOP);
+    // Erased, brought back by undo elsewhere, then erased again.
+    let mut now = board.clone();
+    now.remove(&[kyoto]);
+    laptop.write_whiteboard(&now, None).unwrap();
+    let mut moved = board.clone();
+    moved.move_by(&[kyoto], crate::whiteboard::CanvasOffset::new(0.0, 500.0));
+    laptop.write_whiteboard(&moved, None).unwrap();
+    let mut tablet = copied_to(&laptop, TABLET);
+    laptop.write_whiteboard(&now, None).unwrap();
+    let mut on_tablet = moved.clone();
+    let arrow = on_tablet.add_element(labelled(arrow_between(kyoto, osaka), "then"));
+    tablet.write_whiteboard(&on_tablet, None).unwrap();
+    exchange(&mut laptop, &mut tablet);
+
+    let merged = laptop.read_whiteboard().unwrap();
+    assert_eq!(
+        merged.element(arrow).unwrap().connector().unwrap().start,
+        ConnectorEnd::Free(moved.bounds_of(kyoto).unwrap().centre())
+    );
+    assert_eq!(tablet.read_whiteboard(), Ok(merged));
 }
 
 #[test]
@@ -468,6 +518,7 @@ proptest! {
         for number in 0..3 {
             let x = number as f32 * 300.0;
             board.add_element(shape_at(x, 0.0));
+            board.add_stroke(stroke_through(&[(x, 200.0), (x + 100.0, 260.0)]));
         }
         let board = with_arrow_edits(&board, &before);
         let on_laptop = with_arrow_edits(&board, &on_laptop);

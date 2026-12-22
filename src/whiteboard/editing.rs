@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::Whiteboard;
-use super::connector::{ConnectorEnd, ElementSide};
+use super::connector::{ConnectorEnd, ElementSide, Holder};
 use super::element::{ElementKind, MIN_ELEMENT_SIZE, ShapeForm, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize};
 use super::holding::{ArrowPaths, can_hold, paths_of_arrows};
@@ -81,7 +81,7 @@ pub enum LayerMove {
 /// [`Whiteboard::anchors_near`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NearbyAnchor {
-    /// The element.
+    /// The element or the stroke.
     pub element: ElementId,
     /// The side the arrow would hold on.
     pub side: ElementSide,
@@ -214,7 +214,7 @@ impl BoardClip {
 
     /// The rectangle holding everything copied, `None` if there is nothing.
     pub fn bounds(&self) -> Option<CanvasRect> {
-        let paths = paths_of_arrows(&self.elements, &self.elements);
+        let paths = paths_of_arrows(&self.elements, &self.elements, || self.strokes.iter());
         let element_bounds = self
             .elements
             .iter()
@@ -431,27 +431,34 @@ impl Whiteboard {
     }
 
     /// The places within `reach` of `point` where an arrow can hold, the
-    /// closest first: the sides of every element but the sections, the
-    /// arrows and `without` (the element holding the arrow's other end).
+    /// closest first: the sides of every element but the sections and the
+    /// arrows, and those of the rectangle each stroke covers. `without`
+    /// (what holds the arrow's other end) offers none.
     pub fn anchors_near(
         &self,
         point: CanvasPoint,
         reach: f32,
         without: Option<ElementId>,
     ) -> Vec<NearbyAnchor> {
-        let mut near: Vec<NearbyAnchor> = self
+        let elements = self
             .elements
             .iter()
-            .filter(|element| {
-                Some(element.id) != without
-                    && can_hold(element)
-                    && element.frame.grown_by(reach).contains(point)
+            .filter(|element| can_hold(element))
+            .map(|element| (element.id, Holder::from(element)));
+        let strokes = self
+            .strokes
+            .iter()
+            .map(|stroke| (stroke.id, Holder::from(stroke.as_ref())));
+        let mut near: Vec<NearbyAnchor> = elements
+            .chain(strokes)
+            .filter(|(id, holder)| {
+                Some(*id) != without && holder.frame.grown_by(reach).contains(point)
             })
-            .flat_map(|element| {
+            .flat_map(|(id, holder)| {
                 ElementSide::ALL.map(|side| {
-                    let place = element.anchor(side);
+                    let place = holder.anchor(side);
                     NearbyAnchor {
-                        element: element.id,
+                        element: id,
                         side,
                         place,
                         distance: place.distance_to(point),
@@ -508,10 +515,16 @@ impl Whiteboard {
     /// the stroke of the same id if there is one, adds it otherwise. What
     /// an app with its own inking engine does when the engine changed or
     /// cut a stroke (moved by the lasso, cut by the eraser, brought back by
-    /// undo). Returns whether a stroke was replaced. A stroke without
-    /// points is not added, and takes out the one it replaces.
+    /// undo). Returns whether a stroke was replaced; the arrows it held
+    /// hold the new one. A stroke without points is not added, and
+    /// [removes](Self::remove) the one it replaces.
     pub fn put_stroke(&mut self, stroke: Stroke) -> bool {
         let id = stroke.id;
+        if stroke.points.is_empty() {
+            let is_replaced = self.strokes.get(id).is_some();
+            self.remove(&[id]);
+            return is_replaced;
+        }
         let replaced = !self.strokes.take(|kept| kept.id == id).is_empty();
         self.strokes.insert(stroke);
         replaced
@@ -1238,7 +1251,6 @@ mod tests {
         let left = add_square(&mut board, 0.0, 0.0);
         let right = add_square(&mut board, 130.0, 0.0);
         add_section(&mut board, rect(-50.0, -50.0, 400.0, 400.0));
-        add_stroke(&mut board, 110.0, 50.0);
         let between = CanvasPoint::new(112.0, 50.0);
         let near: Vec<_> = board
             .anchors_near(between, 40.0, None)
@@ -1248,7 +1260,7 @@ mod tests {
         assert_eq!(
             near,
             [(left, ElementSide::Right), (right, ElementSide::Left)],
-            "the closest first; no section, no stroke"
+            "the closest first; no section"
         );
         let without_left = board.anchors_near(between, 40.0, Some(left));
         assert_eq!(without_left[0].element, right);
