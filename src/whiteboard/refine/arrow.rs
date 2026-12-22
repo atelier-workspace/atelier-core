@@ -48,6 +48,9 @@ const MOST_HEAD_POINTS: f32 = 20_000.0;
 pub(super) struct ArrowFit {
     /// Where the shaft starts.
     tail: CanvasPoint,
+    /// Where the shaft's curve ends: the tip, or the base of a head drawn
+    /// ahead of it.
+    shaft_end: CanvasPoint,
     /// The shaft's bow (see `bowed_path`), 0 when straight.
     bow: f32,
     /// The clean head.
@@ -85,7 +88,11 @@ impl ArrowFit {
         } else {
             vec![tip, one, tip, other]
         };
-        let mut path = bowed_path(self.tail, tip, self.bow);
+        let mut path = bowed_path(self.tail, self.shaft_end, self.bow);
+        if self.shaft_end != tip {
+            // Straight on from the head's base to its tip, under its fill.
+            path.push(tip);
+        }
         let length: f32 = corners
             .windows(2)
             .map(|pair| pair[0].distance_to(pair[1]))
@@ -127,6 +134,131 @@ pub(super) fn fit_arrow(points: &[CanvasPoint]) -> Option<ArrowFit> {
     if points.iter().any(|point| !point.is_finite()) {
         return None;
     }
+    fit_shaft_to_tip(points).or_else(|| fit_shaft_to_base(points))
+}
+
+/// How far the pen must turn from the shaft's way to have left it for the
+/// head, in degrees.
+const LEAVING_THE_SHAFT: f32 = 55.0;
+/// The largest head drawn ahead of its shaft, as a share of the shaft.
+const LARGEST_HEAD_AHEAD: f32 = 0.6;
+/// How near its own line a triangle's outline ends to count as closed, as a
+/// share of the head's size.
+const CLOSED_WITHIN: f32 = 0.45;
+
+/// A filled arrow drawn as a shaft, then a triangle ahead of it: the shaft
+/// stops at the base of the head, not at its tip.
+fn fit_shaft_to_base(points: &[CanvasPoint]) -> Option<ArrowFit> {
+    let tail = *points.first()?;
+    // The shaft ends where the pen first turns sharply away from it.
+    let base_index = (0..points.len()).find(|&index| {
+        let base = points[index];
+        let length = tail.distance_to(base);
+        if length < SHORTEST_SHAFT {
+            return false;
+        }
+        let look = 0.05 * length + 4.0;
+        let Some(next) = points[index..]
+            .iter()
+            .find(|next| base.distance_to(**next) >= look)
+        else {
+            return false;
+        };
+        let (x, y) = (base.x - tail.x, base.y - tail.y);
+        let (u, v) = (next.x - base.x, next.y - base.y);
+        (x * v - y * u).atan2(x * u + y * v).abs().to_degrees() > LEAVING_THE_SHAFT
+    })?;
+    let (shaft, head) = (&points[..=base_index], &points[base_index..]);
+    let base = points[base_index];
+    let fit = LineFit::of(shaft)?;
+    if fit.length < SHORTEST_SHAFT || !fit.is_steady() {
+        return None;
+    }
+    let bow = if fit.bow.abs() < STRAIGHT_BELOW * fit.length {
+        0.0
+    } else {
+        fit.bow
+    };
+    // The way forward at the end of the shaft.
+    let (chord_x, chord_y) = (
+        (base.x - tail.x) / fit.length,
+        (base.y - tail.y) / fit.length,
+    );
+    let turn = 4.0 * bow / fit.length;
+    let (x, y) = (chord_x + turn * chord_y, chord_y - turn * chord_x);
+    let norm = x.hypot(y);
+    let (x, y) = (x / norm, y / norm);
+    let places: Vec<(f32, f32)> = head
+        .iter()
+        .map(|point| {
+            let (dx, dy) = (point.x - base.x, point.y - base.y);
+            (dx * x + dy * y, x * dy - y * dx)
+        })
+        .collect();
+    let farthest = |measure: fn((f32, f32)) -> f32| {
+        (0..places.len())
+            .max_by(|&one, &other| measure(places[one]).total_cmp(&measure(places[other])))
+    };
+    let apex = farthest(|place| place.0)?;
+    let right = farthest(|place| place.1)?;
+    let left = farthest(|place| -place.1)?;
+    let ahead = places[apex].0;
+    let (right_width, left_width) = (places[right].1, -places[left].1);
+    let size = ahead.max(right_width).max(left_width);
+    let shortest = SHORTEST_BARB.max(SHORTEST_BARB_SHARE * fit.length);
+    let narrow = right_width.min(left_width);
+    if ahead < shortest
+        || size > LARGEST_HEAD_AHEAD * fit.length
+        || narrow < shortest.max(0.25 * ahead)
+        || right_width.max(left_width) > MOST_LOPSIDED * narrow
+        // The two corners stay at the back of the head.
+        || places[right].0.max(places[left].0) > 0.6 * ahead
+    {
+        return None;
+    }
+    let corners = [head[apex], head[right], head[left]];
+    let strays = head.iter().any(|point| {
+        !polygon_contains(&corners, *point)
+            && (0..3).all(|side| {
+                point.distance_to_segment(corners[side], corners[(side + 1) % 3])
+                    > HEAD_STRAY * size
+            })
+    });
+    // The outline comes back on itself: its end is near what was drawn
+    // well before it, or near the shaft.
+    let last = *head.last()?;
+    let earlier = &points[..base_index + head.len() * 3 / 4];
+    let closed = earlier
+        .windows(2)
+        .any(|pair| last.distance_to_segment(pair[0], pair[1]) <= CLOSED_WITHIN * size);
+    if strays || !closed {
+        return None;
+    }
+
+    let half_width = (right_width + left_width) / 2.0;
+    let tip = CanvasPoint::new(base.x + x * ahead, base.y + y * ahead);
+    let corner = |side: f32| {
+        CanvasPoint::new(
+            base.x - y * side * half_width,
+            base.y + x * side * half_width,
+        )
+    };
+    let first_side = if right < left { 1.0 } else { -1.0 };
+    Some(ArrowFit {
+        tail,
+        shaft_end: base,
+        bow,
+        head: ArrowHead {
+            tip,
+            barbs: [corner(first_side), corner(-first_side)],
+            filled: true,
+            sure: right_width.max(left_width) <= 1.35 * narrow,
+        },
+    })
+}
+
+/// An arrow drawn as a shaft up to its tip, then the head.
+fn fit_shaft_to_tip(points: &[CanvasPoint]) -> Option<ArrowFit> {
     let tail = *points.first()?;
     let reach = points
         .iter()
@@ -237,6 +369,7 @@ pub(super) fn fit_arrow(points: &[CanvasPoint]) -> Option<ArrowFit> {
         && (left.spread - right.spread).abs().to_degrees() <= 12.0;
     Some(ArrowFit {
         tail,
+        shaft_end: tip,
         bow,
         head: ArrowHead {
             tip,
@@ -399,6 +532,34 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_triangle_drawn_ahead_of_a_shaft_is_a_filled_head(
+            length in 120.0f32..600.0,
+            angle in 0.0f32..std::f32::consts::TAU,
+            ahead in 0.18f32..0.35,
+            half in 0.12f32..0.25,
+        ) {
+            let (cos, sin) = (angle.cos(), angle.sin());
+            let at = |along: f32, side: f32| {
+                CanvasPoint::new(along * cos - side * sin, along * sin + side * cos)
+            };
+            let (ahead, half) = (ahead * length, half * length);
+            let points = through(&[
+                at(0.0, 0.0),
+                at(length, 0.0),
+                at(length, half),
+                at(length + ahead, 0.0),
+                at(length, -half),
+                at(length, 0.0),
+            ]);
+            let head = head_of(&points);
+            prop_assert!(head.filled);
+            prop_assert!(head.tip.distance_to(at(length + ahead, 0.0)) < 6.0);
+            let again = head_of(&refine_stroke(&points).unwrap().path);
+            prop_assert!(again.filled);
+            prop_assert!(again.tip.distance_to(head.tip) < 3.0);
+        }
+
         #[test]
         fn a_hand_drawn_arrow_is_recognised_wherever_it_is_drawn(
             tail in (-500.0f32..500.0, -500.0f32..500.0),

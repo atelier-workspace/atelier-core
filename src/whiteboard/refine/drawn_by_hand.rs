@@ -1,0 +1,145 @@
+//! Strokes traced from drawings made on the iPad that were not recognised:
+//! each stays here so it keeps being recognised.
+
+use super::{StrokeKind, classify_stroke, refine_stroke};
+use crate::whiteboard::CanvasPoint;
+
+/// A stroke through `corners`, a point about every 4 units.
+fn traced(corners: &[(f32, f32)]) -> Vec<CanvasPoint> {
+    let mut points = vec![CanvasPoint::new(corners[0].0, corners[0].1)];
+    for pair in corners.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let steps = ((to.0 - from.0).hypot(to.1 - from.1) / 4.0).ceil().max(1.0) as usize;
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            points.push(CanvasPoint::new(
+                from.0 + (to.0 - from.0) * t,
+                from.1 + (to.1 - from.1) * t,
+            ));
+        }
+    }
+    points
+}
+
+#[test]
+fn a_tall_wave_of_five_bumps_is_a_wave() {
+    let points = traced(&[
+        (68., 626.),
+        (60., 610.),
+        (60., 520.),
+        (65., 470.),
+        (75., 430.),
+        (92., 405.),
+        (115., 388.),
+        (135., 405.),
+        (150., 440.),
+        (165., 495.),
+        (183., 560.),
+        (198., 630.),
+        (210., 653.),
+        (228., 655.),
+        (240., 640.),
+        (265., 575.),
+        (295., 485.),
+        (320., 440.),
+        (345., 405.),
+        (360., 400.),
+        (372., 415.),
+        (380., 465.),
+        (392., 555.),
+        (405., 615.),
+        (418., 637.),
+        (433., 637.),
+        (452., 615.),
+        (475., 560.),
+        (510., 490.),
+        (530., 465.),
+        (545., 458.),
+        (550., 458.),
+    ]);
+    assert_eq!(classify_stroke(&points), StrokeKind::Wave);
+}
+
+#[test]
+fn a_long_uneven_wave_is_a_wave() {
+    let points = traced(&[
+        (92., 1078.),
+        (92., 1045.),
+        (100., 1000.),
+        (120., 945.),
+        (160., 905.),
+        (205., 888.),
+        (230., 900.),
+        (250., 935.),
+        (270., 1005.),
+        (290., 1115.),
+        (302., 1135.),
+        (320., 1110.),
+        (350., 985.),
+        (385., 915.),
+        (425., 875.),
+        (475., 856.),
+        (505., 870.),
+        (535., 920.),
+        (575., 1035.),
+        (605., 1092.),
+        (630., 1100.),
+        (655., 1085.),
+        (680., 1040.),
+        (710., 955.),
+        (745., 885.),
+        (790., 847.),
+        (820., 848.),
+        (845., 880.),
+        (880., 990.),
+        (915., 1085.),
+        (945., 1110.),
+        (975., 1098.),
+        (1015., 1040.),
+        (1065., 955.),
+        (1100., 905.),
+        (1135., 883.),
+        (1158., 898.),
+    ]);
+    assert_eq!(classify_stroke(&points), StrokeKind::Wave);
+}
+
+/// The shaft stops at the base of the triangle, which is drawn ahead of it.
+fn assert_filled_arrow(head: &[(f32, f32)]) {
+    let mut corners = vec![
+        (65., 87.),
+        (110., 91.),
+        (170., 97.),
+        (220., 96.),
+        (270., 90.),
+    ];
+    corners.extend_from_slice(head);
+    let refined = refine_stroke(&traced(&corners)).expect("refined");
+    assert_eq!(refined.kind, StrokeKind::Arrow);
+    let head = refined.head.expect("a head");
+    assert!(head.filled);
+    assert!(head.tip.x > 305.0, "{head:?}");
+}
+
+#[test]
+fn a_triangle_drawn_ahead_of_the_shaft_from_its_base_is_a_filled_head() {
+    assert_filled_arrow(&[
+        (287., 37.),
+        (320., 115.),
+        (290., 133.),
+        (252., 146.),
+        (266., 134.),
+        (270., 92.),
+    ]);
+}
+
+#[test]
+fn a_triangle_started_below_the_shaft_is_a_filled_head() {
+    assert_filled_arrow(&[
+        (266., 134.),
+        (287., 37.),
+        (320., 115.),
+        (290., 133.),
+        (252., 146.),
+    ]);
+}

@@ -8,6 +8,8 @@
 //! never changed: a word must never turn into a line.
 
 mod arrow;
+#[cfg(test)]
+mod drawn_by_hand;
 mod wave;
 
 use super::geometry::CanvasPoint;

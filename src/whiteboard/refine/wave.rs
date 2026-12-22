@@ -25,19 +25,26 @@ const FEWEST_BUMPS: usize = 3;
 /// The most bumps a wave can be drawn with.
 const MOST_BUMPS: u32 = 40;
 
-/// How far the width of a bump may be from the usual one, as a share of it.
-const WIDTH_SPREAD: f32 = 0.35;
+/// How far a period (a crest and a trough) may be from the usual one, as a
+/// share of it.
+const PERIOD_SPREAD: f32 = 0.4;
+/// The narrowest and widest a single bump may be, as shares of the usual
+/// width.
+const NARROWEST: f32 = 0.35;
+/// The widest bump.
+const WIDEST: f32 = 1.8;
 
 /// How much lower or higher than the usual one a bump may be.
 const LOWEST_BUMP: f32 = 0.6;
 /// The tallest bump, as a share of the usual one.
 const TALLEST_BUMP: f32 = 1.6;
 
-/// The shortest a first or last bump may be, as a share of the usual
-/// width.
-const SHORTEST_END: f32 = 0.35;
-/// The same for a wave of three bumps.
+/// The shortest a first or last bump of a three-bump wave may be, as a
+/// share of the usual width.
 const SHORTEST_END_OF_THREE: f32 = 0.6;
+
+/// Under this share of the usual width, an end bump counts as short.
+const SHORT_END: f32 = 0.3;
 
 /// The lowest wave, as a share of its length and in canvas units: a
 /// smaller ripple is a shaky line.
@@ -46,7 +53,7 @@ const LOWEST_WAVE_SHARE: f32 = 0.025;
 const LOWEST_WAVE: f32 = 4.0;
 
 /// How tall a bump may be, as a share of its width: taller is a scribble.
-const STEEPEST: f32 = 1.0;
+const STEEPEST: f32 = 2.0;
 
 /// How far, on average, the drawing may stray from the sine of its bumps,
 /// as a share of their height.
@@ -199,27 +206,38 @@ fn fit_on(points: &[CanvasPoint], rough: &Axis) -> Option<Wave> {
         })
         .collect();
     let widths: Vec<f32> = crossings.windows(2).map(|pair| pair[1] - pair[0]).collect();
-    let width = median(&widths)?;
-    if widths
+    // By hand, crests and troughs are rarely as wide as each other: what
+    // stays regular is a crest with the trough that follows it.
+    let periods: Vec<f32> = widths.windows(2).map(|pair| pair[0] + pair[1]).collect();
+    let width = match median(&periods) {
+        Some(period) => period / 2.0,
+        None => *widths.first()?,
+    };
+    if periods
         .iter()
-        .any(|other| (other - width).abs() > WIDTH_SPREAD * width)
+        .any(|period| (period / 2.0 - width).abs() > PERIOD_SPREAD * width)
+        || widths
+            .iter()
+            .any(|other| *other < NARROWEST * width || *other > WIDEST * width)
     {
         return None;
     }
-    // The first and last bumps may be cut short, but neither to a mere
-    // tail (an arch has two) nor be longer than the others.
-    // With three bumps only, there is a single width to go by, and a bowed
-    // line looks like a wave cut at both ends: its end bumps must then be
-    // well formed.
+    // The first and last bumps may be cut short, not longer. With three
+    // bumps only, a bowed line looks like a wave cut at both ends, so its
+    // end bumps must then be well formed; steep waves drawn from a crest
+    // have almost none of their first bump along the line.
     let shortest = if widths.len() < 2 {
         SHORTEST_END_OF_THREE
     } else {
-        SHORTEST_END
+        f32::NEG_INFINITY
     };
     let ends = [crossings.first()? - from, to - crossings.last()?];
     if ends
         .iter()
-        .any(|end| *end > (1.0 + WIDTH_SPREAD) * width || *end < shortest * width)
+        .any(|end| *end > WIDEST * width || *end < shortest * width)
+        // An "S" has short bumps at both ends; a wave that short (under five
+        // bumps) keeps at least one of them long.
+        || (widths.len() < 3 && ends.iter().all(|end| *end < SHORT_END * width))
     {
         return None;
     }
