@@ -103,6 +103,10 @@ harness = false
 name = "history"
 harness = false
 
+[[bench]]
+name = "refine"
+harness = false
+
 # Dependencies are optimized even in test builds: the key hardening
 # (Argon2id) is deliberately slow, and would be very slow unoptimized.
 [profile.dev.package."*"]
