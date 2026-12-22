@@ -48,7 +48,7 @@ pub use outline::{ShapeOutline, arrowhead, path_middle};
 pub use picking::{INK_OVERHANG, INK_SHARE_ON_ELEMENT, polygon_contains};
 pub use recognise::recognise_shape;
 pub use records::{ArrowRecord, ElementRecord, ElementRecordKind};
-pub use refine::{RefinedStroke, StrokeKind, classify_stroke, refine_stroke};
+pub use refine::{RefinedStroke, StrokeKind, Wave, classify_stroke, refine_stroke, wave_path};
 pub(crate) use strokes::saved::StrokeV1;
 pub use strokes::{
     BrushPoint, EngineState, FULL_PRESSURE_FORCE, INKING_ENGINE_EDGE, MaskStep, PenTilt, Stroke,

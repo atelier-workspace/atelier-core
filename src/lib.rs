@@ -146,9 +146,9 @@ pub use whiteboard::{
     PILL_SIZE, PenTilt, RefinedStroke, ResizeHandle, SECTION_SIZE, SECTION_TITLE_HEIGHT,
     SHAPE_SIZE, STICKY_NOTE_SIZE, Scene, SceneName, Shape, ShapeForm, ShapeOutline, Stroke,
     StrokeColor, StrokeKind, StrokePoint, StrokeTool, StrokeTransform, Strokes, TABLE_CELL_SIZE,
-    TEXT_SIZE, TILE_SIZE, Tile, TileId, UNITS_PER_CANVAS_UNIT, Whiteboard, WhiteboardElement,
+    TEXT_SIZE, TILE_SIZE, Tile, TileId, UNITS_PER_CANVAS_UNIT, Wave, Whiteboard, WhiteboardElement,
     WhiteboardError, arrowhead, classify_stroke, path_middle, polygon_contains, recognise_shape,
-    refine_stroke,
+    refine_stroke, wave_path,
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, CopyDifference, DataSourceState, DocumentInfo,

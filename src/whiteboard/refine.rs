@@ -7,13 +7,20 @@
 //! are tried first. What is not recognised is [`StrokeKind::Other`] and is
 //! never changed: a word must never turn into a line.
 
+mod wave;
+
 use super::geometry::CanvasPoint;
+
+use wave::fit_wave;
+pub use wave::{Wave, wave_path};
 
 /// What an open drawing stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrokeKind {
     /// A straight or gently curved line.
     Line,
+    /// A wavy line with regular bumps.
+    Wave,
     /// A word, a scribble, anything unsure: left as drawn.
     Other,
 }
@@ -36,7 +43,8 @@ const MOST_BOW: f32 = 0.3;
 /// the line's length: more is a wobble, a hook or a wave.
 const MOST_WOBBLE: f32 = 0.045;
 
-/// What the drawing through `points` stands for: a line when it runs
+/// What the drawing through `points` stands for: a wave when it has at
+/// least three bumps of similar size; a line when it runs
 /// steadily from one end to the other, straight or in one gentle bow;
 /// otherwise [`StrokeKind::Other`].
 ///
@@ -51,6 +59,9 @@ const MOST_WOBBLE: f32 = 0.045;
 pub fn classify_stroke(points: &[CanvasPoint]) -> StrokeKind {
     if points.len() < FEWEST_POINTS || points.iter().any(|point| !point.is_finite()) {
         return StrokeKind::Other;
+    }
+    if fit_wave(points).is_some() {
+        return StrokeKind::Wave;
     }
     match LineFit::of(points) {
         Some(fit) if fit.is_steady() => StrokeKind::Line,
@@ -74,15 +85,32 @@ pub struct RefinedStroke {
     /// The clean line, from where the pen started to where it ended, a
     /// point about every 2 units.
     pub path: Vec<CanvasPoint>,
+    /// The wave's measures, to change them while the pen is held; `None`
+    /// for another kind.
+    pub wave: Option<Wave>,
 }
 
 /// The clean version of the drawing through `points`, or `None` when it
 /// stands for nothing ([`StrokeKind::Other`]). A line keeps its ends; a
-/// nearly straight one is made straight, a bowed one keeps its bow.
+/// nearly straight one is made straight, a bowed one keeps its bow. A wave
+/// becomes a sine with the same bumps.
 pub fn refine_stroke(points: &[CanvasPoint]) -> Option<RefinedStroke> {
-    if classify_stroke(points) != StrokeKind::Line {
-        return None;
+    match classify_stroke(points) {
+        StrokeKind::Line => refine_line(points),
+        StrokeKind::Wave => {
+            let wave = fit_wave(points)?;
+            Some(RefinedStroke {
+                kind: StrokeKind::Wave,
+                path: wave_path(wave.start, wave.end, wave.bumps, wave.amplitude),
+                wave: Some(wave),
+            })
+        }
+        StrokeKind::Other => None,
     }
+}
+
+/// The clean line of a drawing taken for one.
+fn refine_line(points: &[CanvasPoint]) -> Option<RefinedStroke> {
     let fit = LineFit::of(points)?;
     let (start, end) = (*points.first()?, *points.last()?);
     let bow = if fit.bow.abs() < STRAIGHT_BELOW * fit.length {
@@ -93,10 +121,11 @@ pub fn refine_stroke(points: &[CanvasPoint]) -> Option<RefinedStroke> {
     Some(RefinedStroke {
         kind: StrokeKind::Line,
         path: bowed_path(start, end, bow),
+        wave: None,
     })
 }
 
-/// The path from `start` to `end` that bows `bow` units to the left of the
+/// The path from `start` to `end` that bows `bow` units to the right of the
 /// way it goes at its middle (a parabola), a point about every
 /// [`REFINED_SPACING`]. Both ends are exactly `start` and `end`.
 fn bowed_path(start: CanvasPoint, end: CanvasPoint, bow: f32) -> Vec<CanvasPoint> {
