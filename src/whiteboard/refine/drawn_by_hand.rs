@@ -166,3 +166,37 @@ fn a_chevron_drawn_ahead_of_the_shaft_is_an_open_head() {
         assert!(head.tip.x > 310.0, "{head:?}");
     }
 }
+
+/// The same open arrow, traced in whatever order the hand likes: what
+/// counts is what it looks like.
+#[test]
+fn an_arrow_is_recognised_however_it_is_traced() {
+    let tail = (0., 0.);
+    let tip = (300., 0.);
+    let up = (255., -38.);
+    let down = (258., 36.);
+    let orders: [(&str, &[(f32, f32)]); 6] = [
+        ("shaft, up, tip, down", &[tail, tip, up, tip, down]),
+        (
+            "shaft, up, back through the tip",
+            &[tail, tip, up, tip, down, tip],
+        ),
+        ("head first", &[up, tip, down, tip, tail]),
+        (
+            "from the head's end to the tail",
+            &[up, tip, down, (290., 8.), tip, tail],
+        ),
+        ("chevron from its top", &[tail, (288., 0.), up, tip, down]),
+        (
+            "chevron then back",
+            &[tail, (270., 0.), down, tip, up, (262., -30.)],
+        ),
+    ];
+    for (name, corners) in orders {
+        let refined = refine_stroke(&traced(corners)).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(refined.kind, StrokeKind::Arrow, "{name}");
+        let head = refined.head.expect("a head");
+        assert!(!head.filled, "{name}");
+        assert!(head.tip.x > 285.0, "{name}: {head:?}");
+    }
+}

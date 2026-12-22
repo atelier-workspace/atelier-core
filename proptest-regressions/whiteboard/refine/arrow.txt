@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 7e669b873c9c5c880ecb40ef530735782d2d7e2bcac993bbbbeb9d53f928e83f # shrinks to tail = (0.0, 0.0), length = 120.0, angle = 0.0, share = 0.12, spread = 0.4, filled = false, noise = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+cc 5b3df13bcea2a762727cecf6ed0e54fb9aa0fcce663353de0849ebc8263aa032 # shrinks to tail = (0.0, 0.0), length = 120.0, angle = 0.0, share = 0.12, spread = 0.4, filled = false, noise = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
