@@ -9,7 +9,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::Whiteboard;
-use super::connector::{Connector, ConnectorEnd, ElementSide, Holder, connector_path, placed_ends};
+use super::connector::{
+    Connector, ConnectorEnd, ElementSide, Holder, PathEnds, connector_path, placed_ends,
+};
 use super::element::{ElementKind, WhiteboardElement};
 use super::geometry::{CanvasPoint, CanvasRect};
 use super::strokes::Stroke;
@@ -98,6 +100,7 @@ pub(super) fn paths_of_arrows<'board, Arrows, Strokes>(
     arrows: Arrows,
     elements: &[WhiteboardElement],
     strokes: impl FnOnce() -> Strokes,
+    ends: PathEnds,
 ) -> ArrowPaths
 where
     Arrows: IntoIterator<Item = &'board WhiteboardElement>,
@@ -111,7 +114,7 @@ where
     arrows
         .into_iter()
         .filter_map(|arrow| {
-            let path = connector_path(arrow.connector()?, |id| holders.get(&id).copied())?;
+            let path = connector_path(arrow.connector()?, ends, |id| holders.get(&id).copied())?;
             Some((arrow.id, path))
         })
         .collect()
@@ -170,14 +173,44 @@ impl Whiteboard {
         self.paths_among(&self.elements)
     }
 
+    /// The points the arrow `id` is drawn through, `None` if it isn't one:
+    /// see [`drawn_connector_paths`](Self::drawn_connector_paths).
+    pub fn drawn_connector_path(&self, id: ElementId) -> Option<Vec<CanvasPoint>> {
+        self.drawn_paths_among([self.element(id)?]).remove(&id)
+    }
+
+    /// The points every arrow of the board is drawn through, by the arrow's
+    /// id. Those of [`connector_paths`](Self::connector_paths), except that
+    /// an end held by something stops just outside of its edge: neither the
+    /// arrow's thickness nor its head goes in.
+    pub fn drawn_connector_paths(&self) -> HashMap<ElementId, Vec<CanvasPoint>> {
+        self.drawn_paths_among(&self.elements)
+    }
+
+    /// The drawn paths of the arrows among `arrows`, elements of this board.
+    pub(super) fn drawn_paths_among<'board>(
+        &'board self,
+        arrows: impl IntoIterator<Item = &'board WhiteboardElement>,
+    ) -> ArrowPaths {
+        paths_of_arrows(
+            arrows,
+            &self.elements,
+            || self.strokes.iter().map(|stroke| stroke.as_ref()),
+            PathEnds::Drawn,
+        )
+    }
+
     /// The paths of the arrows among `arrows`, elements of this board.
     pub(super) fn paths_among<'board>(
         &'board self,
         arrows: impl IntoIterator<Item = &'board WhiteboardElement>,
     ) -> ArrowPaths {
-        paths_of_arrows(arrows, &self.elements, || {
-            self.strokes.iter().map(|stroke| stroke.as_ref())
-        })
+        paths_of_arrows(
+            arrows,
+            &self.elements,
+            || self.strokes.iter().map(|stroke| stroke.as_ref()),
+            PathEnds::Anchors,
+        )
     }
 
     /// Whether `id` can hold the end of an arrow: a stroke of the board, or
@@ -930,6 +963,13 @@ mod tests {
         assert_eq!(board.inside_lasso(&lasso), [joining]);
         let path = board.connector_path(joining).unwrap();
         assert_eq!(board.connector_paths()[&joining], path);
+        // Drawn, it stops just before what holds it.
+        let drawn = board.drawn_connector_path(joining).unwrap();
+        assert_eq!(
+            drawn,
+            [CanvasPoint::new(102.0, 50.0), CanvasPoint::new(398.0, 50.0)]
+        );
+        assert_eq!(board.drawn_connector_paths()[&joining], drawn);
         let records = board.element_records(|_| None);
         let record = records.iter().find(|record| record.id == joining).unwrap();
         assert_eq!(

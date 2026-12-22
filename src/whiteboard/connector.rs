@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::element::{ElementKind, ShapeForm, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect};
+use super::outline::{ARROWHEAD_HALF_ANGLE, ARROWHEAD_LENGTH};
 use super::strokes::Stroke;
 use crate::database::OptionColor;
 use crate::ids::ElementId;
@@ -20,6 +21,14 @@ const ELBOW_STUB: f32 = 24.0;
 /// How round the corners of an elbow line are: the radius of each, shorter
 /// between two close turns.
 const ELBOW_CORNER_RADIUS: f32 = 12.0;
+
+/// How far the end of an arrow stays from the edge of what holds it: half
+/// of the arrow's thickness, half of the edge's, and a hair between them.
+const HELD_GAP: f32 = 2.0;
+
+/// The farthest an end is ever kept from its anchor, for an arrow that
+/// skims an edge.
+const MAX_HELD_GAP: f32 = 16.0;
 
 /// How many straight pieces a round corner is drawn with.
 const CORNER_PIECES: usize = 6;
@@ -191,9 +200,55 @@ pub(super) struct Holder {
     pub(super) frame: CanvasRect,
     /// How far inside the frame its left and right anchors are.
     side_inset: f32,
+    /// How much its left and right edges lean at their anchors: how far
+    /// down they face, for one unit outwards (a triangle's; 0 for upright
+    /// edges).
+    side_lean: f32,
+    /// How far out of its left and right anchors those edges are drawn: a
+    /// triangle's tips are round, which widens its sides a little.
+    side_bulge: f32,
 }
 
 impl Holder {
+    /// The direction the edge faces at the anchor of `side`, one unit long.
+    fn faces(self, side: ElementSide) -> CanvasOffset {
+        let outwards = side.outwards();
+        if outwards.x == 0.0 {
+            return outwards;
+        }
+        let length = self.side_lean.hypot(1.0);
+        CanvasOffset::new(outwards.x / length, self.side_lean / length)
+    }
+
+    /// Where the drawing of an arrow ends on `side` when it comes from the
+    /// direction `towards`: straight out of the anchor, far enough for its
+    /// thickness, and the sides of its head when it `has_head`, to stay
+    /// outside of the edge.
+    fn tip(self, side: ElementSide, towards: CanvasOffset, has_head: bool) -> CanvasPoint {
+        let faces = self.faces(side);
+        let length = towards.x.hypot(towards.y).max(f32::EPSILON);
+        let straightness = (towards.x * faces.x + towards.y * faces.y) / length;
+        // The angle between the arrow and the way the edge faces: past
+        // a right angle less the head's, one side of the head would go in.
+        let angle = straightness.clamp(0.0, 1.0).acos();
+        let past = angle + ARROWHEAD_HALF_ANGLE - std::f32::consts::FRAC_PI_2;
+        let head_depth = if has_head {
+            ARROWHEAD_LENGTH * past.max(0.0).sin()
+        } else {
+            0.0
+        };
+        let outwards = side.outwards();
+        let share = outwards.x * faces.x + outwards.y * faces.y;
+        let bulge = if outwards.x == 0.0 {
+            0.0
+        } else {
+            self.side_bulge
+        };
+        let gap = ((HELD_GAP + head_depth) / share).min(MAX_HELD_GAP) + bulge;
+        self.anchor(side)
+            .moved_by(CanvasOffset::new(outwards.x * gap, outwards.y * gap))
+    }
+
     /// Where an arrow holds on `side` (see [`WhiteboardElement::anchor`]).
     pub(super) fn anchor(self, side: ElementSide) -> CanvasPoint {
         let frame = self.frame;
@@ -207,20 +262,48 @@ impl Holder {
     }
 }
 
+/// The farthest right the closed outline `edge` goes at the height `y`.
+fn rightmost_at(edge: &[CanvasPoint], y: f32) -> Option<f32> {
+    edge.iter()
+        .zip(edge.iter().cycle().skip(1))
+        .filter(|(from, to)| (from.y <= y) != (to.y <= y))
+        .map(|(from, to)| from.x + (to.x - from.x) * (y - from.y) / (to.y - from.y))
+        .max_by(f32::total_cmp)
+}
+
 impl From<&WhiteboardElement> for Holder {
     fn from(element: &WhiteboardElement) -> Self {
-        let is_triangle = matches!(
-            &element.kind,
-            ElementKind::Shape(shape)
-                if matches!(shape.form, ShapeForm::TriangleUp | ShapeForm::TriangleDown)
-        );
+        let frame = element.frame;
+        let upright = Self {
+            frame,
+            side_inset: 0.0,
+            side_lean: 0.0,
+            side_bulge: 0.0,
+        };
+        let ElementKind::Shape(shape) = &element.kind else {
+            return upright;
+        };
+        if !matches!(shape.form, ShapeForm::TriangleUp | ShapeForm::TriangleDown) {
+            return upright;
+        }
+        let side_inset = frame.size.width / 4.0;
+        // The edge as it is drawn, a unit above and under the anchor.
+        let edge = shape.form.outline(frame).edge;
+        let middle = frame.centre();
+        let (Some(above), Some(under)) = (
+            rightmost_at(&edge, middle.y - 1.0),
+            rightmost_at(&edge, middle.y + 1.0),
+        ) else {
+            return Self {
+                side_inset,
+                ..upright
+            };
+        };
         Self {
-            frame: element.frame,
-            side_inset: if is_triangle {
-                element.frame.size.width / 4.0
-            } else {
-                0.0
-            },
+            side_inset,
+            side_lean: (above - under) / 2.0,
+            side_bulge: ((above + under) / 2.0 - frame.right() + side_inset).max(0.0),
+            ..upright
         }
     }
 }
@@ -230,6 +313,8 @@ impl From<&Stroke> for Holder {
         Self {
             frame: stroke.bounds(),
             side_inset: 0.0,
+            side_lean: 0.0,
+            side_bulge: 0.0,
         }
     }
 }
@@ -248,15 +333,47 @@ pub(super) struct PlacedEnd {
 /// An end, with what holds it (`None` for a free end).
 type FoundEnd = (ConnectorEnd, Option<Holder>);
 
+/// Which points an arrow's path joins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PathEnds {
+    /// The anchors of what holds it: where the arrow is.
+    Anchors,
+    /// Just outside of them, so that the arrow's thickness and its heads
+    /// never go into what holds it: how it is drawn.
+    Drawn,
+}
+
 /// The points an arrow goes through, from its start to its end; always two
 /// or more. `None` if what holds it isn't there.
 ///
 /// `find` gives what an end can be held by, by its id.
 pub(super) fn connector_path(
     connector: &Connector,
+    ends: PathEnds,
     find: impl Fn(ElementId) -> Option<Holder>,
 ) -> Option<Vec<CanvasPoint>> {
-    let (start, end) = placed_ends(connector, find)?;
+    let (mut start, mut end) = placed_ends(connector, &find)?;
+    if ends == PathEnds::Drawn {
+        let stopped = |own: ConnectorEnd, placed: PlacedEnd, other: PlacedEnd, has_head: bool| {
+            let Some(holder) = own.element().and_then(&find) else {
+                return placed;
+            };
+            // Only a straight arrow comes from the other end: the others
+            // leave and arrive straight out of the side.
+            let towards = match connector.route {
+                ConnectorRoute::Straight => placed.point.offset_to(other.point),
+                ConnectorRoute::Curved | ConnectorRoute::Elbow => placed.side.outwards(),
+            };
+            PlacedEnd {
+                point: holder.tip(placed.side, towards, has_head),
+                ..placed
+            }
+        };
+        (start, end) = (
+            stopped(connector.start, start, end, connector.start_arrow),
+            stopped(connector.end, end, start, connector.end_arrow),
+        );
+    }
     Some(match connector.route {
         ConnectorRoute::Straight => vec![start.point, end.point],
         ConnectorRoute::Curved => curve(start, end),
@@ -476,7 +593,7 @@ fn without_useless_points(path: Vec<CanvasPoint>) -> Vec<CanvasPoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::whiteboard::{CanvasSize, Shape};
+    use crate::whiteboard::{CanvasSize, Shape, arrowhead};
 
     fn square_at(x: f32, y: f32) -> WhiteboardElement {
         WhiteboardElement::new(
@@ -492,11 +609,12 @@ mod tests {
         }
     }
 
-    fn path_between(
+    fn routed_between(
         first: &WhiteboardElement,
         second: &WhiteboardElement,
         sides: (Option<ElementSide>, Option<ElementSide>),
         route: ConnectorRoute,
+        ends: PathEnds,
     ) -> Vec<CanvasPoint> {
         let arrow = Connector::new(
             held_by(first, sides.0),
@@ -504,13 +622,22 @@ mod tests {
             route,
             true,
         );
-        connector_path(&arrow, |id| {
+        connector_path(&arrow, ends, |id| {
             [first, second]
                 .into_iter()
                 .find(|element| element.id == id)
                 .map(Holder::from)
         })
         .unwrap()
+    }
+
+    fn path_between(
+        first: &WhiteboardElement,
+        second: &WhiteboardElement,
+        sides: (Option<ElementSide>, Option<ElementSide>),
+        route: ConnectorRoute,
+    ) -> Vec<CanvasPoint> {
+        routed_between(first, second, sides, route, PathEnds::Anchors)
     }
 
     #[test]
@@ -600,6 +727,69 @@ mod tests {
         assert!(path.iter().all(|point| point.is_finite()));
     }
 
+    /// Whether `point` is inside of `edge`, a closed convex outline, or less
+    /// than `margin` out of it.
+    fn is_inside(edge: &[CanvasPoint], point: CanvasPoint, margin: f32) -> bool {
+        let middle = edge.iter().fold(CanvasPoint::default(), |sum, corner| {
+            CanvasPoint::new(sum.x + corner.x, sum.y + corner.y)
+        });
+        let count = edge.len() as f32;
+        let middle = CanvasPoint::new(middle.x / count, middle.y / count);
+        edge.iter().enumerate().all(|(index, &from)| {
+            let along = from.offset_to(edge[(index + 1) % edge.len()]);
+            let length = along.x.hypot(along.y);
+            if length < 1e-3 {
+                return true;
+            }
+            let across = |to: CanvasPoint| {
+                let way = from.offset_to(to);
+                (along.x * way.y - along.y * way.x) / length
+            };
+            across(point) * across(middle).signum() > -margin
+        })
+    }
+
+    #[test]
+    fn the_head_of_an_arrow_never_goes_into_the_shape_holding_it() {
+        // Half of the arrow's thickness and half of the edge's.
+        const INK: f32 = 1.7;
+        for form in [
+            ShapeForm::Rectangle,
+            ShapeForm::Ellipse,
+            ShapeForm::Diamond,
+            ShapeForm::Pill,
+            ShapeForm::TriangleUp,
+            ShapeForm::TriangleDown,
+        ] {
+            for size in [CanvasSize::new(100.0, 100.0), CanvasSize::new(260.0, 80.0)] {
+                let frame = CanvasRect::new(CanvasPoint::default(), size);
+                let shape = WhiteboardElement::new(ElementKind::Shape(Shape::new(form)), frame);
+                let edge = form.outline(frame).edge;
+                for step in 0..36 {
+                    let angle = (step as f32 * 10.0).to_radians();
+                    let from = square_at(
+                        frame.centre().x + 600.0 * angle.cos() - 50.0,
+                        frame.centre().y + 600.0 * angle.sin() - 50.0,
+                    );
+                    for route in [
+                        ConnectorRoute::Elbow,
+                        ConnectorRoute::Curved,
+                        ConnectorRoute::Straight,
+                    ] {
+                        let path =
+                            routed_between(&from, &shape, (None, None), route, PathEnds::Drawn);
+                        for point in arrowhead(&path).unwrap() {
+                            assert!(
+                                !is_inside(&edge, point, INK),
+                                "{form:?} {size:?} {route:?} from {step}: {point:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_arrow_holds_on_a_triangles_edge_not_on_its_frame() {
         let triangle = WhiteboardElement::new(
@@ -626,7 +816,7 @@ mod tests {
                 route,
                 true,
             );
-            let path = connector_path(&arrow, |_| None).unwrap();
+            let path = connector_path(&arrow, PathEnds::Drawn, |_| None).unwrap();
             assert!(path.len() >= 2 && path.iter().all(|point| point.is_finite()));
         }
     }
