@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::Whiteboard;
-use super::editing::Drawn;
+use super::editing::{Drawn, is_touched};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect};
 use super::strokes::Stroke;
 use crate::ids::ElementId;
@@ -75,6 +75,7 @@ impl Whiteboard {
         if lasso.len() < 3 {
             return Vec::new();
         }
+        let paths = self.connector_paths();
         self.drawing_order()
             .iter()
             .filter(|drawn| match drawn {
@@ -82,7 +83,7 @@ impl Whiteboard {
                     .points
                     .iter()
                     .all(|point| polygon_contains(lasso, stroke.drawn_place(*point))),
-                Drawn::Element(element) => match self.connector_path(element.id) {
+                Drawn::Element(element) => match paths.get(&element.id) {
                     Some(path) => path.iter().all(|point| polygon_contains(lasso, *point)),
                     None => polygon_holds_rect(lasso, element.frame),
                 },
@@ -104,11 +105,12 @@ impl Whiteboard {
             .max_by(|first, second| back_to_front(first, second))
             .map(|stroke| stroke.id);
         frontmost_stroke.or_else(|| {
+            let paths = self.connector_paths();
             self.drawing_order()
                 .iter()
                 .rev()
                 .find_map(|drawn| match drawn {
-                    Drawn::Element(element) if self.is_touched(element, point, margin) => {
+                    Drawn::Element(element) if is_touched(element, &paths, point, margin) => {
                         Some(element.id)
                     }
                     _ => None,

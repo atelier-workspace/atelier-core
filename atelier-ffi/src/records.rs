@@ -164,8 +164,8 @@ pub struct BoardElement {
     pub start_arrow: bool,
     /// An arrowhead at the end.
     pub end_arrow: bool,
-    /// The elements an arrow holds (start, end; empty strings for free
-    /// ends); empty for other kinds.
+    /// The elements or strokes holding an arrow (start, end; empty strings
+    /// for free ends); empty for other kinds.
     pub held: Vec<String>,
     /// The document a card or a link shows.
     pub document: Option<String>,
@@ -275,6 +275,9 @@ pub struct ChangeReport {
     /// The layer of each stroke put, in order: the core picks it for a
     /// stroke sent "in front".
     pub layers: Vec<i64>,
+    /// Whether an arrow held by one of these strokes followed it, was freed
+    /// or went: the app then reads the elements again.
+    pub arrows_changed: bool,
     /// The time to change the board, in microseconds.
     pub edit_micros: u64,
     /// The time to save (SQLite, encrypted), in microseconds.
@@ -355,6 +358,88 @@ impl From<Side> for atelier_core::ElementSide {
             Side::Left => Self::Left,
         }
     }
+}
+
+impl From<atelier_core::ElementSide> for Side {
+    fn from(side: atelier_core::ElementSide) -> Self {
+        use atelier_core::ElementSide;
+        match side {
+            ElementSide::Top => Self::Top,
+            ElementSide::Right => Self::Right,
+            ElementSide::Bottom => Self::Bottom,
+            ElementSide::Left => Self::Left,
+        }
+    }
+}
+
+/// One of the two ends of an arrow (the core's `ConnectorTip`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ArrowTip {
+    /// The end it starts from.
+    Start,
+    /// The end it goes to.
+    End,
+}
+
+impl From<ArrowTip> for atelier_core::ConnectorTip {
+    fn from(tip: ArrowTip) -> Self {
+        match tip {
+            ArrowTip::Start => Self::Start,
+            ArrowTip::End => Self::End,
+        }
+    }
+}
+
+impl From<atelier_core::ConnectorTip> for ArrowTip {
+    fn from(tip: atelier_core::ConnectorTip) -> Self {
+        match tip {
+            atelier_core::ConnectorTip::Start => Self::Start,
+            atelier_core::ConnectorTip::End => Self::End,
+        }
+    }
+}
+
+/// An end of an arrow held at a connection point: what a pull from there
+/// takes hold of.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct HeldArrow {
+    /// The arrow's id.
+    pub connector: String,
+    /// Which of its ends is held there.
+    pub tip: ArrowTip,
+}
+
+/// Where the app puts the end of an arrow.
+#[derive(Clone, Debug, PartialEq, uniffi::Enum)]
+pub enum ArrowTarget {
+    /// Held by an element or a stroke.
+    Held {
+        /// The element's or the stroke's id.
+        id: String,
+        /// The side it holds on; `None` lets the core pick the side facing
+        /// the other end.
+        side: Option<Side>,
+    },
+    /// Free, at a point of the board.
+    Point {
+        /// In board units, to the right.
+        x: f32,
+        /// In board units, downwards.
+        y: f32,
+    },
+}
+
+/// A connection point near a place of the board: where an arrow can hold.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ConnectionPoint {
+    /// The element's or the stroke's id.
+    pub holder: String,
+    /// The side it is the middle of.
+    pub side: Side,
+    /// Where it is, in board units.
+    pub x: f32,
+    /// Where it is, in board units.
+    pub y: f32,
 }
 
 /// What kind of element the app asks to add.

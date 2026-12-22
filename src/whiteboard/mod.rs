@@ -8,6 +8,7 @@
 //!
 //! - `element`: everything placed on it ([`WhiteboardElement`]);
 //! - `connector`: arrows, and the path they take;
+//! - `holding`: what holds the ends of the arrows (ADR 0095);
 //! - `outline`: the lines shapes and arrowheads are drawn with;
 //! - `strokes`: what is drawn by hand, kept in tiles;
 //! - `editing`: moving, resizing, ordering, copying, scenes;
@@ -21,6 +22,7 @@ mod connector;
 mod editing;
 mod element;
 mod geometry;
+mod holding;
 mod outline;
 mod picking;
 mod recognise;
@@ -44,6 +46,7 @@ pub use element::{
     WhiteboardElement,
 };
 pub use geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, GRID_STEP};
+pub use holding::{ConnectorTip, HeldTip};
 pub use outline::{ShapeOutline, arrowhead, path_middle};
 pub use picking::{INK_OVERHANG, INK_SHARE_ON_ELEMENT, polygon_contains};
 pub use recognise::recognise_shape;
@@ -85,8 +88,8 @@ pub const CENTRE_PATCH_SIZE: CanvasOffset = CanvasOffset { x: 600.0, y: 400.0 };
 ///   itself;
 /// - every element has an id of its own, a finite place and size, and every
 ///   table is whole;
-/// - every arrow's end held by an element names one of the board that isn't
-///   an arrow;
+/// - every arrow's end that is held names an element of the board that
+///   isn't an arrow, or a stroke of the board;
 /// - every scene holds elements or strokes of the board, each once, and at
 ///   least one;
 /// - the strokes are in their tiles (see `strokes`).
@@ -401,14 +404,25 @@ impl Whiteboard {
     /// Takes out the card placing `document`, with what depends on it (see
     /// [`remove`](Self::remove)). Returns whether there was one.
     pub fn remove_document_card(&mut self, document: DocumentId) -> bool {
-        let Some(card) = self
-            .card_of(document)
-            .and_then(|index| self.elements.get(index))
-        else {
-            return false;
-        };
-        self.remove(&[card.id]);
-        true
+        self.remove_document_cards(&[document])
+    }
+
+    /// Takes out the cards placing `documents`, all at once: an arrow
+    /// between two of them loses both its ends together (see
+    /// [`remove`](Self::remove)). Returns whether there was one.
+    pub fn remove_document_cards(&mut self, documents: &[DocumentId]) -> bool {
+        let cards: Vec<ElementId> = self
+            .elements
+            .iter()
+            .filter(|element| {
+                element
+                    .document()
+                    .is_some_and(|document| documents.contains(&document))
+            })
+            .map(|card| card.id)
+            .collect();
+        self.remove(&cards);
+        !cards.is_empty()
     }
 
     /// Checks every rule of a whiteboard (see [`Whiteboard`]) and returns
@@ -419,7 +433,7 @@ impl Whiteboard {
         }
         let mut documents_seen = HashSet::new();
         let mut ids_seen = HashSet::new();
-        let mut holders = HashSet::new();
+        let mut arrows = HashSet::new();
         for (index, element) in self.elements.iter().enumerate() {
             let is_whole =
                 match &element.kind {
@@ -438,8 +452,8 @@ impl Whiteboard {
             if !ids_seen.insert(element.id) {
                 return Err(WhiteboardError::IdUsedTwice(element.id));
             }
-            if element.connector().is_none() {
-                holders.insert(element.id);
+            if element.connector().is_some() {
+                arrows.insert(element.id);
             }
             if element.shown_document() == Some(self.id) {
                 return Err(WhiteboardError::CardOfItself(index));
@@ -450,6 +464,14 @@ impl Whiteboard {
                 return Err(WhiteboardError::DocumentPlacedTwice(document));
             }
         }
+        if !self.strokes.is_valid() {
+            return Err(WhiteboardError::MisplacedStroke);
+        }
+        for stroke in self.strokes.iter() {
+            if !ids_seen.insert(stroke.id) {
+                return Err(WhiteboardError::IdUsedTwice(stroke.id));
+            }
+        }
         for connector in self
             .elements
             .iter()
@@ -457,18 +479,10 @@ impl Whiteboard {
         {
             for end in [connector.start, connector.end] {
                 if let Some(holder) = end.element()
-                    && !holders.contains(&holder)
+                    && (!ids_seen.contains(&holder) || arrows.contains(&holder))
                 {
                     return Err(WhiteboardError::MissingElement(holder));
                 }
-            }
-        }
-        if !self.strokes.is_valid() {
-            return Err(WhiteboardError::MisplacedStroke);
-        }
-        for stroke in self.strokes.iter() {
-            if !ids_seen.insert(stroke.id) {
-                return Err(WhiteboardError::IdUsedTwice(stroke.id));
             }
         }
         for scene in &self.scenes {

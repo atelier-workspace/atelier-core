@@ -4,8 +4,8 @@ use super::*;
 use crate::database::OptionColor;
 use crate::ids::{DocumentId, SceneId};
 use crate::whiteboard::{
-    CanvasPoint, CanvasRect, CanvasSize, Connector, ConnectorRoute, Scene, Shape, ShapeForm,
-    StrokePoint, StrokeTool,
+    CanvasPoint, CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute, Scene, Shape,
+    ShapeForm, StrokePoint, StrokeTool,
 };
 
 const LAPTOP: u64 = 1;
@@ -209,54 +209,130 @@ fn two_devices_drawing_keep_both_strokes() {
     assert_eq!(tablet.read_whiteboard(), Ok(merged));
 }
 
-#[test]
-fn an_arrow_held_by_a_shape_taken_out_elsewhere_is_freed_where_it_was() {
-    let mut board = Whiteboard::new("Trip ideas");
-    let kyoto = board.add_element(shape_at(0.0, 0.0));
-    let osaka = board.add_element(shape_at(400.0, 0.0));
-    let mut laptop = written(&board, LAPTOP);
-    let mut tablet = copied_to(&laptop, TABLET);
+/// `arrow` with the label `label`.
+fn labelled(mut arrow: WhiteboardElement, label: &str) -> WhiteboardElement {
+    arrow.set_text(label);
+    arrow
+}
 
+/// What two devices read after the laptop turned `board` into `on_laptop`
+/// while the tablet turned it into `on_tablet`: the same board.
+fn merged(board: &Whiteboard, on_laptop: &Whiteboard, on_tablet: &Whiteboard) -> Whiteboard {
+    let mut laptop = written(board, LAPTOP);
+    let mut tablet = copied_to(&laptop, TABLET);
+    laptop
+        .write_whiteboard(on_laptop, Some(&board.strokes))
+        .unwrap();
+    tablet
+        .write_whiteboard(on_tablet, Some(&board.strokes))
+        .unwrap();
+    exchange(&mut laptop, &mut tablet);
+    let merged = laptop.read_whiteboard().unwrap();
+    assert_eq!(tablet.read_whiteboard().as_ref(), Ok(&merged));
+    // A device that writes the repaired board changes nothing for the other.
+    laptop.write_whiteboard(&merged, None).unwrap();
+    exchange(&mut laptop, &mut tablet);
+    assert_eq!(tablet.read_whiteboard().as_ref(), Ok(&merged));
+    merged
+}
+
+/// Two holders of arrows 400 units apart: shapes, or strokes.
+fn two_holders(are_strokes: bool) -> (Whiteboard, ElementId, ElementId) {
+    let mut board = Whiteboard::new("Trip ideas");
+    let [kyoto, osaka] = [0.0, 400.0].map(|x| match are_strokes {
+        false => board.add_element(shape_at(x, 0.0)),
+        true => board.add_stroke(stroke_through(&[(x, 0.0), (x + 100.0, 60.0)])),
+    });
+    (board, kyoto, osaka)
+}
+
+#[test]
+fn an_arrow_whose_holder_went_elsewhere_goes_or_stays_with_its_label() {
+    for are_strokes in [false, true] {
+        let (board, kyoto, osaka) = two_holders(are_strokes);
+        let mut on_laptop = board.clone();
+        on_laptop.remove(&[kyoto]);
+        let mut on_tablet = board.clone();
+        on_tablet.add_element(arrow_between(kyoto, osaka));
+        on_tablet.add_element(labelled(arrow_between(kyoto, osaka), "  "));
+        let kept = on_tablet.add_element(labelled(arrow_between(osaka, kyoto), "back"));
+
+        let merged = merged(&board, &on_laptop, &on_tablet);
+
+        let arrows: Vec<&WhiteboardElement> = merged
+            .elements
+            .iter()
+            .filter(|element| element.connector().is_some())
+            .collect();
+        assert_eq!(arrows.len(), 1, "strokes: {are_strokes}");
+        assert_eq!(arrows[0].id, kept);
+        let connector = arrows[0].connector().unwrap();
+        assert_eq!(connector.start.element(), Some(osaka));
+        assert_eq!(
+            connector.end,
+            ConnectorEnd::Free(board.bounds_of(kyoto).unwrap().centre()),
+            "where it last was"
+        );
+    }
+}
+
+#[test]
+fn an_arrow_that_lost_both_its_holders_goes_even_with_a_label() {
+    for are_strokes in [false, true] {
+        let (board, kyoto, osaka) = two_holders(are_strokes);
+        let mut on_laptop = board.clone();
+        on_laptop.remove(&[kyoto, osaka]);
+        let mut on_tablet = board.clone();
+        on_tablet.add_element(arrow_between(kyoto, osaka));
+        on_tablet.add_element(labelled(arrow_between(kyoto, osaka), "then"));
+
+        let merged = merged(&board, &on_laptop, &on_tablet);
+        assert_eq!(merged.elements, Vec::new());
+        assert!(merged.strokes.is_empty());
+    }
+}
+
+#[test]
+fn an_arrow_held_by_a_stroke_is_read_back_and_follows_it() {
+    let (mut board, kyoto, osaka) = two_holders(true);
+    let arrow = board.add_element(arrow_between(kyoto, osaka));
     let mut on_laptop = board.clone();
-    on_laptop.remove(&[kyoto]);
-    laptop.write_whiteboard(&on_laptop, None).unwrap();
+    on_laptop.move_by(&[kyoto], crate::whiteboard::CanvasOffset::new(0.0, 3000.0));
     let mut on_tablet = board.clone();
-    let arrow = on_tablet.add_element(arrow_between(kyoto, osaka));
+    on_tablet.change_element(arrow, |arrow| arrow.set_text("then"));
+
+    let merged = merged(&board, &on_laptop, &on_tablet);
+    assert_eq!(
+        merged.connector_path(arrow),
+        on_laptop.connector_path(arrow)
+    );
+    assert_eq!(merged.element(arrow).unwrap().text(), Some("then"));
+}
+
+#[test]
+fn the_last_place_of_a_stroke_is_where_it_was_when_erased() {
+    let (board, kyoto, osaka) = two_holders(true);
+    let mut laptop = written(&board, LAPTOP);
+    // Erased, brought back by undo elsewhere, then erased again.
+    let mut now = board.clone();
+    now.remove(&[kyoto]);
+    laptop.write_whiteboard(&now, None).unwrap();
+    let mut moved = board.clone();
+    moved.move_by(&[kyoto], crate::whiteboard::CanvasOffset::new(0.0, 500.0));
+    laptop.write_whiteboard(&moved, None).unwrap();
+    let mut tablet = copied_to(&laptop, TABLET);
+    laptop.write_whiteboard(&now, None).unwrap();
+    let mut on_tablet = moved.clone();
+    let arrow = on_tablet.add_element(labelled(arrow_between(kyoto, osaka), "then"));
     tablet.write_whiteboard(&on_tablet, None).unwrap();
     exchange(&mut laptop, &mut tablet);
 
     let merged = laptop.read_whiteboard().unwrap();
-    let connector = merged
-        .elements
-        .iter()
-        .find(|element| element.id == arrow)
-        .and_then(WhiteboardElement::connector)
-        .expect("the arrow stays: it still holds Osaka");
     assert_eq!(
-        connector.start,
-        ConnectorEnd::Free(board.elements[0].frame.centre())
+        merged.element(arrow).unwrap().connector().unwrap().start,
+        ConnectorEnd::Free(moved.bounds_of(kyoto).unwrap().centre())
     );
-    assert_eq!(connector.end.element(), Some(osaka));
     assert_eq!(tablet.read_whiteboard(), Ok(merged));
-}
-
-#[test]
-fn an_arrow_that_lost_both_shapes_goes() {
-    let mut board = Whiteboard::new("Trip ideas");
-    let kyoto = board.add_element(shape_at(0.0, 0.0));
-    let osaka = board.add_element(shape_at(400.0, 0.0));
-    let mut laptop = written(&board, LAPTOP);
-    let mut tablet = copied_to(&laptop, TABLET);
-
-    let mut on_laptop = board.clone();
-    on_laptop.remove(&[kyoto, osaka]);
-    laptop.write_whiteboard(&on_laptop, None).unwrap();
-    let mut on_tablet = board.clone();
-    on_tablet.add_element(arrow_between(kyoto, osaka));
-    tablet.write_whiteboard(&on_tablet, None).unwrap();
-    exchange(&mut laptop, &mut tablet);
-
-    assert_eq!(laptop.read_whiteboard().unwrap().elements, Vec::new());
 }
 
 #[test]
@@ -362,6 +438,94 @@ proptest! {
             }
             crdt.write_whiteboard(&board, Some(&strokes_before)).unwrap();
             prop_assert_eq!(crdt.read_whiteboard(), Ok(as_read_back(&board)));
+        }
+    }
+}
+
+/// One change of a board with arrows, on one device.
+#[derive(Clone, Debug)]
+enum ArrowEdit {
+    Join(prop::sample::Index, prop::sample::Index, bool),
+    Rebind(prop::sample::Index, prop::sample::Index, bool),
+    Remove(prop::sample::Index),
+    Move(prop::sample::Index, f32),
+}
+
+fn any_arrow_edits() -> impl Strategy<Value = Vec<ArrowEdit>> {
+    let index = any::<prop::sample::Index>;
+    let edit = prop_oneof![
+        3 => (index(), index(), any::<bool>())
+            .prop_map(|(from, to, labelled)| ArrowEdit::Join(from, to, labelled)),
+        1 => (index(), index(), any::<bool>())
+            .prop_map(|(arrow, to, at_start)| ArrowEdit::Rebind(arrow, to, at_start)),
+        2 => index().prop_map(ArrowEdit::Remove),
+        1 => (index(), -500.0f32..500.0).prop_map(|(at, x)| ArrowEdit::Move(at, x)),
+    ];
+    proptest::collection::vec(edit, 1..8)
+}
+
+fn with_arrow_edits(board: &Whiteboard, edits: &[ArrowEdit]) -> Whiteboard {
+    let mut board = board.clone();
+    for edit in edits {
+        let all: Vec<ElementId> = board
+            .drawing_order()
+            .iter()
+            .map(|drawn| drawn.id())
+            .collect();
+        let (arrows, holders): (Vec<ElementId>, Vec<ElementId>) =
+            all.iter().partition(|id| !board.can_hold_arrow(**id));
+        match edit {
+            ArrowEdit::Join(from, to, with_label) if !holders.is_empty() => {
+                let arrow = arrow_between(*from.get(&holders), *to.get(&holders));
+                let label = if *with_label { "then" } else { "" };
+                board.add_element(labelled(arrow, label));
+            }
+            ArrowEdit::Rebind(arrow, to, at_start) if !arrows.is_empty() && !holders.is_empty() => {
+                let tip = match at_start {
+                    true => crate::whiteboard::ConnectorTip::Start,
+                    false => crate::whiteboard::ConnectorTip::End,
+                };
+                let target = ConnectorEnd::Attached {
+                    element: *to.get(&holders),
+                    side: None,
+                };
+                assert!(board.rebind_connector_end(*arrow.get(&arrows), tip, target));
+            }
+            ArrowEdit::Remove(at) if !all.is_empty() => board.remove(&[*at.get(&all)]),
+            ArrowEdit::Move(at, x) if !all.is_empty() => {
+                let offset = crate::whiteboard::CanvasOffset::new(*x, 0.0);
+                board.move_by(&[*at.get(&all)], offset);
+            }
+            _ => {}
+        }
+    }
+    board
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Whatever two devices do to the arrows and to what holds them, both
+    /// read the same whole board (reading checks it: no arrow dangles), and
+    /// no arrow neither of them had.
+    #[test]
+    fn two_devices_changing_arrows_and_their_holders_read_the_same_board(
+        before in any_arrow_edits(),
+        on_laptop in any_arrow_edits(),
+        on_tablet in any_arrow_edits(),
+    ) {
+        let mut board = Whiteboard::new("Trip ideas");
+        for number in 0..3 {
+            let x = number as f32 * 300.0;
+            board.add_element(shape_at(x, 0.0));
+            board.add_stroke(stroke_through(&[(x, 200.0), (x + 100.0, 260.0)]));
+        }
+        let board = with_arrow_edits(&board, &before);
+        let on_laptop = with_arrow_edits(&board, &on_laptop);
+        let on_tablet = with_arrow_edits(&board, &on_tablet);
+        let merged = merged(&board, &on_laptop, &on_tablet);
+        for element in &merged.elements {
+            prop_assert!(on_laptop.holds(element.id) || on_tablet.holds(element.id));
         }
     }
 }

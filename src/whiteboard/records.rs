@@ -7,11 +7,14 @@
 //! core routes. No app routes an arrow or lays out a card by itself, so
 //! every app draws the same board.
 
+use std::collections::HashSet;
+
 use super::Whiteboard;
 use super::connector::ConnectorRoute;
-use super::editing::Drawn;
+use super::editing::{Drawn, bounds_of_element};
 use super::element::{DocumentDisplay, ElementKind, ShapeForm, WhiteboardElement};
 use super::geometry::{CanvasPoint, CanvasRect};
+use super::holding::ArrowPaths;
 use crate::block::BlockFont;
 use crate::database::OptionColor;
 use crate::ids::{AssetId, DocumentId, ElementId};
@@ -57,9 +60,9 @@ pub struct ArrowRecord {
     pub start_arrow: bool,
     /// Whether its end has an arrowhead.
     pub end_arrow: bool,
-    /// The element its start holds, `None` for a free end.
+    /// The element or the stroke holding its start, `None` for a free end.
     pub start: Option<ElementId>,
-    /// The element its end holds, `None` for a free end.
+    /// The element or the stroke holding its end, `None` for a free end.
     pub end: Option<ElementId>,
 }
 
@@ -110,10 +113,11 @@ impl Whiteboard {
         &self,
         document_title: impl Fn(DocumentId) -> Option<String>,
     ) -> Vec<ElementRecord> {
+        let paths = self.connector_paths();
         self.drawing_order()
             .into_iter()
             .filter_map(|drawn| match drawn {
-                Drawn::Element(element) => Some(self.record_of(element, &document_title)),
+                Drawn::Element(element) => Some(record_of(element, &paths, &document_title)),
                 Drawn::Stroke(_) => None,
             })
             .collect()
@@ -126,81 +130,101 @@ impl Whiteboard {
         id: ElementId,
         document_title: impl Fn(DocumentId) -> Option<String>,
     ) -> Option<ElementRecord> {
-        self.element(id)
-            .map(|element| self.record_of(element, &document_title))
+        self.element_records_among(&[id], document_title).pop()
     }
 
-    /// The record of `element`, with what drawing it needs from the board
-    /// (an arrow's path).
-    fn record_of(
+    /// The records of the elements among `ids`, in the board's order: what
+    /// an app draws again after a change. Goes over the strokes once at
+    /// most, whatever the number of arrows held by one.
+    pub fn element_records_among(
         &self,
-        element: &WhiteboardElement,
-        document_title: &impl Fn(DocumentId) -> Option<String>,
-    ) -> ElementRecord {
-        let mut record = ElementRecord {
-            id: element.id,
-            layer: element.layer,
-            kind: ElementRecordKind::Shape,
-            frame: self.bounds_of(element.id).unwrap_or(element.frame),
-            text: element.text().unwrap_or_default().to_string(),
-            color: element.color(),
-            shape_form: None,
-            filled: false,
-            font: element.font(),
-            font_size: ELEMENT_FONT_SIZE,
-            document: None,
-            display: None,
-            asset: None,
-            table: None,
-            arrow: None,
-        };
-        match &element.kind {
-            ElementKind::Document(card) | ElementKind::Link(card) => {
-                record.kind = if matches!(element.kind, ElementKind::Document(_)) {
-                    ElementRecordKind::Document
-                } else {
-                    ElementRecordKind::Link
-                };
-                record.text = document_title(card.document).unwrap_or_default();
-                record.document = Some(card.document);
-                record.display = Some(card.display);
-            }
-            ElementKind::Shape(shape) => {
-                record.shape_form = Some(shape.form);
-                record.filled = shape.filled;
-            }
-            ElementKind::Text(text) => {
-                record.kind = ElementRecordKind::Text;
-                record.font_size = text.size.in_canvas_units();
-            }
-            ElementKind::Section { .. } => record.kind = ElementRecordKind::Section,
-            ElementKind::Connector(connector) => {
-                record.kind = ElementRecordKind::Connector;
-                record.arrow = Some(ArrowRecord {
-                    path: self.connector_path(element.id).unwrap_or_default(),
-                    route: connector.route,
-                    start_arrow: connector.start_arrow,
-                    end_arrow: connector.end_arrow,
-                    start: connector.start.element(),
-                    end: connector.end.element(),
-                });
-            }
-            ElementKind::Table(table) => {
-                record.kind = ElementRecordKind::Table;
-                record.table = Some(table.clone());
-            }
-            ElementKind::Image { image } => {
-                record.kind = ElementRecordKind::Image;
-                record.asset = Some(*image);
-            }
-            ElementKind::File { file, name, .. } => {
-                record.kind = ElementRecordKind::File;
-                record.text = name.clone();
-                record.asset = Some(*file);
-            }
-        }
-        record
+        ids: &[ElementId],
+        document_title: impl Fn(DocumentId) -> Option<String>,
+    ) -> Vec<ElementRecord> {
+        let ids: HashSet<ElementId> = ids.iter().copied().collect();
+        let chosen: Vec<&WhiteboardElement> = self
+            .elements
+            .iter()
+            .filter(|element| ids.contains(&element.id))
+            .collect();
+        let paths = self.paths_among(chosen.iter().copied());
+        chosen
+            .into_iter()
+            .map(|element| record_of(element, &paths, &document_title))
+            .collect()
     }
+}
+
+/// The record of `element`, with what drawing it needs from the board
+/// (`paths`: an arrow's).
+fn record_of(
+    element: &WhiteboardElement,
+    paths: &ArrowPaths,
+    document_title: &impl Fn(DocumentId) -> Option<String>,
+) -> ElementRecord {
+    let mut record = ElementRecord {
+        id: element.id,
+        layer: element.layer,
+        kind: ElementRecordKind::Shape,
+        frame: bounds_of_element(element, paths).unwrap_or(element.frame),
+        text: element.text().unwrap_or_default().to_string(),
+        color: element.color(),
+        shape_form: None,
+        filled: false,
+        font: element.font(),
+        font_size: ELEMENT_FONT_SIZE,
+        document: None,
+        display: None,
+        asset: None,
+        table: None,
+        arrow: None,
+    };
+    match &element.kind {
+        ElementKind::Document(card) | ElementKind::Link(card) => {
+            record.kind = if matches!(element.kind, ElementKind::Document(_)) {
+                ElementRecordKind::Document
+            } else {
+                ElementRecordKind::Link
+            };
+            record.text = document_title(card.document).unwrap_or_default();
+            record.document = Some(card.document);
+            record.display = Some(card.display);
+        }
+        ElementKind::Shape(shape) => {
+            record.shape_form = Some(shape.form);
+            record.filled = shape.filled;
+        }
+        ElementKind::Text(text) => {
+            record.kind = ElementRecordKind::Text;
+            record.font_size = text.size.in_canvas_units();
+        }
+        ElementKind::Section { .. } => record.kind = ElementRecordKind::Section,
+        ElementKind::Connector(connector) => {
+            record.kind = ElementRecordKind::Connector;
+            record.arrow = Some(ArrowRecord {
+                path: paths.get(&element.id).cloned().unwrap_or_default(),
+                route: connector.route,
+                start_arrow: connector.start_arrow,
+                end_arrow: connector.end_arrow,
+                start: connector.start.element(),
+                end: connector.end.element(),
+            });
+        }
+        ElementKind::Table(table) => {
+            record.kind = ElementRecordKind::Table;
+            record.table = Some(table.clone());
+        }
+        ElementKind::Image { image } => {
+            record.kind = ElementRecordKind::Image;
+            record.asset = Some(*image);
+        }
+        ElementKind::File { file, name, .. } => {
+            record.kind = ElementRecordKind::File;
+            record.text = name.clone();
+            record.asset = Some(*file);
+        }
+    }
+    record
 }
 
 #[cfg(test)]

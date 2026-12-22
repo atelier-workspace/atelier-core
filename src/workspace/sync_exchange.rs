@@ -355,9 +355,12 @@ impl Workspace {
                     let cards = self.loaded_whiteboards[&parent_id].sub_documents();
                     if cards != children {
                         self.edit_whiteboard(parent_id, |board| {
-                            for card in cards.iter().filter(|card| !children.contains(card)) {
-                                board.remove_document_card(*card);
-                            }
+                            let gone: Vec<DocumentId> = cards
+                                .iter()
+                                .filter(|card| !children.contains(card))
+                                .copied()
+                                .collect();
+                            board.remove_document_cards(&gone);
                             let missing: Vec<DocumentId> = children
                                 .iter()
                                 .filter(|child| !cards.contains(child))

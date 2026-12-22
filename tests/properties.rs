@@ -11,8 +11,8 @@
 use atelier_core::{
     AssetId, BackupFolder, BackupKind, Block, BlockFont, BlockKind, BlockPlace,
     CONTENT_SEARCH_MIN_CHARACTERS, CalendarDate, CanvasOffset, CanvasPoint, CanvasRect, Caret,
-    Connector, ConnectorEnd, ConnectorRoute, DocumentDisplay, DocumentId, DocumentInfo,
-    DocumentKind, EditKind, ElementId, ElementKind, ExportFormat, ExportJob,
+    Connector, ConnectorEnd, ConnectorRoute, ConnectorTip, DocumentDisplay, DocumentId,
+    DocumentInfo, DocumentKind, EditKind, ElementId, ElementKind, ExportFormat, ExportJob,
     INLINE_OBJECT_CHARACTER, LayerMove, OptionColor, Page, PageCaret, PageIcon, PagePlace,
     SECTION_SIZE, SHAPE_SIZE, SearchFilter, Shape, ShapeForm, SqlitePageStore, Stroke, StrokePoint,
     StrokeTool, TextStyle, TimeOfDay, Whiteboard, WhiteboardElement, Workspace, WorkspaceId,
@@ -335,7 +335,7 @@ fn workspace_operation() -> impl Strategy<Value = WorkspaceOperation> {
 fn board_operation() -> impl Strategy<Value = WorkspaceOperation> {
     (
         any::<Index>(),
-        0..11u8,
+        0..12u8,
         any::<Index>(),
         any::<Index>(),
         any::<i16>(),
@@ -659,12 +659,7 @@ fn run_board_operation(
     };
     match change {
         1 => edit(workspace, &|board| {
-            let holds = |id| {
-                board
-                    .element(id)
-                    .is_some_and(|element| element.connector().is_none())
-            };
-            let held = |id| match holds(id) {
+            let held = |id| match board.can_hold_arrow(id) {
                 true => ConnectorEnd::Attached {
                     element: id,
                     side: None,
@@ -735,8 +730,25 @@ fn run_board_operation(
             };
             board.reorder(&[first, second], layer_move);
         }),
-        _ => edit(workspace, &|board| {
+        10 => edit(workspace, &|board| {
             board.create_scene(&[first, second]);
+        }),
+        _ => edit(workspace, &|board| {
+            let arrow = board
+                .elements
+                .iter()
+                .find(|element| element.connector().is_some());
+            if let Some(arrow) = arrow.map(|arrow| arrow.id) {
+                let target = ConnectorEnd::Attached {
+                    element: first,
+                    side: None,
+                };
+                board.rebind_connector_end(arrow, ConnectorTip::End, target);
+                // Half of the arrows have a label: they outlive a holder.
+                if corner.x > 0.0 {
+                    board.change_element(arrow, |arrow| arrow.set_text("then"));
+                }
+            }
         }),
     }
 }

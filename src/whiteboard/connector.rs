@@ -1,14 +1,16 @@
 //! Arrows and lines on a whiteboard: what they join, and the path they
 //! take (ADR 0067).
 //!
-//! An end is held by an element, and follows it, or lies at a point of the
-//! canvas. The path is never saved: it is worked out from the ends each
-//! time, the same way on every device.
+//! An end is held by an element or a stroke, and follows it, or lies at a
+//! point of the canvas (what holds, and what doesn't: see `holding`). The
+//! path is never saved: it is worked out from the ends each time, the same
+//! way on every device.
 
 use serde::{Deserialize, Serialize};
 
 use super::element::{ElementKind, ShapeForm, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect};
+use super::strokes::Stroke;
 use crate::database::OptionColor;
 use crate::ids::ElementId;
 
@@ -67,7 +69,8 @@ impl Connector {
         }
     }
 
-    /// Whether one of its ends is held by `element`.
+    /// Whether one of its ends is held by `element` (or by the stroke of
+    /// that id).
     pub fn is_attached_to(&self, element: ElementId) -> bool {
         self.start.element() == Some(element) || self.end.element() == Some(element)
     }
@@ -78,9 +81,9 @@ impl Connector {
 pub enum ConnectorEnd {
     /// At a point of the canvas.
     Free(CanvasPoint),
-    /// Held by an element, which it follows.
+    /// Held by an element or a stroke, which it follows.
     Attached {
-        /// The element.
+        /// The element, or the stroke: they share the same ids.
         element: ElementId,
         /// The side it is held by; `None` picks the side facing the other
         /// end, again each time one of them moves.
@@ -89,7 +92,7 @@ pub enum ConnectorEnd {
 }
 
 impl ConnectorEnd {
-    /// The element holding this end, if one does.
+    /// The element or the stroke holding this end, if one does.
     pub fn element(self) -> Option<ElementId> {
         match self {
             ConnectorEnd::Free(_) => None,
@@ -166,48 +169,82 @@ impl WhiteboardElement {
     /// Where an arrow holds on `side`: the middle of it, on the outline of
     /// a triangle rather than on its frame.
     pub fn anchor(&self, side: ElementSide) -> CanvasPoint {
+        Holder::from(self).anchor(side)
+    }
+}
+
+/// What an arrow's path needs to know of the element or the stroke holding
+/// one of its ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Holder {
+    /// An element's frame, or the rectangle a stroke covers.
+    pub(super) frame: CanvasRect,
+    /// How far inside the frame its left and right anchors are.
+    side_inset: f32,
+}
+
+impl Holder {
+    /// Where an arrow holds on `side` (see [`WhiteboardElement::anchor`]).
+    pub(super) fn anchor(self, side: ElementSide) -> CanvasPoint {
         let frame = self.frame;
         let centre = frame.centre();
-        let is_triangle = matches!(
-            &self.kind,
-            ElementKind::Shape(shape)
-                if matches!(shape.form, ShapeForm::TriangleUp | ShapeForm::TriangleDown)
-        );
-        let inset = if is_triangle {
-            frame.size.width / 4.0
-        } else {
-            0.0
-        };
         match side {
             ElementSide::Top => CanvasPoint::new(centre.x, frame.origin.y),
-            ElementSide::Right => CanvasPoint::new(frame.right() - inset, centre.y),
+            ElementSide::Right => CanvasPoint::new(frame.right() - self.side_inset, centre.y),
             ElementSide::Bottom => CanvasPoint::new(centre.x, frame.bottom()),
-            ElementSide::Left => CanvasPoint::new(frame.origin.x + inset, centre.y),
+            ElementSide::Left => CanvasPoint::new(frame.origin.x + self.side_inset, centre.y),
         }
     }
 }
 
-/// An end of an arrow once its element was found: where it is, and the side
+impl From<&WhiteboardElement> for Holder {
+    fn from(element: &WhiteboardElement) -> Self {
+        let is_triangle = matches!(
+            &element.kind,
+            ElementKind::Shape(shape)
+                if matches!(shape.form, ShapeForm::TriangleUp | ShapeForm::TriangleDown)
+        );
+        Self {
+            frame: element.frame,
+            side_inset: if is_triangle {
+                element.frame.size.width / 4.0
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+impl From<&Stroke> for Holder {
+    fn from(stroke: &Stroke) -> Self {
+        Self {
+            frame: stroke.bounds(),
+            side_inset: 0.0,
+        }
+    }
+}
+
+/// An end of an arrow once its holder was found: where it is, and the side
 /// it leaves by.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PlacedEnd {
+pub(super) struct PlacedEnd {
     point: CanvasPoint,
-    side: ElementSide,
-    /// Whether an element holds it: an elbow then steps away from it
-    /// before turning.
+    pub(super) side: ElementSide,
+    /// Whether something holds it: an elbow then steps away from it before
+    /// turning.
     held: bool,
 }
 
-/// An end, with the element holding it (`None` for a free end).
-type FoundEnd<'board> = (ConnectorEnd, Option<&'board WhiteboardElement>);
+/// An end, with what holds it (`None` for a free end).
+type FoundEnd = (ConnectorEnd, Option<Holder>);
 
 /// The points an arrow goes through, from its start to its end; always two
-/// or more. `None` if an element holding it isn't there.
+/// or more. `None` if what holds it isn't there.
 ///
-/// `find` gives an element of the board by its id.
-pub(super) fn connector_path<'board>(
+/// `find` gives what an end can be held by, by its id.
+pub(super) fn connector_path(
     connector: &Connector,
-    find: impl Fn(ElementId) -> Option<&'board WhiteboardElement>,
+    find: impl Fn(ElementId) -> Option<Holder>,
 ) -> Option<Vec<CanvasPoint>> {
     let (start, end) = placed_ends(connector, find)?;
     Some(match connector.route {
@@ -217,15 +254,15 @@ pub(super) fn connector_path<'board>(
     })
 }
 
-/// Where the two ends of an arrow are. `None` if an element holding one
-/// isn't there.
-fn placed_ends<'board>(
+/// Where the two ends of an arrow are. `None` if what holds one isn't
+/// there.
+pub(super) fn placed_ends(
     connector: &Connector,
-    find: impl Fn(ElementId) -> Option<&'board WhiteboardElement>,
+    find: impl Fn(ElementId) -> Option<Holder>,
 ) -> Option<(PlacedEnd, PlacedEnd)> {
-    let found = |end: ConnectorEnd| -> Option<FoundEnd<'board>> {
+    let found = |end: ConnectorEnd| -> Option<FoundEnd> {
         match end.element() {
-            Some(element) => Some((end, Some(find(element)?))),
+            Some(holder) => Some((end, Some(find(holder)?))),
             None => Some((end, None)),
         }
     };
@@ -237,28 +274,28 @@ fn placed_ends<'board>(
     ))
 }
 
-/// What the other end looks at: an element's middle, or the point itself.
-fn middle_of((end, element): FoundEnd<'_>) -> CanvasPoint {
-    match (end, element) {
+/// What the other end looks at: its holder's middle, or the point itself.
+fn middle_of((end, holder): FoundEnd) -> CanvasPoint {
+    match (end, holder) {
         (ConnectorEnd::Free(point), _) => point,
-        (_, Some(element)) => element.frame.centre(),
+        (_, Some(holder)) => holder.frame.centre(),
         (_, None) => CanvasPoint::default(),
     }
 }
 
 /// Where `end` is, looking at `other`.
-fn placed_end((end, element): FoundEnd<'_>, other: CanvasPoint) -> PlacedEnd {
-    match (end, element) {
-        (ConnectorEnd::Attached { side, .. }, Some(element)) => {
-            let side = side.unwrap_or_else(|| ElementSide::facing(element.frame, other));
+fn placed_end((end, holder): FoundEnd, other: CanvasPoint) -> PlacedEnd {
+    match (end, holder) {
+        (ConnectorEnd::Attached { side, .. }, Some(holder)) => {
+            let side = side.unwrap_or_else(|| ElementSide::facing(holder.frame, other));
             PlacedEnd {
-                point: element.anchor(side),
+                point: holder.anchor(side),
                 side,
                 held: true,
             }
         }
         _ => {
-            let point = middle_of((end, element));
+            let point = middle_of((end, holder));
             let around = CanvasRect::new(point, super::geometry::CanvasSize::default());
             PlacedEnd {
                 point,
@@ -458,7 +495,10 @@ mod tests {
             true,
         );
         connector_path(&arrow, |id| {
-            [first, second].into_iter().find(|element| element.id == id)
+            [first, second]
+                .into_iter()
+                .find(|element| element.id == id)
+                .map(Holder::from)
         })
         .unwrap()
     }
@@ -502,6 +542,7 @@ mod tests {
                         [&first, &second]
                             .into_iter()
                             .find(|element| element.id == id)
+                            .map(Holder::from)
                     })
                     .unwrap();
                     let path = elbow(start, end);

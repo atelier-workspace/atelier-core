@@ -15,9 +15,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::Whiteboard;
-use super::connector::{ConnectorEnd, ElementSide, connector_path};
+use super::connector::{ConnectorEnd, ElementSide, Holder};
 use super::element::{ElementKind, MIN_ELEMENT_SIZE, ShapeForm, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize};
+use super::holding::{ArrowPaths, can_hold, paths_of_arrows};
 use super::strokes::Stroke;
 use crate::database::OptionColor;
 use crate::ids::{DocumentId, ElementId, SceneId};
@@ -80,7 +81,7 @@ pub enum LayerMove {
 /// [`Whiteboard::anchors_near`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NearbyAnchor {
-    /// The element.
+    /// The element or the stroke.
     pub element: ElementId,
     /// The side the arrow would hold on.
     pub side: ElementSide,
@@ -213,26 +214,53 @@ impl BoardClip {
 
     /// The rectangle holding everything copied, `None` if there is nothing.
     pub fn bounds(&self) -> Option<CanvasRect> {
-        let element_bounds = self.elements.iter().filter_map(|element| {
-            bounds_of_element(element, |id| {
-                self.elements.iter().find(|element| element.id == id)
-            })
-        });
+        let paths = paths_of_arrows(&self.elements, &self.elements, || self.strokes.iter());
+        let element_bounds = self
+            .elements
+            .iter()
+            .filter_map(|element| bounds_of_element(element, &paths));
         element_bounds
             .chain(self.strokes.iter().map(Stroke::bounds))
             .reduce(CanvasRect::union)
     }
 }
 
-/// The rectangle `element` covers; `find` gives the elements its arrow
-/// holds. `None` for an arrow whose elements are missing.
-fn bounds_of_element<'board>(
+/// The rectangle `element` covers; `paths` are those of the board's arrows.
+/// `None` for an arrow without a path (what holds it is missing).
+pub(super) fn bounds_of_element(
     element: &WhiteboardElement,
-    find: impl Fn(ElementId) -> Option<&'board WhiteboardElement>,
+    paths: &ArrowPaths,
 ) -> Option<CanvasRect> {
     match element.connector() {
-        Some(connector) => CanvasRect::around(connector_path(connector, find)?),
+        Some(_) => CanvasRect::around(paths.get(&element.id)?.iter().copied()),
         None => Some(element.frame),
+    }
+}
+
+/// Whether `element` is touched at `point` (see
+/// [`Whiteboard::element_at`]); `paths` are those of the board's arrows.
+pub(super) fn is_touched(
+    element: &WhiteboardElement,
+    paths: &ArrowPaths,
+    point: CanvasPoint,
+    margin: f32,
+) -> bool {
+    match &element.kind {
+        ElementKind::Connector(_) => paths.get(&element.id).is_some_and(|path| {
+            path.windows(2)
+                .any(|piece| point.distance_to_segment(piece[0], piece[1]) <= margin)
+        }),
+        ElementKind::Section { .. } => {
+            let frame = element.frame;
+            let title = CanvasRect::new(
+                CanvasPoint::new(frame.origin.x, frame.origin.y - SECTION_TITLE_HEIGHT),
+                CanvasSize::new(frame.size.width, SECTION_TITLE_HEIGHT),
+            );
+            title.contains(point)
+                || (frame.grown_by(margin).contains(point)
+                    && !frame.grown_by(-margin).contains(point))
+        }
+        _ => element.frame.contains(point),
     }
 }
 
@@ -291,15 +319,10 @@ impl Whiteboard {
         self.element(id).is_some() || self.strokes.get(id).is_some()
     }
 
-    /// The points the arrow `id` goes through, `None` if it isn't one.
-    pub fn connector_path(&self, id: ElementId) -> Option<Vec<CanvasPoint>> {
-        connector_path(self.element(id)?.connector()?, |held| self.element(held))
-    }
-
     /// The rectangle an element, an arrow or a stroke covers.
     pub fn bounds_of(&self, id: ElementId) -> Option<CanvasRect> {
         match self.element(id) {
-            Some(element) => bounds_of_element(element, |held| self.element(held)),
+            Some(element) => bounds_of_element(element, &self.paths_among([element])),
             None => Some(self.strokes.get(id)?.bounds()),
         }
     }
@@ -331,11 +354,13 @@ impl Whiteboard {
     /// arrow without a path). Goes over the board once, whatever the number
     /// of ids: a board may have thousands of strokes, all selected.
     fn all_bounds_of(&self, ids: &HashSet<ElementId>) -> impl Iterator<Item = Option<CanvasRect>> {
-        let elements = self
-            .elements
-            .iter()
-            .filter(|element| ids.contains(&element.id))
-            .map(|element| bounds_of_element(element, |held| self.element(held)));
+        let chosen = || {
+            self.elements
+                .iter()
+                .filter(|element| ids.contains(&element.id))
+        };
+        let paths = self.paths_among(chosen());
+        let elements = chosen().map(move |element| bounds_of_element(element, &paths));
         let strokes = self
             .strokes
             .iter()
@@ -351,6 +376,7 @@ impl Whiteboard {
             return Vec::new();
         };
         let frame = section.frame;
+        let paths = self.connector_paths();
         let elements = self
             .elements
             .iter()
@@ -362,7 +388,7 @@ impl Whiteboard {
                     return frame.contains_rect(element.frame)
                         && element.frame.area() < frame.area();
                 }
-                self.bounds_of(element.id)
+                bounds_of_element(element, &paths)
                     .is_some_and(|bounds| frame.contains(bounds.centre()))
             })
             .map(|element| element.id);
@@ -393,66 +419,46 @@ impl Whiteboard {
     /// `margin` away. A section is touched by its title and its edges only:
     /// its inside belongs to the board, where a selection can be drawn.
     pub fn element_at(&self, point: CanvasPoint, margin: f32) -> Option<ElementId> {
+        let paths = self.connector_paths();
         self.drawing_order()
             .iter()
             .rev()
             .find(|drawn| match drawn {
                 Drawn::Stroke(stroke) => stroke.is_near(point, margin),
-                Drawn::Element(element) => self.is_touched(element, point, margin),
+                Drawn::Element(element) => is_touched(element, &paths, point, margin),
             })
             .map(Drawn::id)
     }
 
-    /// Whether `element` is touched at `point` (see
-    /// [`element_at`](Self::element_at)).
-    pub(super) fn is_touched(
-        &self,
-        element: &WhiteboardElement,
-        point: CanvasPoint,
-        margin: f32,
-    ) -> bool {
-        match &element.kind {
-            ElementKind::Connector(_) => self.connector_path(element.id).is_some_and(|path| {
-                path.windows(2)
-                    .any(|piece| point.distance_to_segment(piece[0], piece[1]) <= margin)
-            }),
-            ElementKind::Section { .. } => {
-                let frame = element.frame;
-                let title = CanvasRect::new(
-                    CanvasPoint::new(frame.origin.x, frame.origin.y - SECTION_TITLE_HEIGHT),
-                    CanvasSize::new(frame.size.width, SECTION_TITLE_HEIGHT),
-                );
-                title.contains(point)
-                    || (frame.grown_by(margin).contains(point)
-                        && !frame.grown_by(-margin).contains(point))
-            }
-            _ => element.frame.contains(point),
-        }
-    }
-
     /// The places within `reach` of `point` where an arrow can hold, the
-    /// closest first: the sides of every element but the sections, the
-    /// arrows and `without` (the element holding the arrow's other end).
+    /// closest first: the sides of every element but the sections and the
+    /// arrows, and those of the rectangle each stroke covers. `without`
+    /// (what holds the arrow's other end) offers none.
     pub fn anchors_near(
         &self,
         point: CanvasPoint,
         reach: f32,
         without: Option<ElementId>,
     ) -> Vec<NearbyAnchor> {
-        let mut near: Vec<NearbyAnchor> = self
+        let elements = self
             .elements
             .iter()
-            .filter(|element| {
-                Some(element.id) != without
-                    && !element.is_section()
-                    && element.connector().is_none()
-                    && element.frame.grown_by(reach).contains(point)
+            .filter(|element| can_hold(element))
+            .map(|element| (element.id, Holder::from(element)));
+        let strokes = self
+            .strokes
+            .iter()
+            .map(|stroke| (stroke.id, Holder::from(stroke.as_ref())));
+        let mut near: Vec<NearbyAnchor> = elements
+            .chain(strokes)
+            .filter(|(id, holder)| {
+                Some(*id) != without && holder.frame.grown_by(reach).contains(point)
             })
-            .flat_map(|element| {
+            .flat_map(|(id, holder)| {
                 ElementSide::ALL.map(|side| {
-                    let place = element.anchor(side);
+                    let place = holder.anchor(side);
                     NearbyAnchor {
-                        element: element.id,
+                        element: id,
                         side,
                         place,
                         distance: place.distance_to(point),
@@ -469,6 +475,7 @@ impl Whiteboard {
     /// but the sections only when it holds them whole (drawing a rectangle
     /// inside a section selects what is in it).
     pub fn elements_touching(&self, rect: CanvasRect) -> Vec<ElementId> {
+        let paths = self.connector_paths();
         self.drawing_order()
             .iter()
             .filter(|drawn| match drawn {
@@ -476,9 +483,9 @@ impl Whiteboard {
                 Drawn::Element(element) if element.is_section() => {
                     rect.contains_rect(element.frame)
                 }
-                Drawn::Element(element) => self
-                    .bounds_of(element.id)
-                    .is_some_and(|bounds| rect.touches(bounds)),
+                Drawn::Element(element) => {
+                    bounds_of_element(element, &paths).is_some_and(|bounds| rect.touches(bounds))
+                }
             })
             .map(Drawn::id)
             .collect()
@@ -508,10 +515,16 @@ impl Whiteboard {
     /// the stroke of the same id if there is one, adds it otherwise. What
     /// an app with its own inking engine does when the engine changed or
     /// cut a stroke (moved by the lasso, cut by the eraser, brought back by
-    /// undo). Returns whether a stroke was replaced. A stroke without
-    /// points is not added, and takes out the one it replaces.
+    /// undo). Returns whether a stroke was replaced; the arrows it held
+    /// hold the new one. A stroke without points is not added, and
+    /// [removes](Self::remove) the one it replaces.
     pub fn put_stroke(&mut self, stroke: Stroke) -> bool {
         let id = stroke.id;
+        if stroke.points.is_empty() {
+            let is_replaced = self.strokes.get(id).is_some();
+            self.remove(&[id]);
+            return is_replaced;
+        }
         let replaced = !self.strokes.take(|kept| kept.id == id).is_empty();
         self.strokes.insert(stroke);
         replaced
@@ -533,8 +546,9 @@ impl Whiteboard {
     /// Takes out elements and strokes, sections without their contents, and
     /// tidies up what named them:
     ///
-    /// - an arrow held by one of them stays, its end where it was; an arrow
-    ///   that has lost both its elements goes;
+    /// - an arrow held by one of them goes too, unless it has a label: it
+    ///   then stays, its end free where it was. A labelled arrow that loses
+    ///   what held both its ends goes (ADR 0095);
     /// - scenes forget them, and a scene left empty goes.
     ///
     /// It knows nothing of the documents: the workspace moves them to the
@@ -544,20 +558,15 @@ impl Whiteboard {
             return;
         }
         let removed: HashSet<ElementId> = ids.iter().copied().collect();
-        // Where each arrow's ends are, while their elements are still here.
-        let paths: HashMap<ElementId, Vec<CanvasPoint>> = self
-            .elements
-            .iter()
-            .filter(|element| {
-                element.connector().is_some_and(|connector| {
-                    [connector.start, connector.end]
-                        .iter()
-                        .filter_map(|end| end.element())
-                        .any(|held| removed.contains(&held))
-                })
+        // Where each arrow's ends are, while what holds them is still here.
+        let paths = self.paths_among(self.elements.iter().filter(|element| {
+            element.connector().is_some_and(|connector| {
+                [connector.start, connector.end]
+                    .iter()
+                    .filter_map(|end| end.element())
+                    .any(|holder| removed.contains(&holder))
             })
-            .filter_map(|element| Some((element.id, self.connector_path(element.id)?)))
-            .collect();
+        }));
         let mut gone = removed.clone();
         for element in &mut self.elements {
             let Some(path) = paths.get(&element.id) else {
@@ -566,20 +575,14 @@ impl Whiteboard {
             let ElementKind::Connector(connector) = &mut element.kind else {
                 continue;
             };
-            let was_held = connector.start.element().is_some() && connector.end.element().is_some();
-            for (end, place) in [
-                (&mut connector.start, path.first()),
-                (&mut connector.end, path.last()),
-            ] {
-                if let Some(place) = place
-                    && end.element().is_some_and(|held| removed.contains(&held))
-                {
-                    *end = ConnectorEnd::Free(*place);
-                }
-            }
-            let holds_nothing =
-                connector.start.element().is_none() && connector.end.element().is_none();
-            if was_held && holds_nothing {
+            let place_if_lost = |end: ConnectorEnd, place: Option<&CanvasPoint>| {
+                end.element()
+                    .filter(|holder| removed.contains(holder))
+                    .and(place.copied())
+            };
+            let lost_start = place_if_lost(connector.start, path.first());
+            let lost_end = place_if_lost(connector.end, path.last());
+            if !connector.outlives_its_holders(lost_start, lost_end) {
                 gone.insert(element.id);
             }
         }
@@ -758,6 +761,11 @@ impl Whiteboard {
     pub fn copy(&self, ids: &[ElementId]) -> BoardClip {
         let copied: HashSet<ElementId> = self.with_section_contents(ids).into_iter().collect();
         let mut clip = BoardClip::default();
+        let paths = self.paths_among(
+            self.elements
+                .iter()
+                .filter(|element| copied.contains(&element.id)),
+        );
         for drawn in self.drawing_order() {
             if !copied.contains(&drawn.id()) {
                 continue;
@@ -766,9 +774,8 @@ impl Whiteboard {
                 Drawn::Stroke(stroke) => clip.strokes.push(stroke.as_ref().clone()),
                 Drawn::Element(element) => {
                     let mut element = element.clone();
-                    let path = self.connector_path(element.id);
                     if let ElementKind::Connector(connector) = &mut element.kind
-                        && let Some(path) = path
+                        && let Some(path) = paths.get(&element.id)
                     {
                         for (end, place) in [
                             (&mut connector.start, path.first()),
@@ -794,8 +801,9 @@ impl Whiteboard {
     /// `shown_by` says which document a pasted card or link shows: a
     /// document has one place in the tree, so a pasted card shows a copy of
     /// its own. A card this board already has for that document gives way
-    /// to the pasted one. `None` leaves the card or link out, and the
-    /// arrows it held keep their place.
+    /// to the pasted one. `None` leaves the card or link out, with the
+    /// arrows it held unless they have a label (see
+    /// [`remove`](Self::remove)).
     pub fn paste(
         &mut self,
         clip: &BoardClip,
@@ -1091,27 +1099,6 @@ mod tests {
     }
 
     #[test]
-    fn an_arrow_keeps_its_place_when_an_element_goes_and_goes_with_both() {
-        let mut board = Whiteboard::new("Plan");
-        let left = add_square(&mut board, 0.0, 0.0);
-        let right = add_square(&mut board, 300.0, 0.0);
-        let arrow = add_arrow(&mut board, left, right);
-        board.remove(&[right]);
-        let connector = board.element(arrow).unwrap().connector().unwrap();
-        assert_eq!(
-            connector.end,
-            ConnectorEnd::Free(CanvasPoint::new(300.0, 50.0))
-        );
-        assert_eq!(board.validate(), Ok(()));
-
-        let other = add_square(&mut board, 600.0, 0.0);
-        let lost = add_arrow(&mut board, left, other);
-        board.remove(&[left, other]);
-        assert!(board.element(lost).is_none());
-        assert_eq!(board.validate(), Ok(()));
-    }
-
-    #[test]
     fn the_content_bounds_hold_elements_and_strokes_and_nothing_for_an_empty_board() {
         let mut board = Whiteboard::new("Plan");
         assert_eq!(board.content_bounds(), None);
@@ -1188,11 +1175,13 @@ mod tests {
         board.place_document_card(DocumentId::new(), CanvasPoint::default());
         let square = add_square(&mut board, 300.0, 0.0);
         let card = board.elements[0].id;
+        let labelled = add_arrow(&mut board, card, square);
+        board.change_element(labelled, |arrow| arrow.set_text("then"));
         add_arrow(&mut board, card, square);
         let clip = board.copy(&order(&board));
         let mut other = Whiteboard::new("Other");
         let pasted = other.paste(&clip, CanvasOffset::default(), |_| None);
-        assert_eq!(pasted.len(), 2, "the square and the arrow");
+        assert_eq!(pasted.len(), 2, "the square and the labelled arrow");
         assert_eq!(other.validate(), Ok(()));
     }
 
@@ -1262,7 +1251,6 @@ mod tests {
         let left = add_square(&mut board, 0.0, 0.0);
         let right = add_square(&mut board, 130.0, 0.0);
         add_section(&mut board, rect(-50.0, -50.0, 400.0, 400.0));
-        add_stroke(&mut board, 110.0, 50.0);
         let between = CanvasPoint::new(112.0, 50.0);
         let near: Vec<_> = board
             .anchors_near(between, 40.0, None)
@@ -1272,7 +1260,7 @@ mod tests {
         assert_eq!(
             near,
             [(left, ElementSide::Right), (right, ElementSide::Left)],
-            "the closest first; no section, no stroke"
+            "the closest first; no section"
         );
         let without_left = board.anchors_near(between, 40.0, Some(left));
         assert_eq!(without_left[0].element, right);

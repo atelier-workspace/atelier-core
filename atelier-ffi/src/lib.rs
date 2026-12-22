@@ -42,8 +42,9 @@ pub mod workspace;
 
 pub use error::FfiError;
 pub use records::{
-    BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport, DocumentTag, ElementTag,
-    MoveCarry, MoveReport, NewElement, NewElementKind, SceneInfo, Side, TreeEntry, UndoState,
+    ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport,
+    ConnectionPoint, DocumentTag, ElementTag, HeldArrow, MoveCarry, MoveReport, NewElement,
+    NewElementKind, SceneInfo, Side, TreeEntry, UndoState,
 };
 pub use refine::{RefinedDrawing, RefinedKind, WaveMeasures, refine_stroke, wave_line};
 pub use shapes::{FormOutline, RecognisedShape, form_outline, recognise_shape};

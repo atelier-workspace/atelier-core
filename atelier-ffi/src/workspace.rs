@@ -28,8 +28,9 @@ use uuid::Uuid;
 use crate::FfiError;
 use crate::core_thread::{CoreState, CoreThread};
 use crate::records::{
-    BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport, MoveCarry, MoveReport,
-    NewElement, NewElementKind, SceneInfo, Side, TreeEntry, UndoState, option_color, rect_values,
+    ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport,
+    ConnectionPoint, HeldArrow, MoveCarry, MoveReport, NewElement, NewElementKind, SceneInfo, Side,
+    TreeEntry, UndoState, option_color, rect_values,
 };
 use crate::sample::fill_sample_workspace;
 use crate::stroke_bytes::{FRONT_LAYER, read_strokes, write_strokes};
@@ -206,6 +207,10 @@ impl AtelierWorkspace {
     /// stroke ids, as one undo step, and saves it: `put` (strokes as bytes)
     /// are added or replace the stroke of their id, `removed` (ids) go. A
     /// stroke sent with the layer "in front" gets the front layer.
+    ///
+    /// An arrow held by a stroke that is replaced holds the new one; the
+    /// arrows of a stroke that goes follow the rule of
+    /// [`remove`](Self::remove). An id both put and removed is replaced.
     pub fn apply_change(
         &self,
         put: Vec<u8>,
@@ -213,15 +218,26 @@ impl AtelierWorkspace {
     ) -> Result<ChangeReport, FfiError> {
         let strokes =
             read_strokes(&put).map_err(|error| FfiError::Unsupported { message: error.0 })?;
-        let removed_ids = parse_ids(&removed)?;
+        let put_ids: Vec<ElementId> = strokes.iter().map(|stroke| stroke.id).collect();
+        let mut removed_ids = parse_ids(&removed)?;
+        removed_ids.retain(|id| !put_ids.contains(id));
         self.core.run(move |state| {
             let started = Instant::now();
             let board_id = state.board_id.ok_or_else(board_gone)?;
             state.workspace.start_whiteboard_undo_step(board_id);
             let removed_count = removed_ids.len() as u64;
-            let (added, replaced, layers) = state
+            let (added, replaced, layers, arrows_changed) = state
                 .workspace
                 .edit_whiteboard(board_id, |board| {
+                    let changed: HashSet<ElementId> =
+                        put_ids.iter().chain(&removed_ids).copied().collect();
+                    let arrows_changed = board
+                        .elements
+                        .iter()
+                        .filter_map(WhiteboardElement::connector)
+                        .flat_map(|arrow| [arrow.start.element(), arrow.end.element()])
+                        .flatten()
+                        .any(|holder| changed.contains(&holder));
                     board.remove(&removed_ids);
                     let (mut added, mut replaced, mut layers) = (0, 0, Vec::new());
                     for mut stroke in strokes {
@@ -235,7 +251,7 @@ impl AtelierWorkspace {
                             added += 1;
                         }
                     }
-                    (added, replaced, layers)
+                    (added, replaced, layers, arrows_changed)
                 })
                 .ok_or_else(board_gone)?;
             let edit_micros = started.elapsed().as_micros() as u64;
@@ -246,6 +262,7 @@ impl AtelierWorkspace {
                 replaced,
                 removed: removed_count,
                 layers,
+                arrows_changed,
                 edit_micros,
                 save_micros: save_started.elapsed().as_micros() as u64,
             })
@@ -306,18 +323,23 @@ impl AtelierWorkspace {
                 .filter(|id| board.strokes.get(**id).is_some())
                 .map(|id| id.0.to_string())
                 .collect();
-            let changed = board
+            let changed_ids: Vec<ElementId> = board
                 .elements
                 .iter()
                 .filter(|element| {
                     moved.contains(&element.id)
-                        || element
-                            .connector()
-                            .is_some_and(|arrow| moved.iter().any(|id| arrow.is_attached_to(*id)))
+                        || element.connector().is_some_and(|arrow| {
+                            [arrow.start, arrow.end]
+                                .iter()
+                                .filter_map(|end| end.element())
+                                .any(|holder| moved.contains(&holder))
+                        })
                 })
-                .filter_map(|element| {
-                    board.element_record(element.id, |document| title_of(workspace, document))
-                })
+                .map(|element| element.id)
+                .collect();
+            let changed = board
+                .element_records_among(&changed_ids, |document| title_of(workspace, document))
+                .into_iter()
                 .map(BoardElement::from)
                 .collect();
             Ok(MoveReport {
@@ -395,8 +417,16 @@ impl AtelierWorkspace {
         })?
     }
 
-    /// Joins the elements `from` and `to` with an arrow (curved, an
-    /// arrowhead at `to`), as one undo step, and saves. Returns the arrow.
+    /// Joins `from` and `to`, elements or strokes, with an arrow (curved,
+    /// an arrowhead at `to`), as one undo step, and saves. Returns the
+    /// arrow. Fails with [`FfiError::Unsupported`] for a section, an arrow
+    /// or something that isn't on the board. To move the end of an arrow
+    /// that exists, see [`rebind_connector_end`](Self::rebind_connector_end).
+    ///
+    /// If an arrow already joins the two, either way round, no second one
+    /// is added: it moves to these sides and keeps its id, direction, label
+    /// and colour. The arrow returned then replaces the one drawn.
+    ///
     /// `from_side` holds its start on that side of `from` (the handle it
     /// was pulled from), wherever `to` is; `None` lets the core pick the
     /// side facing `to`. `to_side` does the same for its end on `to` (the
@@ -424,26 +454,101 @@ impl AtelierWorkspace {
             let id = state
                 .workspace
                 .edit_whiteboard(board_id, |board| {
-                    if board.element(from).is_none() || board.element(to).is_none() {
-                        return None;
-                    }
-                    Some(board.add_element(WhiteboardElement::new(
-                        ElementKind::Connector(Connector::new(
-                            start,
-                            end,
-                            ConnectorRoute::Curved,
-                            true,
-                        )),
-                        CanvasRect::default(),
-                    )))
+                    let arrow = Connector::new(start, end, ConnectorRoute::Curved, true);
+                    board.add_connector(arrow)
                 })
                 .ok_or_else(board_gone)?
                 .ok_or_else(|| FfiError::Unsupported {
-                    message: "an arrow joins two elements of the board".to_string(),
+                    message: "an arrow joins two elements or strokes of the board, no section and no arrow".to_string(),
                 })?;
             state.workspace.save_changes()?;
             drawn_element(&state.workspace, board_id, id)
         })?
+    }
+
+    /// Moves the end `tip` of the arrow `connector` to `target`, as one
+    /// undo step, and saves: what pulling again on an arrow's end does. The
+    /// arrow stays the same one (id, label, colour, route, other end).
+    /// Returns it as drawn, or `None`, with nothing changed, if it is no
+    /// arrow of the board or `target` can't hold one (something missing, a
+    /// section, an arrow, no point of the board).
+    pub fn rebind_connector_end(
+        &self,
+        connector: String,
+        tip: ArrowTip,
+        target: ArrowTarget,
+    ) -> Result<Option<BoardElement>, FfiError> {
+        let connector = ElementId(parse_id(&connector)?);
+        let target = match target {
+            ArrowTarget::Held { id, side } => ConnectorEnd::Attached {
+                element: ElementId(parse_id(&id)?),
+                side: side.map(ElementSide::from),
+            },
+            ArrowTarget::Point { x, y } => ConnectorEnd::Free(CanvasPoint::new(x, y)),
+        };
+        self.core.run(move |state| {
+            let board_id = state.board_id.ok_or_else(board_gone)?;
+            state.workspace.start_whiteboard_undo_step(board_id);
+            let is_rebound = state
+                .workspace
+                .edit_whiteboard(board_id, |board| {
+                    board.rebind_connector_end(connector, tip.into(), target)
+                })
+                .ok_or_else(board_gone)?;
+            if !is_rebound {
+                return Ok(None);
+            }
+            state.workspace.save_changes()?;
+            drawn_element(&state.workspace, board_id, connector).map(Some)
+        })?
+    }
+
+    /// The arrow's end held on `side` of the element or stroke `holder`
+    /// now, chosen or worked out by the core; the one in front when several
+    /// arrows share the place. `None` when no arrow holds there. A pull
+    /// that starts on it moves that end
+    /// ([`rebind_connector_end`](Self::rebind_connector_end)); a pull from
+    /// a free place makes an arrow ([`connect`](Self::connect)).
+    pub fn connector_end_at(
+        &self,
+        holder: String,
+        side: Side,
+    ) -> Result<Option<HeldArrow>, FfiError> {
+        let holder = ElementId(parse_id(&holder)?);
+        self.with_board(move |_, board| {
+            board
+                .connector_end_at(holder, side.into())
+                .map(|held| HeldArrow {
+                    connector: held.connector.0.to_string(),
+                    tip: held.tip.into(),
+                })
+        })
+    }
+
+    /// The places within `reach` board units of `(x, y)` where an arrow can
+    /// hold, the closest first: the middles of the sides of the elements
+    /// (sections and arrows left out) and of the rectangle each stroke
+    /// covers. `without` (what holds the arrow's other end) offers none.
+    pub fn anchors_near(
+        &self,
+        x: f32,
+        y: f32,
+        reach: f32,
+        without: Option<String>,
+    ) -> Result<Vec<ConnectionPoint>, FfiError> {
+        let without = without.map(|id| parse_id(&id)).transpose()?.map(ElementId);
+        self.with_board(move |_, board| {
+            board
+                .anchors_near(CanvasPoint::new(x, y), reach, without)
+                .into_iter()
+                .map(|anchor| ConnectionPoint {
+                    holder: anchor.element.0.to_string(),
+                    side: anchor.side.into(),
+                    x: anchor.place.x,
+                    y: anchor.place.y,
+                })
+                .collect()
+        })
     }
 
     /// Sets the text of the element `id` (a shape's or a free text's text,
@@ -634,8 +739,9 @@ impl AtelierWorkspace {
     /// `width`, `height`, as one undo step, and saves: what a shape drawn
     /// by hand becomes ([`recognise_shape`](crate::recognise_shape)). The
     /// shape is an outline only, in the colour `color` (an index as
-    /// `BoardElement.color`). Returns the shape, or `None` if the board
-    /// has no such stroke or the frame can't be drawn.
+    /// `BoardElement.color`). The arrows the stroke held hold the shape, by
+    /// the same side: read the elements again. Returns the shape, or `None`
+    /// if the board has no such stroke or the frame can't be drawn.
     #[allow(clippy::too_many_arguments)]
     pub fn replace_stroke_with_shape(
         &self,
@@ -663,25 +769,29 @@ impl AtelierWorkspace {
                 return Ok(None);
             }
             state.workspace.start_whiteboard_undo_step(board_id);
-            state.workspace.remove_from_whiteboard(board_id, &[stroke]);
             let id = state
                 .workspace
                 .edit_whiteboard(board_id, |board| {
                     let mut shape = Shape::new(form);
                     shape.color = option_color(color);
                     shape.filled = false;
-                    board.add_element(WhiteboardElement::new(ElementKind::Shape(shape), frame))
+                    let shape = WhiteboardElement::new(ElementKind::Shape(shape), frame);
+                    board.replace_stroke_with_element(stroke, shape)
                 })
                 .ok_or_else(board_gone)?;
             state.workspace.save_changes()?;
-            drawn_element(&state.workspace, board_id, id).map(Some)
+            id.map(|id| drawn_element(&state.workspace, board_id, id))
+                .transpose()
         })?
     }
 
     /// Takes the elements and strokes `ids` off the board, as one undo
-    /// step, and saves: an arrow they held stays, its end free where it
-    /// was; a sub-document's card sends its document to the Bin; a link
-    /// leaves its document alone.
+    /// step, and saves. An arrow they held goes too, unless it has a label
+    /// (more than spaces): it then stays, its end free where it was; a
+    /// labelled arrow that loses what held both its ends goes. A
+    /// sub-document's card sends its document to the Bin; a link leaves its
+    /// document alone. Read the elements again: more than `ids` may have
+    /// changed.
     pub fn remove(&self, ids: Vec<String>) -> Result<(), FfiError> {
         let ids = parse_ids(&ids)?;
         self.core.run(move |state| {
