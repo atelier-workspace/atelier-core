@@ -27,6 +27,9 @@ pub trait SecretStore: Send + Sync {
 
     /// Keeps `secret` under `account`, replacing any earlier one.
     fn write_secret(&self, account: String, secret: Vec<u8>) -> Result<(), FfiError>;
+
+    /// Forgets the secret kept under `account`. None kept is not a failure.
+    fn delete_secret(&self, account: String) -> Result<(), FfiError>;
 }
 
 /// The core's key vault over a [`SecretStore`] written in Swift.
@@ -53,6 +56,15 @@ impl ForeignKeyVault {
 }
 
 impl KeyVault for ForeignKeyVault {
+    fn forget(&mut self, workspace_id: WorkspaceId) -> Result<(), KeyError> {
+        for kept in ["workspace", "peer-id", "sync-secret"] {
+            self.secrets
+                .delete_secret(format!("{kept}-{}", workspace_id.0))
+                .map_err(|error| KeyError::Vault(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn load(&self, workspace_id: WorkspaceId) -> Result<Option<WorkspaceKey>, KeyError> {
         self.read(format!("workspace-{}", workspace_id.0))?
             .map(|bytes| WorkspaceKey::from_bytes(&bytes))

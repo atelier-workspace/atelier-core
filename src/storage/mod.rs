@@ -19,6 +19,7 @@ mod backup;
 mod crdt_copies;
 mod folder;
 mod format;
+mod library;
 mod migrations;
 mod page_versions;
 mod sqlite;
@@ -33,6 +34,10 @@ pub use folder::{
     DATABASE_FILE_NAME, FailedUpgrade, JoiningWorkspace, KEYS_FILE_NAME, LOCK_FILE_NAME,
     LockReason, LockedFolder, MissingDatabase, NewWorkspace, NewerWorkspace, OpenedFolder,
     OpenedWorkspace, PendingUpgrade, UpgradedWorkspace, open_workspace_folder,
+};
+pub use library::{
+    WorkspaceContents, WorkspaceSummary, folder_with_phrase, remove_workspace_folder,
+    workspace_summary, workspaces_in,
 };
 
 mod atelier_file;

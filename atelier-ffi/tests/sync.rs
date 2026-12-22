@@ -34,6 +34,11 @@ impl SecretStore for MemorySecrets {
         self.0.lock().unwrap().insert(account, secret);
         Ok(())
     }
+
+    fn delete_secret(&self, account: String) -> Result<(), FfiError> {
+        self.0.lock().unwrap().remove(&account);
+        Ok(())
+    }
 }
 
 /// What a device heard of its sync.

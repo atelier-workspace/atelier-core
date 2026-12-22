@@ -130,9 +130,10 @@ pub use storage::{
     NewWorkspace, NewerWorkspace, OpenedFolder, OpenedWorkspace, PAGE_FORMAT_VERSION,
     PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade, SCHEMA_VERSION,
     STROKES_FORMAT_VERSION, SqlitePageStore, UpgradedWorkspace, WHITEBOARD_FORMAT_VERSION,
-    decode_page, decode_property_values, decode_strokes, decode_whiteboard, encode_page,
-    encode_property_values, encode_strokes, encode_whiteboard, inspect_backup,
-    open_workspace_folder, restore_backup,
+    WorkspaceContents, WorkspaceSummary, decode_page, decode_property_values, decode_strokes,
+    decode_whiteboard, encode_page, encode_property_values, encode_strokes, encode_whiteboard,
+    folder_with_phrase, inspect_backup, open_workspace_folder, remove_workspace_folder,
+    restore_backup, workspace_summary, workspaces_in,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use text_table::{MAX_TABLE_SIDE, NEW_TABLE_SIZE, TextTable};

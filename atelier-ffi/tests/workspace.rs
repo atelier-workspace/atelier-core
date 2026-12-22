@@ -27,6 +27,11 @@ impl SecretStore for MemorySecrets {
         self.entries.lock().unwrap().insert(account, secret);
         Ok(())
     }
+
+    fn delete_secret(&self, account: String) -> Result<(), FfiError> {
+        self.entries.lock().unwrap().remove(&account);
+        Ok(())
+    }
 }
 
 /// The sample workspace in a new temporary folder, opened on its welcome

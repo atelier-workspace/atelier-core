@@ -1058,7 +1058,7 @@ pub(crate) fn lock_folder(folder: &Path) -> Result<File, StoreError> {
 }
 
 /// The keys file, `None` if the folder has none.
-fn read_keys_file(keys_path: &Path) -> Result<Option<KeysFile>, StoreError> {
+pub(super) fn read_keys_file(keys_path: &Path) -> Result<Option<KeysFile>, StoreError> {
     match std::fs::read(keys_path) {
         Ok(bytes) => KeysFile::decode(&bytes).map(Some).map_err(StoreError::Key),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1068,7 +1068,7 @@ fn read_keys_file(keys_path: &Path) -> Result<Option<KeysFile>, StoreError> {
 
 /// Whether the folder holds a database with something in it. An empty file
 /// (created, never written) is removed and counts as none.
-fn has_database(database_path: &Path) -> Result<bool, StoreError> {
+pub(super) fn has_database(database_path: &Path) -> Result<bool, StoreError> {
     match std::fs::metadata(database_path) {
         Ok(metadata) if metadata.len() > 0 => Ok(true),
         Ok(_) => {

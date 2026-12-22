@@ -62,6 +62,10 @@ pub trait KeyVault {
         Ok(secret)
     }
 
+    /// Forgets everything kept for a workspace: its key, this device's peer
+    /// id and its sync secret. Nothing kept is not a failure.
+    fn forget(&mut self, workspace_id: WorkspaceId) -> Result<(), KeyError>;
+
     /// This device's peer id for a workspace: the one kept, or a new one
     /// drawn and kept the first time.
     fn device_peer_id(&mut self, workspace_id: WorkspaceId) -> Result<DevicePeerId, KeyError> {
@@ -111,6 +115,20 @@ fn sync_secret_entry(workspace_id: WorkspaceId) -> Result<keyring::Entry, KeyErr
 }
 
 impl KeyVault for SystemKeyVault {
+    fn forget(&mut self, workspace_id: WorkspaceId) -> Result<(), KeyError> {
+        for entry in [
+            keychain_entry(workspace_id)?,
+            peer_id_entry(workspace_id)?,
+            sync_secret_entry(workspace_id)?,
+        ] {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(error) => return Err(KeyError::Vault(error.to_string())),
+            }
+        }
+        Ok(())
+    }
+
     fn load_sync_secret(
         &self,
         workspace_id: WorkspaceId,
@@ -174,6 +192,13 @@ pub struct MemoryKeyVault {
 }
 
 impl KeyVault for MemoryKeyVault {
+    fn forget(&mut self, workspace_id: WorkspaceId) -> Result<(), KeyError> {
+        self.keys.remove(&workspace_id);
+        self.peer_ids.remove(&workspace_id);
+        self.sync_secrets.remove(&workspace_id);
+        Ok(())
+    }
+
     fn load_sync_secret(
         &self,
         workspace_id: WorkspaceId,
@@ -253,6 +278,22 @@ impl InsecureFileKeyVault {
 }
 
 impl KeyVault for InsecureFileKeyVault {
+    fn forget(&mut self, workspace_id: WorkspaceId) -> Result<(), KeyError> {
+        for path in [
+            self.key_path(workspace_id),
+            self.peer_id_path(workspace_id),
+            self.sync_secret_path(workspace_id),
+        ] {
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(KeyError::Vault(error.to_string()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn load_sync_secret(
         &self,
         workspace_id: WorkspaceId,
