@@ -8,6 +8,7 @@
 //!
 //! - `element`: everything placed on it ([`WhiteboardElement`]);
 //! - `connector`: arrows, and the path they take;
+//! - `holding`: what holds the ends of the arrows (ADR 0095);
 //! - `outline`: the lines shapes and arrowheads are drawn with;
 //! - `strokes`: what is drawn by hand, kept in tiles;
 //! - `editing`: moving, resizing, ordering, copying, scenes;
@@ -21,6 +22,7 @@ mod connector;
 mod editing;
 mod element;
 mod geometry;
+mod holding;
 mod outline;
 mod picking;
 mod recognise;
@@ -44,6 +46,7 @@ pub use element::{
     WhiteboardElement,
 };
 pub use geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, GRID_STEP};
+pub use holding::{ConnectorTip, HeldTip};
 pub use outline::{ShapeOutline, arrowhead, path_middle};
 pub use picking::{INK_OVERHANG, INK_SHARE_ON_ELEMENT, polygon_contains};
 pub use recognise::recognise_shape;

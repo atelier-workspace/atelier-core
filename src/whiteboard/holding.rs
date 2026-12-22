@@ -1,0 +1,658 @@
+//! What holds the ends of the arrows (ADR 0095): which elements can, where
+//! on them, and changing what holds an end.
+
+use std::collections::{HashMap, HashSet};
+
+use super::Whiteboard;
+use super::connector::{Connector, ConnectorEnd, ElementSide, Holder, connector_path, placed_ends};
+use super::element::{ElementKind, WhiteboardElement};
+use super::geometry::{CanvasPoint, CanvasRect};
+use crate::ids::ElementId;
+
+/// One of the two ends of an arrow, wherever it lies (see [`ConnectorEnd`]
+/// for the place).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConnectorTip {
+    /// The end it starts from.
+    Start,
+    /// The end it goes to.
+    End,
+}
+
+/// An end of an arrow found at an anchor (see
+/// [`Whiteboard::connector_end_at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldTip {
+    /// The arrow.
+    pub connector: ElementId,
+    /// Which of its ends is held there.
+    pub tip: ConnectorTip,
+}
+
+/// The path of each arrow, by the arrow's id. An arrow whose holder is
+/// missing has none.
+pub(super) type ArrowPaths = HashMap<ElementId, Vec<CanvasPoint>>;
+
+/// Whether `element` can hold the end of an arrow: anything but a section,
+/// whose inside belongs to the board, and another arrow.
+pub(super) fn can_hold(element: &WhiteboardElement) -> bool {
+    !element.is_section() && element.connector().is_none()
+}
+
+/// What holds the arrows among `arrows`, by id, found in `elements`.
+fn holders_of<'board>(
+    arrows: impl IntoIterator<Item = &'board WhiteboardElement>,
+    elements: &[WhiteboardElement],
+) -> HashMap<ElementId, Holder> {
+    let mut missing: HashSet<ElementId> = arrows
+        .into_iter()
+        .filter_map(WhiteboardElement::connector)
+        .flat_map(|connector| [connector.start.element(), connector.end.element()])
+        .flatten()
+        .collect();
+    let mut holders = HashMap::with_capacity(missing.len());
+    if missing.is_empty() {
+        return holders;
+    }
+    for element in elements {
+        if missing.remove(&element.id) {
+            holders.insert(element.id, Holder::from(element));
+        }
+    }
+    holders
+}
+
+/// The paths of the arrows among `arrows`, held by some of `elements`.
+pub(super) fn paths_of_arrows<'board>(
+    arrows: impl IntoIterator<Item = &'board WhiteboardElement>,
+    elements: &[WhiteboardElement],
+) -> ArrowPaths {
+    let arrows: Vec<&WhiteboardElement> = arrows
+        .into_iter()
+        .filter(|element| element.connector().is_some())
+        .collect();
+    let holders = holders_of(arrows.iter().copied(), elements);
+    arrows
+        .into_iter()
+        .filter_map(|arrow| {
+            let path = connector_path(arrow.connector()?, |id| holders.get(&id).copied())?;
+            Some((arrow.id, path))
+        })
+        .collect()
+}
+
+impl Connector {
+    /// Its end `tip`.
+    fn end_mut(&mut self, tip: ConnectorTip) -> &mut ConnectorEnd {
+        match tip {
+            ConnectorTip::Start => &mut self.start,
+            ConnectorTip::End => &mut self.end,
+        }
+    }
+}
+
+impl Whiteboard {
+    /// The points the arrow `id` goes through, `None` if it isn't one. For
+    /// many arrows, [`connector_paths`](Self::connector_paths) looks for
+    /// what holds them once.
+    pub fn connector_path(&self, id: ElementId) -> Option<Vec<CanvasPoint>> {
+        self.paths_among([self.element(id)?]).remove(&id)
+    }
+
+    /// The points every arrow of the board goes through, by the arrow's id.
+    pub fn connector_paths(&self) -> HashMap<ElementId, Vec<CanvasPoint>> {
+        self.paths_among(&self.elements)
+    }
+
+    /// The paths of the arrows among `arrows`, elements of this board.
+    pub(super) fn paths_among<'board>(
+        &'board self,
+        arrows: impl IntoIterator<Item = &'board WhiteboardElement>,
+    ) -> ArrowPaths {
+        paths_of_arrows(arrows, &self.elements)
+    }
+
+    /// Whether `id` can hold the end of an arrow: an element of the board
+    /// that is neither a section nor an arrow.
+    pub fn can_hold_arrow(&self, id: ElementId) -> bool {
+        self.element(id).is_some_and(can_hold)
+    }
+
+    /// Where an arrow holds on `side` of an element
+    /// ([`WhiteboardElement::anchor`]). `None` for what holds no arrow.
+    pub fn anchor_of(&self, id: ElementId, side: ElementSide) -> Option<CanvasPoint> {
+        let holder = self.element(id).filter(|element| can_hold(element))?;
+        Some(holder.anchor(side))
+    }
+
+    /// Moves the end `tip` of the arrow `connector` to `target`: another
+    /// element, another side of the one holding it, or a free
+    /// point. The arrow stays the same one: its id, its other end, label,
+    /// colour, route, arrowheads, layer and scenes don't change.
+    ///
+    /// Returns whether the end is now at `target`. Nothing changes, and it
+    /// is `false`, if `connector` is no arrow of the board, if `target` is
+    /// held by what [can't hold an arrow](Self::can_hold_arrow), or if it
+    /// is no point of the canvas.
+    ///
+    /// ```
+    /// use atelier_core::{
+    ///     CanvasPoint, CanvasRect, Connector, ConnectorEnd, ConnectorRoute, ConnectorTip,
+    ///     ElementKind, SHAPE_SIZE, Shape, ShapeForm, Whiteboard, WhiteboardElement,
+    /// };
+    ///
+    /// let mut board = Whiteboard::new("Plan");
+    /// let [first, second, third] = [0.0, 300.0, 600.0].map(|x| {
+    ///     let shape = ElementKind::Shape(Shape::new(ShapeForm::Rectangle));
+    ///     let frame = CanvasRect::new(CanvasPoint::new(x, 0.0), SHAPE_SIZE);
+    ///     board.add_element(WhiteboardElement::new(shape, frame))
+    /// });
+    /// let held = |element| ConnectorEnd::Attached { element, side: None };
+    /// let arrow = Connector::new(held(first), held(second), ConnectorRoute::Curved, true);
+    /// let arrow = board.add_element(WhiteboardElement::new(
+    ///     ElementKind::Connector(arrow),
+    ///     CanvasRect::default(),
+    /// ));
+    ///
+    /// assert!(board.rebind_connector_end(arrow, ConnectorTip::End, held(third)));
+    /// let moved = board.element(arrow).unwrap().connector().unwrap();
+    /// assert_eq!((moved.start, moved.end), (held(first), held(third)));
+    /// ```
+    pub fn rebind_connector_end(
+        &mut self,
+        connector: ElementId,
+        tip: ConnectorTip,
+        target: ConnectorEnd,
+    ) -> bool {
+        if !self.can_be_end(target) {
+            return false;
+        }
+        self.change_element(connector, |element| {
+            let ElementKind::Connector(connector) = &mut element.kind else {
+                return false;
+            };
+            *connector.end_mut(tip) = target;
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Puts `connector` on the board: what pulling a new arrow does. Returns
+    /// the id of the arrow that now joins its two holders.
+    ///
+    /// Two holders are joined by one arrow. If one already joins them,
+    /// either way round, no second arrow is added: its ends move to the
+    /// sides `connector` holds, and it stays the same one, with its
+    /// direction, label, colour, route, layer and scenes. When several join
+    /// them already (rebinding, a merge or an older board can leave some),
+    /// the one in front moves.
+    ///
+    /// `None`, with nothing changed, if an end is held by what [can't hold
+    /// an arrow](Self::can_hold_arrow) or is no point of the canvas.
+    pub fn add_connector(&mut self, connector: Connector) -> Option<ElementId> {
+        let (start, end) = (connector.start, connector.end);
+        if !self.can_be_end(start) || !self.can_be_end(end) {
+            return None;
+        }
+        if let (Some(from), Some(to)) = (start.element(), end.element())
+            && let Some(joining) = self.connector_joining(from, to)
+        {
+            self.change_element(joining, |element| {
+                let ElementKind::Connector(existing) = &mut element.kind else {
+                    return;
+                };
+                let same_way = existing.start.element() == Some(from);
+                (existing.start, existing.end) = if same_way { (start, end) } else { (end, start) };
+            });
+            return Some(joining);
+        }
+        Some(self.add_element(WhiteboardElement::new(
+            ElementKind::Connector(connector),
+            CanvasRect::default(),
+        )))
+    }
+
+    /// The arrow whose ends are held by `one` and `other`, either way
+    /// round; the one in front when there are several.
+    fn connector_joining(&self, one: ElementId, other: ElementId) -> Option<ElementId> {
+        self.elements
+            .iter()
+            .filter(|element| {
+                element.connector().is_some_and(|connector| {
+                    let ends = (connector.start.element(), connector.end.element());
+                    ends == (Some(one), Some(other)) || ends == (Some(other), Some(one))
+                })
+            })
+            .max_by_key(|arrow| (arrow.layer, arrow.id))
+            .map(|arrow| arrow.id)
+    }
+
+    /// Whether an arrow's end can be `end`.
+    fn can_be_end(&self, end: ConnectorEnd) -> bool {
+        match end {
+            ConnectorEnd::Free(point) => point.is_finite(),
+            ConnectorEnd::Attached { element, .. } => self.can_hold_arrow(element),
+        }
+    }
+
+    /// The end of an arrow held on `side` of the element
+    /// `holder`, `None` if there is none: what a pull from that anchor
+    /// takes hold of, to give to
+    /// [`rebind_connector_end`](Self::rebind_connector_end).
+    ///
+    /// An end that chose no side counts on the side it is drawn on now.
+    /// When several arrows share the anchor, it is the one in front of the
+    /// others (the highest layer, then the highest id, as they are drawn);
+    /// when both ends of that arrow are there, the one it goes to.
+    pub fn connector_end_at(&self, holder: ElementId, side: ElementSide) -> Option<HeldTip> {
+        let arrows = || {
+            self.elements.iter().filter(move |element| {
+                element
+                    .connector()
+                    .is_some_and(|connector| connector.is_attached_to(holder))
+            })
+        };
+        let holders = holders_of(arrows(), &self.elements);
+        arrows()
+            .filter_map(|arrow| {
+                let connector = arrow.connector()?;
+                let (start, end) = placed_ends(connector, |id| holders.get(&id).copied())?;
+                let is_there = |held: ConnectorEnd, drawn_on: ElementSide| {
+                    held.element() == Some(holder) && drawn_on == side
+                };
+                let tip = if is_there(connector.end, end.side) {
+                    ConnectorTip::End
+                } else if is_there(connector.start, start.side) {
+                    ConnectorTip::Start
+                } else {
+                    return None;
+                };
+                Some((arrow.layer, arrow.id, tip))
+            })
+            .max_by_key(|(layer, id, _)| (*layer, *id))
+            .map(|(_, connector, tip)| HeldTip { connector, tip })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::database::OptionColor;
+    use crate::whiteboard::strokes::tests::stroke_through;
+    use crate::whiteboard::{
+        CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, Connector, ConnectorRoute, ElementKind,
+        Shape, ShapeForm,
+    };
+
+    fn square(x: f32, y: f32) -> WhiteboardElement {
+        WhiteboardElement::new(
+            ElementKind::Shape(Shape::new(ShapeForm::Rectangle)),
+            CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(100.0, 100.0)),
+        )
+    }
+
+    fn section(x: f32, y: f32) -> WhiteboardElement {
+        WhiteboardElement::new(
+            ElementKind::Section {
+                title: "Ideas".to_string(),
+                color: OptionColor::Blue,
+            },
+            CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(300.0, 300.0)),
+        )
+    }
+
+    /// A stroke 3 units wide whose bounds are `x`, `y`, 100 by 100.
+    fn drawing(x: f32, y: f32) -> crate::whiteboard::Stroke {
+        stroke_through(&[(x + 1.5, y + 1.5), (x + 98.5, y + 98.5)])
+    }
+
+    fn on(element: ElementId, side: Option<ElementSide>) -> ConnectorEnd {
+        ConnectorEnd::Attached { element, side }
+    }
+
+    fn free(x: f32, y: f32) -> ConnectorEnd {
+        ConnectorEnd::Free(CanvasPoint::new(x, y))
+    }
+
+    fn join(board: &mut Whiteboard, start: ConnectorEnd, end: ConnectorEnd) -> ElementId {
+        board.add_element(WhiteboardElement::new(
+            ElementKind::Connector(Connector::new(start, end, ConnectorRoute::Straight, true)),
+            CanvasRect::default(),
+        ))
+    }
+
+    fn label(board: &mut Whiteboard, arrow: ElementId, text: &str) {
+        board.change_element(arrow, |element| element.set_text(text));
+    }
+
+    fn arrow(board: &Whiteboard, id: ElementId) -> &Connector {
+        board.element(id).unwrap().connector().unwrap()
+    }
+
+    /// Two squares, 300 units apart, joined by an arrow.
+    fn joined_squares() -> (Whiteboard, ElementId, ElementId, ElementId) {
+        let mut board = Whiteboard::new("Plan");
+        let left = board.add_element(square(0.0, 0.0));
+        let right = board.add_element(square(400.0, 0.0));
+        let joining = join(&mut board, on(left, None), on(right, None));
+        (board, left, right, joining)
+    }
+
+    // --- Rebinding ------------------------------------------------------------
+
+    #[test]
+    fn rebinding_an_end_changes_that_end_and_nothing_else() {
+        let (mut board, left, right, joining) = joined_squares();
+        let third = board.add_element(square(400.0, 400.0));
+        label(&mut board, joining, "then");
+        board.set_color(&[joining], OptionColor::Red);
+        let mut expected = board.clone();
+
+        let target = on(third, Some(ElementSide::Top));
+        assert!(board.rebind_connector_end(joining, ConnectorTip::End, target));
+        expected.change_element(joining, |element| {
+            if let ElementKind::Connector(connector) = &mut element.kind {
+                connector.end = target;
+            }
+        });
+        assert_eq!(board, expected);
+
+        let target = on(right, Some(ElementSide::Left));
+        assert!(board.rebind_connector_end(joining, ConnectorTip::Start, target));
+        assert_eq!(arrow(&board, joining).start, target);
+        assert!(!arrow(&board, joining).is_attached_to(left));
+        assert_eq!(board.validate(), Ok(()));
+    }
+
+    #[test]
+    fn an_end_is_let_go_at_a_point() {
+        let (mut board, left, _, joining) = joined_squares();
+        assert!(board.rebind_connector_end(joining, ConnectorTip::End, free(50.0, 700.0)));
+        assert_eq!(arrow(&board, joining).end, free(50.0, 700.0));
+        assert_eq!(arrow(&board, joining).start.element(), Some(left));
+    }
+
+    #[test]
+    fn an_end_never_holds_on_what_is_missing_a_section_or_an_arrow() {
+        let (mut board, left, right, joining) = joined_squares();
+        let frame = board.add_element(section(0.0, 500.0));
+        let other = join(&mut board, on(left, None), on(right, None));
+        let before = board.clone();
+        for target in [
+            on(ElementId::new(), None),
+            on(frame, Some(ElementSide::Top)),
+            on(other, None),
+            on(joining, None),
+            free(f32::NAN, 0.0),
+        ] {
+            assert!(!board.rebind_connector_end(joining, ConnectorTip::Start, target));
+        }
+        // Only an arrow has ends.
+        assert!(!board.rebind_connector_end(left, ConnectorTip::Start, on(right, None)));
+        assert!(!board.rebind_connector_end(ElementId::new(), ConnectorTip::End, on(right, None)));
+        assert_eq!(board, before);
+    }
+
+    #[test]
+    fn the_end_at_an_anchor_is_found_on_its_side_chosen_or_worked_out() {
+        let (mut board, left, right, joining) = joined_squares();
+        let at = |board: &Whiteboard, holder, side| {
+            board
+                .connector_end_at(holder, side)
+                .map(|held| (held.connector, held.tip))
+        };
+        // No side was chosen: the ones facing each other.
+        assert_eq!(
+            at(&board, left, ElementSide::Right),
+            Some((joining, ConnectorTip::Start))
+        );
+        assert_eq!(
+            at(&board, right, ElementSide::Left),
+            Some((joining, ConnectorTip::End))
+        );
+        assert_eq!(at(&board, left, ElementSide::Top), None);
+        assert_eq!(at(&board, joining, ElementSide::Top), None);
+        // The side worked out follows the elements.
+        board.move_by(&[right], CanvasOffset::new(-400.0, 400.0));
+        assert_eq!(at(&board, left, ElementSide::Right), None);
+        assert_eq!(
+            at(&board, left, ElementSide::Bottom),
+            Some((joining, ConnectorTip::Start))
+        );
+        board.rebind_connector_end(
+            joining,
+            ConnectorTip::Start,
+            on(left, Some(ElementSide::Top)),
+        );
+        assert_eq!(
+            at(&board, left, ElementSide::Top),
+            Some((joining, ConnectorTip::Start))
+        );
+    }
+
+    #[test]
+    fn the_frontmost_of_the_arrows_sharing_an_anchor_is_found() {
+        let (mut board, left, right, first) = joined_squares();
+        let second = join(
+            &mut board,
+            on(right, None),
+            on(left, Some(ElementSide::Right)),
+        );
+        let found = |board: &Whiteboard| board.connector_end_at(left, ElementSide::Right);
+        assert_eq!(
+            found(&board),
+            Some(HeldTip {
+                connector: second,
+                tip: ConnectorTip::End
+            })
+        );
+        board.reorder(&[first], crate::whiteboard::LayerMove::ToFront);
+        assert_eq!(found(&board).unwrap().connector, first);
+        // Both ends of one arrow there: the one it goes to.
+        let around = join(
+            &mut board,
+            on(left, Some(ElementSide::Right)),
+            on(left, Some(ElementSide::Right)),
+        );
+        assert_eq!(
+            found(&board),
+            Some(HeldTip {
+                connector: around,
+                tip: ConnectorTip::End
+            })
+        );
+    }
+
+    // --- Pulling a new arrow --------------------------------------------------
+
+    fn pulled(start: ConnectorEnd, end: ConnectorEnd) -> Connector {
+        Connector::new(start, end, ConnectorRoute::Curved, true)
+    }
+
+    #[test]
+    fn a_new_arrow_between_joined_elements_moves_the_one_they_have() {
+        let (mut board, left, right, joining) = joined_squares();
+        label(&mut board, joining, "then");
+        board.set_color(&[joining], OptionColor::Red);
+        let top = on(left, Some(ElementSide::Top));
+        let bottom = on(right, Some(ElementSide::Bottom));
+        // Pulled the way the arrow goes, then the other way round: the same
+        // arrow, which keeps its direction.
+        for new in [pulled(top, bottom), pulled(bottom, top)] {
+            let mut board = board.clone();
+            let mut expected = board.clone();
+            expected.change_element(joining, |element| {
+                if let ElementKind::Connector(connector) = &mut element.kind {
+                    (connector.start, connector.end) = (top, bottom);
+                }
+            });
+            assert_eq!(board.add_connector(new), Some(joining));
+            assert_eq!(board, expected);
+        }
+    }
+
+    #[test]
+    fn a_new_arrow_moves_the_frontmost_of_those_already_there() {
+        let (mut board, left, right, first) = joined_squares();
+        let second = join(&mut board, on(right, None), on(left, None));
+        let new = pulled(on(left, None), on(right, Some(ElementSide::Top)));
+        assert_eq!(board.add_connector(new.clone()), Some(second));
+        assert_eq!(
+            arrow(&board, second).start,
+            on(right, Some(ElementSide::Top))
+        );
+        board.reorder(&[first], crate::whiteboard::LayerMove::ToFront);
+        assert_eq!(board.add_connector(new), Some(first));
+        assert_eq!(board.elements.len(), 4);
+    }
+
+    #[test]
+    fn a_new_arrow_is_added_where_none_joins_the_two() {
+        let (mut board, left, right, joining) = joined_squares();
+        let third = board.add_element(square(400.0, 400.0));
+        let new = pulled(on(left, None), on(third, None));
+        let to_third = board.add_connector(new.clone()).unwrap();
+        assert_ne!(to_third, joining);
+        assert_eq!(arrow(&board, to_third), &new);
+        let back = pulled(on(third, None), on(left, Some(ElementSide::Top)));
+        assert_eq!(board.add_connector(back), Some(to_third));
+        // Free ends join nothing, and an arrow around one element is not
+        // one that leaves it.
+        let loose = pulled(on(left, None), free(0.0, 900.0));
+        let around = pulled(on(left, None), on(left, Some(ElementSide::Top)));
+        for new in [loose.clone(), loose, around] {
+            let count = board.elements.len();
+            board.add_connector(new).unwrap();
+            assert_eq!(board.elements.len(), count + 1);
+        }
+        assert_eq!(arrow(&board, joining).end, on(right, None));
+        assert_eq!(board.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_new_arrow_holds_on_nothing_that_cannot_hold_it() {
+        let (mut board, left, _, joining) = joined_squares();
+        let frame = board.add_element(section(0.0, 500.0));
+        let before = board.clone();
+        for end in [
+            on(ElementId::new(), None),
+            on(frame, None),
+            on(joining, None),
+            free(f32::NAN, 0.0),
+        ] {
+            assert_eq!(board.add_connector(pulled(on(left, None), end)), None);
+            assert_eq!(board.add_connector(pulled(end, on(left, None))), None);
+        }
+        assert_eq!(board, before);
+    }
+
+    // --- Whatever is done -----------------------------------------------------
+
+    /// One change, picking among what the board has.
+    #[derive(Clone, Debug)]
+    enum Change {
+        Join(prop::sample::Index, prop::sample::Index, Option<u8>, bool),
+        Rebind(prop::sample::Index, prop::sample::Index, bool, Option<u8>),
+        Remove(Vec<prop::sample::Index>),
+    }
+
+    fn any_change() -> impl Strategy<Value = Change> {
+        let index = any::<prop::sample::Index>;
+        let side = || proptest::option::of(0u8..4);
+        prop_oneof![
+            4 => (index(), index(), side(), any::<bool>())
+                .prop_map(|(from, to, side, labelled)| Change::Join(from, to, side, labelled)),
+            3 => (index(), index(), any::<bool>(), side())
+                .prop_map(|(arrow, to, at_start, side)| Change::Rebind(arrow, to, at_start, side)),
+            2 => proptest::collection::vec(index(), 1..3).prop_map(Change::Remove),
+        ]
+    }
+
+    fn side_of(number: Option<u8>) -> Option<ElementSide> {
+        number.map(|number| ElementSide::ALL[usize::from(number)])
+    }
+
+    proptest! {
+        #[test]
+        fn no_arrow_dangles_and_a_rebound_end_keeps_one_arrow(
+            changes in proptest::collection::vec(any_change(), 1..25),
+        ) {
+            let mut board = Whiteboard::new("Plan");
+            for number in 0..4 {
+                board.add_element(square(number as f32 * 200.0, 0.0));
+                board.add_stroke(drawing(number as f32 * 200.0, 300.0));
+            }
+            board.add_element(section(0.0, 600.0));
+            for change in changes {
+                let all: Vec<ElementId> =
+                    board.drawing_order().iter().map(|drawn| drawn.id()).collect();
+                let arrows: Vec<ElementId> = board
+                    .elements
+                    .iter()
+                    .filter(|element| element.connector().is_some())
+                    .map(|element| element.id)
+                    .collect();
+                match change {
+                    Change::Join(from, to, side, labelled) if !all.is_empty() => {
+                        let (from, to) = (*from.get(&all), *to.get(&all));
+                        let joins = |element: &WhiteboardElement| {
+                            element.connector().is_some_and(|arrow| {
+                                let ends = (arrow.start.element(), arrow.end.element());
+                                ends == (Some(from), Some(to)) || ends == (Some(to), Some(from))
+                            })
+                        };
+                        let before = board.clone();
+                        let was_joined = before.elements.iter().any(joins);
+                        let new = pulled(on(from, side_of(side)), on(to, None));
+                        let made = board.add_connector(new);
+                        prop_assert_eq!(
+                            made.is_some(),
+                            before.can_hold_arrow(from) && before.can_hold_arrow(to)
+                        );
+                        let added = usize::from(made.is_some() && !was_joined);
+                        prop_assert_eq!(board.elements.len(), before.elements.len() + added);
+                        if let Some(made) = made {
+                            prop_assert!(joins(board.element(made).unwrap()));
+                            if labelled {
+                                label(&mut board, made, "then");
+                            }
+                        }
+                    }
+                    Change::Rebind(moved, to, at_start, side) if !arrows.is_empty() => {
+                        let (moved, to) = (*moved.get(&arrows), *to.get(&all));
+                        let tip = if at_start { ConnectorTip::Start } else { ConnectorTip::End };
+                        let target = on(to, side_of(side));
+                        let before = board.clone();
+                        let rebound = board.rebind_connector_end(moved, tip, target);
+                        prop_assert_eq!(rebound, before.can_hold_arrow(to));
+                        let count = board.elements.len();
+                        prop_assert_eq!(count, before.elements.len());
+                        for (after, before) in board.elements.iter().zip(&before.elements) {
+                            prop_assert!(after == before || (rebound && after.id == moved));
+                        }
+                        let (now, then) = (arrow(&board, moved), arrow(&before, moved));
+                        let (still, still_then) = match tip {
+                            ConnectorTip::Start => (now.end, then.end),
+                            ConnectorTip::End => (now.start, then.start),
+                        };
+                        prop_assert_eq!(still, still_then);
+                        prop_assert_eq!(&now.label, &then.label);
+                    }
+                    Change::Remove(picked) if !all.is_empty() => {
+                        let picked: Vec<ElementId> =
+                            picked.iter().map(|index| *index.get(&all)).collect();
+                        board.remove(&picked);
+                    }
+                    _ => {}
+                }
+                prop_assert_eq!(board.validate(), Ok(()));
+                for element in &board.elements {
+                    let has_path = board.connector_path(element.id).is_some();
+                    prop_assert_eq!(has_path, element.connector().is_some());
+                }
+            }
+        }
+    }
+}

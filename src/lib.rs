@@ -138,17 +138,17 @@ pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_st
 pub use text_table::{MAX_TABLE_SIDE, NEW_TABLE_SIZE, TextTable};
 pub use whiteboard::{
     ArrowRecord, BoardClip, BoardText, BoardTextSize, BrushPoint, CARD_SPACING, CanvasOffset,
-    CanvasPoint, CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute,
+    CanvasPoint, CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute, ConnectorTip,
     DATABASE_PREVIEW_SIZE, DOCUMENT_CARD_SIZE, DOCUMENT_PREVIEW_SIZE, DocumentCard,
     DocumentConnection, DocumentDisplay, Drawn, ElementKind, ElementRecord, ElementRecordKind,
-    ElementSide, EngineState, FILE_CARD_SIZE, FULL_PRESSURE_FORCE, GRID_STEP, INK_OVERHANG,
-    INK_SHARE_ON_ELEMENT, INKING_ENGINE_EDGE, LayerMove, MIN_ELEMENT_SIZE, MaskStep, NearbyAnchor,
-    PILL_SIZE, PenTilt, RefinedStroke, ResizeHandle, SECTION_SIZE, SECTION_TITLE_HEIGHT,
-    SHAPE_SIZE, STICKY_NOTE_SIZE, Scene, SceneName, Shape, ShapeForm, ShapeOutline, Stroke,
-    StrokeColor, StrokeKind, StrokePoint, StrokeTool, StrokeTransform, Strokes, TABLE_CELL_SIZE,
-    TEXT_SIZE, TILE_SIZE, Tile, TileId, UNITS_PER_CANVAS_UNIT, Whiteboard, WhiteboardElement,
-    WhiteboardError, arrowhead, classify_stroke, path_middle, polygon_contains, recognise_shape,
-    refine_stroke,
+    ElementSide, EngineState, FILE_CARD_SIZE, FULL_PRESSURE_FORCE, GRID_STEP, HeldTip,
+    INK_OVERHANG, INK_SHARE_ON_ELEMENT, INKING_ENGINE_EDGE, LayerMove, MIN_ELEMENT_SIZE, MaskStep,
+    NearbyAnchor, PILL_SIZE, PenTilt, RefinedStroke, ResizeHandle, SECTION_SIZE,
+    SECTION_TITLE_HEIGHT, SHAPE_SIZE, STICKY_NOTE_SIZE, Scene, SceneName, Shape, ShapeForm,
+    ShapeOutline, Stroke, StrokeColor, StrokeKind, StrokePoint, StrokeTool, StrokeTransform,
+    Strokes, TABLE_CELL_SIZE, TEXT_SIZE, TILE_SIZE, Tile, TileId, UNITS_PER_CANVAS_UNIT,
+    Whiteboard, WhiteboardElement, WhiteboardError, arrowhead, classify_stroke, path_middle,
+    polygon_contains, recognise_shape, refine_stroke,
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, CopyDifference, DataSourceState, DocumentInfo,
