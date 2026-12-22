@@ -36,7 +36,7 @@ pub struct SyncConfig {
     pub device_secret: DeviceSyncSecret,
     /// Whether to announce this device and find the others on the local
     /// network (mDNS). Off, the app does both itself, where only the
-    /// system may use mDNS (the iPad, ADR 0097): it announces
+    /// system may use mDNS (the iPad, ADR 0098): it announces
     /// [`SyncService::announcement`] and gives the devices it finds to
     /// [`SyncService::found`].
     pub local_network: bool,

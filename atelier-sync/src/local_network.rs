@@ -1,4 +1,4 @@
-//! This device on the local network, by mDNS (ADR 0097): announced under
+//! This device on the local network, by mDNS (ADR 0098): announced under
 //! its id, and told of the others.
 //!
 //! The announcement is a whole DNS-SD service, so the iPad's own Bonjour
