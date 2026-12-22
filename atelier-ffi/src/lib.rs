@@ -33,6 +33,7 @@ uniffi::setup_scaffolding!();
 mod core_thread;
 pub mod error;
 pub mod records;
+mod refine;
 pub mod sample;
 pub mod shapes;
 pub mod stroke_bytes;
@@ -44,6 +45,7 @@ pub use records::{
     BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport, DocumentTag, ElementTag,
     MoveCarry, MoveReport, NewElement, NewElementKind, SceneInfo, Side, TreeEntry, UndoState,
 };
+pub use refine::{RefinedDrawing, RefinedKind, WaveMeasures, refine_stroke, wave_line};
 pub use shapes::{FormOutline, RecognisedShape, form_outline, recognise_shape};
 pub use vault::SecretStore;
 pub use workspace::AtelierWorkspace;

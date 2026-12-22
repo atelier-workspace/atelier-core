@@ -77,7 +77,7 @@ pub fn form_outline(form: u8, x: f32, y: f32, width: f32, height: f32) -> FormOu
 }
 
 /// `points` as x, y pairs.
-fn point_values(points: &[CanvasPoint]) -> Vec<f32> {
+pub(crate) fn point_values(points: &[CanvasPoint]) -> Vec<f32> {
     points.iter().flat_map(|point| [point.x, point.y]).collect()
 }
 
