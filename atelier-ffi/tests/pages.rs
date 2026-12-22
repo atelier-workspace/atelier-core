@@ -1,9 +1,12 @@
 //! Pages read through the FFI layer as the iPad app reads them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use atelier_ffi::{AtelierWorkspace, DocumentTag, FfiError, SecretStore};
+use atelier_ffi::{
+    AtelierWorkspace, BlockContent, DocumentIcon, DocumentTag, FfiError, PageFont, RunKind,
+    SecretStore, TextRun,
+};
 
 /// A key vault in memory, standing for the iOS Keychain.
 #[derive(Default)]
@@ -99,4 +102,111 @@ fn an_asset_that_is_not_there_reads_as_nothing() {
         None
     );
     assert!(workspace.asset("not an id".to_string()).is_err());
+}
+
+#[test]
+fn the_showcase_page_holds_every_block_and_text_style() {
+    let (_folder, workspace) = sample();
+    let page = workspace
+        .page(document(&workspace, "Page showcase"))
+        .unwrap();
+
+    assert_eq!(
+        page.icon,
+        Some(DocumentIcon::Emoji {
+            emoji: "🌿".to_string()
+        })
+    );
+    let found: HashSet<_> = page
+        .blocks
+        .iter()
+        .map(|block| std::mem::discriminant(&block.content))
+        .collect();
+    // Every variant of `BlockContent`.
+    assert_eq!(found.len(), 18);
+    for level in 1..=4 {
+        for folding in [false, true] {
+            assert!(
+                page.blocks.iter().any(|block| matches!(
+                    block.content,
+                    BlockContent::Heading { level: found, open }
+                        if found == level && open.is_some() == folding
+                )),
+                "heading {level}, folding: {folding}"
+            );
+        }
+    }
+    let runs: Vec<&TextRun> = page.blocks.iter().flat_map(|block| &block.runs).collect();
+    assert!(runs.iter().any(|run| run.bold));
+    assert!(runs.iter().any(|run| run.italic));
+    assert!(runs.iter().any(|run| run.underline));
+    assert!(runs.iter().any(|run| run.strikethrough));
+    assert!(runs.iter().any(|run| run.code));
+    assert!(runs.iter().any(|run| run.link.is_some()));
+    for kind in [
+        RunKind::Mention,
+        RunKind::Date,
+        RunKind::Equation,
+        RunKind::Scene,
+    ] {
+        assert!(runs.iter().any(|run| run.kind == kind), "{kind:?}");
+    }
+    for font in [PageFont::Serif, PageFont::Mono] {
+        assert!(page.blocks.iter().any(|block| block.font == font));
+    }
+}
+
+#[test]
+fn the_showcase_page_leads_to_documents_that_are_there() {
+    let (_folder, workspace) = sample();
+    let page = workspace
+        .page(document(&workspace, "Page showcase"))
+        .unwrap();
+    let targets: Vec<(&str, Option<&str>)> = page
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.content {
+            BlockContent::SubPage { target }
+            | BlockContent::DatabaseView { target }
+            | BlockContent::File { target }
+            | BlockContent::WhiteboardEmbed { target, .. } => {
+                assert!(target.available, "{}", target.title);
+                Some((target.title.as_str(), target.detail.as_deref()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            ("seed-list.txt", None),
+            ("Packing list", None),
+            ("Thoughts", Some("Table")),
+            ("Welcome board", Some("This week")),
+        ]
+    );
+}
+
+#[test]
+fn the_showcase_pictures_and_file_are_read_by_their_ids() {
+    let (_folder, workspace) = sample();
+    let page = workspace
+        .page(document(&workspace, "Page showcase"))
+        .unwrap();
+    let cover = page.cover.expect("the showcase has a cover");
+    let bytes = workspace.asset(cover.asset_id).unwrap().unwrap();
+    assert!(bytes.starts_with(b"\x89PNG"));
+    for block in &page.blocks {
+        match &block.content {
+            BlockContent::Image { asset_id, .. } => {
+                let asset_id = asset_id.clone().expect("the sample keeps a copy");
+                assert_eq!(workspace.asset(asset_id).unwrap(), Some(bytes.clone()));
+            }
+            BlockContent::File { target } => {
+                let file = workspace.asset(target.id.clone()).unwrap().unwrap();
+                assert_eq!(target.size, Some(file.len() as u64));
+            }
+            _ => {}
+        }
+    }
 }

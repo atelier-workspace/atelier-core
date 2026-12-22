@@ -41,6 +41,8 @@ pub mod page;
 pub mod records;
 mod refine;
 pub mod sample;
+mod sample_image;
+mod sample_page;
 pub mod shapes;
 pub mod stroke_bytes;
 pub mod sync;

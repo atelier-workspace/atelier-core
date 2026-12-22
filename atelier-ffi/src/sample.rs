@@ -1,7 +1,7 @@
 //! The sample workspace of the first iPad prototype (ADR 0093): a few
 //! whiteboards in a small tree, with shapes, sticky notes, texts, arrows,
-//! a section, a scene and ink, a page, and a "Thoughts" database of
-//! drafts. Made through the core's public API only, like everything the
+//! a section, a scene and ink, pages (one showing every block), and a
+//! "Thoughts" database of drafts. Made through the core's public API only, like everything the
 //! app does. Its words are the app's: British English.
 
 use atelier_core::{
@@ -10,6 +10,8 @@ use atelier_core::{
     Shape, ShapeForm, Stroke, StrokeColor, StrokePoint, StrokeTool, Whiteboard, WhiteboardElement,
     Workspace,
 };
+
+use crate::sample_page::{ShowcaseLinks, add_showcase};
 
 /// When the sample's strokes were drawn: 2026-12-19, in seconds since
 /// 2001-01-01 (the strokes' clock). Fixed, so the sample is the same every
@@ -36,6 +38,8 @@ pub struct SampleDocuments {
     pub thought_boards: Vec<DocumentId>,
     /// The page "Read me".
     pub read_me: DocumentId,
+    /// The page "Page showcase", a card of the welcome board.
+    pub showcase: DocumentId,
 }
 
 /// Fills an empty workspace with the sample content and saves it.
@@ -82,6 +86,14 @@ pub fn fill_sample_workspace(
         add_ink(board, &wave(0.0, 360.0, 600.0, 20.0), OptionColor::Default);
     });
     let (thoughts, thought_boards) = add_thoughts(workspace);
+    let showcase = add_showcase(
+        workspace,
+        &ShowcaseLinks {
+            welcome_board,
+            mentioned_page: notes,
+            database: thoughts,
+        },
+    );
     workspace.save_changes()?;
     Ok(SampleDocuments {
         welcome_board,
@@ -90,6 +102,7 @@ pub fn fill_sample_workspace(
         thoughts,
         thought_boards,
         read_me,
+        showcase,
     })
 }
 
@@ -426,5 +439,19 @@ mod tests {
                 sample.thoughts
             ]
         );
+    }
+
+    #[test]
+    fn the_showcase_page_is_a_valid_card_of_the_welcome_board() {
+        let mut workspace = Workspace::new();
+        let sample = fill_sample_workspace(&mut workspace).unwrap();
+
+        workspace
+            .open_page(sample.showcase)
+            .unwrap()
+            .validate()
+            .unwrap();
+        let welcome = workspace.open_whiteboard(sample.welcome_board).unwrap();
+        assert!(welcome.card_of(sample.showcase).is_some());
     }
 }
