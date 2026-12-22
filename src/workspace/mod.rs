@@ -109,10 +109,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::block::BlockKind;
-use crate::crypto::SyncKeys;
+use crate::crypto::{SyncKeys, WorkspaceKey};
 use crate::database::PagePropertiesValues;
 use crate::dates::TextDate;
-use crate::ids::{AssetId, DocumentId};
+use crate::ids::{AssetId, DocumentId, WorkspaceId};
 use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
 use crate::whiteboard::{DocumentConnection, SceneName, Strokes, Whiteboard};
 use history::UndoHistory;
@@ -560,6 +560,20 @@ impl Workspace {
             .store
             .backup_source()?
             .and_then(|source| source.key().map(SyncKeys::new)))
+    }
+
+    /// The workspace's id and key, to give to a device that pairs with this
+    /// one once its user allowed it: the key opens everything, so nothing
+    /// else should ask for it. `Ok(None)` for a workspace that doesn't sync.
+    ///
+    /// # Errors
+    ///
+    /// Like [`Workspace::sync_keys`].
+    pub fn key_to_give(&self) -> Result<Option<(WorkspaceId, WorkspaceKey)>, StoreError> {
+        Ok(self.store.backup_source()?.and_then(|source| {
+            let key = source.key()?.clone();
+            Some((source.workspace_id(), key))
+        }))
     }
 
     /// Writes every change since the last save to the store, in one

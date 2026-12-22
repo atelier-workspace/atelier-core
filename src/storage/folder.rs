@@ -153,7 +153,18 @@ impl NewWorkspace {
     /// [`StoreError::Database`] if the folder already holds a database
     /// (one saved before encryption): its pages would be mixed into the
     /// other device's.
-    pub fn join(mut self, phrase: &RecoveryPhrase) -> Result<JoiningWorkspace, StoreError> {
+    pub fn join(self, phrase: &RecoveryPhrase) -> Result<JoiningWorkspace, StoreError> {
+        let key = phrase.workspace_key().map_err(StoreError::Key)?;
+        self.join_with_key(key)
+    }
+
+    /// [`join`](Self::join) with the workspace's key itself, as pairing
+    /// gives it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] if the folder already holds a database.
+    pub fn join_with_key(mut self, key: WorkspaceKey) -> Result<JoiningWorkspace, StoreError> {
         if has_database(&self.folder.join(DATABASE_FILE_NAME))? {
             return Err(StoreError::Database(
                 "this folder already holds pages: a workspace can only be joined in an \
@@ -161,7 +172,6 @@ impl NewWorkspace {
                     .to_string(),
             ));
         }
-        let key = phrase.workspace_key().map_err(StoreError::Key)?;
         Ok(JoiningWorkspace {
             folder: self.folder.clone(),
             key,

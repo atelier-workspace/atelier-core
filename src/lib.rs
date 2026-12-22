@@ -83,10 +83,14 @@ pub use block::{
 };
 pub use caret::Caret;
 pub use clipboard::{decode_blocks, decode_board_clip, encode_blocks, encode_board_clip};
+/// Wipes a secret from memory when dropped: for the crates that carry one.
+pub use zeroize::Zeroizing;
+
 pub use crypto::{
     DeviceSyncSecret, InsecureFileKeyVault, KEY_LENGTH, KEYS_FORMAT_VERSION, KeyError, KeyVault,
-    KeysFile, MemoryKeyVault, NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PROOF_LENGTH,
-    RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SyncKeys, SystemKeyVault, WorkspaceKey,
+    KeysFile, MemoryKeyVault, NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PAIRING_CODE_DIGITS,
+    PROOF_LENGTH, PairingMessage, PairingNonce, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase,
+    SyncKeys, SystemKeyVault, WorkspaceKey, new_pairing_nonce, pairing_code, pairing_commitment,
 };
 pub use database::{
     BoardColumn, CardSize, ColumnWidth, Currency, DataSource, Database, DatabaseError, DateTarget,

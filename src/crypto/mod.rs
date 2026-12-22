@@ -23,6 +23,7 @@
 
 mod key;
 mod keys_file;
+mod pairing;
 mod phrase;
 mod sync_keys;
 mod vault;
@@ -31,6 +32,10 @@ use std::fmt;
 
 pub use key::{KEY_LENGTH, WorkspaceKey};
 pub use keys_file::{KEYS_FORMAT_VERSION, KeysFile};
+pub use pairing::{
+    PAIRING_CODE_DIGITS, PairingMessage, PairingNonce, new_pairing_nonce, pairing_code,
+    pairing_commitment,
+};
 pub use phrase::{RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase};
 pub use sync_keys::{
     DeviceSyncSecret, NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PROOF_LENGTH, SyncKeys,
