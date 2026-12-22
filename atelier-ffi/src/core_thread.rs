@@ -14,6 +14,7 @@ use std::thread;
 use atelier_core::{DocumentId, ElementId, Workspace};
 
 use crate::FfiError;
+use crate::sync::SyncRun;
 
 /// What the core thread holds.
 pub(crate) struct CoreState {
@@ -27,15 +28,37 @@ pub(crate) struct CoreState {
     /// The recovery phrase of a workspace made by this opening, to show
     /// the user once.
     pub(crate) new_phrase: Option<String>,
+    /// The sync with the workspace's other devices, while it is on.
+    pub(crate) sync: Option<SyncRun>,
 }
 
 /// A job for the core thread.
 type Job = Box<dyn FnOnce(&mut CoreState) + Send>;
 
+/// What the core thread is sent.
+enum Message {
+    Run(Job),
+    /// Nothing to run: something of the sync's waits to be read.
+    SyncEvents,
+    /// The app let the workspace go. The channel closing would not say so:
+    /// the sync service, which the thread owns, holds a [`Waker`].
+    Stop,
+}
+
+/// Tells the core thread that the sync service has something to say.
+#[derive(Clone)]
+pub(crate) struct Waker(mpsc::Sender<Message>);
+
+impl Waker {
+    /// Wakes the thread, if it still runs. Returns at once.
+    pub(crate) fn wake(&self) {
+        let _ = self.0.send(Message::SyncEvents);
+    }
+}
+
 /// The core thread, and the way to send it jobs.
 pub(crate) struct CoreThread {
-    /// Taken when the thread is stopped: the thread ends when it goes.
-    jobs: Option<mpsc::Sender<Job>>,
+    messages: mpsc::Sender<Message>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -46,16 +69,22 @@ impl CoreThread {
     pub(crate) fn start(
         open: impl FnOnce() -> Result<CoreState, FfiError> + Send + 'static,
     ) -> Result<Self, FfiError> {
-        let (jobs, job_receiver) = mpsc::channel::<Job>();
+        let (messages, received) = mpsc::channel::<Message>();
         let (opened_sender, opened_receiver) = mpsc::sync_channel(1);
         let handle = thread::Builder::new()
             .name("atelier-core".to_string())
             .spawn(move || match open() {
                 Ok(mut state) => {
                     let _ = opened_sender.send(Ok(()));
-                    // Runs until the sender goes (see `Drop`).
-                    for job in job_receiver {
-                        job(&mut state);
+                    for message in received {
+                        match message {
+                            Message::Run(job) => job(&mut state),
+                            Message::SyncEvents => {}
+                            Message::Stop => break,
+                        }
+                        // After a job too: it may have saved something the
+                        // other devices lack, or ended a drag.
+                        SyncRun::catch_up(&mut state);
                     }
                 }
                 Err(error) => {
@@ -69,7 +98,7 @@ impl CoreThread {
             .recv()
             .map_err(|_| FfiError::CoreThreadStopped)??;
         Ok(Self {
-            jobs: Some(jobs),
+            messages,
             handle: Some(handle),
         })
     }
@@ -81,16 +110,19 @@ impl CoreThread {
         job: impl FnOnce(&mut CoreState) -> R + Send + 'static,
     ) -> Result<R, FfiError> {
         let (answer_sender, answer_receiver) = mpsc::sync_channel(1);
-        self.jobs
-            .as_ref()
-            .ok_or(FfiError::CoreThreadStopped)?
-            .send(Box::new(move |state| {
+        self.messages
+            .send(Message::Run(Box::new(move |state| {
                 let _ = answer_sender.send(job(state));
-            }))
+            })))
             .map_err(|_| FfiError::CoreThreadStopped)?;
         answer_receiver
             .recv()
             .map_err(|_| FfiError::CoreThreadStopped)
+    }
+
+    /// What wakes this thread when the sync has something to say.
+    pub(crate) fn waker(&self) -> Waker {
+        Waker(self.messages.clone())
     }
 }
 
@@ -98,7 +130,7 @@ impl Drop for CoreThread {
     /// Ends the thread and waits for it, so the workspace is closed (its
     /// folder unlocked) when the last Swift reference goes.
     fn drop(&mut self) {
-        drop(self.jobs.take());
+        let _ = self.messages.send(Message::Stop);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

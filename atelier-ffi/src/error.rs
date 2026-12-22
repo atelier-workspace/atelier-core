@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use atelier_core::{KeyError, StoreError};
+
 /// Why a call into Atelier failed.
 #[derive(Debug, uniffi::Error)]
 pub enum FfiError {
@@ -13,8 +15,15 @@ pub enum FfiError {
         message: String,
     },
     /// The workspace exists but its key is not on this device: the
-    /// recovery phrase is needed (joining from it is not offered yet).
+    /// recovery phrase is needed
+    /// ([`AtelierWorkspace::unlock`](crate::AtelierWorkspace::unlock)).
     Locked,
+    /// The recovery phrase typed is not one (a word missing or misspelt), or
+    /// not this workspace's.
+    Phrase {
+        /// What is wrong with it.
+        message: String,
+    },
     /// The folder holds something this version doesn't open (an older or
     /// newer database, a missing database…).
     Unsupported {
@@ -35,6 +44,7 @@ impl fmt::Display for FfiError {
         match self {
             Self::Store { message } => write!(formatter, "store error: {message}"),
             Self::Locked => write!(formatter, "the workspace needs its recovery phrase"),
+            Self::Phrase { message } => write!(formatter, "recovery phrase: {message}"),
             Self::Unsupported { message } => write!(formatter, "unsupported: {message}"),
             Self::CoreThreadStopped => write!(formatter, "the core thread has stopped"),
             Self::Callback { message } => write!(formatter, "callback failed: {message}"),
@@ -44,10 +54,25 @@ impl fmt::Display for FfiError {
 
 impl std::error::Error for FfiError {}
 
-impl From<atelier_core::StoreError> for FfiError {
-    fn from(error: atelier_core::StoreError) -> Self {
-        Self::Store {
-            message: error.to_string(),
+impl From<KeyError> for FfiError {
+    fn from(error: KeyError) -> Self {
+        let message = error.to_string();
+        match error {
+            KeyError::InvalidPhrase(_) | KeyError::WrongPhrase => Self::Phrase { message },
+            _ => Self::Store { message },
+        }
+    }
+}
+
+impl From<StoreError> for FfiError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::Key(error @ (KeyError::InvalidPhrase(_) | KeyError::WrongPhrase)) => {
+                Self::from(error)
+            }
+            error => Self::Store {
+                message: error.to_string(),
+            },
         }
     }
 }

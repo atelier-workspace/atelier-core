@@ -19,6 +19,9 @@
 //!   own and every call is a job sent to that thread (`core_thread`).
 //! - [`SecretStore`]: the iOS Keychain, implemented in Swift and handed to
 //!   the core as its key vault ([`vault`]).
+//! - [`SyncListener`]: what Swift hears of the sync with the workspace's
+//!   other devices, and [`WorkspaceJoin`]: taking a workspace another
+//!   device holds, with its recovery phrase ([`sync`], [`join`]).
 //! - [`stroke_bytes`]: strokes cross the boundary as bytes in a versioned
 //!   layout, never as records; Swift turns them into PencilKit strokes,
 //!   each keeping its Atelier id as its `PKStroke.id`.
@@ -32,15 +35,18 @@ uniffi::setup_scaffolding!();
 
 mod core_thread;
 pub mod error;
+pub mod join;
 pub mod records;
 mod refine;
 pub mod sample;
 pub mod shapes;
 pub mod stroke_bytes;
+pub mod sync;
 pub mod vault;
 pub mod workspace;
 
 pub use error::FfiError;
+pub use join::{JoinListener, WorkspaceJoin, phrase_words};
 pub use records::{
     ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport,
     ConnectionPoint, DocumentTag, ElementTag, HeldArrow, MoveCarry, MoveReport, NewElement,
@@ -49,6 +55,9 @@ pub use records::{
 pub use refine::{RefinedDrawing, RefinedKind, WaveMeasures, refine_stroke, wave_line};
 pub use shapes::{
     DraggedFrame, FormOutline, RecognisedShape, drag_frame, form_outline, recognise_shape,
+};
+pub use sync::{
+    ReceivedDocuments, SyncAnnouncement, SyncDeviceInfo, SyncListener, SyncState, SyncStatus,
 };
 pub use vault::SecretStore;
 pub use workspace::AtelierWorkspace;

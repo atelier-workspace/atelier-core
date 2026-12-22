@@ -391,6 +391,7 @@ version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
  "atelier-core",
+ "atelier-sync",
  "tempfile",
  "uniffi",
  "uuid",

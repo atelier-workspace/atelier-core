@@ -19,9 +19,9 @@ use std::time::SystemTime;
 use atelier_core::{
     BackupFolder, BlockFont, BoardText, BoardTextSize, CanvasOffset, CanvasPoint, CanvasRect,
     CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DOCUMENT_CARD_SIZE, DocumentCard,
-    DocumentId, DocumentKind, ElementId, ElementKind, ElementSide, OpenedFolder, OptionColor,
-    PageCaret, Scene, SceneId, Shape, ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement,
-    Workspace, WorkspaceId, open_workspace_folder,
+    DocumentId, DocumentKind, ElementId, ElementKind, ElementSide, OpenedFolder, OpenedWorkspace,
+    OptionColor, PageCaret, PendingUpgrade, RecoveryPhrase, Scene, SceneId, Shape, ShapeForm,
+    TEXT_SIZE, Whiteboard, WhiteboardElement, Workspace, WorkspaceId, open_workspace_folder,
 };
 use uuid::Uuid;
 
@@ -41,7 +41,7 @@ use crate::vault::{ForeignKeyVault, SecretStore};
 /// thread has answered.
 #[derive(uniffi::Object)]
 pub struct AtelierWorkspace {
-    core: CoreThread,
+    pub(crate) core: CoreThread,
 }
 
 #[uniffi::export]
@@ -71,6 +71,24 @@ impl AtelierWorkspace {
         secrets: Arc<dyn SecretStore>,
     ) -> Result<Arc<Self>, FfiError> {
         Self::start(folder, secrets, true)
+    }
+
+    /// Opens the workspace in `folder` whose key `secrets` lost
+    /// ([`FfiError::Locked`]), with its recovery `phrase`, and keeps the key
+    /// again.
+    ///
+    /// Fails with [`FfiError::Phrase`] if it isn't this workspace's.
+    #[uniffi::constructor]
+    pub fn unlock(
+        folder: String,
+        phrase: String,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let phrase = RecoveryPhrase::parse(&phrase)?;
+        let core = CoreThread::start(move || {
+            open_folder(PathBuf::from(folder), secrets, false, Some(phrase))
+        })?;
+        Ok(Arc::new(Self { core }))
     }
 
     /// The recovery phrase of the workspace this opening made, its words
@@ -855,8 +873,9 @@ impl AtelierWorkspace {
         secrets: Arc<dyn SecretStore>,
         with_sample: bool,
     ) -> Result<Arc<Self>, FfiError> {
-        let core =
-            CoreThread::start(move || open_folder(PathBuf::from(folder), secrets, with_sample))?;
+        let core = CoreThread::start(move || {
+            open_folder(PathBuf::from(folder), secrets, with_sample, None)
+        })?;
         Ok(Arc::new(Self { core }))
     }
 
@@ -1006,11 +1025,13 @@ fn drawn_element(
         .ok_or_else(board_gone)
 }
 
-/// Opens (or makes) the workspace in `folder`, on the core thread.
+/// Opens (or makes) the workspace in `folder`, on the core thread; with
+/// its recovery `phrase` if its key is lost.
 fn open_folder(
     folder: PathBuf,
     secrets: Arc<dyn SecretStore>,
     with_sample: bool,
+    phrase: Option<RecoveryPhrase>,
 ) -> Result<CoreState, FfiError> {
     let mut vault = ForeignKeyVault::new(secrets);
     let (workspace, new_phrase) = match open_workspace_folder(&folder, &mut vault)? {
@@ -1023,34 +1044,60 @@ fn open_folder(
             }
             (workspace, Some(phrase))
         }
-        OpenedFolder::Locked(_) => return Err(FfiError::Locked),
+        OpenedFolder::Locked(mut locked) => {
+            let phrase = phrase.ok_or(FfiError::Locked)?;
+            match locked.unlock(&phrase, &mut vault)? {
+                OpenedWorkspace::Ready(workspace) => (*workspace, None),
+                OpenedWorkspace::NeedsUpgrade(pending) => (upgrade(&folder, pending)?, None),
+                OpenedWorkspace::Newer(_) => return Err(saved_by_a_newer_atelier()),
+            }
+        }
         OpenedFolder::DatabaseMissing(_) => {
             return Err(FfiError::Unsupported {
                 message: "the workspace's database is missing".to_string(),
             });
         }
-        OpenedFolder::NeedsUpgrade(pending) => {
-            // ADR 0037: backed up, upgraded in one transaction, then opened.
-            let backups = backups_of(&folder, pending.workspace_id());
-            let upgraded = pending
-                .upgrade(&backups, SystemTime::now())
-                .map_err(|failed| FfiError::Store {
-                    message: format!("the workspace could not be upgraded: {}", failed.error),
-                })?;
-            (upgraded.open()?, None)
-        }
-        OpenedFolder::Newer(_) => {
-            return Err(FfiError::Unsupported {
-                message: "the workspace was saved by a newer version of Atelier".to_string(),
-            });
-        }
+        OpenedFolder::NeedsUpgrade(pending) => (upgrade(&folder, pending)?, None),
+        OpenedFolder::Newer(_) => return Err(saved_by_a_newer_atelier()),
     };
-    Ok(CoreState {
+    Ok(opened_state(workspace, new_phrase, &mut vault))
+}
+
+/// What the core thread holds of a workspace just opened. The workspace
+/// writes its sync copies as this device from now on; if `vault` can't say
+/// which it is, as a device drawn for this opening, which is as safe (ADR
+/// 0083 §3).
+pub(crate) fn opened_state(
+    mut workspace: Workspace,
+    new_phrase: Option<String>,
+    vault: &mut ForeignKeyVault,
+) -> CoreState {
+    let _ = workspace.use_this_device_peer_id(vault);
+    CoreState {
         workspace,
         board_id: None,
         moving: None,
         new_phrase,
-    })
+        sync: None,
+    }
+}
+
+/// Upgrades a workspace saved by an older Atelier (ADR 0037): backed up,
+/// upgraded in one transaction, then opened.
+fn upgrade(folder: &Path, pending: PendingUpgrade) -> Result<Workspace, FfiError> {
+    let backups = backups_of(folder, pending.workspace_id());
+    let upgraded = pending
+        .upgrade(&backups, SystemTime::now())
+        .map_err(|failed| FfiError::Store {
+            message: format!("the workspace could not be upgraded: {}", failed.error),
+        })?;
+    Ok(upgraded.open()?)
+}
+
+fn saved_by_a_newer_atelier() -> FfiError {
+    FfiError::Unsupported {
+        message: "the workspace was saved by a newer version of Atelier".to_string(),
+    }
 }
 
 /// Where the backups of the workspace `workspace_id` in `folder` go:
