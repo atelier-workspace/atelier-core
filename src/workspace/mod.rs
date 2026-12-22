@@ -59,6 +59,7 @@ mod reminders;
 mod row_copies;
 mod search;
 mod settings;
+mod shown_names;
 mod store;
 mod sync_copies;
 mod sync_devices;
