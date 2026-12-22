@@ -425,9 +425,7 @@ impl IdRewrite<'_> {
             .filter_map(|element| element.document())
             .filter(|document| !self.new_documents.contains_key(document))
             .collect();
-        for card in left_out_cards {
-            board.remove_document_card(card);
-        }
+        board.remove_document_cards(&left_out_cards);
         for element in &mut board.elements {
             match &mut element.kind {
                 ElementKind::Document(card) | ElementKind::Link(card) => {

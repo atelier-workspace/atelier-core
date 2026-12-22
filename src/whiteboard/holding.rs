@@ -82,6 +82,36 @@ pub(super) fn paths_of_arrows<'board>(
 }
 
 impl Connector {
+    /// What becomes of an arrow when what holds its ends goes: `lost_start`
+    /// and `lost_end` are where each end was, `None` for an end that loses
+    /// nothing. Frees the lost ends there, and returns whether the arrow
+    /// stays:
+    ///
+    /// - one without a label goes: it only said that two things go
+    ///   together. A label of spaces shows nothing, and counts as none;
+    /// - one with a label stays, as somebody wrote it, unless both its ends
+    ///   are lost at once: nothing is left of what it was about.
+    ///
+    /// The only place this rule is written: the board follows it
+    /// ([`Whiteboard::remove`]), and so does a merge of two devices.
+    pub(crate) fn outlives_its_holders(
+        &mut self,
+        lost_start: Option<CanvasPoint>,
+        lost_end: Option<CanvasPoint>,
+    ) -> bool {
+        if let Some(place) = lost_start {
+            self.start = ConnectorEnd::Free(place);
+        }
+        if let Some(place) = lost_end {
+            self.end = ConnectorEnd::Free(place);
+        }
+        match (lost_start, lost_end) {
+            (None, None) => true,
+            (Some(_), Some(_)) => false,
+            _ => !self.label.trim().is_empty(),
+        }
+    }
+
     /// Its end `tip`.
     fn end_mut(&mut self, tip: ConnectorTip) -> &mut ConnectorEnd {
         match tip {
@@ -546,6 +576,83 @@ mod tests {
             assert_eq!(board.add_connector(pulled(end, on(left, None))), None);
         }
         assert_eq!(board, before);
+    }
+
+    // --- Losing a holder ------------------------------------------------------
+
+    #[test]
+    fn an_arrow_without_a_label_goes_with_either_of_its_elements() {
+        for blank in ["", "  \t"] {
+            for end in 0..2 {
+                let (mut board, left, right, joining) = joined_squares();
+                label(&mut board, joining, blank);
+                board.remove(&[[left, right][end]]);
+                assert!(board.element(joining).is_none(), "{blank:?}, end {end}");
+                assert_eq!(board.elements.len(), 1);
+                assert_eq!(board.validate(), Ok(()));
+            }
+        }
+        // One end free already: the same.
+        let mut board = Whiteboard::new("Plan");
+        let held = board.add_element(square(0.0, 0.0));
+        join(&mut board, on(held, None), free(300.0, 300.0));
+        board.remove(&[held]);
+        assert!(board.elements.is_empty());
+    }
+
+    #[test]
+    fn a_labelled_arrow_stays_with_its_end_where_it_was() {
+        let (mut board, left, right, joining) = joined_squares();
+        label(&mut board, joining, "then");
+        board.remove(&[right]);
+        assert_eq!(arrow(&board, joining).end, free(400.0, 50.0));
+        assert_eq!(arrow(&board, joining).start, on(left, None));
+        assert_eq!(arrow(&board, joining).label, "then");
+        assert_eq!(board.validate(), Ok(()));
+        // It is now a drawn arrow with one end free, whose label is still
+        // worth keeping.
+        board.remove(&[left]);
+        assert_eq!(arrow(&board, joining).start.element(), None);
+    }
+
+    #[test]
+    fn a_labelled_arrow_goes_when_both_its_elements_go_at_once() {
+        let (mut board, left, right, joining) = joined_squares();
+        label(&mut board, joining, "then");
+        board.remove(&[left, right]);
+        assert!(board.elements.is_empty());
+
+        // Chosen with its elements, or alone, it goes like the rest.
+        let (mut board, _, right, joining) = joined_squares();
+        label(&mut board, joining, "then");
+        board.remove(&[right, joining]);
+        assert!(board.element(joining).is_none());
+        assert_eq!(board.elements.len(), 1);
+    }
+
+    #[test]
+    fn an_arrow_that_goes_with_its_element_leaves_its_scenes() {
+        let (mut board, left, right, joining) = joined_squares();
+        board.create_scene(&[joining]);
+        let kept = board.create_scene(&[left, joining]).unwrap();
+        board.remove(&[right]);
+        assert_eq!(board.scenes.len(), 1);
+        assert_eq!(board.scene(kept).unwrap().elements, [left]);
+        assert_eq!(board.validate(), Ok(()));
+    }
+
+    #[test]
+    fn the_cards_of_several_documents_leave_at_once() {
+        let mut board = Whiteboard::new("Trip");
+        let [kyoto, osaka] = [(); 2].map(|()| crate::ids::DocumentId::new());
+        board.place_document_card(kyoto, CanvasPoint::default());
+        board.place_document_card(osaka, CanvasPoint::new(600.0, 0.0));
+        let cards: Vec<ElementId> = board.elements.iter().map(|card| card.id).collect();
+        let joining = join(&mut board, on(cards[0], None), on(cards[1], None));
+        label(&mut board, joining, "then");
+        assert!(board.remove_document_cards(&[kyoto, osaka]));
+        assert!(board.elements.is_empty());
+        assert!(!board.remove_document_cards(&[kyoto, osaka]));
     }
 
     // --- Whatever is done -----------------------------------------------------

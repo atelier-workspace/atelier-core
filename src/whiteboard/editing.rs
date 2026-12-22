@@ -533,8 +533,9 @@ impl Whiteboard {
     /// Takes out elements and strokes, sections without their contents, and
     /// tidies up what named them:
     ///
-    /// - an arrow held by one of them stays, its end where it was; an arrow
-    ///   that has lost both its elements goes;
+    /// - an arrow held by one of them goes too, unless it has a label: it
+    ///   then stays, its end free where it was. A labelled arrow that loses
+    ///   what held both its ends goes (ADR 0095);
     /// - scenes forget them, and a scene left empty goes.
     ///
     /// It knows nothing of the documents: the workspace moves them to the
@@ -561,20 +562,14 @@ impl Whiteboard {
             let ElementKind::Connector(connector) = &mut element.kind else {
                 continue;
             };
-            let was_held = connector.start.element().is_some() && connector.end.element().is_some();
-            for (end, place) in [
-                (&mut connector.start, path.first()),
-                (&mut connector.end, path.last()),
-            ] {
-                if let Some(place) = place
-                    && end.element().is_some_and(|held| removed.contains(&held))
-                {
-                    *end = ConnectorEnd::Free(*place);
-                }
-            }
-            let holds_nothing =
-                connector.start.element().is_none() && connector.end.element().is_none();
-            if was_held && holds_nothing {
+            let place_if_lost = |end: ConnectorEnd, place: Option<&CanvasPoint>| {
+                end.element()
+                    .filter(|holder| removed.contains(holder))
+                    .and(place.copied())
+            };
+            let lost_start = place_if_lost(connector.start, path.first());
+            let lost_end = place_if_lost(connector.end, path.last());
+            if !connector.outlives_its_holders(lost_start, lost_end) {
                 gone.insert(element.id);
             }
         }
@@ -793,8 +788,9 @@ impl Whiteboard {
     /// `shown_by` says which document a pasted card or link shows: a
     /// document has one place in the tree, so a pasted card shows a copy of
     /// its own. A card this board already has for that document gives way
-    /// to the pasted one. `None` leaves the card or link out, and the
-    /// arrows it held keep their place.
+    /// to the pasted one. `None` leaves the card or link out, with the
+    /// arrows it held unless they have a label (see
+    /// [`remove`](Self::remove)).
     pub fn paste(
         &mut self,
         clip: &BoardClip,
@@ -1090,27 +1086,6 @@ mod tests {
     }
 
     #[test]
-    fn an_arrow_keeps_its_place_when_an_element_goes_and_goes_with_both() {
-        let mut board = Whiteboard::new("Plan");
-        let left = add_square(&mut board, 0.0, 0.0);
-        let right = add_square(&mut board, 300.0, 0.0);
-        let arrow = add_arrow(&mut board, left, right);
-        board.remove(&[right]);
-        let connector = board.element(arrow).unwrap().connector().unwrap();
-        assert_eq!(
-            connector.end,
-            ConnectorEnd::Free(CanvasPoint::new(300.0, 50.0))
-        );
-        assert_eq!(board.validate(), Ok(()));
-
-        let other = add_square(&mut board, 600.0, 0.0);
-        let lost = add_arrow(&mut board, left, other);
-        board.remove(&[left, other]);
-        assert!(board.element(lost).is_none());
-        assert_eq!(board.validate(), Ok(()));
-    }
-
-    #[test]
     fn the_content_bounds_hold_elements_and_strokes_and_nothing_for_an_empty_board() {
         let mut board = Whiteboard::new("Plan");
         assert_eq!(board.content_bounds(), None);
@@ -1187,11 +1162,13 @@ mod tests {
         board.place_document_card(DocumentId::new(), CanvasPoint::default());
         let square = add_square(&mut board, 300.0, 0.0);
         let card = board.elements[0].id;
+        let labelled = add_arrow(&mut board, card, square);
+        board.change_element(labelled, |arrow| arrow.set_text("then"));
         add_arrow(&mut board, card, square);
         let clip = board.copy(&order(&board));
         let mut other = Whiteboard::new("Other");
         let pasted = other.paste(&clip, CanvasOffset::default(), |_| None);
-        assert_eq!(pasted.len(), 2, "the square and the arrow");
+        assert_eq!(pasted.len(), 2, "the square and the labelled arrow");
         assert_eq!(other.validate(), Ok(()));
     }
 

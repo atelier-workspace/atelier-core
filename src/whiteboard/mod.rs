@@ -402,14 +402,25 @@ impl Whiteboard {
     /// Takes out the card placing `document`, with what depends on it (see
     /// [`remove`](Self::remove)). Returns whether there was one.
     pub fn remove_document_card(&mut self, document: DocumentId) -> bool {
-        let Some(card) = self
-            .card_of(document)
-            .and_then(|index| self.elements.get(index))
-        else {
-            return false;
-        };
-        self.remove(&[card.id]);
-        true
+        self.remove_document_cards(&[document])
+    }
+
+    /// Takes out the cards placing `documents`, all at once: an arrow
+    /// between two of them loses both its ends together (see
+    /// [`remove`](Self::remove)). Returns whether there was one.
+    pub fn remove_document_cards(&mut self, documents: &[DocumentId]) -> bool {
+        let cards: Vec<ElementId> = self
+            .elements
+            .iter()
+            .filter(|element| {
+                element
+                    .document()
+                    .is_some_and(|document| documents.contains(&document))
+            })
+            .map(|card| card.id)
+            .collect();
+        self.remove(&cards);
+        !cards.is_empty()
     }
 
     /// Checks every rule of a whiteboard (see [`Whiteboard`]) and returns

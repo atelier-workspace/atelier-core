@@ -448,6 +448,49 @@ mod tests {
     }
 
     #[test]
+    fn an_arrow_without_a_label_goes_with_a_card_however_it_leaves_the_board() {
+        let unlabel = |workspace: &mut Workspace, board, arrow| {
+            workspace.edit_whiteboard(board, |board| {
+                board.change_element(arrow, |arrow| arrow.set_text(""));
+            });
+        };
+        type Leaving = fn(&mut Workspace, DocumentId, DocumentId, ElementId);
+        let leavings: [Leaving; 3] = [
+            |workspace, board, _, card| {
+                workspace.remove_from_whiteboard(board, &[card]);
+            },
+            |workspace, _, kyoto, _| {
+                workspace.move_to_trash(kyoto);
+            },
+            |workspace, board, kyoto, _| {
+                workspace.move_page(kyoto, PagePlace::Before(board));
+            },
+        ];
+        for leave in leavings {
+            for labelled in [false, true] {
+                let (mut workspace, board, [kyoto, _], arrow) = trip();
+                if !labelled {
+                    unlabel(&mut workspace, board, arrow);
+                }
+                let before = workspace.whiteboard(board).unwrap().clone();
+                let card = card_of(&workspace, board, kyoto);
+                workspace.start_undo_step(caret_in(board), EditKind::Other);
+                leave(&mut workspace, board, kyoto, card);
+                let left = workspace.whiteboard(board).unwrap();
+                assert!(left.card_of(kyoto).is_none());
+                assert_eq!(left.element(arrow).is_some(), labelled);
+                assert_eq!(workspace.validate(), Ok(()));
+
+                // One undo brings back the card and its arrow.
+                workspace.undo(caret_in(board));
+                assert_eq!(workspace.whiteboard(board), Some(&before));
+                assert_eq!(workspace.linked_pages(kyoto).len(), 1);
+                assert_eq!(workspace.validate(), Ok(()));
+            }
+        }
+    }
+
+    #[test]
     fn a_link_leaves_its_document_where_it_is_and_goes_with_it() {
         let mut workspace = Workspace::new();
         let board = workspace.create_whiteboard("Trip");

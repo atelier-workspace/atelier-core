@@ -6,15 +6,13 @@
 //! sub-documents in the sidebar. Strokes have no order: they are read back
 //! sorted (`Strokes::from_strokes`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use loro::LoroMap;
 
 use crate::ids::ElementId;
-use crate::whiteboard::{
-    ConnectorEnd, ElementKind, Stroke, Strokes, Whiteboard, WhiteboardElement,
-};
+use crate::whiteboard::{ElementKind, Stroke, Strokes, Whiteboard, WhiteboardElement};
 
 use super::shared::{
     CrdtError, SyncDocument, binary_value, decode_versioned, encode_versioned, loro_error,
@@ -127,9 +125,10 @@ impl WhiteboardCrdt {
     /// as the board does when the user takes elements out
     /// (`Whiteboard::remove`), without writing the repair:
     ///
-    /// - an arrow held by an element taken out on another device is freed
-    ///   at the centre of where that element last was; one that held two
-    ///   elements and lost both goes;
+    /// - an arrow held by an element taken out on another device goes, unless
+    ///   it has a label: its end is then freed at the centre of where its
+    ///   holder last was. One that lost what held both its ends goes
+    ///   (`Connector::outlives_its_holders`);
     /// - scenes forget what is gone, and a scene left empty goes;
     /// - a document placed twice (two devices placed the same one) keeps
     ///   its first card.
@@ -171,7 +170,7 @@ impl WhiteboardCrdt {
         }
         board.strokes = Strokes::from_strokes(strokes);
 
-        free_arrows_of_missing_elements(&mut board, &element_values)?;
+        settle_arrows_of_missing_holders(&mut board, &element_values)?;
         let present: HashSet<ElementId> = board
             .elements
             .iter()
@@ -237,53 +236,48 @@ fn write_strokes(
     Ok(())
 }
 
-/// Frees the arrow ends held by elements that are no longer on the board,
-/// at the centre of where each last was (its value stays in
-/// `element_values`); an arrow that held two elements and lost both goes.
-fn free_arrows_of_missing_elements(
+/// Does to the arrows held by what is no longer on the board (taken out on
+/// another device) what taking it out here would have done: see
+/// `Connector::outlives_its_holders`.
+fn settle_arrows_of_missing_holders(
     board: &mut Whiteboard,
     element_values: &LoroMap,
 ) -> Result<(), CrdtError> {
-    let holders: HashSet<ElementId> = board
+    let mut missing: HashSet<ElementId> = board
         .elements
         .iter()
-        .filter(|element| element.connector().is_none())
-        .map(|element| element.id)
+        .filter_map(WhiteboardElement::connector)
+        .flat_map(|connector| [connector.start.element(), connector.end.element()])
+        .flatten()
         .collect();
-    let mut last_places = HashMap::new();
+    for element in &board.elements {
+        if element.connector().is_none() {
+            missing.remove(&element.id);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+
     let mut gone = HashSet::new();
     for element in &mut board.elements {
         let ElementKind::Connector(connector) = &mut element.kind else {
             continue;
         };
-        let was_held = connector.start.element().is_some() && connector.end.element().is_some();
-        for end in [&mut connector.start, &mut connector.end] {
-            let Some(holder) = end.element() else {
+        let mut lost = [None, None];
+        for (end, lost_place) in [connector.start, connector.end].iter().zip(&mut lost) {
+            let Some(holder) = end.element().filter(|holder| missing.contains(holder)) else {
                 continue;
             };
-            if holders.contains(&holder) {
-                continue;
-            }
-            let last_place = match last_places.get(&holder) {
-                Some(place) => *place,
-                None => {
-                    let place = element_at(element_values, &key_of(holder))?
-                        .map(|missing| missing.frame.centre());
-                    last_places.insert(holder, place);
-                    place
-                }
-            };
-            match last_place {
-                Some(place) => *end = ConnectorEnd::Free(place),
+            *lost_place =
+                element_at(element_values, &key_of(holder))?.map(|last| last.frame.centre());
+            if lost_place.is_none() {
                 // Never written here: nowhere to leave the end.
-                None => {
-                    gone.insert(element.id);
-                }
+                gone.insert(element.id);
             }
         }
-        let holds_nothing =
-            connector.start.element().is_none() && connector.end.element().is_none();
-        if was_held && holds_nothing {
+        let [lost_start, lost_end] = lost;
+        if !connector.outlives_its_holders(lost_start, lost_end) {
             gone.insert(element.id);
         }
     }
