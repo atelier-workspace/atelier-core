@@ -16,12 +16,11 @@ atelier-core = { path = ".." }
 # open a port (UPnP, NAT-PMP), useless without relays, and `metrics`,
 # which nothing reads. MIT OR Apache-2.0.
 iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem", "fast-apple-datapath"] }
-# Finds the workspace's devices on the local network by mDNS (ADR 0083
-# §1). MIT OR Apache-2.0.
-iroh-mdns-address-lookup = "0.6"
-# iroh's helpers for async streams: reads the devices mDNS finds, one at a
-# time. Already built for iroh. MIT OR Apache-2.0.
-n0-future = "0.3"
+# Announces this device and finds the others on the local network by mDNS
+# (ADR 0097). A whole DNS-SD responder, that the iPad's Bonjour can ask for
+# an address; on a thread of its own, with no async runtime. Default
+# features minus `logging`. MIT OR Apache-2.0.
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 # The async runtime iroh runs on, on a thread of its own (ADR 0083 §2).
 # MIT.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

@@ -22,17 +22,21 @@
 //! - `service`: the service, its thread and what it tells the app;
 //! - `connection`: one connection with another device: the proof, then
 //!   the exchange;
+//! - `local_network`: announces this device and finds the others by mDNS;
+//! - `names`: a device's id as the name it announces;
 //! - `frames`: the bytes on a connection, cut into frames.
 
 #![warn(missing_docs)]
 
 mod connection;
 mod frames;
+mod local_network;
+mod names;
 mod service;
 
 pub use service::{
-    Answered, DeviceAddress, DeviceId, Direction, Refusal, Reply, SyncConfig, SyncError, SyncEvent,
-    SyncRequest, SyncRole, SyncService, Transfer, Transferred,
+    Announcement, Answered, DeviceAddress, DeviceId, Direction, Refusal, Reply, SyncConfig,
+    SyncError, SyncEvent, SyncRequest, SyncRole, SyncService, Transfer, Transferred,
 };
 
 /// The protocol two devices speak, named when they connect: a device that

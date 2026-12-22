@@ -45,7 +45,7 @@ echo "ok: no UI dependency"
 
 step "Boundary: the network stays out of the core"
 # The core makes and applies the changes; atelier-sync carries them (ADR 0083).
-if cargo tree -p atelier-core --edges normal,build --prefix none | grep -qE '^(iroh|tokio|iroh-mdns-address-lookup) '; then
+if cargo tree -p atelier-core --edges normal,build --prefix none | grep -qE '^(iroh|tokio|mdns-sd) '; then
     echo "error: atelier-core depends on network code. It belongs in atelier-sync (ADR 0083)."
     exit 1
 fi
