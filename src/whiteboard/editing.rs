@@ -116,6 +116,10 @@ pub enum ResizeHandle {
 /// them: how much more one side may have grown than the other.
 const PROPORTION_PULL: f32 = 0.15;
 
+/// How near the natural proportions a side handle must be to be drawn to
+/// them: a small magnet, weaker than a corner's hold.
+const NATURAL_PULL: f32 = 0.08;
+
 impl ResizeHandle {
     /// Every handle, clockwise from the top-left corner.
     pub const ALL: [ResizeHandle; 8] = [
@@ -202,13 +206,28 @@ impl ResizeHandle {
     /// [`drag`](Self::drag) for a finger, which has no key to hold: a
     /// corner keeps the proportions of `frame` while it stays near them,
     /// and lets them go once pulled well aside. The flag says they are
-    /// kept, for the app to show its guide. A side handle only ever
-    /// stretches its axis.
-    pub fn drag_guided(self, frame: CanvasRect, pointer: CanvasPoint) -> (CanvasRect, bool) {
+    /// kept, for the app to show its guide.
+    ///
+    /// A side handle only ever stretches its axis. With `natural`, a size
+    /// having the ideal proportions of what is resized (a shape's
+    /// [`ShapeForm::default_size`]), it is drawn to them when near, and
+    /// the flag says so.
+    pub fn drag_guided(
+        self,
+        frame: CanvasRect,
+        pointer: CanvasPoint,
+        natural: Option<CanvasSize>,
+    ) -> (CanvasRect, bool) {
         let free = self.drag(frame, pointer, false);
         let (across, down) = self.pulls();
-        if across == 0 || down == 0 || frame.size.width <= 0.0 || frame.size.height <= 0.0 {
+        if frame.size.width <= 0.0 || frame.size.height <= 0.0 {
             return (free, false);
+        }
+        if across == 0 || down == 0 {
+            return match natural.and_then(|natural| self.snapped_side(free, natural)) {
+                Some(snapped) => (snapped, true),
+                None => (free, false),
+            };
         }
         let wider = free.size.width / frame.size.width;
         let taller = free.size.height / frame.size.height;
@@ -216,6 +235,32 @@ impl ResizeHandle {
             return (free, false);
         }
         (self.drag(frame, pointer, true), true)
+    }
+
+    /// `dragged`, a side handle's result, with the pulled axis given the
+    /// proportions of `natural`; the opposite edge stays. `None` when they
+    /// are not near, or would make a side under [`MIN_ELEMENT_SIZE`].
+    fn snapped_side(self, dragged: CanvasRect, natural: CanvasSize) -> Option<CanvasRect> {
+        let (across, down) = self.pulls();
+        let ratio = natural.width / natural.height;
+        let mut snapped = dragged;
+        let (length, ideal) = if across != 0 {
+            (&mut snapped.size.width, dragged.size.height * ratio)
+        } else {
+            (&mut snapped.size.height, dragged.size.width / ratio)
+        };
+        let near = (*length / ideal - 1.0).abs() <= NATURAL_PULL;
+        if !near || ideal < MIN_ELEMENT_SIZE {
+            return None;
+        }
+        *length = ideal;
+        if across < 0 {
+            snapped.origin.x = dragged.right() - snapped.size.width;
+        }
+        if down < 0 {
+            snapped.origin.y = dragged.bottom() - snapped.size.height;
+        }
+        Some(snapped)
     }
 }
 
@@ -1493,11 +1538,11 @@ mod tests {
         let frame = rect(0.0, 0.0, 200.0, 100.0);
         let corner = ResizeHandle::BottomRight;
 
-        let (near, kept) = corner.drag_guided(frame, CanvasPoint::new(300.0, 160.0));
+        let (near, kept) = corner.drag_guided(frame, CanvasPoint::new(300.0, 160.0), None);
         assert!(kept);
         assert_eq!(near.size, CanvasSize::new(320.0, 160.0));
 
-        let (aside, kept) = corner.drag_guided(frame, CanvasPoint::new(400.0, 120.0));
+        let (aside, kept) = corner.drag_guided(frame, CanvasPoint::new(400.0, 120.0), None);
         assert!(!kept);
         assert_eq!(aside.size, CanvasSize::new(400.0, 120.0));
     }
@@ -1506,10 +1551,38 @@ mod tests {
     fn a_side_handle_stretches_one_axis_and_shows_no_guide() {
         let frame = rect(0.0, 0.0, 200.0, 100.0);
 
-        let (wider, kept) = ResizeHandle::Right.drag_guided(frame, CanvasPoint::new(210.0, 50.0));
+        let (wider, kept) =
+            ResizeHandle::Right.drag_guided(frame, CanvasPoint::new(210.0, 50.0), None);
 
         assert!(!kept);
         assert_eq!(wider, rect(0.0, 0.0, 210.0, 100.0));
+    }
+
+    #[test]
+    fn a_side_handle_is_drawn_to_the_natural_proportions_when_near_them() {
+        let frame = rect(0.0, 0.0, 200.0, 100.0);
+        let square = Some(SHAPE_SIZE);
+
+        let (near, snapped) =
+            ResizeHandle::Right.drag_guided(frame, CanvasPoint::new(106.0, 50.0), square);
+        assert!(snapped);
+        assert_eq!(near, rect(0.0, 0.0, 100.0, 100.0));
+
+        let (away, snapped) =
+            ResizeHandle::Right.drag_guided(frame, CanvasPoint::new(130.0, 50.0), square);
+        assert!(!snapped);
+        assert_eq!(away, rect(0.0, 0.0, 130.0, 100.0));
+    }
+
+    #[test]
+    fn the_magnet_of_a_pill_is_its_own_proportions_and_keeps_the_other_edge() {
+        let frame = rect(0.0, 0.0, 144.0, 100.0);
+
+        let (pill, snapped) =
+            ResizeHandle::Top.drag_guided(frame, CanvasPoint::new(72.0, 44.0), Some(PILL_SIZE));
+
+        assert!(snapped);
+        assert_eq!(pill, rect(0.0, 46.0, 144.0, 54.0));
     }
 
     mod properties {
@@ -1532,7 +1605,7 @@ mod tests {
                 let frame = rect(0.0, 0.0, width, height);
                 let pointer = CanvasPoint::new(x, y);
 
-                let (guided, kept) = handle.drag_guided(frame, pointer);
+                let (guided, kept) = handle.drag_guided(frame, pointer, None);
 
                 prop_assert!(guided.is_drawable());
                 prop_assert!(guided.size.width >= MIN_ELEMENT_SIZE);
@@ -1540,6 +1613,41 @@ mod tests {
                 if kept {
                     let ratio = guided.size.width / guided.size.height;
                     prop_assert!((ratio / (width / height) - 1.0).abs() < 0.001);
+                } else {
+                    prop_assert_eq!(guided, handle.drag(frame, pointer, false));
+                }
+            }
+
+            #[test]
+            fn the_magnet_only_ever_stretches_the_axis_pulled(
+                width in 40.0f32..800.0,
+                height in 40.0f32..800.0,
+                x in -2000.0f32..2000.0,
+                y in -2000.0f32..2000.0,
+                handle in proptest::sample::select(vec![
+                    ResizeHandle::Top,
+                    ResizeHandle::Right,
+                    ResizeHandle::Bottom,
+                    ResizeHandle::Left,
+                ]),
+                form in any_form(),
+            ) {
+                let frame = rect(0.0, 0.0, width, height);
+                let pointer = CanvasPoint::new(x, y);
+                let natural = form.default_size();
+
+                let (guided, snapped) = handle.drag_guided(frame, pointer, Some(natural));
+
+                prop_assert!(guided.size.width >= MIN_ELEMENT_SIZE);
+                prop_assert!(guided.size.height >= MIN_ELEMENT_SIZE);
+                if handle.pulls().0 == 0 {
+                    prop_assert_eq!(guided.size.width, width);
+                } else {
+                    prop_assert_eq!(guided.size.height, height);
+                }
+                if snapped {
+                    let ratio = guided.size.width / guided.size.height;
+                    prop_assert!((ratio / (natural.width / natural.height) - 1.0).abs() < 0.001);
                 } else {
                     prop_assert_eq!(guided, handle.drag(frame, pointer, false));
                 }

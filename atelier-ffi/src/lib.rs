@@ -48,7 +48,8 @@ pub use records::{
 };
 pub use refine::{RefinedDrawing, RefinedKind, WaveMeasures, refine_stroke, wave_line};
 pub use shapes::{
-    DraggedFrame, FormOutline, RecognisedShape, drag_frame, form_outline, recognise_shape,
+    DraggedFrame, FormOutline, GrabbedFrame, RecognisedShape, drag_frame, form_outline,
+    recognise_shape,
 };
 pub use vault::SecretStore;
 pub use workspace::AtelierWorkspace;
