@@ -134,6 +134,16 @@ impl ElementSide {
         ElementSide::Left,
     ];
 
+    /// The side across the element from this one.
+    pub fn opposite(self) -> ElementSide {
+        match self {
+            ElementSide::Top => ElementSide::Bottom,
+            ElementSide::Right => ElementSide::Left,
+            ElementSide::Bottom => ElementSide::Top,
+            ElementSide::Left => ElementSide::Right,
+        }
+    }
+
     /// The direction out of the element, one canvas unit long.
     fn outwards(self) -> CanvasOffset {
         match self {
