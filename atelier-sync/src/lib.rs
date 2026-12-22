@@ -23,6 +23,8 @@
 //! - `connection`: one connection with another device: the proof, then
 //!   the exchange;
 //! - `local_network`: announces this device and finds the others by mDNS;
+//! - `pairing` and `pairing_search`: giving the workspace to a new device
+//!   without the recovery phrase ([`PairingRequest`], [`PairingSearch`]);
 //! - `names`: a device's id as the name it announces;
 //! - `frames`: the bytes on a connection, cut into frames.
 
@@ -32,8 +34,12 @@ mod connection;
 mod frames;
 mod local_network;
 mod names;
+mod pairing;
+mod pairing_search;
 mod service;
 
+pub use pairing::PairingRequest;
+pub use pairing_search::{PairingEvent, PairingGrant, PairingSearch};
 pub use service::{
     Announcement, Answered, DeviceAddress, DeviceId, Direction, Refusal, Reply, SyncConfig,
     SyncError, SyncEvent, SyncRequest, SyncRole, SyncService, Transfer, Transferred,

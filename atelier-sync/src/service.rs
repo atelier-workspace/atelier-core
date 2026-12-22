@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -20,6 +21,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::connection::run_connection;
 use crate::local_network::LocalNetwork;
+use crate::pairing::{PAIRING_PROTOCOL, PairingRequest, answer_pairing, tidy};
 use crate::{SYNC_PROTOCOL, names};
 
 /// How often the devices found on the network but not connected to are
@@ -391,6 +393,12 @@ pub enum SyncEvent {
         /// What went, and which way.
         transfer: Transfer,
     },
+    /// A device without the workspace asks for it (only once
+    /// [`SyncService::accept_pairing`] was told a name).
+    PairingRequest(PairingRequest),
+    /// The request of this device is over (answered, or it gave up): stop
+    /// showing it.
+    PairingEnded(DeviceId),
     /// A device was refused (see [`Refusal`]).
     Refused {
         /// The device.
@@ -445,6 +453,7 @@ enum Command {
     ChangesSaved,
     Address(oneshot::Sender<EndpointAddr>),
     Remove(EndpointId),
+    AcceptPairing(Option<String>),
     Stop,
 }
 
@@ -470,6 +479,11 @@ pub(crate) struct Shared {
     /// The devices removed while the service runs: a connection with one
     /// ends.
     pub(crate) removals: broadcast::Sender<EndpointId>,
+    /// The name this device gives to one that pairs, `None` while it
+    /// doesn't accept pairing.
+    pairing_name: Mutex<Option<String>>,
+    /// Whether a pairing request waits for the user.
+    pub(crate) pairing_busy: AtomicBool,
 }
 
 impl Shared {
@@ -540,6 +554,10 @@ impl Shared {
             .lock()
             .expect("never poisoned")
             .remove(&device);
+    }
+
+    pub(crate) fn pairing_name(&self) -> Option<String> {
+        self.pairing_name.lock().expect("never poisoned").clone()
     }
 
     pub(crate) fn refuse(&self, device: EndpointId) {
@@ -682,6 +700,15 @@ impl SyncService {
         }
     }
 
+    /// Lets devices that don't have the workspace ask for it, showing them
+    /// `device_name`; `None` stops. Off when the service starts. Only a
+    /// member of a workspace is asked.
+    pub fn accept_pairing(&self, device_name: Option<&str>) {
+        let _ = self
+            .commands
+            .send(Command::AcceptPairing(device_name.map(tidy)));
+    }
+
     /// The next event, if there is one: the app calls it between frames.
     pub fn try_event(&self) -> Option<SyncEvent> {
         self.events.try_recv().ok()
@@ -728,6 +755,8 @@ async fn run(
         refused: Mutex::new(HashSet::new()),
         found: Mutex::new(HashMap::new()),
         removals: broadcast::channel(16).0,
+        pairing_name: Mutex::new(None),
+        pairing_busy: AtomicBool::new(false),
     });
     // The IPv4 socket is always bound: `bind` fails without it.
     let port = endpoint
@@ -779,6 +808,10 @@ async fn run(
                 shared.refuse(device);
                 let _ = shared.removals.send(device);
             }
+            Command::AcceptPairing(name) => {
+                let is_member = matches!(shared.role, SyncRole::Member(_));
+                *shared.pairing_name.lock().expect("never poisoned") = name.filter(|_| is_member);
+            }
             Command::Stop => break,
         }
     }
@@ -791,7 +824,7 @@ async fn run(
 async fn bind(config: &SyncConfig) -> Result<Endpoint, SyncError> {
     Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::from_bytes(config.device_secret.as_bytes()))
-        .alpns(vec![SYNC_PROTOCOL.to_vec()])
+        .alpns(vec![SYNC_PROTOCOL.to_vec(), PAIRING_PROTOCOL.to_vec()])
         .transport_config(transport_config())
         .relay_mode(RelayMode::Disabled)
         .bind()
@@ -825,6 +858,9 @@ async fn accept_connections(shared: Arc<Shared>) {
             let Ok(connection) = incoming.await else {
                 return;
             };
+            if connection.alpn() == PAIRING_PROTOCOL {
+                return answer_pairing(shared, connection).await;
+            }
             let device = connection.remote_id();
             if !shared.claim(device) {
                 connection.close(0u32.into(), b"already connected");

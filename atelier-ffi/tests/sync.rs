@@ -46,6 +46,8 @@ impl SecretStore for MemorySecrets {
 struct Heard {
     states: Mutex<Vec<SyncState>>,
     received: Mutex<Vec<ReceivedDocuments>>,
+    /// The pairing requests: device id, name and code.
+    requests: Mutex<Vec<(String, String, String)>>,
 }
 
 impl SyncListener for Heard {
@@ -56,6 +58,12 @@ impl SyncListener for Heard {
     fn changes_received(&self, received: ReceivedDocuments) {
         self.received.lock().unwrap().push(received);
     }
+
+    fn pairing_requested(&self, id: String, device_name: String, code: String) {
+        self.requests.lock().unwrap().push((id, device_name, code));
+    }
+
+    fn pairing_ended(&self, _id: String) {}
 }
 
 struct Woken(Mutex<Sender<()>>);

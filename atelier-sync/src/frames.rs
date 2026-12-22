@@ -28,12 +28,20 @@ pub(crate) async fn write_frame(send: &mut SendStream, bytes: &[u8]) -> Result<(
 ///
 /// The connection ended or failed, or the frame announced is too large.
 pub(crate) async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>, String> {
+    read_frame_up_to(recv, MAX_FRAME_BYTES).await
+}
+
+/// [`read_frame`] with a lower limit, for a device that proved nothing.
+pub(crate) async fn read_frame_up_to(
+    recv: &mut RecvStream,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let mut length = [0; 4];
     recv.read_exact(&mut length)
         .await
         .map_err(|error| error.to_string())?;
     let length = u32::from_be_bytes(length) as usize;
-    if length > MAX_FRAME_BYTES {
+    if length > limit {
         return Err(format!("a frame of {length} bytes is too large"));
     }
     let mut bytes = vec![0; length];

@@ -14,8 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use atelier_core::{StoreError, SyncDevice, SyncDeviceId, SyncPacketError};
 use atelier_sync::{
-    Announcement, Answered, DeviceAddress, DeviceId, Refusal, SERVICE_NAME, SyncConfig, SyncEvent,
-    SyncService,
+    Announcement, Answered, DeviceAddress, DeviceId, PairingRequest, Refusal, SERVICE_NAME,
+    SyncConfig, SyncEvent, SyncService,
 };
 
 use crate::core_thread::{CoreState, Waker};
@@ -109,6 +109,14 @@ pub trait SyncListener: Send + Sync {
 
     /// Changes of another device were merged, and saved.
     fn changes_received(&self, received: ReceivedDocuments);
+
+    /// A device without the workspace asks for it: show its name and the
+    /// code, then answer with
+    /// [`AtelierWorkspace::answer_pairing`].
+    fn pairing_requested(&self, id: String, device_name: String, code: String);
+
+    /// The request of the device `id` is over: stop showing it.
+    fn pairing_ended(&self, id: String);
 }
 
 /// The sync while it is on, held by the core thread.
@@ -127,6 +135,8 @@ pub(crate) struct SyncRun {
     told_revision: u64,
     /// The last status the listener got.
     told_status: Option<SyncStatus>,
+    /// The pairing requests waiting for the user, by device id.
+    pairing: HashMap<String, PairingRequest>,
 }
 
 impl SyncRun {
@@ -164,6 +174,14 @@ impl SyncRun {
                         message: error.to_string(),
                     }
                 })?;
+            // Other devices may ask this one for the workspace while it
+            // syncs.
+            let own_name = workspace
+                .sync_devices()?
+                .into_iter()
+                .find(|device| device.id == this_device)
+                .map_or_else(|| device_name.to_string(), |device| device.name);
+            service.accept_pairing(Some(&own_name));
             Some(service)
         };
         let announcement = service
@@ -178,6 +196,7 @@ impl SyncRun {
             refused: None,
             told_revision: workspace.revision(),
             told_status: None,
+            pairing: HashMap::new(),
         });
         Ok(announcement)
     }
@@ -270,6 +289,20 @@ impl SyncRun {
             SyncEvent::ThisDeviceRemoved => {
                 self.stop();
                 workspace.remove_sync_device(self.this_device)?;
+            }
+            SyncEvent::PairingRequest(request) => {
+                let id = request.device.sync_id().to_hex();
+                self.listener.pairing_requested(
+                    id.clone(),
+                    request.device_name.clone(),
+                    request.code.clone(),
+                );
+                self.pairing.insert(id, request);
+            }
+            SyncEvent::PairingEnded(device) => {
+                let id = device.sync_id().to_hex();
+                self.pairing.remove(&id);
+                self.listener.pairing_ended(id);
             }
             // Only a device joining is told which workspace it is.
             SyncEvent::WorkspaceFound { .. } => {}
@@ -368,6 +401,24 @@ impl AtelierWorkspace {
         let waker = self.core.waker();
         self.core
             .run(move |state| SyncRun::start(state, &device_name, secrets, listener, waker))?
+    }
+
+    /// The user's answer to the pairing request of the device `id`
+    /// ([`SyncListener::pairing_requested`]): gives it the workspace, or
+    /// refuses. A request that is over does nothing.
+    pub fn answer_pairing(&self, id: String, allow: bool) -> Result<(), FfiError> {
+        self.core.run(move |state| {
+            let request = state.sync.as_mut().and_then(|run| run.pairing.remove(&id));
+            match request {
+                Some(request) if allow => request.allow(&state.workspace),
+                Some(request) => {
+                    request.refuse();
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        })??;
+        Ok(())
     }
 
     /// Stops syncing. The other devices are told, and the listener hears
