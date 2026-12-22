@@ -112,6 +112,10 @@ pub enum ResizeHandle {
     Left,
 }
 
+/// How far from its proportions a corner may be pulled and still keep
+/// them: how much more one side may have grown than the other.
+const PROPORTION_PULL: f32 = 0.15;
+
 impl ResizeHandle {
     /// Every handle, clockwise from the top-left corner.
     pub const ALL: [ResizeHandle; 8] = [
@@ -193,6 +197,25 @@ impl ResizeHandle {
             ),
             size,
         )
+    }
+
+    /// [`drag`](Self::drag) for a finger, which has no key to hold: a
+    /// corner keeps the proportions of `frame` while it stays near them,
+    /// and lets them go once pulled well aside. The flag says they are
+    /// kept, for the app to show its guide. A side handle only ever
+    /// stretches its axis.
+    pub fn drag_guided(self, frame: CanvasRect, pointer: CanvasPoint) -> (CanvasRect, bool) {
+        let free = self.drag(frame, pointer, false);
+        let (across, down) = self.pulls();
+        if across == 0 || down == 0 || frame.size.width <= 0.0 || frame.size.height <= 0.0 {
+            return (free, false);
+        }
+        let wider = free.size.width / frame.size.width;
+        let taller = free.size.height / frame.size.height;
+        if wider.max(taller) / wider.min(taller) > 1.0 + PROPORTION_PULL {
+            return (free, false);
+        }
+        (self.drag(frame, pointer, true), true)
     }
 }
 
@@ -698,9 +721,11 @@ impl Whiteboard {
     /// Gives the shapes among `ids` the outline `form`, and returns the
     /// ones that changed, in the board's order. What is no shape (an arrow,
     /// a text, a card, a stroke, an unknown id) and sticky notes are left
-    /// alone, and a shape never becomes a sticky note. Frame, text,
-    /// colour and layer stay: the arrows held by a shape keep following
-    /// it, as they hold the element and not its outline.
+    /// alone, and a shape never becomes a sticky note. Its frame takes the
+    /// new form's proportions (see
+    /// [`WhiteboardElement::set_shape_form`]); text, colour and layer
+    /// stay. The arrows held by a shape keep following it, as they hold
+    /// the element and not its outline.
     pub fn set_shape_form(&mut self, ids: &[ElementId], form: ShapeForm) -> Vec<ElementId> {
         self.change_shapes(ids, |element| element.set_shape_form(form))
     }
@@ -946,7 +971,8 @@ impl Whiteboard {
 mod tests {
     use super::*;
     use crate::whiteboard::{
-        Connector, ConnectorRoute, Shape, ShapeForm, StrokePoint, StrokeTool, TABLE_CELL_SIZE,
+        Connector, ConnectorRoute, PILL_SIZE, SHAPE_SIZE, Shape, ShapeForm, StrokePoint,
+        StrokeTool, TABLE_CELL_SIZE,
     };
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> CanvasRect {
@@ -1336,6 +1362,51 @@ mod tests {
     }
 
     #[test]
+    fn a_new_form_takes_its_own_proportions_at_the_size_the_shape_had() {
+        let mut board = Whiteboard::new("Plan");
+        let square = add_square(&mut board, 0.0, 0.0);
+        board.set_frame(square, rect(0.0, 0.0, SHAPE_SIZE.width, SHAPE_SIZE.height));
+        let centre = board.element(square).unwrap().frame.centre();
+
+        board.set_shape_form(&[square], ShapeForm::Pill);
+        let pill = board.element(square).unwrap().frame;
+        assert_eq!(pill.size, PILL_SIZE);
+        assert_eq!(pill.centre(), centre);
+
+        board.set_shape_form(&[square], ShapeForm::Ellipse);
+        let circle = board.element(square).unwrap().frame;
+        assert_eq!(circle.size, SHAPE_SIZE);
+        assert_eq!(circle.centre(), centre);
+    }
+
+    #[test]
+    fn a_stretched_shape_takes_natural_proportions_with_the_same_surface() {
+        let mut board = Whiteboard::new("Plan");
+        let wide = add_square(&mut board, 0.0, 0.0);
+        board.set_frame(wide, rect(0.0, 0.0, 400.0, 100.0));
+
+        board.set_shape_form(&[wide], ShapeForm::Diamond);
+
+        let diamond = board.element(wide).unwrap().frame;
+        assert!((diamond.size.width - 200.0).abs() < 0.001);
+        assert!((diamond.size.height - 200.0).abs() < 0.001);
+        assert_eq!(diamond.centre(), CanvasPoint::new(200.0, 50.0));
+    }
+
+    #[test]
+    fn a_tiny_shape_never_gets_a_side_under_the_smallest() {
+        let mut board = Whiteboard::new("Plan");
+        let tiny = add_square(&mut board, 0.0, 0.0);
+        board.set_frame(tiny, rect(0.0, 0.0, MIN_ELEMENT_SIZE, MIN_ELEMENT_SIZE));
+
+        board.set_shape_form(&[tiny], ShapeForm::Pill);
+
+        let pill = board.element(tiny).unwrap().frame.size;
+        assert_eq!(pill.height, MIN_ELEMENT_SIZE);
+        assert_eq!(pill.width, 48.0);
+    }
+
+    #[test]
     fn only_shapes_take_a_new_form_and_a_sticky_note_stays_a_note() {
         let mut board = Whiteboard::new("Plan");
         let square = add_square(&mut board, 0.0, 0.0);
@@ -1417,6 +1488,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_corner_keeps_the_proportions_until_pulled_well_aside() {
+        let frame = rect(0.0, 0.0, 200.0, 100.0);
+        let corner = ResizeHandle::BottomRight;
+
+        let (near, kept) = corner.drag_guided(frame, CanvasPoint::new(300.0, 160.0));
+        assert!(kept);
+        assert_eq!(near.size, CanvasSize::new(320.0, 160.0));
+
+        let (aside, kept) = corner.drag_guided(frame, CanvasPoint::new(400.0, 120.0));
+        assert!(!kept);
+        assert_eq!(aside.size, CanvasSize::new(400.0, 120.0));
+    }
+
+    #[test]
+    fn a_side_handle_stretches_one_axis_and_shows_no_guide() {
+        let frame = rect(0.0, 0.0, 200.0, 100.0);
+
+        let (wider, kept) = ResizeHandle::Right.drag_guided(frame, CanvasPoint::new(210.0, 50.0));
+
+        assert!(!kept);
+        assert_eq!(wider, rect(0.0, 0.0, 210.0, 100.0));
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
@@ -1427,7 +1522,66 @@ mod tests {
 
         proptest! {
             #[test]
-            fn changing_the_form_never_changes_id_frame_text_colour_or_count(
+            fn a_guided_drag_is_either_free_or_keeps_the_proportions(
+                width in 40.0f32..800.0,
+                height in 40.0f32..800.0,
+                x in -2000.0f32..2000.0,
+                y in -2000.0f32..2000.0,
+                handle in proptest::sample::select(ResizeHandle::ALL.to_vec()),
+            ) {
+                let frame = rect(0.0, 0.0, width, height);
+                let pointer = CanvasPoint::new(x, y);
+
+                let (guided, kept) = handle.drag_guided(frame, pointer);
+
+                prop_assert!(guided.is_drawable());
+                prop_assert!(guided.size.width >= MIN_ELEMENT_SIZE);
+                prop_assert!(guided.size.height >= MIN_ELEMENT_SIZE);
+                if kept {
+                    let ratio = guided.size.width / guided.size.height;
+                    prop_assert!((ratio / (width / height) - 1.0).abs() < 0.001);
+                } else {
+                    prop_assert_eq!(guided, handle.drag(frame, pointer, false));
+                }
+            }
+
+            #[test]
+            fn a_new_form_keeps_the_centre_and_has_its_own_proportions(
+                width in 40.0f32..2000.0,
+                height in 40.0f32..2000.0,
+                forms in proptest::collection::vec(any_form(), 1..8),
+            ) {
+                let mut board = Whiteboard::new("Plan");
+                let shape = add_square(&mut board, 0.0, 0.0);
+                board.set_frame(shape, rect(10.0, 20.0, width, height));
+                let centre = board.element(shape).unwrap().frame.centre();
+                let surface = |frame: CanvasRect, form: ShapeForm| {
+                    frame.area() / (form.default_size().width * form.default_size().height)
+                };
+                let mut scale = surface(board.element(shape).unwrap().frame, ShapeForm::Rectangle);
+
+                for form in forms {
+                    if board.set_shape_form(&[shape], form).is_empty() {
+                        continue;
+                    }
+                    let frame = board.element(shape).unwrap().frame;
+                    let natural = form.default_size();
+                    prop_assert!((frame.centre().x - centre.x).abs() < 0.01);
+                    prop_assert!((frame.centre().y - centre.y).abs() < 0.01);
+                    prop_assert!(
+                        (frame.size.width / frame.size.height - natural.width / natural.height).abs()
+                            < 0.001
+                    );
+                    // A shape too small for its form grows to the smallest side.
+                    if frame.size.width.min(frame.size.height) > MIN_ELEMENT_SIZE + 0.01 {
+                        prop_assert!((surface(frame, form) / scale - 1.0).abs() < 0.001);
+                    }
+                    scale = surface(frame, form);
+                }
+            }
+
+            #[test]
+            fn changing_the_form_never_changes_id_text_colour_or_count(
                 forms in proptest::collection::vec(any_form(), 1..6),
                 picks in proptest::collection::vec(any::<bool>(), 4),
                 filled in any::<bool>(),
@@ -1458,7 +1612,6 @@ mod tests {
                 prop_assert_eq!(board.elements.len(), before.elements.len());
                 for (after, original) in board.elements.iter().zip(&before.elements) {
                     prop_assert_eq!(after.id, original.id);
-                    prop_assert_eq!(after.frame, original.frame);
                     prop_assert_eq!(after.layer, original.layer);
                     prop_assert_eq!(after.text(), original.text());
                     prop_assert_eq!(after.color(), original.color());
