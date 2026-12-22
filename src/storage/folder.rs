@@ -53,7 +53,9 @@ use super::sqlite::{
     DatabasePeek, SCHEMA_VERSION, connect_with_key, encrypt_plain_database, io_error,
     is_plain_database, peek_database, sync_folder_of,
 };
-use crate::crypto::{KeyError, KeyVault, KeysFile, RecoveryPhrase, SyncKeys, WorkspaceKey};
+use crate::crypto::{
+    DeviceSyncSecret, KeyError, KeyVault, KeysFile, RecoveryPhrase, SyncKeys, WorkspaceKey,
+};
 use crate::ids::WorkspaceId;
 use crate::workspace::{PageStore, StoreError, Workspace};
 
@@ -253,6 +255,15 @@ fn make_workspace(
 ) -> Result<Workspace, StoreError> {
     let keys_file = KeysFile::new(workspace_id, key).map_err(StoreError::Key)?;
     vault.store(workspace_id, key).map_err(StoreError::Key)?;
+    if joined {
+        // A copy joined again is a new device to the others. An earlier
+        // copy may have left its sync secret in the vault, and the device
+        // it names may have been removed: kept, it would stay refused.
+        let secret = DeviceSyncSecret::generate().map_err(StoreError::Key)?;
+        vault
+            .store_sync_secret(workspace_id, &secret)
+            .map_err(StoreError::Key)?;
+    }
     write_atomically(&folder.join(KEYS_FILE_NAME), &keys_file.encode())?;
     // A plain database predates every release: it is never upgraded.
     let mut store = open_store(&folder.join(DATABASE_FILE_NAME), key)?;
@@ -1164,6 +1175,30 @@ mod tests {
             .iter()
             .map(|&document| workspace.info(document).unwrap().title.clone())
             .collect()
+    }
+
+    #[test]
+    fn joining_a_workspace_again_gives_this_device_a_new_sync_identity() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut vault = MemoryKeyVault::default();
+        let workspace_id = WorkspaceId::new();
+        // What an earlier copy of this workspace left in the keychain: the
+        // other devices may have removed the device known by it.
+        let earlier = vault.device_sync_secret(workspace_id).unwrap();
+
+        let OpenedFolder::New(new) =
+            open_workspace_folder(&folder.path().join("again"), &mut vault).unwrap()
+        else {
+            panic!("a new folder creates a workspace");
+        };
+        let phrase = RecoveryPhrase::generate().unwrap();
+        new.join(&phrase)
+            .unwrap()
+            .create(workspace_id, &mut vault)
+            .unwrap();
+
+        let now = vault.device_sync_secret(workspace_id).unwrap();
+        assert_ne!(now.as_bytes(), earlier.as_bytes());
     }
 
     #[test]
