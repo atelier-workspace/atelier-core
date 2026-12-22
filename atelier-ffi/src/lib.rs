@@ -25,6 +25,8 @@
 //! - [`stroke_bytes`]: strokes cross the boundary as bytes in a versioned
 //!   layout, never as records; Swift turns them into PencilKit strokes,
 //!   each keeping its Atelier id as its `PKStroke.id`.
+//! - [`WorkspaceDraft`] and [`WorkspaceOnDevice`]: the workspaces kept on
+//!   the iPad ([`library`]).
 //! - [`PageContent`]: a page, ready to draw, read-only ([`page`]).
 //! - [`BoardElement`]: an element, ready to draw (an arrow with the path
 //!   the core routes), and the other records ([`records`]).
@@ -37,6 +39,7 @@ uniffi::setup_scaffolding!();
 mod core_thread;
 pub mod error;
 pub mod join;
+pub mod library;
 pub mod page;
 pub mod records;
 mod refine;
@@ -51,6 +54,9 @@ pub mod workspace;
 
 pub use error::FfiError;
 pub use join::{JoinListener, WorkspaceJoin, phrase_words};
+pub use library::{
+    WorkspaceDraft, WorkspaceOnDevice, remove_workspace, workspace_at, workspaces_under,
+};
 pub use page::{
     BlockAlign, BlockContent, BlockTarget, CoverImage, DocumentIcon, PageBlock, PageContent,
     PageFont, RunKind, TableRow, TargetKind, TextRun,

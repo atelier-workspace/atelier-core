@@ -100,6 +100,21 @@ impl AtelierWorkspace {
         self.core.run(|state| state.new_phrase.clone())
     }
 
+    /// The workspace's name, empty until the user names it.
+    pub fn name(&self) -> Result<String, FfiError> {
+        self.core.run(|state| state.workspace.name().to_string())
+    }
+
+    /// Names the workspace, without the spaces around the name, and saves.
+    /// An empty name changes nothing.
+    pub fn rename(&self, name: String) -> Result<(), FfiError> {
+        self.core.run(move |state| {
+            state.workspace.rename_workspace(&name);
+            state.workspace.save_changes()
+        })??;
+        Ok(())
+    }
+
     /// Every document of the tree, depth first, in the sidebar's order
     /// (the Bin left out).
     pub fn tree(&self) -> Result<Vec<TreeEntry>, FfiError> {
@@ -1144,13 +1159,16 @@ fn saved_by_a_newer_atelier() -> FfiError {
 /// `Backups/<id>` next to the workspace folder (in the app's own data, as
 /// the desktop keeps them in its data folder).
 fn backups_of(folder: &Path, workspace_id: WorkspaceId) -> BackupFolder {
-    BackupFolder::new(
-        folder
-            .parent()
-            .unwrap_or(folder)
-            .join("Backups")
-            .join(workspace_id.0.to_string()),
-    )
+    BackupFolder::new(backups_path(folder, workspace_id))
+}
+
+/// The folder of [`backups_of`].
+pub(crate) fn backups_path(folder: &Path, workspace_id: WorkspaceId) -> PathBuf {
+    folder
+        .parent()
+        .unwrap_or(folder)
+        .join("Backups")
+        .join(workspace_id.0.to_string())
 }
 
 /// Loads the board `board_id` if needed, and returns it.

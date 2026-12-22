@@ -12,7 +12,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use atelier_core::{JoiningWorkspace, OpenedFolder, RecoveryPhrase, open_workspace_folder};
+use atelier_core::{
+    JoiningWorkspace, OpenedFolder, RecoveryPhrase, folder_with_phrase, open_workspace_folder,
+};
 use atelier_sync::{DeviceAddress, SyncConfig, SyncEvent, SyncService};
 
 use crate::core_thread::CoreThread;
@@ -60,17 +62,26 @@ impl WorkspaceJoin {
     /// Starts looking for the workspace whose recovery phrase is `phrase`,
     /// to join it in the empty `folder`.
     ///
-    /// Fails with [`FfiError::Phrase`] if a word is missing or misspelt, and
+    /// Fails with [`FfiError::AlreadyHere`] if one of `other_folders` (the
+    /// workspaces already on this device) holds the workspace of `phrase`,
+    /// with [`FfiError::Phrase`] if a word is missing or misspelt, and
     /// with [`FfiError::Unsupported`] if the folder holds a workspace. Any
     /// other valid phrase finds nothing: nobody can tell it is wrong.
     #[uniffi::constructor]
     pub fn search(
         folder: String,
         phrase: String,
+        other_folders: Vec<String>,
         secrets: Arc<dyn SecretStore>,
         listener: Arc<dyn JoinListener>,
     ) -> Result<Arc<Self>, FfiError> {
         let phrase = RecoveryPhrase::parse(&phrase)?;
+        let others: Vec<PathBuf> = other_folders.into_iter().map(PathBuf::from).collect();
+        if let Some(here) = folder_with_phrase(others.iter().map(PathBuf::as_path), &phrase)? {
+            return Err(FfiError::AlreadyHere {
+                folder: here.to_string_lossy().into_owned(),
+            });
+        }
         let mut vault = ForeignKeyVault::new(secrets.clone());
         let OpenedFolder::New(new_workspace) =
             open_workspace_folder(&PathBuf::from(folder), &mut vault)?

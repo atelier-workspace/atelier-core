@@ -30,6 +30,11 @@ pub enum FfiError {
         /// What was found.
         message: String,
     },
+    /// The workspace to join is already on this device.
+    AlreadyHere {
+        /// The folder that holds it.
+        folder: String,
+    },
     /// The thread that owns the workspace has stopped (it panicked).
     CoreThreadStopped,
     /// The Swift side of a callback failed (the Keychain refused…).
@@ -46,6 +51,9 @@ impl fmt::Display for FfiError {
             Self::Locked => write!(formatter, "the workspace needs its recovery phrase"),
             Self::Phrase { message } => write!(formatter, "recovery phrase: {message}"),
             Self::Unsupported { message } => write!(formatter, "unsupported: {message}"),
+            Self::AlreadyHere { folder } => {
+                write!(formatter, "this workspace is already here, in {folder}")
+            }
             Self::CoreThreadStopped => write!(formatter, "the core thread has stopped"),
             Self::Callback { message } => write!(formatter, "callback failed: {message}"),
         }

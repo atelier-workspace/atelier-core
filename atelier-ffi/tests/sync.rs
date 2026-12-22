@@ -198,6 +198,7 @@ fn join(
     let join = WorkspaceJoin::search(
         folder_in(temporary, "iPad"),
         phrase.to_string(),
+        Vec::new(),
         secrets.clone(),
         Arc::new(Woken(Mutex::new(sender))),
     )
@@ -368,6 +369,26 @@ fn each_device_knows_the_others_name() {
 }
 
 #[test]
+fn a_workspace_already_on_the_device_is_not_joined_twice() {
+    let temporary = tempfile::tempdir().unwrap();
+    let here = folder_in(temporary.path(), "Home");
+    let secrets = Arc::new(MemorySecrets::default());
+    let workspace = AtelierWorkspace::open(here.clone(), secrets.clone()).unwrap();
+    let phrase = workspace.new_recovery_phrase().unwrap().unwrap();
+    let (sender, _woken) = channel();
+
+    let refused = WorkspaceJoin::search(
+        folder_in(temporary.path(), "Again"),
+        phrase,
+        vec![here.clone()],
+        secrets,
+        Arc::new(Woken(Mutex::new(sender))),
+    );
+
+    assert!(matches!(refused, Err(FfiError::AlreadyHere { folder }) if folder == here));
+}
+
+#[test]
 fn a_misspelt_phrase_is_told_apart_and_leaves_the_folder_empty() {
     let temporary = tempfile::tempdir().unwrap();
     let folder = folder_in(temporary.path(), "iPad");
@@ -375,6 +396,7 @@ fn a_misspelt_phrase_is_told_apart_and_leaves_the_folder_empty() {
     let refused = WorkspaceJoin::search(
         folder.clone(),
         "garden tomato".to_string(),
+        Vec::new(),
         Arc::new(MemorySecrets::default()),
         Arc::new(Woken(Mutex::new(sender))),
     );
