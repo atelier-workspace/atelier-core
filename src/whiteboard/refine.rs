@@ -7,10 +7,13 @@
 //! are tried first. What is not recognised is [`StrokeKind::Other`] and is
 //! never changed: a word must never turn into a line.
 
+mod arrow;
 mod wave;
 
 use super::geometry::CanvasPoint;
 
+pub use arrow::ArrowHead;
+use arrow::fit_arrow;
 use wave::fit_wave;
 pub use wave::{Wave, wave_path};
 
@@ -21,6 +24,8 @@ pub enum StrokeKind {
     Line,
     /// A wavy line with regular bumps.
     Wave,
+    /// A shaft with a head, open or filled.
+    Arrow,
     /// A word, a scribble, anything unsure: left as drawn.
     Other,
 }
@@ -60,6 +65,9 @@ pub fn classify_stroke(points: &[CanvasPoint]) -> StrokeKind {
     if points.len() < FEWEST_POINTS || points.iter().any(|point| !point.is_finite()) {
         return StrokeKind::Other;
     }
+    if fit_arrow(points).is_some() {
+        return StrokeKind::Arrow;
+    }
     if fit_wave(points).is_some() {
         return StrokeKind::Wave;
     }
@@ -88,6 +96,8 @@ pub struct RefinedStroke {
     /// The wave's measures, to change them while the pen is held; `None`
     /// for another kind.
     pub wave: Option<Wave>,
+    /// The arrow's head; `None` for another kind.
+    pub head: Option<ArrowHead>,
 }
 
 /// The clean version of the drawing through `points`, or `None` when it
@@ -96,6 +106,15 @@ pub struct RefinedStroke {
 /// becomes a sine with the same bumps.
 pub fn refine_stroke(points: &[CanvasPoint]) -> Option<RefinedStroke> {
     match classify_stroke(points) {
+        StrokeKind::Arrow => {
+            let arrow = fit_arrow(points)?;
+            Some(RefinedStroke {
+                kind: StrokeKind::Arrow,
+                path: arrow.path(),
+                wave: None,
+                head: Some(arrow.head),
+            })
+        }
         StrokeKind::Line => refine_line(points),
         StrokeKind::Wave => {
             let wave = fit_wave(points)?;
@@ -103,6 +122,7 @@ pub fn refine_stroke(points: &[CanvasPoint]) -> Option<RefinedStroke> {
                 kind: StrokeKind::Wave,
                 path: wave_path(wave.start, wave.end, wave.bumps, wave.amplitude),
                 wave: Some(wave),
+                head: None,
             })
         }
         StrokeKind::Other => None,
@@ -122,6 +142,7 @@ fn refine_line(points: &[CanvasPoint]) -> Option<RefinedStroke> {
         kind: StrokeKind::Line,
         path: bowed_path(start, end, bow),
         wave: None,
+        head: None,
     })
 }
 

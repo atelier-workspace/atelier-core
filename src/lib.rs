@@ -137,8 +137,8 @@ pub use storage::{
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use text_table::{MAX_TABLE_SIDE, NEW_TABLE_SIZE, TextTable};
 pub use whiteboard::{
-    ArrowRecord, BoardClip, BoardText, BoardTextSize, BrushPoint, CARD_SPACING, CanvasOffset,
-    CanvasPoint, CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute,
+    ArrowHead, ArrowRecord, BoardClip, BoardText, BoardTextSize, BrushPoint, CARD_SPACING,
+    CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute,
     DATABASE_PREVIEW_SIZE, DOCUMENT_CARD_SIZE, DOCUMENT_PREVIEW_SIZE, DocumentCard,
     DocumentConnection, DocumentDisplay, Drawn, ElementKind, ElementRecord, ElementRecordKind,
     ElementSide, EngineState, FILE_CARD_SIZE, FULL_PRESSURE_FORCE, GRID_STEP, INK_OVERHANG,
