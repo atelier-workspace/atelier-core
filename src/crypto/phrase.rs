@@ -70,6 +70,18 @@ impl RecoveryPhrase {
             .map_err(|error| KeyError::InvalidPhrase(error.to_string()))
     }
 
+    /// The words a recovery phrase can hold that start with `prefix`, in
+    /// alphabetical order: what an app offers while a word is typed. Four
+    /// letters leave one word at most. Every word for an empty prefix.
+    pub fn words_starting_with(prefix: &str) -> Vec<&'static str> {
+        Language::English
+            .word_list()
+            .iter()
+            .copied()
+            .filter(|word| word.starts_with(prefix))
+            .collect()
+    }
+
     /// The 24 words, in order.
     pub fn words(&self) -> Vec<&'static str> {
         self.0.words().collect()
@@ -209,5 +221,13 @@ mod tests {
     fn a_phrase_is_never_printed() {
         let phrase = RecoveryPhrase::generate().unwrap();
         assert_eq!(format!("{phrase:?}"), "RecoveryPhrase(hidden)");
+    }
+
+    #[test]
+    fn four_letters_give_one_word() {
+        assert_eq!(RecoveryPhrase::words_starting_with("gard"), ["garden"]);
+        assert!(RecoveryPhrase::words_starting_with("tomat").len() <= 1);
+        assert!(RecoveryPhrase::words_starting_with("xyz").is_empty());
+        assert_eq!(RecoveryPhrase::words_starting_with("").len(), 2048);
     }
 }
