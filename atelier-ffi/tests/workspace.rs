@@ -1219,3 +1219,116 @@ fn a_stroke_that_becomes_a_shape_hands_its_arrows_over() {
     let undone = element_of(&workspace, &arrow.id).unwrap();
     assert_eq!(undone.held, [left.id, ink]);
 }
+
+#[test]
+fn arrows_change_route_as_one_undo_step_and_nothing_else_does() {
+    use atelier_ffi::{ArrowRoute, ElementTag};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let elements = workspace.elements().unwrap();
+    let arrow = elements
+        .iter()
+        .find(|element| element.tag == ElementTag::Connector)
+        .unwrap();
+    let shape = element_with_text(&elements, "Decide?");
+    assert_eq!(shape.route, None);
+    let before = arrow.route.unwrap();
+    let wanted = if before == ArrowRoute::Curved {
+        ArrowRoute::Elbow
+    } else {
+        ArrowRoute::Curved
+    };
+
+    let changed = workspace
+        .set_arrow_route(vec![shape.id.clone(), arrow.id.clone()], wanted)
+        .unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].route, Some(wanted));
+    assert_eq!(changed[0].held, arrow.held, "it still holds the same ends");
+
+    assert!(workspace.undo().unwrap());
+    let elements = workspace.elements().unwrap();
+    let again = elements.iter().find(|element| element.id == arrow.id);
+    assert_eq!(again.unwrap().route, Some(before));
+}
+
+#[test]
+fn a_whiteboard_moves_and_goes_to_the_bin_and_undo_brings_it_back() {
+    let (_folder, _path, _secrets, workspace) = sample();
+    let boards = workspace.boards().unwrap();
+    let welcome = boards
+        .iter()
+        .find(|board| board.title == "Welcome board")
+        .unwrap()
+        .id
+        .clone();
+    let parent_of = |id: &str| {
+        let tree = workspace.tree().unwrap();
+        tree.into_iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.parent)
+    };
+    let destinations = workspace.move_destinations(welcome.clone()).unwrap();
+    assert!(!destinations.contains(&welcome));
+    // What it holds can't hold it.
+    let refused = workspace
+        .tree()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.parent.as_ref() == Some(&welcome));
+    if let Some(child) = refused {
+        assert!(!destinations.contains(&child.id));
+        assert!(
+            !workspace
+                .move_document(welcome.clone(), Some(child.id))
+                .unwrap()
+        );
+    }
+    let target = destinations.first().unwrap().clone();
+
+    assert!(
+        workspace
+            .move_document(welcome.clone(), Some(target.clone()))
+            .unwrap()
+    );
+    assert_eq!(parent_of(&welcome), Some(Some(target)));
+    assert!(workspace.move_document(welcome.clone(), None).unwrap());
+    assert_eq!(parent_of(&welcome), Some(None));
+
+    let details = workspace
+        .document_details(welcome.clone())
+        .unwrap()
+        .unwrap();
+    assert!(details.saved_at.is_some() && details.size_in_bytes > 0);
+
+    assert!(workspace.move_to_bin(welcome.clone()).unwrap());
+    assert_eq!(parent_of(&welcome), None, "it left the tree");
+    assert!(workspace.elements().is_err(), "and is no longer open");
+    let other = workspace
+        .tree()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.kind == atelier_ffi::DocumentTag::Whiteboard);
+    workspace.open_whiteboard(other.unwrap().id).unwrap();
+    assert!(workspace.undo().unwrap());
+    assert_eq!(parent_of(&welcome), Some(None), "undo brings it back");
+}
+
+#[test]
+fn a_selection_becomes_an_svg_with_the_text_the_app_placed() {
+    use atelier_ffi::PlacedText;
+    let (_folder, _path, _secrets, workspace) = sample();
+    let decide = element_with_text(&workspace.elements().unwrap(), "Decide?").clone();
+    let line = PlacedText {
+        element: decide.id.clone(),
+        text: "Decide?".into(),
+        x: decide.frame[0] + 20.0,
+        baseline: decide.frame[1] + 50.0,
+        font_size: 16.0,
+    };
+    let svg = workspace
+        .board_svg(vec![decide.id], vec![line])
+        .unwrap()
+        .unwrap();
+    assert!(svg.contains(">Decide?</text>") && svg.trim_end().ends_with("</svg>"));
+    assert_eq!(workspace.board_svg(Vec::new(), Vec::new()).unwrap(), None);
+}
