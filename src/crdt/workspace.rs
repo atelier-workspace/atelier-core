@@ -597,9 +597,10 @@ fn read_keyring(map: &LoroMap) -> Result<KeyringContents, CrdtError> {
                 workspace.deleted_at = read_field(map, &key)?.flatten();
             }
             Some(("held", device)) => {
-                if let (Some(device), Some(held)) =
-                    (SyncDeviceId::from_hex(device), read_field(map, &key)?)
-                {
+                if let (Some(device), Some(held)) = (
+                    SyncDeviceId::from_hex(device),
+                    read_field(map, &key)?.flatten(),
+                ) {
                     workspace.devices.insert(device, held);
                 }
             }

@@ -50,8 +50,9 @@ pub enum KeyringChange {
     Named(WorkspaceId, String),
     /// It was deleted then, or put back (`None`).
     Deleted(WorkspaceId, Option<u64>),
-    /// The device holds it, or it was offloaded from it.
-    Held(WorkspaceId, SyncDeviceId, bool),
+    /// The device holds it (`Some(true)`), it was offloaded from it
+    /// (`Some(false)`), or it is to be downloaded there (`None`).
+    Held(WorkspaceId, SyncDeviceId, Option<bool>),
     /// The atelier's recovery phrase.
     Phrase(RecoveryPhrase),
 }

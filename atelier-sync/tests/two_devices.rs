@@ -84,7 +84,8 @@ impl Device {
                     self.transferring -= 1;
                     self.transfers.push(transfer);
                 }
-                // Nothing here accepts pairing.
+                // Nothing here is offloaded, nor accepts pairing.
+                SyncEvent::KeptElsewhere { .. } => {}
                 SyncEvent::PairingRequest(_) | SyncEvent::PairingEnded(_) => {}
             }
         }

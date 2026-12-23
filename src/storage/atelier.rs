@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use super::folder::{make_database, open_workspace_folder, read_keys_file, write_atomically};
 use super::library::{folders_under, workspace_summary};
@@ -32,6 +32,16 @@ use crate::workspace::{KeyringChange, KeyringWorkspace, StoreError, SyncDeviceId
 
 /// The keyring's folder, in the app's data folder.
 const KEYRING_FOLDER_NAME: &str = "atelier";
+
+/// Where a workspace taken off this device goes while it is deleted.
+const DISCARDED_FOLDER_NAME: &str = "discarded";
+
+/// In a workspace's folder until its first pages arrived, for one that
+/// comes from another device.
+const DOWNLOADING_FILE_NAME: &str = "downloading";
+
+/// How long a workspace deleted everywhere can be put back.
+pub const KEPT_AFTER_DELETION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Where the keyring of an atelier being joined is made, and where the
 /// former one goes while they are swapped.
@@ -79,6 +89,8 @@ pub fn open_atelier(
         })
     };
     finish_joining(data_folder)?;
+    // Best effort: it only takes room.
+    let _ = std::fs::remove_dir_all(data_folder.join(DISCARDED_FOLDER_NAME));
     let keyring = match open_workspace_folder(&data_folder.join(KEYRING_FOLDER_NAME), vault)? {
         OpenedFolder::New(keyring) => {
             return Ok(OpenedAtelier::New(NewAtelier {
@@ -246,6 +258,20 @@ impl LockedAtelier {
     }
 }
 
+/// Where a workspace of the atelier is, seen from this device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspacePlace {
+    /// On this device, ready to open.
+    Here,
+    /// Its pages are on their way, or wait for a device that holds it.
+    Downloading,
+    /// Offloaded from this device: it downloads when asked.
+    Elsewhere,
+    /// Deleted from every device then (seconds since 1970, UTC), and can be
+    /// put back for [`KEPT_AFTER_DELETION`].
+    Deleted(u64),
+}
+
 /// The atelier of this device, open: its keyring stays locked for this app
 /// until it is dropped.
 #[derive(Debug)]
@@ -277,6 +303,8 @@ impl Atelier {
         // refuses (ADR 0084).
         let _ = atelier.keyring.use_this_device_peer_id(vault);
         atelier.settle(vault)?;
+        atelier.keep_unshared(None)?;
+        atelier.drop_long_deleted(SystemTime::now())?;
         Ok(atelier)
     }
 
@@ -311,12 +339,16 @@ impl Atelier {
         let mut joined = new.join_with_key(key)?.create(id, vault)?;
         let mut changes = Vec::new();
         for workspace in self.workspaces()? {
-            if let Some(key) = workspace.key
+            if let Some(key) = workspace.key.clone()
                 && workspace.deleted_at.is_none()
                 && self.folder_of(workspace.id).is_some()
             {
                 changes.push(KeyringChange::Key(workspace.id, key));
-                changes.push(KeyringChange::Named(workspace.id, workspace.name));
+                changes.push(KeyringChange::Named(workspace.id, workspace.name.clone()));
+                // The devices of the atelier joined never saw it.
+                if let Some(kept) = self.kept(&workspace)? {
+                    kept.set_unshared()?;
+                }
             }
         }
         joined.change_keyring(&changes)?;
@@ -385,6 +417,12 @@ impl Atelier {
                     .and_then(|summary| summary.contents)
                     .map(|contents| contents.name);
                 changes.extend(name.map(|name| KeyringChange::Named(id, name)));
+                let kept = KeptWorkspace {
+                    folder: folder.clone(),
+                    id,
+                    key: key.clone(),
+                };
+                kept.set_unshared()?;
                 self.keyring.change_keyring(&changes)?;
             }
             if !is_wrapped {
@@ -460,6 +498,10 @@ impl Atelier {
             .join(id.0.to_string());
         std::fs::create_dir_all(&folder).map_err(|error| io_error(&folder, &error))?;
         let keys_file = KeysFile::in_atelier(id, key, &self.key).map_err(StoreError::Key)?;
+        if joined {
+            let mark = folder.join(DOWNLOADING_FILE_NAME);
+            std::fs::write(&mark, []).map_err(|error| io_error(&mark, &error))?;
+        }
         make_database(&folder, &keys_file, key, joined)
     }
 
@@ -505,19 +547,167 @@ impl Atelier {
         self.kept(workspace)
     }
 
-    /// Keeps, for every device, that `device` holds the workspace `id`, or
-    /// that it was offloaded from it. Returns whether something changed.
+    /// The workspace `id` as the keyring lists it.
+    pub fn workspace(&self, id: WorkspaceId) -> Result<Option<KeyringWorkspace>, StoreError> {
+        Ok(self
+            .workspaces()?
+            .into_iter()
+            .find(|workspace| workspace.id == id))
+    }
+
+    /// Where `workspace` is, seen from this device.
+    pub fn place_of(&self, workspace: &KeyringWorkspace) -> WorkspacePlace {
+        if let Some(deleted_at) = workspace.deleted_at {
+            return WorkspacePlace::Deleted(deleted_at);
+        }
+        match self.folder_of(workspace.id) {
+            None => WorkspacePlace::Elsewhere,
+            Some(folder) if folder.join(DOWNLOADING_FILE_NAME).exists() => {
+                WorkspacePlace::Downloading
+            }
+            Some(_) => WorkspacePlace::Here,
+        }
+    }
+
+    /// Takes the workspace `id`, closed, off this device, with its backups,
+    /// and says so to the others. Only once another device holds all of it:
+    /// the sync asks first.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] if its folder can't be moved away.
+    pub fn offload(&mut self, id: WorkspaceId, device: SyncDeviceId) -> Result<(), StoreError> {
+        // Said first: stopped here, the copy still there is held again.
+        self.set_held(id, device, Some(false))?;
+        self.discard(id)
+    }
+
+    /// Deletes the folder and the backups of the workspace `id` from this
+    /// device, if they are there.
+    fn discard(&self, id: WorkspaceId) -> Result<(), StoreError> {
+        let discarded = self.data_folder.join(DISCARDED_FOLDER_NAME);
+        let backups = self
+            .data_folder
+            .join(BACKUPS_FOLDER_NAME)
+            .join(id.0.to_string());
+        for folder in self.folder_of(id).into_iter().chain([backups]) {
+            if !folder.exists() {
+                continue;
+            }
+            // Moved away whole first: stopped halfway, no damaged workspace
+            // is left, and the next opening deletes the rest.
+            std::fs::create_dir_all(&discarded).map_err(|error| io_error(&discarded, &error))?;
+            let away = discarded.join(WorkspaceId::new().0.to_string());
+            std::fs::rename(&folder, &away).map_err(|error| io_error(&folder, &error))?;
+        }
+        let _ = std::fs::remove_dir_all(&discarded);
+        Ok(())
+    }
+
+    /// Deletes the workspace `id`, closed here, from every device. For
+    /// [`KEPT_AFTER_DELETION`], each keeps its copy and
+    /// [`restore_workspace`](Self::restore_workspace) puts it back.
+    pub fn delete_workspace(&mut self, id: WorkspaceId, now: SystemTime) -> Result<(), StoreError> {
+        let Some(workspace) = self.workspace(id)? else {
+            return Ok(());
+        };
+        // Who deletes it saw what this copy holds: nothing to keep apart.
+        if let Some(mut open) = self.kept(&workspace)?.and_then(|kept| kept.open_here()) {
+            open.set_unshared_changes(false)?;
+        }
+        self.keyring
+            .change_keyring(&[KeyringChange::Deleted(id, Some(seconds(now)))])
+    }
+
+    /// Puts back the workspace `id`, deleted less than
+    /// [`KEPT_AFTER_DELETION`] ago.
+    pub fn restore_workspace(&mut self, id: WorkspaceId) -> Result<(), StoreError> {
+        let Some(workspace) = self.workspace(id)? else {
+            return Ok(());
+        };
+        if let Some(kept) = self.kept(&workspace)? {
+            kept.set_unshared()?;
+        }
+        self.keyring
+            .change_keyring(&[KeyringChange::Deleted(id, None)])
+    }
+
+    /// The workspaces deleted by another device while this one held changes
+    /// no other device has: each becomes a new workspace, returned with its
+    /// name (ADR 0106 §8). The one `open` in the app is left for when it is
+    /// closed.
+    pub fn keep_unshared(
+        &mut self,
+        open: Option<WorkspaceId>,
+    ) -> Result<Vec<(WorkspaceId, String)>, StoreError> {
+        let mut kept_apart = Vec::new();
+        for workspace in self.workspaces()? {
+            if workspace.deleted_at.is_none() || Some(workspace.id) == open {
+                continue;
+            }
+            let Some(kept) = self.kept(&workspace)? else {
+                continue;
+            };
+            let Some(mut copy) = kept.open_here() else {
+                continue;
+            };
+            if !copy.has_unshared_changes()? {
+                continue;
+            }
+            let id = WorkspaceId::new();
+            copy.rename_workspace(&format!("{} (kept changes)", workspace.name));
+            copy.save_changes()?;
+            let name = copy.name().to_string();
+            // The database first, then its keys file, then the keyring:
+            // stopped in between, the next opening finishes.
+            copy.become_workspace(id)?;
+            drop(copy);
+            let keys_file =
+                KeysFile::in_atelier(id, &kept.key, &self.key).map_err(StoreError::Key)?;
+            write_atomically(&kept.folder.join(KEYS_FILE_NAME), &keys_file.encode())?;
+            self.keyring.change_keyring(&[
+                KeyringChange::Key(id, kept.key.clone()),
+                KeyringChange::Named(id, name.clone()),
+            ])?;
+            kept_apart.push((id, name));
+        }
+        Ok(kept_apart)
+    }
+
+    /// Deletes this device's copies of the workspaces deleted more than
+    /// [`KEPT_AFTER_DELETION`] before `now`.
+    pub fn drop_long_deleted(&mut self, now: SystemTime) -> Result<(), StoreError> {
+        for workspace in self.workspaces()? {
+            let is_old = workspace.deleted_at.is_some_and(|deleted_at| {
+                seconds(now).saturating_sub(deleted_at) > KEPT_AFTER_DELETION.as_secs()
+            });
+            if is_old {
+                self.discard(workspace.id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps, for every device, that `device` holds the workspace `id`
+    /// (`Some(true)`), that it was offloaded from it (`Some(false)`), or
+    /// that it is to be downloaded there (`None`). Returns whether something
+    /// changed.
     pub fn set_held(
         &mut self,
         id: WorkspaceId,
         device: SyncDeviceId,
-        held: bool,
+        held: Option<bool>,
     ) -> Result<bool, StoreError> {
-        let known = self
-            .workspaces()?
-            .into_iter()
-            .find(|workspace| workspace.id == id);
-        if known.is_none_or(|workspace| workspace.devices.get(&device) == Some(&held)) {
+        let Some(known) = self.workspace(id)? else {
+            return Ok(false);
+        };
+        if held == Some(true)
+            && let Some(folder) = self.folder_of(id)
+        {
+            // Best effort: it is written again at the next opening.
+            let _ = std::fs::remove_file(folder.join(DOWNLOADING_FILE_NAME));
+        }
+        if known.devices.get(&device).copied() == held {
             return Ok(false);
         }
         self.keyring
@@ -528,10 +718,7 @@ impl Atelier {
     /// Keeps the name of the workspace `id` for the other devices and the
     /// menus: called when it is renamed, and as it opens.
     pub fn name_workspace(&mut self, id: WorkspaceId, name: &str) -> Result<(), StoreError> {
-        let known = self
-            .workspaces()?
-            .into_iter()
-            .find(|workspace| workspace.id == id);
+        let known = self.workspace(id)?;
         if known.is_none_or(|workspace| workspace.name == name) {
             return Ok(());
         }
@@ -605,10 +792,28 @@ impl KeptWorkspace {
     ///
     /// Like [`open_workspace_folder`].
     pub fn open(&self, peer_id: DevicePeerId) -> Result<Option<Workspace>, StoreError> {
+        self.open_as(Some(peer_id))
+    }
+
+    /// Opens it for the atelier's own upkeep. `None` if it can't be opened
+    /// now: opening it for good says why.
+    fn open_here(&self) -> Option<Workspace> {
+        self.open_as(None).ok().flatten()
+    }
+
+    /// Keeps that no other device has what this copy holds.
+    fn set_unshared(&self) -> Result<(), StoreError> {
+        match self.open_here() {
+            Some(mut workspace) => workspace.set_unshared_changes(true),
+            None => Ok(()),
+        }
+    }
+
+    fn open_as(&self, peer_id: Option<DevicePeerId>) -> Result<Option<Workspace>, StoreError> {
         let mut vault = OneKey {
             id: self.id,
             key: self.key.clone(),
-            peer_id: Some(peer_id),
+            peer_id,
         };
         match open_workspace_folder(&self.folder, &mut vault)? {
             OpenedFolder::Unlocked(mut workspace) => {
@@ -618,6 +823,12 @@ impl KeptWorkspace {
             _ => Ok(None),
         }
     }
+}
+
+/// Seconds since 1970 (UTC).
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// The folders of the workspaces under `data_folder`; none if they can't be

@@ -9,17 +9,18 @@
 //! A workspace the keyring lists and this device doesn't have is downloaded
 //! by itself, unless it was offloaded from here.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use atelier_core::{
     Atelier, KeyError, KeyVault, ReceivedChanges, StoreError, SyncDeviceId, SyncKeys, Workspace,
-    WorkspaceId,
+    WorkspaceId, WorkspacePlace,
 };
 
 use crate::background::{Background, BackgroundEvent};
 use crate::service::{
-    Announcement, Answered, DeviceAddress, HeldWorkspace, SyncConfig, SyncError, SyncEvent,
-    SyncRequest, SyncService, Wake,
+    Announcement, Answered, DeviceAddress, DeviceId, HeldWorkspace, SyncConfig, SyncError,
+    SyncEvent, SyncRequest, SyncService, Wake,
 };
 
 /// What the app hears of the sync of its atelier.
@@ -34,6 +35,14 @@ pub enum AtelierEvent {
     /// A workspace kept here, not the open one, changed. The first time, its
     /// pages just arrived: it can be opened.
     BackgroundChanged(WorkspaceId),
+    /// A workspace [offloaded](AtelierSync::offload) is no longer here.
+    Offloaded(WorkspaceId),
+    /// The device that was to keep it left first: the workspace is still
+    /// here.
+    OffloadStopped(WorkspaceId),
+    /// A workspace was deleted by another device while this one held changes
+    /// nobody else has: they are in a new workspace, with this name.
+    KeptAsNew(WorkspaceId, String),
     /// This device was removed from the atelier: nothing syncs any more.
     Removed,
     /// What the service tells of devices, transfers and pairing.
@@ -52,6 +61,10 @@ pub struct AtelierSync {
     this_device: SyncDeviceId,
     /// The workspace the app has open: it answers for it.
     open: Option<WorkspaceId>,
+    /// The devices connected now.
+    connected: Vec<DeviceId>,
+    /// The workspaces being offloaded.
+    offloading: HashSet<WorkspaceId>,
     waiting: VecDeque<AtelierEvent>,
 }
 
@@ -115,6 +128,8 @@ impl AtelierSync {
             atelier: atelier.id(),
             this_device,
             open: open_id,
+            connected: Vec::new(),
+            offloading: HashSet::new(),
             waiting: VecDeque::new(),
         };
         if let Some(workspace) = open {
@@ -234,7 +249,18 @@ impl AtelierSync {
                 atelier.keyring_mut().remove_sync_device(self.this_device)?;
                 self.stop();
             }
+            SyncEvent::KeptElsewhere { workspace, .. } => {
+                if self.offloading.remove(&workspace) {
+                    self.finish_offload(atelier, workspace)?;
+                }
+            }
             SyncEvent::Connected(device) | SyncEvent::Disconnected(device) => {
+                self.connected.retain(|connected| *connected != device);
+                if matches!(event, SyncEvent::Connected(_)) {
+                    self.connected.push(device);
+                } else {
+                    self.stop_offloads(atelier)?;
+                }
                 atelier
                     .keyring_mut()
                     .sync_device_seen(device.sync_id(), seconds_since_1970())?;
@@ -250,6 +276,24 @@ impl AtelierSync {
     fn keyring_received(&mut self, atelier: &mut Atelier) -> Result<(), StoreError> {
         self.waiting.push_back(AtelierEvent::AtelierChanged);
         self.apply_removals(atelier)?;
+        self.plan(atelier)?;
+        self.keep_unshared(atelier)
+    }
+
+    /// Keeps as new workspaces the changes this device alone holds of
+    /// workspaces another one deleted.
+    fn keep_unshared(&mut self, atelier: &mut Atelier) -> Result<(), StoreError> {
+        // The deleted ones were just closed, in the background.
+        self.background.wait();
+        let kept = atelier.keep_unshared(self.open)?;
+        if kept.is_empty() {
+            return Ok(());
+        }
+        self.waiting.extend(
+            kept.into_iter()
+                .map(|(id, name)| AtelierEvent::KeptAsNew(id, name)),
+        );
+        self.tell_keyring();
         self.plan(atelier)
     }
 
@@ -271,7 +315,95 @@ impl AtelierSync {
         Ok(())
     }
 
+    /// Whether the workspace `id` can leave this device now: another device
+    /// that holds it is connected, and it isn't open.
+    pub fn can_offload(&self, atelier: &Atelier, id: WorkspaceId) -> Result<bool, StoreError> {
+        let Some(workspace) = atelier.workspace(id)? else {
+            return Ok(false);
+        };
+        Ok(self.open != Some(id)
+            && atelier.place_of(&workspace) == WorkspacePlace::Here
+            && self
+                .connected
+                .iter()
+                .any(|device| workspace.devices.get(&device.sync_id()) == Some(&true)))
+    }
+
+    /// Takes the workspace `id` off this device, to free the space it takes:
+    /// once a connected device holds all of it,
+    /// [`AtelierEvent::Offloaded`] says it is gone. Returns whether it
+    /// [can be](Self::can_offload).
+    pub fn offload(&mut self, atelier: &Atelier, id: WorkspaceId) -> Result<bool, StoreError> {
+        if !self.can_offload(atelier, id)? {
+            return Ok(false);
+        }
+        self.offloading.insert(id);
+        self.tell_offloading();
+        Ok(true)
+    }
+
+    fn tell_offloading(&self) {
+        if let Some(service) = &self.service {
+            service.offload(self.offloading.clone());
+        }
+    }
+
+    fn finish_offload(&mut self, atelier: &mut Atelier, id: WorkspaceId) -> Result<(), StoreError> {
+        self.close_in_background(atelier, id)?;
+        let offloaded = atelier.offload(id, self.this_device);
+        // Asked about until it is no longer held: no device may count on
+        // this copy in between.
+        self.tell_offloading();
+        self.tell_keyring();
+        self.plan(atelier)?;
+        offloaded?;
+        self.waiting.push_back(AtelierEvent::Offloaded(id));
+        Ok(())
+    }
+
+    /// Closes the workspace `id` in the background, and stops exchanging it.
+    fn close_in_background(
+        &mut self,
+        atelier: &mut Atelier,
+        id: WorkspaceId,
+    ) -> Result<(), StoreError> {
+        self.plan_without(atelier, Some(id))?;
+        self.background.wait();
+        Ok(())
+    }
+
+    /// Gives up offloading what no connected device holds any more.
+    fn stop_offloads(&mut self, atelier: &Atelier) -> Result<(), StoreError> {
+        for id in self.offloading.clone() {
+            if !self.can_offload(atelier, id)? {
+                self.offloading.remove(&id);
+                self.waiting.push_back(AtelierEvent::OffloadStopped(id));
+            }
+        }
+        self.tell_offloading();
+        Ok(())
+    }
+
+    /// Downloads the workspace `id` again, offloaded earlier.
+    pub fn download(&mut self, atelier: &mut Atelier, id: WorkspaceId) -> Result<(), StoreError> {
+        atelier.set_held(id, self.this_device, None)?;
+        self.atelier_changed(atelier)
+    }
+
+    /// Deletes the workspace `id`, which isn't open, from every device. It
+    /// can be [put back](Atelier::restore_workspace) for a while, followed by
+    /// [`atelier_changed`](Self::atelier_changed).
+    pub fn delete(&mut self, atelier: &mut Atelier, id: WorkspaceId) -> Result<(), StoreError> {
+        self.offloading.remove(&id);
+        self.tell_offloading();
+        self.close_in_background(atelier, id)?;
+        atelier.delete_workspace(id, SystemTime::now())?;
+        self.atelier_changed(atelier)
+    }
+
     fn stop(&mut self) {
+        self.connected.clear();
+        self.offloading.clear();
         if self.service.take().is_some() {
             self.background.keep(Vec::new());
             self.waiting.push_back(AtelierEvent::Removed);
@@ -281,6 +413,15 @@ impl AtelierSync {
     /// Decides which workspaces this device exchanges: all it has, and
     /// those it downloads, whose folder is made here, empty.
     fn plan(&mut self, atelier: &mut Atelier) -> Result<(), StoreError> {
+        self.plan_without(atelier, None)
+    }
+
+    /// [`plan`](Self::plan), leaving out the workspace `closing`.
+    fn plan_without(
+        &mut self,
+        atelier: &mut Atelier,
+        closing: Option<WorkspaceId>,
+    ) -> Result<(), StoreError> {
         let Some(service) = &self.service else {
             return Ok(());
         };
@@ -289,6 +430,9 @@ impl AtelierSync {
             let (Some(key), None) = (&workspace.key, workspace.deleted_at) else {
                 continue;
             };
+            if Some(workspace.id) == closing {
+                continue;
+            }
             if Some(workspace.id) != self.open {
                 let is_offloaded = workspace.devices.get(&self.this_device) == Some(&false);
                 let kept_here = match atelier.kept(&workspace)? {
@@ -324,7 +468,7 @@ impl AtelierSync {
     }
 
     fn set_held(&mut self, atelier: &mut Atelier, id: WorkspaceId) -> Result<(), StoreError> {
-        if atelier.set_held(id, self.this_device, true)? {
+        if atelier.set_held(id, self.this_device, Some(true))? {
             self.tell_keyring();
         }
         Ok(())
@@ -377,10 +521,16 @@ impl AtelierSync {
         atelier: &mut Atelier,
         open: Option<WorkspaceId>,
     ) -> Result<(), StoreError> {
+        if let Some(id) = open
+            && self.offloading.remove(&id)
+        {
+            self.tell_offloading();
+            self.waiting.push_back(AtelierEvent::OffloadStopped(id));
+        }
         self.open = open;
         self.plan(atelier)?;
-        self.background.wait();
-        Ok(())
+        // The one closed may have been deleted while it was open.
+        self.keep_unshared(atelier)
     }
 }
 
@@ -392,7 +542,7 @@ fn id_of(workspace: &Workspace) -> Result<Option<WorkspaceId>, StoreError> {
 }
 
 fn seconds_since_1970() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
 }

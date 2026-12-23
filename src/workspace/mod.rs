@@ -360,6 +360,11 @@ pub struct Workspace {
     root_order_changed: bool,
     /// Goes up by one with every change (see [`Workspace::revision`]).
     revision: u64,
+    /// See [`Workspace::own_saves`].
+    own_saves: u64,
+    /// Whether the store is known to be marked as holding changes no other
+    /// device has.
+    is_marked_unshared: bool,
     /// Pages that could not be read from the store, waiting for the app to
     /// show them (see [`Workspace::take_load_errors`]).
     load_errors: Vec<StoreError>,
@@ -502,6 +507,8 @@ impl Workspace {
             deleted_documents: HashSet::new(),
             root_order_changed: false,
             revision: 0,
+            own_saves: 0,
+            is_marked_unshared: false,
             load_errors: Vec::new(),
             page_repairs: Vec::new(),
             history: UndoHistory::default(),
@@ -683,7 +690,14 @@ impl Workspace {
                 })
                 .collect(),
         };
+        if !self.is_marked_unshared {
+            // Before the save: a mark too many is taken off at the next
+            // exchange, one missing would lose the change in a deletion.
+            self.store.set_unshared_changes(true)?;
+        }
         self.store.save_changes(&changes)?;
+        self.is_marked_unshared = true;
+        self.own_saves += 1;
         for document_id in &self.unsaved_documents {
             if let Some(whiteboard) = self.loaded_whiteboards.get(document_id) {
                 self.saved_strokes

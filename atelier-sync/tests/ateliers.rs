@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use atelier_core::{
     Atelier, KeyVault, MemoryKeyVault, OpenedAtelier, OpenedFolder, Workspace, WorkspaceId,
-    open_atelier,
+    WorkspacePlace, open_atelier,
 };
 use atelier_sync::{AtelierEvent, AtelierSync};
 
@@ -22,6 +22,8 @@ struct Device {
     sync: Option<AtelierSync>,
     open: Option<Workspace>,
     removed: bool,
+    /// What happened to workspaces, in order.
+    heard: Vec<String>,
 }
 
 fn id_of(workspace: &Workspace) -> WorkspaceId {
@@ -50,6 +52,7 @@ impl Device {
             sync: None,
             open: None,
             removed: false,
+            heard: Vec::new(),
         }
     }
 
@@ -115,6 +118,9 @@ impl Device {
         while let Some(event) = sync.next_event(atelier, self.open.as_mut()) {
             match event {
                 AtelierEvent::Removed => self.removed = true,
+                AtelierEvent::Offloaded(_) => self.heard.push("offloaded".to_string()),
+                AtelierEvent::OffloadStopped(_) => self.heard.push("stopped".to_string()),
+                AtelierEvent::KeptAsNew(_, name) => self.heard.push(name),
                 AtelierEvent::Failed(error) => panic!("{}: {error}", self.name),
                 _ => {}
             }
@@ -322,4 +328,184 @@ fn a_device_of_another_atelier_gets_nothing() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(stranger.atelier().workspaces().unwrap().is_empty());
+}
+
+impl Device {
+    fn id_named(&mut self, name: &str) -> WorkspaceId {
+        let workspaces = self.atelier().workspaces().unwrap();
+        workspaces
+            .into_iter()
+            .find(|workspace| workspace.name == name)
+            .unwrap()
+            .id
+    }
+
+    fn place_of(&mut self, id: WorkspaceId) -> WorkspacePlace {
+        let workspace = self.atelier().workspace(id).unwrap().unwrap();
+        self.atelier().place_of(&workspace)
+    }
+
+    fn offload(&mut self, id: WorkspaceId) -> bool {
+        let atelier = self.atelier.as_ref().unwrap();
+        self.sync.as_mut().unwrap().offload(atelier, id).unwrap()
+    }
+
+    fn can_offload(&self, id: WorkspaceId) -> bool {
+        let atelier = self.atelier.as_ref().unwrap();
+        self.sync
+            .as_ref()
+            .unwrap()
+            .can_offload(atelier, id)
+            .unwrap()
+    }
+
+    fn delete(&mut self, id: WorkspaceId) {
+        let atelier = self.atelier.as_mut().unwrap();
+        self.sync.as_mut().unwrap().delete(atelier, id).unwrap();
+    }
+
+    /// Opens the workspace `id`, adds a page to it, saves and closes it.
+    fn write_in(&mut self, id: WorkspaceId, page: &str) {
+        self.open(id);
+        let open = self.open.as_mut().unwrap();
+        open.create_page(page);
+        open.save_changes().unwrap();
+        self.open = None;
+        if let Some(sync) = &mut self.sync {
+            sync.changes_saved();
+            let atelier = self.atelier.as_mut().unwrap();
+            sync.set_open(atelier, None).unwrap();
+        }
+    }
+}
+
+#[test]
+fn an_offloaded_workspace_leaves_this_device_only_and_downloads_again() {
+    let (mut mac, mut ipad) = two_devices();
+    let work = mac.id_named("Work");
+    // Just written: the iPad must have it before the Mac lets go.
+    mac.write_in(work, "Last minute");
+
+    until(&mut mac, &mut ipad, "the Mac may offload", |mac, _| {
+        mac.offload(work)
+    });
+    until(&mut mac, &mut ipad, "it is gone", |mac, _| {
+        mac.heard == ["offloaded"]
+    });
+    assert_eq!(mac.place_of(work), WorkspacePlace::Elsewhere);
+    assert_eq!(ipad.place_of(work), WorkspacePlace::Here);
+    ipad.open(work);
+    assert!(ipad.has_page("Last minute"));
+
+    // It stays away by itself, even after a restart, until asked for.
+    mac.sync = None;
+    mac.start();
+    connect(&mac, &ipad);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        mac.pump();
+        ipad.pump();
+    }
+    assert_eq!(mac.place_of(work), WorkspacePlace::Elsewhere);
+    let atelier = mac.atelier.as_mut().unwrap();
+    mac.sync.as_mut().unwrap().download(atelier, work).unwrap();
+    until(&mut mac, &mut ipad, "it is back", |mac, _| {
+        mac.held() == ["Home", "Work"]
+    });
+    mac.open(work);
+    assert!(mac.has_page("Last minute"));
+}
+
+#[test]
+fn the_last_copy_and_a_lone_device_cannot_offload() {
+    let (mut mac, mut ipad) = two_devices();
+    let work = mac.id_named("Work");
+    until(&mut mac, &mut ipad, "the Mac may offload", |mac, _| {
+        mac.offload(work)
+    });
+    until(&mut mac, &mut ipad, "it is gone", |mac, ipad| {
+        mac.heard == ["offloaded"] && !ipad.can_offload(work)
+    });
+    assert!(!ipad.offload(work), "the iPad has the last copy");
+
+    let home = ipad.id_named("Home");
+    ipad.sync = None;
+    until_alone(&mut mac, |mac| !mac.offload(home));
+}
+
+/// Reads the events of a device left alone until `done` holds.
+fn until_alone(device: &mut Device, done: impl Fn(&mut Device) -> bool) {
+    let start = Instant::now();
+    while !done(device) {
+        assert!(start.elapsed() < PATIENCE);
+        device.pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn two_devices_offloading_the_same_workspace_never_both_lose_it() {
+    let (mut mac, mut ipad) = two_devices();
+    let work = mac.id_named("Work");
+    until(&mut mac, &mut ipad, "both may", |mac, ipad| {
+        mac.can_offload(work) && ipad.can_offload(work)
+    });
+    assert!(mac.offload(work) && ipad.offload(work));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        mac.pump();
+        ipad.pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        mac.place_of(work) == WorkspacePlace::Here || ipad.place_of(work) == WorkspacePlace::Here
+    );
+}
+
+#[test]
+fn a_deleted_workspace_leaves_every_device_and_can_be_put_back() {
+    let (mut mac, mut ipad) = two_devices();
+    let work = mac.id_named("Work");
+    until(&mut mac, &mut ipad, "the Mac holds all", |mac, _| {
+        mac.held().len() == 2
+    });
+    mac.delete(work);
+    until(&mut mac, &mut ipad, "the iPad hears of it", |_, ipad| {
+        matches!(ipad.place_of(work), WorkspacePlace::Deleted(_))
+    });
+    assert!(ipad.heard.is_empty(), "all was shared: {:?}", ipad.heard);
+
+    let atelier = mac.atelier.as_mut().unwrap();
+    atelier.restore_workspace(work).unwrap();
+    mac.sync.as_mut().unwrap().atelier_changed(atelier).unwrap();
+    until(&mut mac, &mut ipad, "it is back there", |_, ipad| {
+        ipad.place_of(work) == WorkspacePlace::Here
+    });
+    ipad.open(work);
+    assert!(ipad.has_page("Meeting"));
+}
+
+#[test]
+fn changes_made_far_from_a_deletion_are_kept_in_a_new_workspace() {
+    let (mut mac, mut ipad) = two_devices();
+    let work = mac.id_named("Work");
+    let home = mac.id_named("Home");
+    until(&mut mac, &mut ipad, "they are connected", |mac, _| {
+        mac.can_offload(home)
+    });
+    ipad.sync = None;
+    ipad.write_in(work, "Written on the train");
+    until_alone(&mut mac, |mac| !mac.can_offload(home));
+    mac.delete(work);
+
+    ipad.start();
+    connect(&mac, &ipad);
+    until(&mut mac, &mut ipad, "both have the new one", |mac, ipad| {
+        ipad.heard == ["Work (kept changes)"]
+            && mac.held() == ["Home", "Work", "Work (kept changes)"]
+    });
+    let kept = mac.id_named("Work (kept changes)");
+    mac.open(kept);
+    assert!(mac.has_page("Written on the train") && mac.has_page("Meeting"));
+    assert!(matches!(mac.place_of(work), WorkspacePlace::Deleted(_)));
 }

@@ -59,6 +59,15 @@ pub enum SyncMessage {
     /// The workspaces of the atelier the sender holds now (ADR 0106): each
     /// one both devices hold is exchanged on a stream of its own.
     Holds(Vec<WorkspaceId>),
+    /// The sender merged the changes received: it holds them from now on.
+    Merged,
+    /// The sender is about to offload this workspace, and asks whether the
+    /// receiver holds all of it.
+    MayIForget,
+    /// The answer to [`SyncMessage::MayIForget`]: the versions the sender
+    /// holds, and the assets it lacks. `None` if it is offloading the
+    /// workspace too: neither may count on the other.
+    Keeps(Option<(SyncVersions, Vec<AssetId>)>),
 }
 
 /// Why a packet was refused.

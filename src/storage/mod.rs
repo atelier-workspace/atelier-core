@@ -26,7 +26,8 @@ mod sqlite;
 mod sync_exchange;
 
 pub use atelier::{
-    Atelier, AtelierVault, KeptWorkspace, LockedAtelier, NewAtelier, OpenedAtelier, open_atelier,
+    Atelier, AtelierVault, KEPT_AFTER_DELETION, KeptWorkspace, LockedAtelier, NewAtelier,
+    OpenedAtelier, WorkspacePlace, open_atelier,
 };
 pub use backup::{
     AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,

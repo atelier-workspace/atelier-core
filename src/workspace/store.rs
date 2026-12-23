@@ -407,6 +407,25 @@ pub trait PageStore {
         Ok(())
     }
 
+    /// Whether some saved change never reached another device
+    /// ([`Workspace::has_unshared_changes`]). The default store never says
+    /// so.
+    ///
+    /// [`Workspace::has_unshared_changes`]: super::Workspace::has_unshared_changes
+    fn has_unshared_changes(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Keeps whether some saved change never reached another device.
+    fn set_unshared_changes(&mut self, _unshared: bool) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Makes this the store of another workspace, `workspace_id`.
+    fn become_workspace(&mut self, _workspace_id: WorkspaceId) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Deletes every asset but `kept`, and returns how many went.
     fn remove_assets_except(&mut self, kept: &[AssetId]) -> Result<usize, StoreError>;
 

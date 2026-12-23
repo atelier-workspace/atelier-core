@@ -257,7 +257,20 @@ pub enum SyncRequest {
         /// What the other device holds.
         known: SyncVersions,
         /// Where the changes go.
-        reply: Reply<SyncChanges>,
+        reply: Reply<(SyncChanges, u64)>,
+    },
+    /// A device merged every change saved here until
+    /// [`Workspace::own_saves`] said this.
+    Shared(u64),
+    /// Whether a device at `known`, lacking the assets `missing`, holds all
+    /// the workspace: it is about to be offloaded from here.
+    IsHeldBy {
+        /// The versions the other device holds.
+        known: SyncVersions,
+        /// The assets it lacks.
+        missing: Vec<AssetId>,
+        /// Answers whether it does.
+        reply: Reply<bool>,
     },
     /// Changes another device sent, to merge with
     /// [`Workspace::receive_changes`].
@@ -328,7 +341,20 @@ impl SyncRequest {
                 Ok(Answered::Nothing)
             }
             SyncRequest::ChangesFor { known, reply } => {
-                reply.send(workspace.changes_for(&known)?);
+                let changes = workspace.changes_for(&known)?;
+                reply.send((changes, workspace.own_saves()));
+                Ok(Answered::Nothing)
+            }
+            SyncRequest::Shared(own_saves) => {
+                workspace.changes_shared(own_saves)?;
+                Ok(Answered::Nothing)
+            }
+            SyncRequest::IsHeldBy {
+                known,
+                missing,
+                reply,
+            } => {
+                reply.send(workspace.is_held_by(&known, &missing)?);
                 Ok(Answered::Nothing)
             }
             SyncRequest::Receive { changes, reply, .. } => {
@@ -394,6 +420,14 @@ pub enum SyncEvent {
     /// (ADR 0087): the service stops syncing. The app marks it with
     /// [`Workspace::remove_sync_device`], so that it doesn't start again.
     ThisDeviceRemoved,
+    /// `device` holds all of `workspace`, which this device
+    /// [offloads](SyncService::offload): its copy here can go.
+    KeptElsewhere {
+        /// The device.
+        device: DeviceId,
+        /// The workspace.
+        workspace: WorkspaceId,
+    },
     /// Changes or an asset start to go to, or come from, a connected
     /// device: the app shows the sync as busy until
     /// [`SyncEvent::Transferred`].
@@ -475,6 +509,7 @@ enum Command {
     Remove(EndpointId),
     AcceptPairing(Option<String>),
     Hold(Vec<HeldWorkspace>),
+    Offload(HashSet<WorkspaceId>),
     Stop,
 }
 
@@ -494,6 +529,9 @@ pub(crate) struct Shared {
     pub(crate) rounds: broadcast::Sender<WorkspaceId>,
     /// The workspaces this device holds, beside the keyring.
     pub(crate) held: watch::Sender<Vec<HeldWorkspace>>,
+    /// Those among them being offloaded: each connected device is asked
+    /// whether it holds all of them, and none may count on this one.
+    pub(crate) offloading: watch::Sender<HashSet<WorkspaceId>>,
     /// The devices connected to, or being connected to.
     connected: Mutex<HashSet<EndpointId>>,
     /// The devices refused since the service started: not tried again.
@@ -720,6 +758,14 @@ impl SyncService {
         let _ = self.commands.send(Command::ChangesSaved(workspace));
     }
 
+    /// The workspaces being offloaded, in place of those before: the
+    /// devices that hold them too are asked until one holds all of it
+    /// ([`SyncEvent::KeptElsewhere`]). They stay [held](Self::hold)
+    /// meanwhile, so the last changes go.
+    pub fn offload(&self, workspaces: HashSet<WorkspaceId>) {
+        let _ = self.commands.send(Command::Offload(workspaces));
+    }
+
     /// The workspaces this device holds from now on, beside the keyring, in
     /// place of those given before: each is exchanged with the devices that
     /// hold it too. The app must be ready to answer for them, and may close
@@ -790,6 +836,7 @@ async fn run(
         wake,
         rounds: broadcast::channel(64).0,
         held: watch::channel(Vec::new()).0,
+        offloading: watch::channel(HashSet::new()).0,
         connected: Mutex::new(HashSet::new()),
         refused: Mutex::new(HashSet::new()),
         found: Mutex::new(HashMap::new()),
@@ -839,6 +886,9 @@ async fn run(
             Command::ChangesSaved(workspace) => {
                 // No connection listens: nothing to do.
                 let _ = shared.rounds.send(workspace);
+            }
+            Command::Offload(workspaces) => {
+                shared.offloading.send_replace(workspaces);
             }
             Command::Hold(held) => {
                 shared.held.send_replace(held);

@@ -310,8 +310,9 @@ impl SyncRun {
                 self.pairing.remove(&id);
                 self.listener.pairing_ended(id);
             }
-            // Only a device joining is told which workspace it is.
-            SyncEvent::WorkspaceFound { .. } => {}
+            // Only a device joining is told which workspace it is, and
+            // nothing is offloaded here.
+            SyncEvent::WorkspaceFound { .. } | SyncEvent::KeptElsewhere { .. } => {}
         }
         Ok(())
     }

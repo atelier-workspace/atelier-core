@@ -27,8 +27,8 @@
 //!    exchange then runs there, sealed with the workspace's own keys. One
 //!    workspace refused or not answered for stops nothing else.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use atelier_core::{AssetId, PROOF_LENGTH, SyncChanges, SyncKeys, SyncMessage, WorkspaceId};
@@ -51,6 +51,10 @@ const HELLO_MAGIC: &[u8; 4] = b"ATSH";
 /// How long after an exchange of a workspace ended it is tried again,
 /// while both devices still hold it.
 const TRY_AGAIN_AFTER: Duration = Duration::from_secs(10);
+
+/// How often a device is asked again whether it holds all of a workspace
+/// being offloaded: it may still be receiving it.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(1);
 
 /// How long a stream just opened is given to say which workspace it is of.
 const SAY_WHICH_WITHIN: Duration = Duration::from_secs(10);
@@ -78,9 +82,16 @@ struct Space<'a> {
     /// The workspace, or the atelier for its keyring.
     id: WorkspaceId,
     keys: SyncKeys,
+    /// The saves of the changes sent that the other device didn't say it
+    /// merged yet, in order ([`SyncRequest::Shared`]).
+    sent: Mutex<VecDeque<u64>>,
 }
 
 impl Space<'_> {
+    fn sent(&self) -> MutexGuard<'_, VecDeque<u64>> {
+        self.sent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Asks the app something about this workspace.
     fn ask(&self, request: SyncRequest) {
         self.shared.tell(SyncEvent::Request {
@@ -169,6 +180,7 @@ async fn exchange(
         device,
         id: workspace_id,
         keys: shared.keys.clone(),
+        sent: Mutex::default(),
     };
     match is_removed(&keyring).await {
         Ok(false) => {}
@@ -417,10 +429,12 @@ async fn exchange_workspace(
         device: DeviceId(connection.remote_id()),
         id: workspace.id,
         keys: workspace.keys,
+        sent: Mutex::default(),
     };
     let mut frames = Frames::of(recv);
     let mut rounds = shared.rounds.subscribe();
     let mut held = shared.held.subscribe();
+    let mut ask_again = tokio::time::interval(ASK_AGAIN_AFTER);
     let mut asked = HashSet::new();
     let ended: Result<(), Ended> = async {
         send_versions(&space, &mut send).await?;
@@ -434,6 +448,12 @@ async fn exchange_workspace(
                     answer(&space, &mut send, message, &mut asked).await?;
                 }
                 round = rounds.recv() => tell_of_save(&space, &mut send, round).await?,
+                _ = ask_again.tick() => {
+                    let is_offloading = shared.offloading.borrow().contains(&space.id);
+                    if is_offloading {
+                        send_message(&space, &mut send, &SyncMessage::MayIForget).await?;
+                    }
+                }
                 () = let_go(&mut held, space.id) => return Ok(()),
             }
         }
@@ -628,10 +648,13 @@ async fn answer(
         SyncMessage::Versions(known) => {
             let (reply, changes) = Reply::new();
             space.ask(SyncRequest::ChangesFor { known, reply });
-            let changes = changes.await.map_err(|_| Ended::Lost)?;
+            let (changes, own_saves) = changes.await.map_err(|_| Ended::Lost)?;
             if changes.is_empty() {
+                // It holds them already.
+                space.ask(SyncRequest::Shared(own_saves));
                 return Ok(());
             }
+            space.sent().push_back(own_saves);
             let transfer = changes_transfer(space, Direction::Sent, &changes);
             let message = SyncMessage::Changes(changes);
             transferring(space, transfer, send_message(space, send, &message)).await
@@ -648,6 +671,7 @@ async fn answer(
                 merged.await.map_err(|_| Ended::Lost)
             })
             .await?;
+            send_message(space, send, &SyncMessage::Merged).await?;
             ask_for_missing_assets(space, send, asked).await
         }
         SyncMessage::WantAssets(wanted) => send_assets(space, send, wanted).await,
@@ -672,6 +696,48 @@ async fn answer(
             .await
         }
         SyncMessage::ChangesSaved => send_versions(space, send).await,
+        SyncMessage::Merged => {
+            // Taken out first: the lock is not held while asking.
+            let own_saves = space.sent().pop_front();
+            if let Some(own_saves) = own_saves {
+                space.ask(SyncRequest::Shared(own_saves));
+            }
+            Ok(())
+        }
+        SyncMessage::MayIForget => {
+            let is_offloading = space.shared.offloading.borrow().contains(&space.id);
+            let keeps = if is_offloading {
+                None
+            } else {
+                let (reply, versions) = Reply::new();
+                space.ask(SyncRequest::Versions(reply));
+                let versions = versions.await.map_err(|_| Ended::Lost)?;
+                // After the versions: what arrives in between only makes
+                // the answer more careful.
+                let (reply, missing) = Reply::new();
+                space.ask(SyncRequest::MissingAssets(reply));
+                Some((versions, missing.await.map_err(|_| Ended::Lost)?))
+            };
+            send_message(space, send, &SyncMessage::Keeps(keeps)).await
+        }
+        SyncMessage::Keeps(None) => Ok(()),
+        SyncMessage::Keeps(Some((known, missing))) => {
+            let (reply, is_held) = Reply::new();
+            space.ask(SyncRequest::IsHeldBy {
+                known,
+                missing,
+                reply,
+            });
+            if is_held.await.map_err(|_| Ended::Lost)?
+                && space.shared.offloading.borrow().contains(&space.id)
+            {
+                space.shared.tell(SyncEvent::KeptElsewhere {
+                    device: space.device,
+                    workspace: space.id,
+                });
+            }
+            Ok(())
+        }
         SyncMessage::About(_) | SyncMessage::Removed | SyncMessage::Holds(_) => Ok(()),
     }
 }
