@@ -14,7 +14,7 @@
 //!
 //! Main types:
 //!
-//! - [`AtelierWorkspace`]: this iPad's atelier (ADR 0106), the workspace
+//! - [`AtelierWorkspace`]: this iPad's atelier (ADR 0110), the workspace
 //!   open and the whiteboard shown.
 //!   The core's `Workspace` is not `Send`, so it lives on a thread of its
 //!   own and every call is a job sent to that thread (`core_thread`).
@@ -64,9 +64,9 @@ pub use page::{
 };
 pub use pairing::{PairingJoin, PairingUpdate};
 pub use records::{
-    ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport,
-    ConnectionPoint, DocumentTag, ElementTag, HeldArrow, MoveCarry, MoveReport, NewElement,
-    NewElementKind, SceneInfo, Side, TreeEntry, UndoState,
+    ArrowRoute, ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport,
+    ColourReport, ConnectionPoint, DocumentDetails, DocumentTag, ElementTag, HeldArrow, MoveCarry,
+    MoveReport, NewElement, NewElementKind, PlacedText, SceneInfo, Side, TreeEntry, UndoState,
 };
 pub use refine::{RefinedDrawing, RefinedKind, WaveMeasures, refine_stroke, wave_line};
 pub use shapes::{

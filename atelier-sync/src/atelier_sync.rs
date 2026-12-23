@@ -1,4 +1,4 @@
-//! The sync of a whole atelier on this device (ADR 0106): its keyring, the
+//! The sync of a whole atelier on this device (ADR 0110): its keyring, the
 //! workspace open in the app, and every other workspace kept here.
 //!
 //! The app gives [`AtelierSync`] its [`Atelier`] and its open workspace each

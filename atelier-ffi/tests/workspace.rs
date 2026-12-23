@@ -444,13 +444,54 @@ fn shapes_and_arrowheads_come_with_the_lines_the_desktop_draws() {
         arrow.start_head.is_empty(),
         "an arrow points at its end only"
     );
-    let path: Vec<CanvasPoint> = arrow
-        .path
+    let drawn_path: Vec<CanvasPoint> = arrow
+        .drawn_path
         .chunks(2)
         .map(|pair| CanvasPoint::new(pair[0], pair[1]))
         .collect();
-    assert_eq!(arrow.end_head, flat(&arrowhead(&path).unwrap()));
-    assert_eq!(&arrow.end_head[2..4], &arrow.path[arrow.path.len() - 2..]);
+    assert_eq!(arrow.end_head, flat(&arrowhead(&drawn_path).unwrap()));
+    assert_eq!(
+        &arrow.end_head[2..4],
+        &arrow.drawn_path[arrow.drawn_path.len() - 2..]
+    );
+}
+
+#[test]
+fn an_arrow_is_drawn_outside_of_the_shapes_and_keeps_its_exact_anchors() {
+    use atelier_core::ShapeForm;
+    use atelier_ffi::{NewElement, NewElementKind};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let shape = |form: ShapeForm, x: f32| NewElement {
+        kind: NewElementKind::Shape,
+        centre_x: x,
+        centre_y: 3000.0,
+        width: 100.0,
+        height: 100.0,
+        form: ShapeForm::ALL
+            .iter()
+            .position(|known| *known == form)
+            .unwrap() as u8,
+        color: 0,
+        text: String::new(),
+        document_id: String::new(),
+    };
+    let left = workspace
+        .add_element(shape(ShapeForm::Rectangle, 0.0))
+        .unwrap();
+    let ellipse = workspace
+        .add_element(shape(ShapeForm::Ellipse, 400.0))
+        .unwrap();
+    assert!(ellipse.drawn_path.is_empty(), "only an arrow has a path");
+
+    let arrow = workspace
+        .connect(left.id.clone(), ellipse.id.clone(), None, None)
+        .unwrap();
+
+    let ends = |path: &[f32]| (path[0], path[path.len() - 2]);
+    assert_eq!(ends(&arrow.path), (50.0, 350.0), "the exact anchors");
+    let (start, end) = ends(&arrow.drawn_path);
+    assert!(start > 50.0, "the start is out of the rectangle: {start}");
+    assert!(end < 350.0, "the tip is out of the ellipse: {end}");
 }
 
 #[test]
@@ -553,6 +594,27 @@ fn the_app_makes_and_renames_scenes_each_one_undo_step() {
     assert_eq!(workspace.scenes().unwrap().last().unwrap().name, scene.name);
     assert!(workspace.undo().unwrap());
     assert_eq!(workspace.scenes().unwrap().len(), before);
+}
+
+#[test]
+fn a_scene_read_again_frames_its_elements_where_they_moved() {
+    let (_folder, _path, _secrets, workspace) = sample();
+    let decide = element_with_text(&workspace.elements().unwrap(), "Decide?").clone();
+    let scene = workspace
+        .create_scene(vec![decide.id.clone()])
+        .unwrap()
+        .unwrap();
+
+    workspace
+        .move_elements(vec![decide.id.clone()], 700.0, -300.0)
+        .unwrap();
+
+    let scenes = workspace.scenes().unwrap();
+    let moved = scenes.iter().find(|known| known.id == scene.id).unwrap();
+    let elements = workspace.elements().unwrap();
+    assert_eq!(moved.bounds, element_with_text(&elements, "Decide?").frame);
+    assert_eq!(moved.bounds[0], scene.bounds[0] + 700.0);
+    assert_eq!(moved.bounds[1], scene.bounds[1] - 300.0);
 }
 
 #[test]
@@ -1242,4 +1304,154 @@ fn a_new_whiteboard_is_listed_last_and_opens() {
         (id.as_str(), "Ideas")
     );
     workspace.open_whiteboard(id).unwrap();
+}
+
+#[test]
+fn arrows_change_route_as_one_undo_step_and_nothing_else_does() {
+    use atelier_ffi::{ArrowRoute, ElementTag};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let elements = workspace.elements().unwrap();
+    let arrow = elements
+        .iter()
+        .find(|element| element.tag == ElementTag::Connector)
+        .unwrap();
+    let shape = element_with_text(&elements, "Decide?");
+    assert_eq!(shape.route, None);
+    let before = arrow.route.unwrap();
+    let wanted = if before == ArrowRoute::Curved {
+        ArrowRoute::Elbow
+    } else {
+        ArrowRoute::Curved
+    };
+
+    let changed = workspace
+        .set_arrow_route(vec![shape.id.clone(), arrow.id.clone()], wanted)
+        .unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].route, Some(wanted));
+    assert_eq!(changed[0].held, arrow.held, "it still holds the same ends");
+
+    assert!(workspace.undo().unwrap());
+    let elements = workspace.elements().unwrap();
+    let again = elements.iter().find(|element| element.id == arrow.id);
+    assert_eq!(again.unwrap().route, Some(before));
+}
+
+#[test]
+fn a_whiteboard_moves_and_goes_to_the_bin_and_undo_brings_it_back() {
+    let (_folder, _path, _secrets, workspace) = sample();
+    let boards = workspace.boards().unwrap();
+    let welcome = boards
+        .iter()
+        .find(|board| board.title == "Welcome board")
+        .unwrap()
+        .id
+        .clone();
+    let parent_of = |id: &str| {
+        let tree = workspace.tree().unwrap();
+        tree.into_iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.parent)
+    };
+    let destinations = workspace.move_destinations(welcome.clone()).unwrap();
+    assert!(!destinations.contains(&welcome));
+    // What it holds can't hold it.
+    let refused = workspace
+        .tree()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.parent.as_ref() == Some(&welcome));
+    if let Some(child) = refused {
+        assert!(!destinations.contains(&child.id));
+        assert!(
+            !workspace
+                .move_document(welcome.clone(), Some(child.id))
+                .unwrap()
+        );
+    }
+    let target = destinations.first().unwrap().clone();
+
+    assert!(
+        workspace
+            .move_document(welcome.clone(), Some(target.clone()))
+            .unwrap()
+    );
+    assert_eq!(parent_of(&welcome), Some(Some(target)));
+    assert!(workspace.move_document(welcome.clone(), None).unwrap());
+    assert_eq!(parent_of(&welcome), Some(None));
+
+    let details = workspace
+        .document_details(welcome.clone())
+        .unwrap()
+        .unwrap();
+    assert!(details.saved_at.is_some() && details.size_in_bytes > 0);
+
+    assert!(workspace.move_to_bin(welcome.clone()).unwrap());
+    assert_eq!(parent_of(&welcome), None, "it left the tree");
+    assert!(workspace.elements().is_err(), "and is no longer open");
+    let other = workspace
+        .tree()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.kind == atelier_ffi::DocumentTag::Whiteboard);
+    workspace.open_whiteboard(other.unwrap().id).unwrap();
+    assert!(workspace.undo().unwrap());
+    assert_eq!(parent_of(&welcome), Some(None), "undo brings it back");
+}
+
+#[test]
+fn a_selection_becomes_an_svg_with_the_text_the_app_placed() {
+    use atelier_ffi::PlacedText;
+    let (_folder, _path, _secrets, workspace) = sample();
+    let decide = element_with_text(&workspace.elements().unwrap(), "Decide?").clone();
+    let line = PlacedText {
+        element: decide.id.clone(),
+        text: "Decide?".into(),
+        x: decide.frame[0] + 20.0,
+        baseline: decide.frame[1] + 50.0,
+        font_size: 16.0,
+    };
+    let svg = workspace
+        .board_svg(vec![decide.id], vec![line])
+        .unwrap()
+        .unwrap();
+    assert!(svg.contains(">Decide?</text>") && svg.trim_end().ends_with("</svg>"));
+    assert_eq!(workspace.board_svg(Vec::new(), Vec::new()).unwrap(), None);
+}
+
+#[test]
+fn an_arrow_s_text_takes_a_font_and_undo_gives_the_last_one_back() {
+    use atelier_ffi::{ElementTag, PageFont};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let elements = workspace.elements().unwrap();
+    let is_arrow = |element: &&atelier_ffi::BoardElement| element.tag == ElementTag::Connector;
+    let arrow = elements
+        .iter()
+        .filter(is_arrow)
+        .find(|arrow| !arrow.text.is_empty())
+        .unwrap();
+    let all: Vec<String> = elements.iter().map(|element| element.id.clone()).collect();
+    let with_text = elements
+        .iter()
+        .filter(is_arrow)
+        .filter(|arrow| !arrow.text.is_empty())
+        .count();
+    assert_eq!(arrow.font, 0, "sans, until another font is chosen");
+
+    let changed = workspace
+        .set_arrow_font(all.clone(), PageFont::Mono)
+        .unwrap();
+    assert_eq!(changed.len(), with_text, "only the arrows with text");
+    assert!(changed.iter().all(|arrow| arrow.font == 2));
+    assert!(
+        workspace
+            .set_arrow_font(all, PageFont::Mono)
+            .unwrap()
+            .is_empty()
+    );
+
+    assert!(workspace.undo().unwrap());
+    let elements = workspace.elements().unwrap();
+    let again = elements.iter().find(|element| element.id == arrow.id);
+    assert_eq!(again.unwrap().font, 0);
 }

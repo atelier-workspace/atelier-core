@@ -30,7 +30,7 @@ const RECONNECT_EVERY: Duration = Duration::from_secs(10);
 
 /// What the service needs to start.
 ///
-/// The service syncs an atelier (ADR 0106): its keyring first, a workspace
+/// The service syncs an atelier (ADR 0110): its keyring first, a workspace
 /// of its own whose keys prove a device belongs to the atelier, then each
 /// workspace given to [`SyncService::hold`].
 pub struct SyncConfig {

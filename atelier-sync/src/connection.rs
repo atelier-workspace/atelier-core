@@ -6,7 +6,7 @@
 //!    holds the workspace key ([`SyncKeys::proof`]). A device that can't
 //!    is refused: a stranger on the same network learns that an Atelier
 //!    device is there, and nothing more. When the recovery phrase was
-//!    changed (ADR 0106), a proof follows for each key the atelier had
+//!    changed (ADR 0110), a proof follows for each key the atelier had
 //!    before: a device that has only one of those is given the new key
 //!    ([`SyncMessage::NewKey`]), if it was of the atelier at the time, and
 //!    nothing else.
@@ -24,7 +24,7 @@
 //!    thread. After every save, this device tells the other
 //!    ([`SyncMessage::ChangesSaved`]), which sends its versions again, and
 //!    gets what it lacks.
-//! 6. **The workspaces** (ADR 0106): each device tells which ones it holds
+//! 6. **The workspaces** (ADR 0110): each device tells which ones it holds
 //!    ([`SyncMessage::Holds`]). The device that dialed opens a stream for
 //!    each one both hold, whose first packet says which
 //!    ([`SyncMessage::About`], sealed with the atelier's keys); the same

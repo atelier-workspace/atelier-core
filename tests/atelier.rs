@@ -1,5 +1,5 @@
 //! Integration tests: an atelier and its keyring on one device, through the
-//! public API only (ADR 0106).
+//! public API only (ADR 0110).
 
 use std::path::Path;
 use std::time::SystemTime;

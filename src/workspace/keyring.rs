@@ -1,4 +1,4 @@
-//! What the keyring of an atelier holds (ADR 0106): its workspaces, each
+//! What the keyring of an atelier holds (ADR 0110): its workspaces, each
 //! with its key and the devices that hold it, and its recovery phrase.
 //!
 //! The keyring is kept as a workspace without documents: it is encrypted,

@@ -324,7 +324,7 @@ impl Workspace {
     }
 
     /// Whether some change saved here never reached another device: if the
-    /// workspace is deleted elsewhere, this copy is kept (ADR 0106 §8).
+    /// workspace is deleted elsewhere, this copy is kept (ADR 0110 §8).
     ///
     /// # Errors
     ///
@@ -346,7 +346,7 @@ impl Workspace {
 
     /// Whether the device whose [`Workspace::sync_versions`] are `known`,
     /// and that lacks the assets `missing`, holds all this one does: this
-    /// copy can go (ADR 0106 §5).
+    /// copy can go (ADR 0110 §5).
     ///
     /// # Errors
     ///

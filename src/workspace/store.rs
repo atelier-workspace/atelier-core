@@ -147,7 +147,7 @@ pub struct StoreChanges<'workspace> {
     /// Changes of the workspace's list of devices (ADR 0087), written into
     /// the workspace's own document only.
     pub sync_devices: &'workspace [super::SyncDeviceChange],
-    /// Changes of an atelier's keyring (ADR 0106), written into its own
+    /// Changes of an atelier's keyring (ADR 0110), written into its own
     /// document only.
     pub keyring: &'workspace [super::KeyringChange],
     /// When this save happens (seconds since 1970, UTC): the time the saved
@@ -156,6 +156,18 @@ pub struct StoreChanges<'workspace> {
     pub saved_at: u64,
     /// Who made the changes being saved (ADR 0063).
     pub saved_by: Actor,
+}
+
+/// What the store knows of a saved document besides its content: what an
+/// app shows in small print.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DocumentFacts {
+    /// When it was last saved (seconds since 1970, UTC); `None` if that was
+    /// never written down.
+    pub saved_at: Option<u64>,
+    /// How much it holds, in bytes: its content, its property values, its
+    /// strokes, and the images and files it uses.
+    pub size_in_bytes: u64,
 }
 
 /// A whiteboard to save.
@@ -369,7 +381,7 @@ pub trait PageStore {
         Ok(Vec::new())
     }
 
-    /// What the keyring kept in this store holds (ADR 0106): nothing for
+    /// What the keyring kept in this store holds (ADR 0110): nothing for
     /// an ordinary workspace, and for a store in memory.
     fn load_keyring(&self) -> Result<super::KeyringContents, StoreError> {
         Ok(super::KeyringContents::default())
@@ -505,6 +517,18 @@ pub trait PageStore {
         document_id: DocumentId,
     ) -> Result<Option<SearchableText>, StoreError>;
 
+    /// When a document was last saved and how much it weighs, `assets`
+    /// (those it uses) included. `Ok(None)` if the store doesn't hold it or
+    /// doesn't keep count.
+    fn load_document_facts(
+        &self,
+        document_id: DocumentId,
+        assets: &[AssetId],
+    ) -> Result<Option<DocumentFacts>, StoreError> {
+        let _ = (document_id, assets);
+        Ok(None)
+    }
+
     /// The versions of a page, newest first (ADR 0079). A store that keeps
     /// no history gives none.
     fn list_versions(&self, page_id: DocumentId) -> Result<Vec<VersionSummary>, StoreError> {
@@ -560,6 +584,14 @@ pub trait PageStore {
 pub(super) struct ReadOnlyStore(pub(super) Box<dyn PageStore>);
 
 impl PageStore for ReadOnlyStore {
+    fn load_document_facts(
+        &self,
+        document_id: DocumentId,
+        assets: &[AssetId],
+    ) -> Result<Option<DocumentFacts>, StoreError> {
+        self.0.load_document_facts(document_id, assets)
+    }
+
     fn list_versions(&self, page_id: DocumentId) -> Result<Vec<VersionSummary>, StoreError> {
         self.0.list_versions(page_id)
     }

@@ -1,4 +1,4 @@
-//! The atelier on this iPad (ADR 0106): making it, joining the one another
+//! The atelier on this iPad (ADR 0110): making it, joining the one another
 //! device has, and its workspaces.
 //!
 //! 1. [`AtelierWorkspace::open`] opens the atelier of the app's data folder,

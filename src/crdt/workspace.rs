@@ -59,7 +59,7 @@ const DEVICES: &str = "devices";
 const DEVICE_NAME: &str = "/name";
 const DEVICE_REMOVED: &str = "/removed";
 
-/// The Loro map of an atelier's keyring (ADR 0106): its phrase, and for
+/// The Loro map of an atelier's keyring (ADR 0110): its phrase, and for
 /// each workspace, by its id, `<id>/key`, `<id>/name`, `<id>/deleted_at`,
 /// and `<id>/held/<device>` for each device that said whether it holds it.
 const KEYRING: &str = "keyring";

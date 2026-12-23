@@ -408,6 +408,7 @@ impl WhiteboardElement {
         match &self.kind {
             ElementKind::Shape(shape) => Some(shape.font),
             ElementKind::Text(text) => Some(text.font),
+            ElementKind::Connector(connector) => Some(connector.font),
             _ => None,
         }
     }
@@ -418,6 +419,7 @@ impl WhiteboardElement {
         match &mut self.kind {
             ElementKind::Shape(shape) => shape.font = new_font,
             ElementKind::Text(text) => text.font = new_font,
+            ElementKind::Connector(connector) => connector.font = new_font,
             _ => {}
         }
     }

@@ -15,21 +15,21 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use atelier_core::{
-    AssetId, BlockFont, BoardText, BoardTextSize, CalendarDate, CanvasOffset, CanvasPoint,
-    CanvasRect, CanvasSize, Connector, ConnectorEnd, ConnectorRoute, DOCUMENT_CARD_SIZE,
-    DocumentCard, DocumentId, DocumentKind, ElementId, ElementKind, ElementSide, OptionColor,
-    PageCaret, Scene, SceneId, Shape, ShapeForm, TEXT_SIZE, Whiteboard, WhiteboardElement,
-    Workspace,
+    AssetId, BlockFont, BoardSvgText, BoardText, BoardTextSize, CalendarDate, CanvasOffset,
+    CanvasPoint, CanvasRect, CanvasSize, Caret, Connector, ConnectorEnd, ConnectorRoute,
+    DOCUMENT_CARD_SIZE, DocumentCard, DocumentId, DocumentKind, EditKind, ElementId, ElementKind,
+    ElementSide, OptionColor, PageCaret, PagePlace, Scene, SceneId, Shape, ShapeForm, TEXT_SIZE,
+    Whiteboard, WhiteboardElement, Workspace, board_svg,
 };
 use uuid::Uuid;
 
 use crate::FfiError;
 use crate::core_thread::CoreThread;
-use crate::page::{PageContent, page_content};
+use crate::page::{PageContent, PageFont, page_content};
 use crate::records::{
-    ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport,
-    ConnectionPoint, HeldArrow, MoveCarry, MoveReport, NewElement, NewElementKind, SceneInfo, Side,
-    TreeEntry, UndoState, option_color, rect_values,
+    ArrowRoute, ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport,
+    ColourReport, ConnectionPoint, DocumentDetails, HeldArrow, MoveCarry, MoveReport, NewElement,
+    NewElementKind, PlacedText, SceneInfo, Side, TreeEntry, UndoState, option_color, rect_values,
 };
 use crate::stroke_bytes::{FRONT_LAYER, read_strokes, write_strokes};
 
@@ -641,6 +641,134 @@ impl AtelierWorkspace {
         self.change_shapes(ids, move |board, ids| board.set_shape_filled(ids, filled))
     }
 
+    /// Makes the arrows among `ids` go `route`'s way, as one undo step, and
+    /// saves. Returns the arrows that changed, as drawn; empty when none
+    /// did, and then nothing is saved.
+    pub fn set_arrow_route(
+        &self,
+        ids: Vec<String>,
+        route: ArrowRoute,
+    ) -> Result<Vec<BoardElement>, FfiError> {
+        let ids = parse_ids(&ids)?;
+        self.change_shapes(ids, move |board, ids| board.set_route(ids, route.into()))
+    }
+
+    /// Writes the text of the arrows among `ids` in `font`, as one undo
+    /// step, and saves. Returns the arrows that changed, as drawn; empty
+    /// when none did (no arrow, or none with text), and then nothing is
+    /// saved.
+    pub fn set_arrow_font(
+        &self,
+        ids: Vec<String>,
+        font: PageFont,
+    ) -> Result<Vec<BoardElement>, FfiError> {
+        let ids = parse_ids(&ids)?;
+        self.change_shapes(ids, move |board, ids| {
+            board.set_arrow_font(ids, font.into())
+        })
+    }
+
+    /// The elements and strokes `ids` as a picture in SVG, their text where
+    /// `texts` places it. `None` when none of them is on the board.
+    pub fn board_svg(
+        &self,
+        ids: Vec<String>,
+        texts: Vec<PlacedText>,
+    ) -> Result<Option<String>, FfiError> {
+        let ids = parse_ids(&ids)?;
+        let texts = texts
+            .into_iter()
+            .map(|line| {
+                Ok(BoardSvgText {
+                    element: ElementId(parse_id(&line.element)?),
+                    text: line.text,
+                    start: CanvasPoint::new(line.x, line.baseline),
+                    font_size: line.font_size,
+                })
+            })
+            .collect::<Result<Vec<_>, FfiError>>()?;
+        self.with_board(move |_, board| board_svg(board, &ids, &texts))
+    }
+
+    /// When the document `id` was last saved and how much it weighs, `None`
+    /// if it isn't in the workspace.
+    pub fn document_details(&self, id: String) -> Result<Option<DocumentDetails>, FfiError> {
+        let document = DocumentId(parse_id(&id)?);
+        self.core.run(move |state| {
+            let facts = state.workspace.document_facts(document)?;
+            Ok(facts.map(|facts| DocumentDetails {
+                saved_at: facts.saved_at,
+                size_in_bytes: facts.size_in_bytes,
+            }))
+        })?
+    }
+
+    /// Where the document `id` can move: the documents it can go into, in
+    /// the sidebar's order. Not the one it is in, nor itself or what it
+    /// holds, nor a database.
+    pub fn move_destinations(&self, id: String) -> Result<Vec<String>, FfiError> {
+        let document = DocumentId(parse_id(&id)?);
+        let tree = self.tree()?;
+        self.core.run(move |state| {
+            tree.into_iter()
+                .map(|entry| entry.id)
+                .filter(|target| {
+                    parse_id(target).is_ok_and(|target| {
+                        let place = PagePlace::Inside(DocumentId(target));
+                        state.workspace.can_move_page(document, place)
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Moves the document `id`, with what it holds, into `parent`, or last
+    /// at the top of the workspace without one, as one undo step, and
+    /// saves. Returns whether it moved: a refused move changes nothing (see
+    /// [`move_destinations`](Self::move_destinations)).
+    pub fn move_document(&self, id: String, parent: Option<String>) -> Result<bool, FfiError> {
+        let document = DocumentId(parse_id(&id)?);
+        let parent = parent.map(|parent| parse_id(&parent)).transpose()?;
+        self.core.run(move |state| {
+            let workspace = &mut state.workspace;
+            let place = match parent {
+                Some(parent) => PagePlace::Inside(DocumentId(parent)),
+                None => match workspace.root_documents().last() {
+                    Some(&last) => PagePlace::After(last),
+                    None => return Ok(false),
+                },
+            };
+            if !workspace.can_move_page(document, place) {
+                return Ok(false);
+            }
+            start_document_step(workspace, document);
+            let moved = workspace.move_page(document, place);
+            workspace.save_changes()?;
+            Ok(moved)
+        })?
+    }
+
+    /// Sends the document `id`, with what it holds, to the Bin, as one undo
+    /// step, and saves. Returns whether it went (`false` for one already
+    /// there). The open whiteboard is closed when it goes: open another one
+    /// before the next board call.
+    pub fn move_to_bin(&self, id: String) -> Result<bool, FfiError> {
+        let document = DocumentId(parse_id(&id)?);
+        self.core.run(move |state| {
+            start_document_step(&mut state.workspace, document);
+            let went = state.workspace.move_to_trash(document).is_some();
+            if state
+                .board_id
+                .is_some_and(|board| state.workspace.is_in_trash(board))
+            {
+                state.board_id = None;
+                state.moving = None;
+            }
+            state.workspace.save_changes()?;
+            Ok(went)
+        })?
+    }
+
     /// Gives the elements and strokes `ids` a colour (the index of the
     /// ten option colours), as one undo step, and saves. An element
     /// without a colour (a card, an image) is left alone. The report
@@ -918,6 +1046,21 @@ impl AtelierWorkspace {
     }
 }
 
+/// Starts the undo step of something done to a whole document.
+fn start_document_step(workspace: &mut Workspace, document: DocumentId) {
+    if workspace.info(document).map(|info| info.kind) == Some(DocumentKind::Whiteboard) {
+        workspace.start_whiteboard_undo_step(document);
+    } else {
+        workspace.start_undo_step(
+            PageCaret {
+                page: document,
+                caret: Caret::new(0, 0),
+            },
+            EditKind::Other,
+        );
+    }
+}
+
 /// `scene` of `board`, for the app.
 fn scene_info(board: &Whiteboard, scene: &Scene) -> SceneInfo {
     SceneInfo {
@@ -927,6 +1070,7 @@ fn scene_info(board: &Whiteboard, scene: &Scene) -> SceneInfo {
             .bounds_of_all(&scene.elements)
             .map(rect_values)
             .unwrap_or_default(),
+        element_ids: id_strings(&scene.elements),
     }
 }
 

@@ -1,7 +1,7 @@
 //! Atelier's sync over the local network (ADR 0083): finds the other
 //! devices of the atelier, proves to each that this device holds the
 //! atelier's key, and exchanges with it the changes the other lacks, in the
-//! keyring and in each workspace both hold (ADR 0106).
+//! keyring and in each workspace both hold (ADR 0110).
 //!
 //! The core makes and applies the changes and seals them into packets;
 //! this crate only carries them. It runs on a thread of its own, with

@@ -38,7 +38,7 @@ pub(super) fn board(whiteboard: &Whiteboard, links: &FileLinks) -> String {
     };
     // A section's title is above its frame.
     let bounds = bounds.grown_by(MARGIN + SECTION_TITLE_HEIGHT);
-    let paths = whiteboard.connector_paths();
+    let paths = whiteboard.drawn_connector_paths();
     let mut html = format!(
         "<div class=\"board\">\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"{} {} {} {}\">\n",
         bounds.size.width.round(),
@@ -154,7 +154,8 @@ fn element(
                 svg.push_str(&html_at(
                     around,
                     &format!(
-                        "<div class=\"arrow-label\"><span>{}</span></div>",
+                        "<div class=\"arrow-label{}\"><span>{}</span></div>",
+                        font_class(connector.font),
                         escape(&connector.label)
                     ),
                 ));
@@ -190,7 +191,7 @@ fn element(
 }
 
 /// A line drawn by hand.
-fn stroke(stroke: &Stroke) -> String {
+pub(super) fn stroke(stroke: &Stroke) -> String {
     let mut path: Vec<CanvasPoint> = stroke
         .points
         .iter()
@@ -249,7 +250,7 @@ fn html_at(frame: CanvasRect, html: &str) -> String {
 }
 
 /// An open line through `path`.
-fn line(path: &[CanvasPoint], color: &str) -> String {
+pub(super) fn line(path: &[CanvasPoint], color: &str) -> String {
     format!(
         "<polyline points=\"{}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>\n",
         points(path)
@@ -262,7 +263,7 @@ fn text(text: &str) -> String {
 }
 
 /// `x="…" y="…" width="…" height="…"` for `frame`.
-fn rect(frame: CanvasRect) -> String {
+pub(super) fn rect(frame: CanvasRect) -> String {
     format!(
         "x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
         number(frame.origin.x),
@@ -273,7 +274,7 @@ fn rect(frame: CanvasRect) -> String {
 }
 
 /// Points as SVG writes them: `x,y x,y`.
-fn points(path: &[CanvasPoint]) -> String {
+pub(super) fn points(path: &[CanvasPoint]) -> String {
     path.iter()
         .map(|point| format!("{},{}", number(point.x), number(point.y)))
         .collect::<Vec<_>>()
@@ -281,12 +282,12 @@ fn points(path: &[CanvasPoint]) -> String {
 }
 
 /// A coordinate with at most two decimals.
-fn number(value: f32) -> f32 {
+pub(super) fn number(value: f32) -> f32 {
     (value * 100.0).round() / 100.0
 }
 
 /// The colour of lines and text.
-fn line_color(color: OptionColor) -> &'static str {
+pub(super) fn line_color(color: OptionColor) -> &'static str {
     match color {
         OptionColor::Default => "#2b2a27",
         OptionColor::Gray => "#8a8780",
@@ -302,7 +303,7 @@ fn line_color(color: OptionColor) -> &'static str {
 }
 
 /// The colour inside shapes and sections.
-fn tint(color: OptionColor) -> &'static str {
+pub(super) fn tint(color: OptionColor) -> &'static str {
     match color {
         OptionColor::Default => "#ffffff",
         OptionColor::Gray => "#eeece7",

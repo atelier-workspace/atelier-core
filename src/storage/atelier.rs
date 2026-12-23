@@ -1,4 +1,4 @@
-//! An atelier on this device (ADR 0106): its keyring, and the workspaces
+//! An atelier on this device (ADR 0110): its keyring, and the workspaces
 //! kept here.
 //!
 //! ```text
@@ -701,7 +701,7 @@ impl Atelier {
 
     /// The workspaces deleted by another device while this one held changes
     /// no other device has: each becomes a new workspace, returned with its
-    /// name (ADR 0106 §8). The one `open` in the app is left for when it is
+    /// name (ADR 0110 §8). The one `open` in the app is left for when it is
     /// closed.
     pub fn keep_unshared(
         &mut self,
@@ -805,7 +805,7 @@ impl Atelier {
     }
 
     /// Gives the atelier a new recovery phrase, and the key that goes with
-    /// it (ADR 0106 §10): the keyring is encrypted again, each workspace's
+    /// it (ADR 0110 §10): the keyring is encrypted again, each workspace's
     /// key wrapped again, no page touched. The former phrase opens nothing
     /// here any more; the devices of the atelier are
     /// [given](Self::new_key) the new key when they are around.

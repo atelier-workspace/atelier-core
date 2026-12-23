@@ -15,11 +15,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::Whiteboard;
-use super::connector::{ConnectorEnd, ElementSide, Holder};
+use super::connector::{ConnectorEnd, ConnectorRoute, ElementSide, Holder, PathEnds};
 use super::element::{ElementKind, MIN_ELEMENT_SIZE, ShapeForm, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize};
 use super::holding::{ArrowPaths, can_hold, paths_of_arrows};
 use super::strokes::Stroke;
+use crate::block::BlockFont;
 use crate::database::OptionColor;
 use crate::ids::{DocumentId, ElementId, SceneId};
 use crate::text_table::TextTable;
@@ -286,7 +287,12 @@ impl BoardClip {
 
     /// The rectangle holding everything copied, `None` if there is nothing.
     pub fn bounds(&self) -> Option<CanvasRect> {
-        let paths = paths_of_arrows(&self.elements, &self.elements, || self.strokes.iter());
+        let paths = paths_of_arrows(
+            &self.elements,
+            &self.elements,
+            || self.strokes.iter(),
+            PathEnds::Anchors,
+        );
         let element_bounds = self
             .elements
             .iter()
@@ -787,6 +793,34 @@ impl Whiteboard {
         self.change_shapes(ids, |element| element.set_shape_filled(filled))
     }
 
+    /// Makes the arrows among `ids` go `route`'s way, and returns the ones
+    /// that changed, in the board's order. Their ends, heads, label and
+    /// colour stay; what is no arrow is left alone.
+    pub fn set_route(&mut self, ids: &[ElementId], route: ConnectorRoute) -> Vec<ElementId> {
+        self.change_shapes(ids, |element| match &mut element.kind {
+            ElementKind::Connector(connector) if connector.route != route => {
+                connector.route = route;
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// Writes the text of the arrows among `ids` in `font`, and returns the
+    /// ones that changed, in the board's order. An arrow without text and
+    /// what is no arrow are left alone: nothing would show.
+    pub fn set_arrow_font(&mut self, ids: &[ElementId], font: BlockFont) -> Vec<ElementId> {
+        self.change_shapes(ids, |element| match &mut element.kind {
+            ElementKind::Connector(connector)
+                if connector.font != font && !connector.label.is_empty() =>
+            {
+                connector.font = font;
+                true
+            }
+            _ => false,
+        })
+    }
+
     /// Applies `change` to the elements among `ids`, and returns the ids
     /// of those it reported as changed.
     fn change_shapes(
@@ -1020,12 +1054,79 @@ impl Whiteboard {
 mod tests {
     use super::*;
     use crate::whiteboard::{
-        Connector, ConnectorRoute, PILL_SIZE, SHAPE_SIZE, Shape, ShapeForm, StrokePoint,
-        StrokeTool, TABLE_CELL_SIZE,
+        Connector, PILL_SIZE, SHAPE_SIZE, Shape, ShapeForm, StrokePoint, StrokeTool,
+        TABLE_CELL_SIZE,
     };
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> CanvasRect {
         CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(width, height))
+    }
+
+    #[test]
+    fn a_font_is_given_only_to_arrows_with_text() {
+        let mut board = Whiteboard::new("Plan");
+        let mut shape = Shape::new(ShapeForm::Rectangle);
+        shape.text = "Start".to_string();
+        let shape = board.add_element(WhiteboardElement::new(
+            ElementKind::Shape(shape),
+            rect(0.0, 0.0, 100.0, 60.0),
+        ));
+        let mut arrow_saying = |label: &str| {
+            let mut connector = Connector::new(
+                ConnectorEnd::Free(CanvasPoint::new(0.0, 0.0)),
+                ConnectorEnd::Free(CanvasPoint::new(500.0, 300.0)),
+                ConnectorRoute::Curved,
+                true,
+            );
+            connector.label = label.to_string();
+            board.add_element(WhiteboardElement::new(
+                ElementKind::Connector(connector),
+                CanvasRect::default(),
+            ))
+        };
+        let (labelled, silent) = (arrow_saying("then"), arrow_saying(""));
+        let all = [shape, labelled, silent];
+
+        assert_eq!(board.set_arrow_font(&all, BlockFont::Mono), [labelled]);
+        assert_eq!(board.set_arrow_font(&all, BlockFont::Mono), []);
+
+        let font_of = |id| board.element(id).unwrap().font();
+        assert_eq!(font_of(labelled), Some(BlockFont::Mono));
+        assert_eq!(font_of(silent), Some(BlockFont::Sans));
+        assert_eq!(font_of(shape), Some(BlockFont::Sans));
+    }
+
+    #[test]
+    fn a_route_is_given_to_the_arrows_only_and_keeps_the_rest_of_them() {
+        let mut board = Whiteboard::new("Plan");
+        let square = add_square(&mut board, 0.0, 0.0);
+        let mut connector = Connector::new(
+            ConnectorEnd::Attached {
+                element: square,
+                side: None,
+            },
+            ConnectorEnd::Free(CanvasPoint::new(500.0, 300.0)),
+            ConnectorRoute::Curved,
+            true,
+        );
+        connector.label = "then".to_string();
+        let arrow = board.add_element(WhiteboardElement::new(
+            ElementKind::Connector(connector.clone()),
+            rect(0.0, 0.0, 0.0, 0.0),
+        ));
+
+        assert_eq!(
+            board.set_route(&[square, arrow], ConnectorRoute::Elbow),
+            [arrow]
+        );
+        connector.route = ConnectorRoute::Elbow;
+        let changed = board.elements.iter().find(|element| element.id == arrow);
+        assert_eq!(
+            changed.map(|element| &element.kind),
+            Some(&ElementKind::Connector(connector))
+        );
+        // The way it already goes changes nothing.
+        assert_eq!(board.set_route(&[arrow], ConnectorRoute::Elbow), []);
     }
 
     fn add_square(board: &mut Whiteboard, x: f32, y: f32) -> ElementId {

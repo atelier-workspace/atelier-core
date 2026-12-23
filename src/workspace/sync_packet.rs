@@ -56,7 +56,7 @@ pub enum SyncMessage {
     /// The receiver was removed from the workspace (ADR 0087): the sender
     /// hangs up, and so will every device that knows it.
     Removed,
-    /// The workspaces of the atelier the sender holds now (ADR 0106): each
+    /// The workspaces of the atelier the sender holds now (ADR 0110): each
     /// one both devices hold is exchanged on a stream of its own.
     Holds(Vec<WorkspaceId>),
     /// The sender merged the changes received: it holds them from now on.

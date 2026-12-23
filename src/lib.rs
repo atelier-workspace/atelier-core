@@ -102,7 +102,9 @@ pub use database::{
 pub use dates::{
     CalendarDate, CalendarMonth, CalendarWeek, Reminder, TextDate, TimeOfDay, WEEKS_SHOWN,
 };
-pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport};
+pub use export::{
+    BoardSvgText, ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport, board_svg,
+};
 pub use ids::{
     AssetId, BlockId, DevicePeerId, DocumentId, ElementId, PropertyId, SceneId, SelectOptionId,
     ViewId, WorkspaceId,
@@ -158,15 +160,15 @@ pub use whiteboard::{
     classify_stroke, path_middle, polygon_contains, recognise_shape, refine_stroke, wave_path,
 };
 pub use workspace::{
-    Actor, AssetError, AssetReader, CloseError, CopyDifference, DataSourceState, DocumentInfo,
-    DocumentKind, EditKind, FormerKey, HistoryError, ImageKind, ImportDestination, ImportJob,
-    ImportProgress, ImportReport, ImportedPageNotes, ItemCounts, KeyringChange, KeyringContents,
-    KeyringWorkspace, LinkDirection, LinkedPage, MANY_ROWS_TO_COPY, MAX_DEVICE_NAME_CHARS,
-    MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, NewKey, PageCaret, PageDeletion, PagePlace,
-    PageStore, PastedRows, PendingAsset, ReceivedChanges, ReportedNote, SYNC_PACKET_FORMAT_VERSION,
-    SavedWhiteboard, StoreChanges, StoreError, StoredDocument, SyncChanges, SyncCopyCheck,
-    SyncCopyDifference, SyncDevice, SyncDeviceChange, SyncDeviceId, SyncMessage, SyncPacketError,
-    SyncVersions, TidyUp, UpcomingReminder, VersionId, VersionSummary, ViewSource, ViewStart,
-    ViewsOwner, WebCover, Workspace, WorkspaceError, WorkspaceSettings, WorkspaceUpgrade,
-    WorkspaceVersions, image_size,
+    Actor, AssetError, AssetReader, CloseError, CopyDifference, DataSourceState, DocumentFacts,
+    DocumentInfo, DocumentKind, EditKind, FormerKey, HistoryError, ImageKind, ImportDestination,
+    ImportJob, ImportProgress, ImportReport, ImportedPageNotes, ItemCounts, KeyringChange,
+    KeyringContents, KeyringWorkspace, LinkDirection, LinkedPage, MANY_ROWS_TO_COPY,
+    MAX_DEVICE_NAME_CHARS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, NewKey, PageCaret,
+    PageDeletion, PagePlace, PageStore, PastedRows, PendingAsset, ReceivedChanges, ReportedNote,
+    SYNC_PACKET_FORMAT_VERSION, SavedWhiteboard, StoreChanges, StoreError, StoredDocument,
+    SyncChanges, SyncCopyCheck, SyncCopyDifference, SyncDevice, SyncDeviceChange, SyncDeviceId,
+    SyncMessage, SyncPacketError, SyncVersions, TidyUp, UpcomingReminder, VersionId,
+    VersionSummary, ViewSource, ViewStart, ViewsOwner, WebCover, Workspace, WorkspaceError,
+    WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
 };

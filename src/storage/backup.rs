@@ -7,7 +7,7 @@
 //! plain SQLCipher database: renamed `workspace.db` in an empty folder, the
 //! app opens it like a workspace whose keys file is missing (ADR 0007). The
 //! workspace's keys file is kept next to the backups: copied with one, it
-//! lets the phrase of the workspace's atelier open it (ADR 0106).
+//! lets the phrase of the workspace's atelier open it (ADR 0110).
 //!
 //! - [`BackupSource`]: where a workspace's database is, and its key. Taken
 //!   from an open workspace ([`Workspace::backup_source`]); it can be sent
@@ -420,7 +420,7 @@ impl BackupFolder {
 
     /// Keeps the workspace's keys file next to its backups: put back with a
     /// backup in an empty folder, on any computer, it lets the atelier's
-    /// recovery phrase open it (ADR 0106). A workspace without one (tests)
+    /// recovery phrase open it (ADR 0110). A workspace without one (tests)
     /// has nothing to keep.
     fn keep_keys_file(&self, source: &BackupSource) -> Result<(), BackupError> {
         let keys_path = source.database_path.with_file_name(KEYS_FILE_NAME);

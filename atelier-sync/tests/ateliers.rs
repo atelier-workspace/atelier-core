@@ -1,5 +1,5 @@
 //! Two devices of one atelier, each with its folders on disk, connected over
-//! a real iroh connection on this computer (ADR 0106).
+//! a real iroh connection on this computer (ADR 0110).
 
 use std::time::{Duration, Instant};
 

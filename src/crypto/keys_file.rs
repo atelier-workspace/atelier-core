@@ -11,7 +11,7 @@
 //! the workspace key, so a wrong recovery phrase is recognized at once,
 //! even when the database is missing. It never holds the key in clear:
 //!
-//! - in an atelier (ADR 0106), it holds the key **wrapped** with the
+//! - in an atelier (ADR 0110), it holds the key **wrapped** with the
 //!   atelier's (version 2): the atelier's phrase opens the workspace;
 //! - made before ateliers, or the atelier's own (version 1), it holds
 //!   nothing more: the key comes from the phrase itself

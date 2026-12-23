@@ -278,7 +278,7 @@ fn make_workspace(
 }
 
 /// Makes a workspace of an atelier in `folder`, which holds none yet: its
-/// key is in the keyring, so no vault keeps it (ADR 0106). `joined` if its
+/// key is in the keyring, so no vault keeps it (ADR 0110). `joined` if its
 /// pages come from another device.
 pub(super) fn make_database(
     folder: &Path,

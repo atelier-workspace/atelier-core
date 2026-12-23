@@ -1,4 +1,4 @@
-//! A workspace key encrypted with the key of its atelier (ADR 0106): the
+//! A workspace key encrypted with the key of its atelier (ADR 0110): the
 //! atelier's recovery phrase then opens the workspace, without its pages
 //! being encrypted with the atelier's key.
 //!

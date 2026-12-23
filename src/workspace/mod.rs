@@ -97,7 +97,8 @@ pub use row_copies::PastedRows;
 pub use settings::WorkspaceSettings;
 pub(crate) use store::settings_from_bytes;
 pub use store::{
-    MemoryPageStore, PageStore, SavedWhiteboard, StoreChanges, StoreError, StoredDocument, TidyUp,
+    DocumentFacts, MemoryPageStore, PageStore, SavedWhiteboard, StoreChanges, StoreError,
+    StoredDocument, TidyUp,
 };
 pub use sync_copies::{CopyDifference, ItemCounts, SyncCopyCheck, SyncCopyDifference};
 pub(crate) use sync_copies::{compare_copy, compare_whiteboard_copy};

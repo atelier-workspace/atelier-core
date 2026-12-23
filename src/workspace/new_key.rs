@@ -1,5 +1,5 @@
 //! What a device gives another one that hasn't heard yet of the atelier's
-//! new recovery phrase (ADR 0106 §10).
+//! new recovery phrase (ADR 0110 §10).
 
 use std::fmt;
 

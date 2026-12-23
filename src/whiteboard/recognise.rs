@@ -3,9 +3,10 @@
 //!
 //! The drawing is compared with the outline of each form that fits its
 //! bounds; the form whose outline it follows closely, and clearly closer
-//! than any other, wins. When the drawing is open, crosses itself or
-//! follows no outline well, nothing is recognised: a word must never turn
-//! into a rectangle.
+//! than any other, wins. A drawing that fills nearly all of its bounds can
+//! only be a rectangle, so that one needs no clear win. When the drawing is
+//! open, crosses itself or follows no outline well, nothing is recognised:
+//! a word must never turn into a rectangle.
 
 use std::f32::consts::TAU;
 
@@ -36,6 +37,11 @@ const MOST_STRAY: f32 = 0.06;
 
 /// How much closer than every other form the winner must be.
 const CLEAR_WIN: f32 = 1.3;
+
+/// The share of its bounds a drawing's convex hull must fill to be a
+/// rectangle without a clear win. No other form can fill as much: an
+/// ellipse fills 79 % of its bounds, a diamond or a triangle half.
+const RECTANGLE_FILL: f32 = 0.9;
 
 /// How much longer than its other side an ellipse's longer side must be
 /// to stay an ellipse: a rounder one was meant as a circle.
@@ -126,7 +132,14 @@ pub fn recognise_shape(points: &[CanvasPoint]) -> Option<(ShapeForm, CanvasRect)
     strays.sort_by(|first, second| first.1.total_cmp(&second.1));
     let (best, best_stray) = strays[0];
     let runner_up = strays[1].1;
-    if best_stray > MOST_STRAY || runner_up < CLEAR_WIN * best_stray {
+    // A wavering side pushes the bounds outwards, away from the rest of the
+    // drawing: a rectangle's outline then strays more and an ellipse's less,
+    // until neither wins clearly. How much of the bounds is filled still
+    // tells them apart.
+    let fills_its_bounds =
+        best == ShapeForm::Rectangle && hull_area >= RECTANGLE_FILL * width * height;
+    let clear_win = runner_up >= CLEAR_WIN * best_stray;
+    if best_stray > MOST_STRAY || !(clear_win || fills_its_bounds) {
         return None;
     }
     if best == ShapeForm::Ellipse && width.max(height) < OVAL_ASPECT * width.min(height) {
@@ -469,6 +482,52 @@ mod tests {
             recognise_shape(&points).map(|(form, _)| form),
             Some(ShapeForm::TriangleUp)
         );
+    }
+
+    /// A rectangle of 60 by 46 whose sides waver by up to `waver` units
+    /// on each side of the straight line.
+    fn wavering_rectangle(waver: f32) -> Vec<CanvasPoint> {
+        let corners: [(f32, f32); 4] = [(0.0, 0.0), (60.0, 0.0), (60.0, 46.0), (0.0, 46.0)];
+        let mut points = Vec::new();
+        for side in 0..4 {
+            let (from, to) = (corners[side], corners[(side + 1) % 4]);
+            let (along_x, along_y) = (to.0 - from.0, to.1 - from.1);
+            let length = along_x.hypot(along_y);
+            for step in 0..16 {
+                let share = step as f32 / 16.0;
+                let away = waver * (share * 2.0 * TAU).sin();
+                points.push(CanvasPoint::new(
+                    from.0 + along_x * share + along_y / length * away,
+                    from.1 + along_y * share - along_x / length * away,
+                ));
+            }
+        }
+        points
+    }
+
+    #[test]
+    fn a_small_rectangle_with_wavering_sides_is_a_rectangle() {
+        for waver in [1.0, 2.2, 2.5] {
+            assert_eq!(
+                recognise_shape(&wavering_rectangle(waver)).map(|(form, _)| form),
+                Some(ShapeForm::Rectangle),
+                "sides wavering by {waver}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_half_disc_is_no_shape() {
+        // Round on the right, straight on the left: as near to an ellipse
+        // as to a rectangle, and it fills its frame no more than an ellipse.
+        let mut points: Vec<CanvasPoint> = (0..=40)
+            .map(|step| {
+                let angle = TAU * (step as f32 / 80.0 - 0.25);
+                CanvasPoint::new(100.0 * angle.cos(), 100.0 * angle.sin())
+            })
+            .collect();
+        points.extend((1..=20).map(|step| CanvasPoint::new(0.0, 100.0 - 10.0 * step as f32)));
+        assert_eq!(recognise_shape(&points), None);
     }
 
     #[test]

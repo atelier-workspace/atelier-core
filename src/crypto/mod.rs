@@ -20,7 +20,7 @@
 //! - `sync_keys`: the keys sync encrypts its packets and proves the
 //!   workspace with, derived from the workspace key;
 //! - `vault`: where this computer keeps its keys;
-//! - `wrapping`: a workspace key encrypted with its atelier's (ADR 0106).
+//! - `wrapping`: a workspace key encrypted with its atelier's (ADR 0110).
 
 mod key;
 mod keys_file;
