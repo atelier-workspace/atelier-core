@@ -591,6 +591,27 @@ fn the_app_makes_and_renames_scenes_each_one_undo_step() {
 }
 
 #[test]
+fn a_scene_read_again_frames_its_elements_where_they_moved() {
+    let (_folder, _path, _secrets, workspace) = sample();
+    let decide = element_with_text(&workspace.elements().unwrap(), "Decide?").clone();
+    let scene = workspace
+        .create_scene(vec![decide.id.clone()])
+        .unwrap()
+        .unwrap();
+
+    workspace
+        .move_elements(vec![decide.id.clone()], 700.0, -300.0)
+        .unwrap();
+
+    let scenes = workspace.scenes().unwrap();
+    let moved = scenes.iter().find(|known| known.id == scene.id).unwrap();
+    let elements = workspace.elements().unwrap();
+    assert_eq!(moved.bounds, element_with_text(&elements, "Decide?").frame);
+    assert_eq!(moved.bounds[0], scene.bounds[0] + 700.0);
+    assert_eq!(moved.bounds[1], scene.bounds[1] - 300.0);
+}
+
+#[test]
 fn a_new_pill_takes_the_cores_size_for_its_form() {
     use atelier_core::{PILL_SIZE, ShapeForm};
     use atelier_ffi::{NewElement, NewElementKind};
