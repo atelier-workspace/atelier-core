@@ -10,7 +10,9 @@ use atelier_core::{
     CanvasPoint, ElementId, OptionColor, Stroke, StrokeColor, StrokePoint, StrokeTool,
 };
 use atelier_ffi::stroke_bytes::{FRONT_LAYER, read_strokes, write_strokes};
-use atelier_ffi::{AtelierWorkspace, BoardElement, DocumentTag, ElementTag, FfiError, SecretStore};
+use atelier_ffi::{
+    AtelierWorkspace, BoardElement, DocumentTag, ElementTag, FfiError, SecretStore, WorkspaceDraft,
+};
 
 /// A key vault in memory, standing for the iOS Keychain.
 #[derive(Default)]
@@ -1223,4 +1225,21 @@ fn a_stroke_that_becomes_a_shape_hands_its_arrows_over() {
     assert!(workspace.undo().unwrap());
     let undone = element_of(&workspace, &arrow.id).unwrap();
     assert_eq!(undone.held, [left.id, ink]);
+}
+
+#[test]
+fn a_new_whiteboard_is_listed_last_and_opens() {
+    let temporary = tempfile::tempdir().unwrap();
+    let folder = temporary.path().join("Empty").to_string_lossy().to_string();
+    let draft = WorkspaceDraft::new(folder, Arc::new(MemorySecrets::default())).unwrap();
+    let workspace = draft.create(false).unwrap();
+
+    let id = workspace.create_whiteboard("Ideas".to_string()).unwrap();
+
+    let last = workspace.tree().unwrap().pop().unwrap();
+    assert_eq!(
+        (last.id.as_str(), last.title.as_str()),
+        (id.as_str(), "Ideas")
+    );
+    workspace.open_whiteboard(id).unwrap();
 }

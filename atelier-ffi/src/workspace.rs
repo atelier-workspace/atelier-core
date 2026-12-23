@@ -147,6 +147,16 @@ impl AtelierWorkspace {
         })
     }
 
+    /// Makes an empty whiteboard at the top of the workspace, listed last,
+    /// and returns its id.
+    pub fn create_whiteboard(&self, title: String) -> Result<String, FfiError> {
+        self.core.run(move |state| {
+            let id = state.workspace.create_whiteboard(title);
+            state.workspace.save_changes()?;
+            Ok(id.0.to_string())
+        })?
+    }
+
     /// The whiteboards at the top of the workspace, in the sidebar's order.
     pub fn boards(&self) -> Result<Vec<BoardSummary>, FfiError> {
         self.core.run(|state| {
