@@ -13,9 +13,9 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use super::{Actor, DocumentKind, EditKind, PageCaret, StoreError, Workspace};
+use super::{Actor, DocumentFacts, DocumentKind, EditKind, PageCaret, StoreError, Workspace};
 use crate::block::{Block, BlockKind};
-use crate::ids::DocumentId;
+use crate::ids::{AssetId, DocumentId};
 use crate::page::Page;
 
 /// A version of a page. Only the store that made it knows what it stands
@@ -227,6 +227,29 @@ impl From<StoreError> for HistoryError {
 }
 
 impl Workspace {
+    /// When a document was last saved and how much it weighs, with the
+    /// images and files it uses. It reflects what was **saved**: save the
+    /// changes first to count the latest ones. `Ok(None)` for a document
+    /// never saved, unknown, or in a store that doesn't keep count (one in
+    /// memory).
+    pub fn document_facts(
+        &self,
+        document_id: DocumentId,
+    ) -> Result<Option<DocumentFacts>, StoreError> {
+        let Some(info) = self.info(document_id) else {
+            return Ok(None);
+        };
+        let mut assets: Vec<AssetId> = info
+            .block_assets
+            .iter()
+            .copied()
+            .chain(info.cover)
+            .collect();
+        assets.sort_by_key(|asset| asset.0);
+        assets.dedup();
+        self.store.load_document_facts(document_id, &assets)
+    }
+
     /// The saved versions of a page, newest first (ADR 0079). They reflect
     /// what was **saved**: save the changes first to include the latest
     /// ones in the page's current state. A document without history (or
