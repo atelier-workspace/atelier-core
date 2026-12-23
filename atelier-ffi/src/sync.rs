@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use atelier_core::{StoreError, SyncDevice, SyncDeviceId, SyncPacketError};
+use atelier_core::{StoreError, SyncDevice, SyncDeviceId, SyncPacketError, Workspace};
 use atelier_sync::{
     Announcement, Answered, DeviceAddress, DeviceId, PairingRequest, Refusal, SERVICE_NAME,
     SyncConfig, SyncEvent, SyncService,
@@ -310,6 +310,29 @@ impl SyncRun {
         Ok(())
     }
 
+    /// The app renamed or removed `changed`: the other devices are told,
+    /// and the listener.
+    fn devices_changed(
+        &mut self,
+        workspace: &Workspace,
+        changed: SyncDeviceId,
+    ) -> Result<(), FfiError> {
+        let listed = workspace.sync_devices()?;
+        let own_name = listed
+            .iter()
+            .find(|device| device.id == self.this_device)
+            .map(|device| device.name.clone());
+        if let Some(service) = &self.service {
+            if changed == self.this_device {
+                service.accept_pairing(own_name.as_deref());
+            }
+            service.changes_saved();
+        }
+        self.apply_removals(listed);
+        self.tell_status_of(workspace);
+        Ok(())
+    }
+
     /// Lets go of the devices `listed` as removed, or stops if this one is.
     fn apply_removals(&mut self, listed: Vec<SyncDevice>) {
         for device in listed.iter().filter(|device| device.removed) {
@@ -357,7 +380,11 @@ impl SyncRun {
 
     /// Tells the listener where the sync stands, if that changed.
     fn tell_status(&mut self, state: &CoreState) {
-        let Ok(listed) = state.workspace.sync_devices() else {
+        self.tell_status_of(&state.workspace);
+    }
+
+    fn tell_status_of(&mut self, workspace: &Workspace) {
+        let Ok(listed) = workspace.sync_devices() else {
             return;
         };
         let status = self.status(listed);
@@ -366,6 +393,19 @@ impl SyncRun {
             self.listener.status_changed(status);
         }
     }
+}
+
+/// The device of the workspace's list whose id is written `id`.
+fn listed_device(state: &CoreState, id: &str) -> Result<SyncDeviceId, FfiError> {
+    state
+        .workspace
+        .sync_devices()?
+        .into_iter()
+        .find(|device| !device.removed && device.id.to_hex() == id)
+        .map(|device| device.id)
+        .ok_or_else(|| FfiError::Unsupported {
+            message: "this device is not in the list".to_string(),
+        })
 }
 
 /// The sockets of a device found by the app: the addresses it can read.
@@ -419,6 +459,48 @@ impl AtelierWorkspace {
             }
         })??;
         Ok(())
+    }
+
+    /// Names the device `id` of the workspace's list, this one or another;
+    /// every device then shows that name. An empty name changes nothing.
+    ///
+    /// Fails with [`FfiError::Unsupported`] for a device that isn't listed.
+    pub fn rename_sync_device(&self, id: String, name: String) -> Result<(), FfiError> {
+        self.core.run(move |state| {
+            let device = listed_device(state, &id)?;
+            if state.workspace.name_sync_device(device, &name)?
+                && let Some(run) = state.sync.as_mut()
+            {
+                run.devices_changed(&state.workspace, device)?;
+            }
+            Ok(())
+        })?
+    }
+
+    /// Removes the device `id` from the workspace: no device syncs with it
+    /// any more. It keeps its copy, and can ask to sync again
+    /// ([`PairingJoin::rejoin`](crate::PairingJoin::rejoin)).
+    ///
+    /// Fails with [`FfiError::Unsupported`] for a device that isn't listed,
+    /// or for this one.
+    pub fn remove_sync_device(&self, id: String) -> Result<(), FfiError> {
+        self.core.run(move |state| {
+            let device = listed_device(state, &id)?;
+            if state
+                .sync
+                .as_ref()
+                .is_some_and(|run| run.this_device == device)
+            {
+                return Err(FfiError::Unsupported {
+                    message: "a device can't remove itself".to_string(),
+                });
+            }
+            state.workspace.remove_sync_device(device)?;
+            if let Some(run) = state.sync.as_mut() {
+                run.devices_changed(&state.workspace, device)?;
+            }
+            Ok(())
+        })?
     }
 
     /// Stops syncing. The other devices are told, and the listener hears

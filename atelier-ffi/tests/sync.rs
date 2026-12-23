@@ -547,3 +547,62 @@ fn a_paired_device_that_holds_the_workspace_syncs_again_as_a_new_one() {
     connect(&mac, &mac_announced, &ipad);
     assert!(!ipad.workspace.tree().unwrap().is_empty());
 }
+
+/// The names `device` lists, sorted.
+fn device_names(device: &Device) -> Vec<String> {
+    let status = device.workspace.sync_status().unwrap();
+    let mut names: Vec<String> = status.devices.into_iter().map(|d| d.name).collect();
+    names.sort();
+    names
+}
+
+fn id_of(device: &Device, name: &str) -> String {
+    let status = device.workspace.sync_status().unwrap();
+    let listed = status.devices.into_iter().find(|d| d.name == name);
+    listed.expect("the device is listed").id
+}
+
+#[test]
+fn a_device_renamed_here_is_renamed_there() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (mac, ipad) = mac_and_ipad(temporary.path());
+    until("the iPad is listed", || {
+        device_names(&mac) == ["MacBook", "iPad"]
+    });
+
+    ipad.workspace
+        .rename_sync_device(id_of(&ipad, "iPad"), "Studio iPad".to_string())
+        .unwrap();
+
+    until("the Mac has the new name", || {
+        device_names(&mac) == ["MacBook", "Studio iPad"]
+    });
+}
+
+#[test]
+fn a_device_removed_here_stops_syncing_and_leaves_the_list() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (mac, ipad) = mac_and_ipad(temporary.path());
+    until("the iPad is listed", || {
+        device_names(&mac) == ["MacBook", "iPad"]
+    });
+
+    mac.workspace
+        .remove_sync_device(id_of(&mac, "iPad"))
+        .unwrap();
+
+    assert_eq!(device_names(&mac), ["MacBook"]);
+    until("the iPad is told", || ipad.state() == SyncState::Removed);
+}
+
+#[test]
+fn a_device_cannot_remove_itself_nor_a_device_it_does_not_list() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (mac, _ipad) = mac_and_ipad(temporary.path());
+
+    let itself = mac.workspace.remove_sync_device(id_of(&mac, "MacBook"));
+    let unknown = mac.workspace.remove_sync_device("nobody".to_string());
+
+    assert!(matches!(itself, Err(FfiError::Unsupported { .. })));
+    assert!(matches!(unknown, Err(FfiError::Unsupported { .. })));
+}
