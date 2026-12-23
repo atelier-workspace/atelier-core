@@ -52,6 +52,7 @@ fn device_on(role: SyncRole, key_byte: u8, secret_byte: u8, local_network: bool)
         device_secret: DeviceSyncSecret::from_bytes(&[secret_byte; 32]).unwrap(),
         local_network,
         role,
+        new_key: None,
     })
     .unwrap();
     Device {
@@ -85,7 +86,7 @@ impl Device {
                     self.transfers.push(transfer);
                 }
                 // Nothing here is offloaded, nor accepts pairing.
-                SyncEvent::KeptElsewhere { .. } => {}
+                SyncEvent::NewKey { .. } | SyncEvent::KeptElsewhere { .. } => {}
                 SyncEvent::PairingRequest(_) | SyncEvent::PairingEnded(_) => {}
             }
         }
@@ -274,6 +275,7 @@ fn a_device_knows_its_own_id_before_it_starts() {
         device_secret: DeviceSyncSecret::from_bytes(&[3; 32]).unwrap(),
         local_network: false,
         role: SyncRole::Member(WorkspaceId::new()),
+        new_key: None,
     };
     let this_device = config.this_device();
     let service = SyncService::start(config).unwrap();

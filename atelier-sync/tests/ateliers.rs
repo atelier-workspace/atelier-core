@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use atelier_core::{
-    Atelier, KeyVault, MemoryKeyVault, OpenedAtelier, OpenedFolder, Workspace, WorkspaceId,
-    WorkspacePlace, open_atelier,
+    Atelier, KeyVault, MemoryKeyVault, OpenedAtelier, OpenedFolder, RecoveryPhrase, Workspace,
+    WorkspaceId, WorkspacePlace, open_atelier,
 };
 use atelier_sync::{AtelierEvent, AtelierSync};
 
@@ -121,6 +121,14 @@ impl Device {
                 AtelierEvent::Offloaded(_) => self.heard.push("offloaded".to_string()),
                 AtelierEvent::OffloadStopped(_) => self.heard.push("stopped".to_string()),
                 AtelierEvent::KeptAsNew(_, name) => self.heard.push(name),
+                AtelierEvent::NewKey(new_key) => {
+                    self.heard.push("new phrase".to_string());
+                    self.sync = None;
+                    let atelier = self.atelier.as_mut().unwrap();
+                    atelier.take_new_key(&new_key, &mut self.vault).unwrap();
+                    self.start();
+                    return;
+                }
                 AtelierEvent::Failed(error) => panic!("{}: {error}", self.name),
                 _ => {}
             }
@@ -149,6 +157,33 @@ impl Device {
                 .iter()
                 .any(|id| workspace.shown_title(*id) == Some(title))
         })
+    }
+}
+
+impl Device {
+    /// Changes the atelier's phrase, as the app does: the sync stops, then
+    /// starts again.
+    fn change_phrase(&mut self) -> RecoveryPhrase {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        self.sync = None;
+        let atelier = self.atelier.as_mut().unwrap();
+        atelier.change_phrase(&phrase, &mut self.vault).unwrap();
+        self.start();
+        phrase
+    }
+
+    fn has_phrase(&mut self, phrase: &RecoveryPhrase) -> bool {
+        self.atelier().is_phrase(phrase).unwrap()
+    }
+}
+
+/// Pumps both devices for a second: long enough for what must not happen.
+fn a_second(mac: &mut Device, ipad: &mut Device) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        mac.pump();
+        ipad.pump();
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -508,4 +543,114 @@ fn changes_made_far_from_a_deletion_are_kept_in_a_new_workspace() {
     mac.open(kept);
     assert!(mac.has_page("Written on the train") && mac.has_page("Meeting"));
     assert!(matches!(mac.place_of(work), WorkspacePlace::Deleted(_)));
+}
+
+#[test]
+fn a_device_hears_of_the_new_phrase_and_goes_on_syncing() {
+    let (mut mac, mut ipad) = two_devices();
+    ipad.add_workspace("Sketches", "Cat");
+    let phrase = mac.change_phrase();
+    connect(&mac, &ipad);
+    until(&mut mac, &mut ipad, "the iPad takes the key", |_, ipad| {
+        ipad.heard == ["new phrase"]
+    });
+    assert!(ipad.has_phrase(&phrase));
+
+    connect(&mac, &ipad);
+
+    until(&mut mac, &mut ipad, "both sync again", |mac, _| {
+        mac.held() == ["Home", "Sketches", "Work"]
+    });
+}
+
+#[test]
+fn a_device_that_missed_two_changes_gets_the_last_phrase() {
+    let (mut mac, mut ipad) = two_devices();
+    ipad.sync = None;
+    mac.change_phrase();
+    let last = mac.change_phrase();
+    ipad.start();
+    connect(&ipad, &mac);
+    until(&mut mac, &mut ipad, "the iPad takes the key", |_, ipad| {
+        ipad.heard == ["new phrase"]
+    });
+    assert!(ipad.has_phrase(&last));
+}
+
+#[test]
+fn a_removed_device_does_not_get_the_new_phrase() {
+    let (mut mac, mut ipad) = two_devices();
+    let ipad_id = ipad.sync.as_ref().unwrap().this_device();
+    ipad.sync = None;
+    let keyring = mac.atelier().keyring_mut();
+    keyring.remove_sync_device(ipad_id).unwrap();
+    let phrase = mac.change_phrase();
+    ipad.start();
+    connect(&mac, &ipad);
+
+    // Told all the same that it was removed.
+    until(&mut mac, &mut ipad, "it hears of it", |_, ipad| {
+        ipad.removed
+    });
+    assert!(!ipad.has_phrase(&phrase));
+
+    // Let in again, it takes the key of now.
+    ipad.join(&mac);
+    ipad.start();
+    connect(&mac, &ipad);
+    ipad.add_workspace("Sketches", "Cat");
+    until(&mut mac, &mut ipad, "it syncs again", |mac, _| {
+        mac.held() == ["Home", "Sketches", "Work"]
+    });
+    assert!(ipad.has_phrase(&phrase));
+}
+
+#[test]
+fn a_device_that_joined_with_the_former_phrase_gets_nothing() {
+    let (mut mac, mut ipad) = two_devices();
+    let mut thief = Device::empty("Thief");
+    thief.join(&ipad);
+    ipad.sync = None;
+    let phrase = mac.change_phrase();
+    thief.start();
+    connect(&mac, &thief);
+    a_second(&mut mac, &mut thief);
+    assert!(!thief.has_phrase(&phrase));
+    assert!(thief.atelier().workspaces().unwrap().is_empty());
+
+    // Even once a device that hadn't heard of the change let it in.
+    ipad.start();
+    connect(&ipad, &thief);
+    until(&mut ipad, &mut thief, "it is let in", |_, thief| {
+        thief.held() == ["Home", "Work"]
+    });
+    connect(&mac, &ipad);
+    until(&mut mac, &mut ipad, "the iPad takes the key", |_, ipad| {
+        ipad.heard == ["new phrase"]
+    });
+    connect(&ipad, &thief);
+    a_second(&mut ipad, &mut thief);
+    assert!(!thief.has_phrase(&phrase));
+}
+
+#[test]
+fn two_phrases_changed_apart_end_as_one() {
+    let (mut mac, mut ipad) = two_devices();
+    mac.sync = None;
+    ipad.sync = None;
+    let phrases = [mac.change_phrase(), ipad.change_phrase()];
+    connect(&mac, &ipad);
+    until(&mut mac, &mut ipad, "one takes the other's", |mac, ipad| {
+        mac.heard.len() + ipad.heard.len() == 1
+    });
+    ipad.add_workspace("Sketches", "Cat");
+    connect(&mac, &ipad);
+    until(&mut mac, &mut ipad, "both sync again", |mac, _| {
+        mac.held() == ["Home", "Sketches", "Work"]
+    });
+    let kept = phrases.iter().find(|phrase| mac.has_phrase(phrase));
+    let kept = kept.expect("one of the two");
+    assert!(ipad.has_phrase(kept));
+    let shown = mac.atelier().phrase().unwrap().unwrap();
+    assert_eq!(*shown.to_text(), *kept.to_text());
 }

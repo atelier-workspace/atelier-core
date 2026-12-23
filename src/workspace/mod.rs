@@ -52,6 +52,7 @@ mod keyring;
 mod links;
 mod moving;
 mod name;
+mod new_key;
 mod page_history;
 mod placing;
 #[cfg(test)]
@@ -84,8 +85,9 @@ pub use importing::{
     WebCover,
 };
 pub use invariants::WorkspaceError;
-pub use keyring::{KeyringChange, KeyringContents, KeyringWorkspace};
+pub use keyring::{FormerKey, KeyringChange, KeyringContents, KeyringWorkspace};
 pub use moving::{MANY_ROWS_TO_COPY, PagePlace};
+pub use new_key::NewKey;
 pub use page_history::{HistoryError, VersionId, VersionSummary};
 pub(crate) use page_history::{
     PrunableVersion, SavedState, archives_old_content, versions_to_prune,

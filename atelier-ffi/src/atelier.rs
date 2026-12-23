@@ -73,6 +73,14 @@ pub fn phrase_words(prefix: String, limit: u32) -> Vec<String> {
         .collect()
 }
 
+/// A new recovery phrase, its words apart by spaces: shown, and checked,
+/// before [`AtelierWorkspace::change_recovery_phrase`] makes it the
+/// atelier's.
+#[uniffi::export]
+pub fn new_recovery_phrase() -> Result<String, FfiError> {
+    Ok(RecoveryPhrase::generate()?.words().join(" "))
+}
+
 /// An atelier about to be made: its recovery phrase is shown, and checked,
 /// before anything of it is written.
 #[derive(uniffi::Object)]
@@ -505,6 +513,18 @@ impl AtelierWorkspace {
         self.core.run(move |state| {
             let atelier = state.atelier.as_ref().ok_or(FfiError::NoAtelier)?;
             Ok(atelier.is_phrase(&phrase)?)
+        })?
+    }
+
+    /// Makes `phrase`, from [`new_recovery_phrase`], the atelier's: the
+    /// former one opens nothing any more, and the other devices take the new
+    /// one when they are around. The sync stops: the app starts it again.
+    pub fn change_recovery_phrase(&self, phrase: String) -> Result<(), FfiError> {
+        let phrase = RecoveryPhrase::parse(&phrase)?;
+        self.core.run(move |state| {
+            state.sync = None;
+            let atelier = state.atelier.as_mut().ok_or(FfiError::NoAtelier)?;
+            Ok(atelier.change_phrase(&phrase, &mut state.vault)?)
         })?
     }
 

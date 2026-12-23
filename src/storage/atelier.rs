@@ -15,20 +15,22 @@
 //! atelier's: with the phrase, a workspace folder or a backup opens
 //! without the keyring.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::folder::{make_database, open_workspace_folder, read_keys_file, write_atomically};
 use super::library::{folders_under, workspace_summary};
-use super::sqlite::io_error;
+use super::sqlite::{copy_with_another_key, io_error};
 use super::{
-    BackupFolder, KEYS_FILE_NAME, LockReason, LockedFolder, MissingDatabase, NewWorkspace,
-    OpenedFolder, OpenedWorkspace, PendingUpgrade, SCHEMA_VERSION,
+    BackupFolder, DATABASE_FILE_NAME, KEYS_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
+    NewWorkspace, OpenedFolder, OpenedWorkspace, PendingUpgrade, SCHEMA_VERSION,
 };
 use crate::crypto::{DeviceSyncSecret, KeyError, KeyVault, KeysFile, RecoveryPhrase, WorkspaceKey};
 use crate::ids::{DevicePeerId, WorkspaceId};
-use crate::workspace::{KeyringChange, KeyringWorkspace, StoreError, SyncDeviceId, Workspace};
+use crate::workspace::{
+    FormerKey, KeyringChange, KeyringWorkspace, NewKey, StoreError, SyncDeviceId, Workspace,
+};
 
 /// The keyring's folder, in the app's data folder.
 const KEYRING_FOLDER_NAME: &str = "atelier";
@@ -43,7 +45,8 @@ const DOWNLOADING_FILE_NAME: &str = "downloading";
 /// How long a workspace deleted everywhere can be put back.
 pub const KEPT_AFTER_DELETION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// Where the keyring of an atelier being joined is made, and where the
+/// Where the keyring that takes the place of this one is made (of an
+/// atelier being joined, or of this one with a new key), and where the
 /// former one goes while they are swapped.
 const JOINED_FOLDER_NAME: &str = "atelier.joined";
 const LEFT_FOLDER_NAME: &str = "atelier.left";
@@ -88,6 +91,7 @@ pub fn open_atelier(
             lock,
         })
     };
+    finish_changing_key(data_folder, vault)?;
     finish_joining(data_folder)?;
     // Best effort: it only takes room.
     let _ = std::fs::remove_dir_all(data_folder.join(DISCARDED_FOLDER_NAME));
@@ -133,6 +137,45 @@ fn finish_joining(data_folder: &Path) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+/// Puts the keyring encrypted with the atelier's new key in its place, if
+/// the app stopped before it did: the vault holds that key only once this
+/// keyring is whole. Otherwise the change is forgotten, and
+/// [`finish_joining`] deletes it.
+fn finish_changing_key(data_folder: &Path, vault: &dyn KeyVault) -> Result<(), StoreError> {
+    let keyring = data_folder.join(KEYRING_FOLDER_NAME);
+    let (Ok(Some(current)), Ok(Some(changed))) = (
+        read_keys_file(&keyring.join(KEYS_FILE_NAME)),
+        read_keys_file(&data_folder.join(JOINED_FOLDER_NAME).join(KEYS_FILE_NAME)),
+    ) else {
+        return Ok(());
+    };
+    if current.workspace_id() != changed.workspace_id() {
+        return Ok(());
+    }
+    let key = vault
+        .load(changed.workspace_id())
+        .map_err(StoreError::Key)?;
+    let is_changed = match key {
+        Some(key) => changed.matches(&key).map_err(StoreError::Key)?,
+        None => false,
+    };
+    if is_changed {
+        move_keyring_away(data_folder)?;
+    }
+    Ok(())
+}
+
+/// Leaves the keyring's place to the one made to replace it, for
+/// [`finish_joining`].
+fn move_keyring_away(data_folder: &Path) -> Result<(), StoreError> {
+    let keyring = data_folder.join(KEYRING_FOLDER_NAME);
+    let left = data_folder.join(LEFT_FOLDER_NAME);
+    if left.exists() {
+        std::fs::remove_dir_all(&left).map_err(|error| io_error(&left, &error))?;
+    }
+    std::fs::rename(&keyring, &left).map_err(|error| io_error(&keyring, &error))
 }
 
 /// Upgrades a keyring an older release saved. It is small and holds no
@@ -197,8 +240,7 @@ impl NewAtelier {
     /// Like [`NewWorkspace::create`]. It can be called again.
     pub fn create(&mut self, vault: &mut dyn KeyVault) -> Result<Atelier, StoreError> {
         let mut keyring = self.keyring.create(vault)?;
-        let phrase =
-            RecoveryPhrase::from_secret(&self.phrase().secret()).map_err(StoreError::Key)?;
+        let phrase = copy_of(self.phrase())?;
         keyring.change_keyring(&[KeyringChange::Phrase(phrase)])?;
         Atelier::settled(&self.data_folder, keyring, vault)
     }
@@ -321,12 +363,24 @@ impl Atelier {
     /// Like the store and the vault. The device then stays in its former
     /// atelier, which the next [`open_atelier`] finds.
     pub fn join(
-        self,
+        mut self,
         id: WorkspaceId,
         key: WorkspaceKey,
         vault: &mut dyn KeyVault,
     ) -> Result<Self, StoreError> {
         if id == self.id {
+            // Given by a device that hasn't heard of the new phrase yet,
+            // the key may be one this atelier left.
+            let is_former = (self.keyring.keyring_contents()?.former_keys.iter())
+                .any(|former| former.key.as_bytes() == key.as_bytes());
+            if !is_former && key.as_bytes() != self.key.as_bytes() {
+                let former = KeyringChange::Former(FormerKey {
+                    key: self.key.clone(),
+                    // The devices that gave the key know which ones.
+                    devices: BTreeSet::new(),
+                });
+                self.replace_key(key, &[former], vault)?;
+            }
             self.keyring.rejoin_sync(id, vault)?;
             return Ok(self);
         }
@@ -361,9 +415,7 @@ impl Atelier {
             ..
         } = self;
         drop((joined, keyring));
-        let keyring_folder = data_folder.join(KEYRING_FOLDER_NAME);
-        std::fs::rename(&keyring_folder, data_folder.join(LEFT_FOLDER_NAME))
-            .map_err(|error| io_error(&keyring_folder, &error))?;
+        move_keyring_away(&data_folder)?;
         finish_joining(&data_folder)?;
         // Best effort: a key kept for nothing opens nothing any more.
         let _ = vault.forget(former_id);
@@ -428,6 +480,12 @@ impl Atelier {
             if !is_wrapped {
                 let keys_file =
                     KeysFile::in_atelier(id, &key, &self.key).map_err(StoreError::Key)?;
+                // The one kept with its backups first: `keys_path` says
+                // whether both are done.
+                let with_backups = self.backups_of(id).join(KEYS_FILE_NAME);
+                if with_backups.exists() {
+                    write_atomically(&with_backups, &keys_file.encode())?;
+                }
                 write_atomically(&keys_path, &keys_file.encode())?;
             }
         }
@@ -739,7 +797,139 @@ impl Atelier {
     /// the person first. `None` for an atelier joined by this device before
     /// it received the phrase.
     pub fn phrase(&self) -> Result<Option<RecoveryPhrase>, StoreError> {
-        Ok(self.keyring.keyring_contents()?.phrase)
+        // The one kept is the former one until the sync brings the new one.
+        match self.keyring.keyring_contents()?.phrase {
+            Some(phrase) if self.is_phrase(&phrase)? => Ok(Some(phrase)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Gives the atelier a new recovery phrase, and the key that goes with
+    /// it (ADR 0106 §10): the keyring is encrypted again, each workspace's
+    /// key wrapped again, no page touched. The former phrase opens nothing
+    /// here any more; the devices of the atelier are
+    /// [given](Self::new_key) the new key when they are around.
+    ///
+    /// Stop the sync first: it still has the former key. An open workspace
+    /// can stay open.
+    ///
+    /// # Errors
+    ///
+    /// Like the store and the vault: the atelier then keeps its phrase.
+    pub fn change_phrase(
+        &mut self,
+        phrase: &RecoveryPhrase,
+        vault: &mut dyn KeyVault,
+    ) -> Result<(), StoreError> {
+        let changes = [self.leave_key()?, KeyringChange::Phrase(copy_of(phrase)?)];
+        let key = phrase.workspace_key().map_err(StoreError::Key)?;
+        self.replace_key(key, &changes, vault)
+    }
+
+    /// What to give a device of this atelier that has only a former key:
+    /// `None` if the phrase was never changed, or isn't known here yet.
+    pub fn new_key(&self) -> Result<Option<NewKey>, StoreError> {
+        let former_keys = self.keyring.keyring_contents()?.former_keys;
+        if former_keys.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .phrase()?
+            .map(|phrase| NewKey::new(&phrase, &former_keys)))
+    }
+
+    /// Takes the new key another device of the atelier gave. Stop the sync
+    /// first, and start it again after.
+    ///
+    /// # Errors
+    ///
+    /// Like [`change_phrase`](Self::change_phrase).
+    pub fn take_new_key(
+        &mut self,
+        new_key: &NewKey,
+        vault: &mut dyn KeyVault,
+    ) -> Result<(), StoreError> {
+        let phrase = new_key.phrase().map_err(StoreError::Key)?;
+        let key = phrase.workspace_key().map_err(StoreError::Key)?;
+        if key.as_bytes() == self.key.as_bytes() {
+            return Ok(());
+        }
+        let former_keys = new_key.former_keys().map_err(StoreError::Key)?;
+        let mut changes = vec![KeyringChange::Phrase(phrase)];
+        // Unless both devices changed the phrase, the other one knows who
+        // may be given the new key: devices that joined here since, with
+        // the former phrase, may not.
+        if !former_keys
+            .iter()
+            .any(|former| former.key.as_bytes() == self.key.as_bytes())
+        {
+            changes.push(self.leave_key()?);
+        }
+        changes.extend(former_keys.into_iter().map(KeyringChange::Former));
+        self.replace_key(key, &changes, vault)
+    }
+
+    /// This atelier's key as a former one, for the devices it has now.
+    fn leave_key(&self) -> Result<KeyringChange, StoreError> {
+        let devices = self.keyring.sync_devices()?;
+        Ok(KeyringChange::Former(FormerKey {
+            key: self.key.clone(),
+            devices: devices
+                .into_iter()
+                .filter(|device| !device.removed)
+                .map(|device| device.id)
+                .collect(),
+        }))
+    }
+
+    /// Makes `key` the atelier's: a copy of the keyring encrypted with it,
+    /// where `changes` are written, takes the place of this one. The vault
+    /// takes the key once the copy is whole, so that stopped at any moment,
+    /// the next [`open_atelier`] finds one or the other.
+    fn replace_key(
+        &mut self,
+        key: WorkspaceKey,
+        changes: &[KeyringChange],
+        vault: &mut dyn KeyVault,
+    ) -> Result<(), StoreError> {
+        let folder = self.data_folder.join(KEYRING_FOLDER_NAME);
+        let copy = self.data_folder.join(JOINED_FOLDER_NAME);
+        if copy.exists() {
+            std::fs::remove_dir_all(&copy).map_err(|error| io_error(&copy, &error))?;
+        }
+        std::fs::create_dir_all(&copy).map_err(|error| io_error(&copy, &error))?;
+        copy_with_another_key(
+            &folder.join(DATABASE_FILE_NAME),
+            &self.key,
+            &copy.join(DATABASE_FILE_NAME),
+            &key,
+        )?;
+        let keys_file = KeysFile::new(self.id, &key).map_err(StoreError::Key)?;
+        write_atomically(&copy.join(KEYS_FILE_NAME), &keys_file.encode())?;
+        let mut changed = open_keyring(&copy, self.id, &key)?;
+        changed.change_keyring(changes)?;
+        drop(changed);
+
+        vault.store(self.id, &key).map_err(StoreError::Key)?;
+        // Closed for the swap: an open folder can't be moved everywhere.
+        self.keyring = Workspace::new();
+        let swapped = move_keyring_away(&self.data_folder)
+            .and_then(|()| finish_joining(&self.data_folder))
+            .and_then(|()| open_keyring(&folder, self.id, &key));
+        match swapped {
+            Ok(keyring) => {
+                self.keyring = keyring;
+                self.key = key;
+            }
+            Err(error) => {
+                // The former keyring didn't move: back to it.
+                self.keyring = open_keyring(&folder, self.id, &self.key)?;
+                vault.store(self.id, &self.key).map_err(StoreError::Key)?;
+                return Err(error);
+            }
+        }
+        let _ = self.keyring.use_this_device_peer_id(vault);
+        self.settle(vault)
     }
 
     /// Whether `phrase` is this atelier's.
@@ -832,6 +1022,30 @@ impl KeptWorkspace {
             _ => Ok(None),
         }
     }
+}
+
+/// Opens the keyring kept in `folder`, of the atelier `id`, with `key`.
+fn open_keyring(
+    folder: &Path,
+    id: WorkspaceId,
+    key: &WorkspaceKey,
+) -> Result<Workspace, StoreError> {
+    let mut vault = OneKey {
+        id,
+        key: key.clone(),
+        peer_id: None,
+    };
+    match open_workspace_folder(folder, &mut vault)? {
+        OpenedFolder::Unlocked(keyring) => Ok(keyring),
+        _ => Err(StoreError::Database(
+            "the keyring couldn't be opened again".to_string(),
+        )),
+    }
+}
+
+/// `phrase` again: a phrase is never copied without saying so.
+fn copy_of(phrase: &RecoveryPhrase) -> Result<RecoveryPhrase, StoreError> {
+    RecoveryPhrase::from_secret(&phrase.secret()).map_err(StoreError::Key)
 }
 
 /// Seconds since 1970 (UTC).

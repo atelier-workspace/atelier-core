@@ -19,6 +19,7 @@ fn config(workspace: WorkspaceId, secret_byte: u8, local_network: bool) -> SyncC
         device_secret: DeviceSyncSecret::from_bytes(&[secret_byte; 32]).unwrap(),
         local_network,
         role: SyncRole::Member(workspace),
+        new_key: None,
     }
 }
 

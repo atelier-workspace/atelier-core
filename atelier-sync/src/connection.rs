@@ -5,7 +5,11 @@
 //! 2. **Proof**: each answers the other's challenge with its proof that it
 //!    holds the workspace key ([`SyncKeys::proof`]). A device that can't
 //!    is refused: a stranger on the same network learns that an Atelier
-//!    device is there, and nothing more.
+//!    device is there, and nothing more. When the recovery phrase was
+//!    changed (ADR 0106), a proof follows for each key the atelier had
+//!    before: a device that has only one of those is given the new key
+//!    ([`SyncMessage::NewKey`]), if it was of the atelier at the time, and
+//!    nothing else.
 //! 3. **About**: a device of the workspace tells which workspace it is
 //!    ([`SyncMessage::About`]). A device joining with the recovery phrase
 //!    ([`SyncRole::Joining`]) only waits for it, then hangs up (ADR 0086).
@@ -31,19 +35,21 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use atelier_core::{AssetId, PROOF_LENGTH, SyncChanges, SyncKeys, SyncMessage, WorkspaceId};
+use atelier_core::{
+    AssetId, NewKey, PROOF_LENGTH, SyncChanges, SyncKeys, SyncMessage, WorkspaceId,
+};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::frames::{read_frame, write_frame};
+use crate::frames::{read_frame, read_frame_up_to, write_frame};
 use crate::service::{
     DeviceId, Direction, HeldWorkspace, Refusal, Reply, Shared, SyncEvent, SyncRequest, SyncRole,
     Transfer, Transferred,
 };
 
 /// The version of the exchange, in the hello.
-const EXCHANGE_VERSION: u16 = 2;
+const EXCHANGE_VERSION: u16 = 3;
 
 /// The first bytes of a hello.
 const HELLO_MAGIC: &[u8; 4] = b"ATSH";
@@ -61,6 +67,12 @@ const SAY_WHICH_WITHIN: Duration = Duration::from_secs(10);
 
 /// How long a removed device is given to read that it was removed.
 const SAY_REMOVED_FOR: Duration = Duration::from_secs(2);
+
+/// How many keys a device can prove: far more than anyone changes a phrase.
+const MAX_PROOFS: usize = 1000;
+
+/// How long the other device is given to send, or to read, the new key.
+const GIVE_KEY_FOR: Duration = Duration::from_secs(5);
 
 /// The code a connection is closed with when the other device is refused.
 const REFUSED: u32 = 1;
@@ -151,26 +163,68 @@ async fn exchange(
     // Proof.
     let this_device = shared.endpoint.id();
     let other_device = connection.remote_id();
-    let proof = shared.keys.proof(
-        this_device.as_bytes(),
-        other_device.as_bytes(),
-        &their_challenge,
-    );
-    if write_frame(&mut send, &proof).await.is_err() {
+    let mut proofs = Vec::with_capacity(PROOF_LENGTH * (1 + shared.former.len()));
+    for keys in std::iter::once(&shared.keys).chain(shared.former.iter().map(|(keys, _)| keys)) {
+        proofs.extend_from_slice(&keys.proof(
+            this_device.as_bytes(),
+            other_device.as_bytes(),
+            &their_challenge,
+        ));
+    }
+    if write_frame(&mut send, &proofs).await.is_err() {
         return Ended::Lost;
     }
-    let their_proof = match read_frame(&mut recv).await {
-        Ok(proof) => proof,
+    let their_proofs = match read_frame_up_to(&mut recv, MAX_PROOFS * PROOF_LENGTH).await {
+        Ok(proofs) => proofs,
         // A device that can't prove it often just hangs up.
         Err(_) => return Ended::Refused(Refusal::NotThisWorkspace),
     };
-    if !shared.keys.is_proof(
-        &their_proof,
-        other_device.as_bytes(),
-        this_device.as_bytes(),
-        &challenge,
-    ) {
-        return Ended::Refused(Refusal::NotThisWorkspace);
+    // Which of their keys is this one of ours: 0 for the one they use.
+    let proved = |keys: &SyncKeys| {
+        their_proofs.chunks(PROOF_LENGTH).position(|proof| {
+            keys.is_proof(
+                proof,
+                other_device.as_bytes(),
+                this_device.as_bytes(),
+                &challenge,
+            )
+        })
+    };
+    match (proved(&shared.keys), shared.role) {
+        (Some(0), _) => {}
+        (Some(_), SyncRole::Member(_)) => {
+            return match take_new_key(shared, &mut recv).await {
+                Ok(new_key) => {
+                    shared.tell(SyncEvent::NewKey { device, new_key });
+                    Ended::Lost
+                }
+                Err(ended) => ended,
+            };
+        }
+        (None, SyncRole::Member(id)) => {
+            // The one they use, if it is among them; else one both left.
+            let known = shared
+                .former
+                .iter()
+                .filter_map(|(keys, devices)| {
+                    let both_changed = proved(keys)? != 0;
+                    Some((both_changed, !devices.contains(&device.sync_id()), keys))
+                })
+                .min_by_key(|(both_changed, is_unknown, _)| (*both_changed, *is_unknown));
+            let Some((both_changed, is_unknown, keys)) = known else {
+                return Ended::Refused(Refusal::NotThisWorkspace);
+            };
+            let former = Space {
+                shared,
+                device,
+                id,
+                keys: keys.clone(),
+                sent: Mutex::default(),
+            };
+            return give_new_key(&former, connection, send, recv, !is_unknown, both_changed).await;
+        }
+        // The phrase typed was the atelier's before.
+        (_, SyncRole::Joining) => return Ended::Refused(Refusal::NotThisWorkspace),
     }
     let SyncRole::Member(workspace_id) = shared.role else {
         return wait_for_about(shared, device, &mut recv).await;
@@ -196,6 +250,75 @@ async fn exchange(
     tokio::select! {
         ended = exchange_keyring(&keyring, connection, send, recv, their_workspaces) => ended,
         () = exchange_workspaces(shared, connection, dialed, held_there) => Ended::Lost,
+    }
+}
+
+/// Gives the atelier's new key to a device that has a former one, `former`'s,
+/// if it `is_known`: it was of the atelier when that key was replaced.
+///
+/// If `both_changed` the phrase without hearing of each other, each gives
+/// its own: one of the two wins ([`NewKey::wins_over`]), and the device with
+/// the other takes it.
+async fn give_new_key(
+    former: &Space<'_>,
+    connection: &Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    is_known: bool,
+    both_changed: bool,
+) -> Ended {
+    match is_removed(former).await {
+        Ok(true) => return say_removed(former, connection, &mut send).await,
+        Ok(false) if !is_known => return Ended::Refused(Refusal::NotThisWorkspace),
+        Ok(false) => {}
+        Err(ended) => return ended,
+    }
+    // Known by its proofs: there is one as soon as there are former keys.
+    let Some(ours) = &former.shared.new_key else {
+        return Ended::Lost;
+    };
+    if let Err(ended) = send_message(former, &mut send, &SyncMessage::NewKey(ours.clone())).await {
+        return ended;
+    }
+    if both_changed {
+        match take_new_key(former.shared, &mut recv).await {
+            Ok(theirs) if theirs.wins_over(ours) => {
+                former.shared.tell(SyncEvent::NewKey {
+                    device: former.device,
+                    new_key: theirs,
+                });
+                return Ended::Lost;
+            }
+            Ok(_) => {}
+            Err(ended) => return ended,
+        }
+    }
+    // Hanging up first would lose the key on the way.
+    let _ = tokio::time::timeout(GIVE_KEY_FOR, connection.closed()).await;
+    Ended::Lost
+}
+
+/// Reads the new key the other device gives, sealed with whichever key both
+/// have.
+async fn take_new_key(shared: &Shared, recv: &mut RecvStream) -> Result<NewKey, Ended> {
+    let Ok(Ok(packet)) = tokio::time::timeout(GIVE_KEY_FOR, read_frame(recv)).await else {
+        return Err(Ended::Lost);
+    };
+    let mut opened = SyncMessage::open(&packet, &shared.keys);
+    for (keys, _) in &shared.former {
+        if opened.is_ok() {
+            break;
+        }
+        opened = SyncMessage::open(&packet, keys);
+    }
+    match opened {
+        Ok(SyncMessage::NewKey(new_key)) => Ok(new_key),
+        Ok(SyncMessage::Removed) => {
+            shared.tell(SyncEvent::ThisDeviceRemoved);
+            Err(Ended::ThisDeviceRemoved)
+        }
+        Ok(_) => Err(Ended::Refused(Refusal::NotThisWorkspace)),
+        Err(error) => Err(Ended::Refused(Refusal::Packet(error))),
     }
 }
 
@@ -738,7 +861,10 @@ async fn answer(
             }
             Ok(())
         }
-        SyncMessage::About(_) | SyncMessage::Removed | SyncMessage::Holds(_) => Ok(()),
+        SyncMessage::About(_)
+        | SyncMessage::Removed
+        | SyncMessage::Holds(_)
+        | SyncMessage::NewKey(_) => Ok(()),
     }
 }
 

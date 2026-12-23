@@ -19,7 +19,7 @@
 //! reads the copies, it will give a document the title its node holds.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use loro::{LoroMap, LoroTree, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 use serde::Serialize;
@@ -32,8 +32,8 @@ use crate::ids::{AssetId, DocumentId, WorkspaceId};
 use crate::page::{Page, PageCover, PageIcon};
 use crate::whiteboard::Whiteboard;
 use crate::workspace::{
-    DocumentKind, KeyringChange, KeyringContents, KeyringWorkspace, StoredDocument, SyncDevice,
-    SyncDeviceChange, SyncDeviceId, WorkspaceSettings,
+    DocumentKind, FormerKey, KeyringChange, KeyringContents, KeyringWorkspace, StoredDocument,
+    SyncDevice, SyncDeviceChange, SyncDeviceId, WorkspaceSettings,
 };
 
 use super::shared::{
@@ -64,6 +64,8 @@ const DEVICE_REMOVED: &str = "/removed";
 /// and `<id>/held/<device>` for each device that said whether it holds it.
 const KEYRING: &str = "keyring";
 const KEYRING_PHRASE: &str = "phrase";
+/// Before the id of a former key of the atelier.
+const KEYRING_FORMER: &str = "former";
 
 /// The key of a node's document id, as text (not versioned: it never
 /// changes shape).
@@ -556,6 +558,10 @@ fn write_keyring(map: &LoroMap, changes: &[KeyringChange]) -> Result<(), CrdtErr
                 KEYRING_PHRASE.to_string(),
                 encode_field(&phrase.secret().as_slice()),
             ),
+            KeyringChange::Former(former) => (
+                format!("{KEYRING_FORMER}/{}", Uuid::now_v7()),
+                encode_field(&(former.key.as_bytes(), &former.devices)),
+            ),
         };
         write_value(map, &key, value)?;
     }
@@ -568,10 +574,27 @@ fn read_keyring(map: &LoroMap) -> Result<KeyringContents, CrdtError> {
     let damaged = |error: crate::crypto::KeyError| CrdtError::Damaged(error.to_string());
     // Ids sort by creation time: the oldest first.
     let mut workspaces: BTreeMap<Uuid, KeyringWorkspace> = BTreeMap::new();
+    let mut former_keys: Vec<FormerKey> = Vec::new();
     for key in map.keys() {
         let Some((id, field)) = key.split_once('/') else {
             continue;
         };
+        if id == KEYRING_FORMER {
+            let former = read_field::<([u8; KEY_LENGTH], BTreeSet<SyncDeviceId>)>(map, &key)?;
+            if let Some((bytes, devices)) = former {
+                let bytes = Zeroizing::new(bytes);
+                let key = WorkspaceKey::from_bytes(bytes.as_ref()).map_err(damaged)?;
+                // Two devices may each have kept it.
+                let same = former_keys
+                    .iter_mut()
+                    .find(|former| former.key.as_bytes() == key.as_bytes());
+                match same {
+                    Some(former) => former.devices.extend(devices),
+                    None => former_keys.push(FormerKey { key, devices }),
+                }
+            }
+            continue;
+        }
         let Ok(id) = Uuid::parse_str(id) else {
             continue;
         };
@@ -615,6 +638,7 @@ fn read_keyring(map: &LoroMap) -> Result<KeyringContents, CrdtError> {
     Ok(KeyringContents {
         workspaces: workspaces.into_values().collect(),
         phrase,
+        former_keys,
     })
 }
 

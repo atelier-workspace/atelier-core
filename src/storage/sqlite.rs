@@ -1931,6 +1931,39 @@ pub(crate) fn encrypt_plain_database(path: &Path, key: &WorkspaceKey) -> Result<
     Ok(())
 }
 
+/// Copies the database at `path`, encrypted with `key`, to `copy_path`, a
+/// new file encrypted with `copy_key`. The first may be open meanwhile.
+pub(crate) fn copy_with_another_key(
+    path: &Path,
+    key: &WorkspaceKey,
+    copy_path: &Path,
+    copy_key: &WorkspaceKey,
+) -> Result<(), StoreError> {
+    let connection = connect_with_key(path, key)?;
+    let layout = layout_version(&connection)?;
+    connection
+        .execute(
+            "ATTACH DATABASE ?1 AS copy KEY ?2",
+            params![
+                copy_path.to_string_lossy(),
+                copy_key.sqlcipher_raw_key().as_str()
+            ],
+        )
+        .map_err(database_error)?;
+    connection
+        .execute_batch("PRAGMA copy.auto_vacuum = INCREMENTAL;")
+        .map_err(database_error)?;
+    connection
+        .query_row("SELECT sqlcipher_export('copy')", [], |_| Ok(()))
+        .map_err(database_error)?;
+    connection
+        .execute_batch(&format!(
+            "PRAGMA copy.user_version = {layout}; DETACH DATABASE copy;"
+        ))
+        .map_err(database_error)?;
+    sync_folder_of(copy_path)
+}
+
 /// Forces the folder holding `path` to the disk, so that a file just
 /// renamed or created in it stays after a power cut. On Windows a folder
 /// can't be opened this way, and renames are journaled by NTFS: nothing

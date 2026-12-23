@@ -1,7 +1,7 @@
 //! The sync service: its thread, the devices it connects to, and what it
 //! tells the app.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
@@ -11,9 +11,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use atelier_core::{
-    AssetId, DeviceSyncSecret, DocumentId, KeyError, KeyVault, PendingAsset, ReceivedChanges,
-    StoreError, SyncChanges, SyncDeviceId, SyncKeys, SyncPacketError, SyncVersions, Workspace,
-    WorkspaceId, WorkspaceKey,
+    AssetId, DeviceSyncSecret, DocumentId, KeyError, KeyVault, NewKey, PendingAsset,
+    ReceivedChanges, StoreError, SyncChanges, SyncDeviceId, SyncKeys, SyncPacketError,
+    SyncVersions, Workspace, WorkspaceId, WorkspaceKey,
 };
 use iroh::endpoint::{QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr};
@@ -48,6 +48,10 @@ pub struct SyncConfig {
     pub local_network: bool,
     /// What this device does with the devices it connects to.
     pub role: SyncRole,
+    /// What a device of the atelier that has only a former key is given
+    /// ([`Atelier::new_key`](atelier_core::Atelier::new_key)); `None` if
+    /// there is none.
+    pub new_key: Option<NewKey>,
 }
 
 /// What a device does with the devices of its atelier.
@@ -99,6 +103,7 @@ impl SyncConfig {
             device_secret,
             local_network,
             role: SyncRole::Member(source.workspace_id()),
+            new_key: None,
         }))
     }
 
@@ -116,6 +121,7 @@ impl SyncConfig {
             device_secret: DeviceSyncSecret::generate()?,
             local_network,
             role: SyncRole::Joining,
+            new_key: None,
         })
     }
 }
@@ -420,6 +426,17 @@ pub enum SyncEvent {
     /// (ADR 0087): the service stops syncing. The app marks it with
     /// [`Workspace::remove_sync_device`], so that it doesn't start again.
     ThisDeviceRemoved,
+    /// The atelier's recovery phrase was changed, and `device`, which has
+    /// the new key, gave it. The app checks that the device is one of its
+    /// atelier, takes the key
+    /// ([`Atelier::take_new_key`](atelier_core::Atelier::take_new_key)), and
+    /// starts the service again.
+    NewKey {
+        /// The device.
+        device: DeviceId,
+        /// The new key.
+        new_key: NewKey,
+    },
     /// `device` holds all of `workspace`, which this device
     /// [offloads](SyncService::offload): its copy here can go.
     KeptElsewhere {
@@ -521,6 +538,10 @@ pub(crate) struct Shared {
     pub(crate) endpoint: Endpoint,
     pub(crate) keys: SyncKeys,
     pub(crate) role: SyncRole,
+    /// The atelier's former keys, each with the devices that
+    /// are given [`Shared::new_key`].
+    pub(crate) former: Vec<(SyncKeys, BTreeSet<SyncDeviceId>)>,
+    pub(crate) new_key: Option<NewKey>,
     pub(crate) events: std_mpsc::Sender<SyncEvent>,
     /// Called after each event ([`SyncService::start_waking`]).
     wake: Wake,
@@ -828,10 +849,23 @@ async fn run(
             return;
         }
     };
+    let former_keys = match config.new_key.as_ref().map(NewKey::former_keys) {
+        None => Vec::new(),
+        Some(Ok(former_keys)) => former_keys,
+        Some(Err(error)) => {
+            let _ = ready.send(Err(SyncError(error.to_string())));
+            return;
+        }
+    };
     let shared = Arc::new(Shared {
         endpoint: endpoint.clone(),
         keys: config.keys.clone(),
         role: config.role,
+        former: former_keys
+            .into_iter()
+            .map(|former| (SyncKeys::new(&former.key), former.devices))
+            .collect(),
+        new_key: config.new_key.clone(),
         events,
         wake,
         rounds: broadcast::channel(64).0,

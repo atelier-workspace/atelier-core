@@ -13,8 +13,8 @@ use std::collections::{HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use atelier_core::{
-    Atelier, KeyError, KeyVault, ReceivedChanges, StoreError, SyncDeviceId, SyncKeys, Workspace,
-    WorkspaceId, WorkspacePlace,
+    Atelier, KeyError, KeyVault, NewKey, ReceivedChanges, StoreError, SyncDeviceId, SyncKeys,
+    Workspace, WorkspaceId, WorkspacePlace,
 };
 
 use crate::background::{Background, BackgroundEvent};
@@ -45,6 +45,10 @@ pub enum AtelierEvent {
     KeptAsNew(WorkspaceId, String),
     /// This device was removed from the atelier: nothing syncs any more.
     Removed,
+    /// The atelier's recovery phrase was changed on another device: drop
+    /// this, take the key ([`Atelier::take_new_key`]), then start again. The
+    /// phrase written down before opens nothing any more.
+    NewKey(NewKey),
     /// What the service tells of devices, transfers and pairing.
     Service(SyncEvent),
     /// Something couldn't be read or written: for the log. The exchange is
@@ -89,9 +93,10 @@ impl AtelierSync {
     ) -> Result<Self, SyncError> {
         let failed = |error: StoreError| SyncError(error.to_string());
         let wake: Wake = std::sync::Arc::new(wake);
-        let config = SyncConfig::for_workspace(atelier.keyring(), vault, local_network)
+        let mut config = SyncConfig::for_workspace(atelier.keyring(), vault, local_network)
             .map_err(failed)?
             .ok_or_else(|| SyncError("this atelier doesn't sync".to_string()))?;
+        config.new_key = atelier.new_key().map_err(failed)?;
         let this_device = config.this_device();
         let peer_id = vault
             .device_peer_id(atelier.id())
@@ -248,6 +253,17 @@ impl AtelierSync {
             SyncEvent::ThisDeviceRemoved => {
                 atelier.keyring_mut().remove_sync_device(self.this_device)?;
                 self.stop();
+            }
+            SyncEvent::NewKey { device, new_key } => {
+                // Someone with the former phrase alone can't change it.
+                let is_ours = atelier
+                    .keyring()
+                    .sync_devices()?
+                    .iter()
+                    .any(|known| known.id == device.sync_id() && !known.removed);
+                if is_ours {
+                    self.waiting.push_back(AtelierEvent::NewKey(new_key));
+                }
             }
             SyncEvent::KeptElsewhere { workspace, .. } => {
                 if self.offloading.remove(&workspace) {

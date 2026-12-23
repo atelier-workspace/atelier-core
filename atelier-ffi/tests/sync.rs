@@ -17,7 +17,7 @@ use atelier_ffi::{
     AtelierDraft, AtelierGrant, AtelierJoin, AtelierWorkspace, FfiError, JoinListener,
     ListedWorkspace, NewElement, NewElementKind, PairingJoin, PairingUpdate, PlaceTag,
     ReceivedDocuments, SecretStore, SyncAnnouncement, SyncListener, SyncState, SyncStatus,
-    phrase_words,
+    new_recovery_phrase, phrase_words,
 };
 
 /// How long a test waits for the devices before it fails.
@@ -62,6 +62,7 @@ struct Heard {
     requests: Mutex<Vec<(String, String, String)>>,
     offloads: Mutex<Vec<(String, bool)>>,
     kept_as: Mutex<Vec<String>>,
+    new_phrases: Mutex<usize>,
 }
 
 impl SyncListener for Heard {
@@ -87,6 +88,10 @@ impl SyncListener for Heard {
 
     fn changes_kept_as(&self, name: String) {
         self.kept_as.lock().unwrap().push(name);
+    }
+
+    fn phrase_changed(&self) {
+        *self.new_phrases.lock().unwrap() += 1;
     }
 }
 
@@ -721,4 +726,27 @@ fn what_both_sides_changed_while_apart_is_merged_when_the_device_returns() {
         .map(|e| e.title)
         .collect();
     assert!(titles.contains(&"Made apart".to_string()), "{titles:?}");
+}
+
+#[test]
+fn a_phrase_changed_on_one_device_reaches_the_other() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (mac, ipad) = mac_and_ipad(temporary.path());
+    let phrase = new_recovery_phrase().unwrap();
+    mac.workspace
+        .change_recovery_phrase(phrase.clone())
+        .unwrap();
+    let announced = mac.start_sync().unwrap();
+    mac.sees(&ipad.start_sync().unwrap());
+    ipad.sees(&announced);
+    until("the iPad takes the new phrase", || {
+        *ipad.heard.new_phrases.lock().unwrap() == 1
+    });
+    let shown = ipad.workspace.recovery_phrase().unwrap();
+    assert_eq!(shown, Some(phrase));
+
+    // The workspace open stayed open, and both sync again.
+    connect(&mac, &announced, &ipad);
+    let drawn = mac.draw();
+    until("the drawing arrives", || ipad.stroke_ids().contains(&drawn));
 }

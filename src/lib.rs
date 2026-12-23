@@ -159,13 +159,14 @@ pub use whiteboard::{
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, CopyDifference, DataSourceState, DocumentInfo,
-    DocumentKind, EditKind, HistoryError, ImageKind, ImportDestination, ImportJob, ImportProgress,
-    ImportReport, ImportedPageNotes, ItemCounts, KeyringChange, KeyringContents, KeyringWorkspace,
-    LinkDirection, LinkedPage, MANY_ROWS_TO_COPY, MAX_DEVICE_NAME_CHARS, MAX_FILE_BYTES,
-    MAX_IMAGE_BYTES, MemoryPageStore, PageCaret, PageDeletion, PagePlace, PageStore, PastedRows,
-    PendingAsset, ReceivedChanges, ReportedNote, SYNC_PACKET_FORMAT_VERSION, SavedWhiteboard,
-    StoreChanges, StoreError, StoredDocument, SyncChanges, SyncCopyCheck, SyncCopyDifference,
-    SyncDevice, SyncDeviceChange, SyncDeviceId, SyncMessage, SyncPacketError, SyncVersions, TidyUp,
-    UpcomingReminder, VersionId, VersionSummary, ViewSource, ViewStart, ViewsOwner, WebCover,
-    Workspace, WorkspaceError, WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
+    DocumentKind, EditKind, FormerKey, HistoryError, ImageKind, ImportDestination, ImportJob,
+    ImportProgress, ImportReport, ImportedPageNotes, ItemCounts, KeyringChange, KeyringContents,
+    KeyringWorkspace, LinkDirection, LinkedPage, MANY_ROWS_TO_COPY, MAX_DEVICE_NAME_CHARS,
+    MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, NewKey, PageCaret, PageDeletion, PagePlace,
+    PageStore, PastedRows, PendingAsset, ReceivedChanges, ReportedNote, SYNC_PACKET_FORMAT_VERSION,
+    SavedWhiteboard, StoreChanges, StoreError, StoredDocument, SyncChanges, SyncCopyCheck,
+    SyncCopyDifference, SyncDevice, SyncDeviceChange, SyncDeviceId, SyncMessage, SyncPacketError,
+    SyncVersions, TidyUp, UpcomingReminder, VersionId, VersionSummary, ViewSource, ViewStart,
+    ViewsOwner, WebCover, Workspace, WorkspaceError, WorkspaceSettings, WorkspaceUpgrade,
+    WorkspaceVersions, image_size,
 };

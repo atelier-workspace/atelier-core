@@ -7,7 +7,7 @@
 //! and one renamed on another both stay. Only
 //! [`Atelier`](crate::Atelier) reads and writes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{StoreChanges, StoreError, SyncDeviceId, Workspace};
 use crate::crypto::{RecoveryPhrase, WorkspaceKey};
@@ -39,6 +39,19 @@ pub struct KeyringContents {
     pub workspaces: Vec<KeyringWorkspace>,
     /// The atelier's recovery phrase, to show it again.
     pub phrase: Option<RecoveryPhrase>,
+    /// The keys the atelier had before its recovery phrase was changed.
+    pub former_keys: Vec<FormerKey>,
+}
+
+/// A key the atelier had before its recovery phrase was changed: a device
+/// that still has it is given the new one, if it was of the atelier then.
+/// Whoever has the former phrase alone gets nothing.
+#[derive(Clone, Debug)]
+pub struct FormerKey {
+    /// The key.
+    pub key: WorkspaceKey,
+    /// The devices of the atelier when it was replaced.
+    pub devices: BTreeSet<SyncDeviceId>,
 }
 
 /// A change of the keyring, written into its document.
@@ -55,6 +68,8 @@ pub enum KeyringChange {
     Held(WorkspaceId, SyncDeviceId, Option<bool>),
     /// The atelier's recovery phrase.
     Phrase(RecoveryPhrase),
+    /// A key the atelier no longer has.
+    Former(FormerKey),
 }
 
 impl Workspace {

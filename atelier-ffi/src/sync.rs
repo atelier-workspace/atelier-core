@@ -122,6 +122,11 @@ pub trait SyncListener: Send + Sync {
     /// nobody else has: they are in a new workspace called `name`.
     fn changes_kept_as(&self, name: String);
 
+    /// The recovery phrase was changed on another device: this iPad took the
+    /// new one, and stopped syncing. The app starts the sync again, and says
+    /// that the words written down before are of no use any more.
+    fn phrase_changed(&self);
+
     /// A device without the atelier asks for it: show its name and the
     /// code, then answer with
     /// [`AtelierWorkspace::answer_pairing`].
@@ -207,6 +212,20 @@ impl SyncRun {
             run.sync.changes_saved();
         }
         while let Some(event) = run.next_event(state) {
+            if let AtelierEvent::NewKey(new_key) = event {
+                let taken = state
+                    .atelier
+                    .as_mut()
+                    .map(|atelier| atelier.take_new_key(&new_key, &mut state.vault));
+                if let Some(Ok(())) = taken {
+                    // Still on the former key: it ends here.
+                    let listener = run.listener.clone();
+                    drop(run);
+                    return listener.phrase_changed();
+                }
+                // Given again at the next connection.
+                continue;
+            }
             run.take_event(state, event);
         }
         run.tell_status(state);
@@ -254,8 +273,9 @@ impl SyncRun {
                 self.transferring.clear();
             }
             AtelierEvent::Service(event) => self.take_service_event(event),
-            // Tried again at the next exchange.
-            AtelierEvent::Failed(_) => {}
+            // Tried again at the next exchange; the new key was taken by
+            // `catch_up`.
+            AtelierEvent::Failed(_) | AtelierEvent::NewKey(_) => {}
         }
     }
 
@@ -312,6 +332,7 @@ impl SyncRun {
             SyncEvent::WorkspaceFound { .. }
             | SyncEvent::Request { .. }
             | SyncEvent::KeptElsewhere { .. }
+            | SyncEvent::NewKey { .. }
             | SyncEvent::ThisDeviceRemoved => {}
         }
     }

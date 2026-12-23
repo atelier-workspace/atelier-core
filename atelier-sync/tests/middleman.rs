@@ -44,6 +44,7 @@ impl Device {
             device_secret: DeviceSyncSecret::from_bytes(&[secret_byte; 32]).unwrap(),
             local_network: false,
             role: SyncRole::Member(workspace_id),
+            new_key: None,
         })
         .unwrap();
         Device {

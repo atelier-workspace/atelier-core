@@ -236,3 +236,185 @@ fn a_backup_opens_on_another_computer_with_the_phrase_of_the_atelier() {
     let restored = locked.unlock(&phrase, &mut other_vault).unwrap();
     assert_eq!(restored.into_ready().unwrap().name(), "Home");
 }
+
+/// The phrase and the words of the atelier in `data`, just made with one
+/// workspace, "Home".
+fn atelier_with_home(
+    data: &Path,
+    vault: &mut dyn KeyVault,
+) -> (Atelier, WorkspaceId, RecoveryPhrase) {
+    let mut new = new_atelier(data, vault);
+    let phrase = RecoveryPhrase::parse(&new.phrase().to_text()).unwrap();
+    let mut atelier = new.create(vault).unwrap();
+    drop(atelier.create_workspace("Home").unwrap());
+    let id = atelier.workspaces().unwrap()[0].id;
+    (atelier, id, phrase)
+}
+
+#[test]
+fn a_new_phrase_replaces_the_former_one_and_keeps_everything() {
+    let data = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (mut atelier, home, former) = atelier_with_home(data.path(), &mut vault);
+    let open = opened(&atelier, home, &mut vault);
+    let new = RecoveryPhrase::generate().unwrap();
+
+    atelier.change_phrase(&new, &mut vault).unwrap();
+
+    // The workspace open meanwhile stays open.
+    drop(open);
+    assert!(atelier.is_phrase(&new).unwrap());
+    assert!(!atelier.is_phrase(&former).unwrap());
+    drop(atelier);
+    let atelier = ready(data.path(), &mut vault);
+    assert_eq!(
+        *atelier.phrase().unwrap().unwrap().to_text(),
+        *new.to_text()
+    );
+    assert_eq!(opened(&atelier, home, &mut vault).name(), "Home");
+    drop(atelier);
+
+    // Without the keychain, only the new phrase opens it.
+    let mut empty_vault = MemoryKeyVault::default();
+    let OpenedAtelier::Locked(mut locked) = open_atelier(data.path(), &mut empty_vault).unwrap()
+    else {
+        panic!("the key isn't there");
+    };
+    assert!(locked.unlock(&former, &mut empty_vault).is_err());
+    let atelier = locked.unlock(&new, &mut empty_vault).unwrap();
+    assert_eq!(opened(&atelier, home, &mut empty_vault).name(), "Home");
+}
+
+#[test]
+fn the_keys_kept_with_the_backups_follow_the_new_phrase() {
+    let data = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (mut atelier, home, former) = atelier_with_home(data.path(), &mut vault);
+    let workspace = opened(&atelier, home, &mut vault);
+    BackupFolder::new(atelier.backups_of(home))
+        .back_up(
+            &workspace.backup_source().unwrap().unwrap(),
+            BackupKind::Regular,
+            SystemTime::now(),
+        )
+        .unwrap();
+    drop(workspace);
+    let new = RecoveryPhrase::generate().unwrap();
+
+    atelier.change_phrase(&new, &mut vault).unwrap();
+
+    let kept = std::fs::read(atelier.backups_of(home).join(KEYS_FILE_NAME)).unwrap();
+    let kept = KeysFile::decode(&kept).unwrap();
+    assert!(kept.key_from(&new).is_ok());
+    assert!(kept.key_from(&former).is_err());
+}
+
+/// Copies `from` into `to`, with what it holds.
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+#[test]
+fn a_change_of_phrase_stopped_halfway_is_finished_or_forgotten() {
+    let data = tempfile::tempdir().unwrap();
+    let mut former_vault = MemoryKeyVault::default();
+    let (mut atelier, _, former) = atelier_with_home(data.path(), &mut former_vault);
+    let before = tempfile::tempdir().unwrap();
+    let (keyring, prepared) = (
+        data.path().join("atelier"),
+        data.path().join("atelier.joined"),
+    );
+    copy_folder(&keyring, before.path());
+    let key = former.workspace_key().unwrap();
+    let new = RecoveryPhrase::generate().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    vault.store(atelier.id(), &key).unwrap();
+    atelier.change_phrase(&new, &mut vault).unwrap();
+    drop(atelier);
+    let after = tempfile::tempdir().unwrap();
+    copy_folder(&keyring, after.path());
+    let stop_halfway = || {
+        std::fs::remove_dir_all(&keyring).unwrap();
+        copy_folder(before.path(), &keyring);
+        copy_folder(after.path(), &prepared);
+    };
+
+    // The new key was kept: the keyring made for it takes its place.
+    stop_halfway();
+    let atelier = ready(data.path(), &mut vault);
+    assert!(atelier.is_phrase(&new).unwrap());
+    assert!(!prepared.exists());
+    drop(atelier);
+
+    // It wasn't: nothing changed.
+    stop_halfway();
+    let atelier = ready(data.path(), &mut former_vault);
+    assert_eq!(
+        atelier
+            .keyring()
+            .key_to_give()
+            .unwrap()
+            .unwrap()
+            .1
+            .as_bytes(),
+        key.as_bytes()
+    );
+    assert!(!prepared.exists());
+}
+
+#[test]
+fn a_device_given_the_new_key_takes_it_with_all_it_holds() {
+    let (mac_data, ipad_data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut mac_vault, mut ipad_vault) = (MemoryKeyVault::default(), MemoryKeyVault::default());
+    let (mut mac, ..) = atelier_with_home(mac_data.path(), &mut mac_vault);
+    assert!(mac.new_key().unwrap().is_none(), "no other key came before");
+    let (id, key) = mac.keyring().key_to_give().unwrap().unwrap();
+    let mut ipad = new_atelier(ipad_data.path(), &mut ipad_vault)
+        .join(id, key, &mut ipad_vault)
+        .unwrap();
+    drop(ipad.create_workspace("Sketches").unwrap());
+    let new = RecoveryPhrase::generate().unwrap();
+    mac.change_phrase(&new, &mut mac_vault).unwrap();
+
+    ipad.take_new_key(&mac.new_key().unwrap().unwrap(), &mut ipad_vault)
+        .unwrap();
+
+    assert!(ipad.is_phrase(&new).unwrap());
+    assert_eq!(ipad.workspaces().unwrap()[0].name, "Sketches");
+    assert_eq!(*ipad.phrase().unwrap().unwrap().to_text(), *new.to_text());
+}
+
+#[test]
+fn joining_again_takes_the_key_of_now_but_never_a_former_one() {
+    let data = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (atelier, _, former) = atelier_with_home(data.path(), &mut vault);
+    let id = atelier.id();
+    let new = RecoveryPhrase::generate().unwrap();
+
+    // A device already on the new phrase lets this one in again.
+    let mut atelier = {
+        let joined = atelier
+            .join(id, new.workspace_key().unwrap(), &mut vault)
+            .unwrap();
+        assert!(joined.is_phrase(&new).unwrap());
+        assert!(
+            joined.phrase().unwrap().is_none(),
+            "the new one isn't known yet"
+        );
+        assert_eq!(joined.workspaces().unwrap()[0].name, "Home");
+        joined
+    };
+
+    // One that hasn't heard of the changes doesn't bring the old key back.
+    let latest = RecoveryPhrase::generate().unwrap();
+    atelier.change_phrase(&latest, &mut vault).unwrap();
+    let atelier = atelier
+        .join(id, former.workspace_key().unwrap(), &mut vault)
+        .unwrap();
+    assert!(atelier.is_phrase(&latest).unwrap());
+}

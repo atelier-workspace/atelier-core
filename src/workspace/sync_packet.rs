@@ -18,14 +18,14 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{SyncChanges, SyncVersions};
+use super::{NewKey, SyncChanges, SyncVersions};
 use crate::crypto::{KeyError, SyncKeys};
 use crate::ids::{AssetId, WorkspaceId};
 use crate::storage::SCHEMA_VERSION;
 
 /// The version of the packets' format, raised whenever their header or
 /// the shape of a [`SyncMessage`] changes.
-pub const SYNC_PACKET_FORMAT_VERSION: u16 = 4;
+pub const SYNC_PACKET_FORMAT_VERSION: u16 = 5;
 
 /// The first bytes of every packet.
 const PACKET_MAGIC: &[u8; 4] = b"ATSY";
@@ -68,6 +68,9 @@ pub enum SyncMessage {
     /// holds, and the assets it lacks. `None` if it is offloading the
     /// workspace too: neither may count on the other.
     Keeps(Option<(SyncVersions, Vec<AssetId>)>),
+    /// The atelier's recovery phrase was changed: the receiver, which has
+    /// only a former key, takes this one. Sealed with that former key.
+    NewKey(NewKey),
 }
 
 /// Why a packet was refused.

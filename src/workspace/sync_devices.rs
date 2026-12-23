@@ -8,6 +8,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use super::{StoreChanges, StoreError, Workspace};
 
 /// The longest name a device can have, in characters.
@@ -15,7 +17,7 @@ pub const MAX_DEVICE_NAME_CHARS: usize = 60;
 
 /// A device of the workspace, as it proves itself to the others: the
 /// public half of its sync secret (`DeviceSyncSecret`), 32 bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SyncDeviceId(pub [u8; 32]);
 
 impl SyncDeviceId {

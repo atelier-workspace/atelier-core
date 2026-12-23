@@ -54,7 +54,8 @@ pub mod vault;
 pub mod workspace;
 
 pub use atelier::{
-    AtelierDraft, AtelierGrant, AtelierJoin, JoinListener, ListedWorkspace, PlaceTag, phrase_words,
+    AtelierDraft, AtelierGrant, AtelierJoin, JoinListener, ListedWorkspace, PlaceTag,
+    new_recovery_phrase, phrase_words,
 };
 pub use error::FfiError;
 pub use page::{
