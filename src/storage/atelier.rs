@@ -1,0 +1,515 @@
+//! An atelier on this device (ADR 0106): its keyring, and the workspaces
+//! kept here.
+//!
+//! ```text
+//! <data folder>/
+//! ├── atelier/              the keyring: a workspace folder without documents
+//! └── workspaces/<id>/      one folder per workspace kept on this device
+//! ```
+//!
+//! The recovery phrase gives the keyring's key; the keyring holds the key
+//! of each workspace. So this device keeps one key in its vault, the
+//! keyring's, and [`AtelierVault`] gives the others from it.
+//!
+//! Each workspace's keys file also holds its key wrapped with the
+//! atelier's: with the phrase, a workspace folder or a backup opens
+//! without the keyring.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use super::folder::{make_database, open_workspace_folder, read_keys_file, write_atomically};
+use super::library::{folders_under, workspace_summary};
+use super::sqlite::io_error;
+use super::{
+    BackupFolder, KEYS_FILE_NAME, LockReason, LockedFolder, MissingDatabase, NewWorkspace,
+    OpenedFolder, OpenedWorkspace, PendingUpgrade, SCHEMA_VERSION,
+};
+use crate::crypto::{DeviceSyncSecret, KeyError, KeyVault, KeysFile, RecoveryPhrase, WorkspaceKey};
+use crate::ids::{DevicePeerId, WorkspaceId};
+use crate::workspace::{KeyringChange, KeyringWorkspace, StoreError, Workspace};
+
+/// The keyring's folder, in the app's data folder.
+const KEYRING_FOLDER_NAME: &str = "atelier";
+
+/// The workspaces' folder, in the app's data folder.
+const WORKSPACES_FOLDER_NAME: &str = "workspaces";
+
+/// The backups' folder, in the app's data folder.
+const BACKUPS_FOLDER_NAME: &str = "backups";
+
+/// What [`open_atelier`] found.
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "made once per launch and taken apart at once; a box would only add noise"
+)]
+pub enum OpenedAtelier {
+    /// Opened with the key kept on this device.
+    Ready(Atelier),
+    /// No atelier on this device yet: make one, or join one. Workspaces
+    /// made before ateliers may be there ([`NewAtelier::has_workspaces`]).
+    New(NewAtelier),
+    /// The recovery phrase is needed.
+    Locked(LockedAtelier),
+}
+
+/// Opens the atelier kept in `data_folder`, whose folders are made as they
+/// are needed.
+///
+/// # Errors
+///
+/// [`StoreError::AlreadyOpen`] if another app has it open,
+/// [`StoreError::NewerDatabase`] if a newer Atelier updated its keyring,
+/// and like [`open_workspace_folder`] if it is damaged.
+pub fn open_atelier(
+    data_folder: &Path,
+    vault: &mut dyn KeyVault,
+) -> Result<OpenedAtelier, StoreError> {
+    let locked = |lock| {
+        OpenedAtelier::Locked(LockedAtelier {
+            data_folder: data_folder.to_path_buf(),
+            lock,
+        })
+    };
+    let keyring = match open_workspace_folder(&data_folder.join(KEYRING_FOLDER_NAME), vault)? {
+        OpenedFolder::New(keyring) => {
+            return Ok(OpenedAtelier::New(NewAtelier {
+                data_folder: data_folder.to_path_buf(),
+                keyring,
+            }));
+        }
+        OpenedFolder::Locked(folder) => return Ok(locked(KeyringLock::Folder(folder))),
+        OpenedFolder::DatabaseMissing(missing) if !missing.has_key() => {
+            return Ok(locked(KeyringLock::Missing(missing)));
+        }
+        // Everything the keyring says of the workspaces kept here is found
+        // again from their folders; the rest comes from the other devices.
+        OpenedFolder::DatabaseMissing(mut missing) => missing.start_over(None, vault)?,
+        OpenedFolder::Unlocked(keyring) => keyring,
+        OpenedFolder::NeedsUpgrade(pending) => upgrade_keyring(data_folder, pending)?,
+        OpenedFolder::Newer(newer) => {
+            return Err(StoreError::NewerDatabase {
+                found: newer.found_layout(),
+                supported: SCHEMA_VERSION,
+                written_by: newer.written_by().map(str::to_string),
+            });
+        }
+    };
+    Atelier::settled(data_folder, keyring, vault).map(OpenedAtelier::Ready)
+}
+
+/// Upgrades a keyring an older release saved. It is small and holds no
+/// page, so nothing is asked; a backup is made first all the same.
+fn upgrade_keyring(data_folder: &Path, pending: PendingUpgrade) -> Result<Workspace, StoreError> {
+    let backups = BackupFolder::new(
+        data_folder
+            .join(BACKUPS_FOLDER_NAME)
+            .join(pending.workspace_id().0.to_string()),
+    );
+    pending
+        .upgrade(&backups, SystemTime::now())
+        .map_err(|failed| StoreError::Database(failed.error.to_string()))?
+        .open()
+}
+
+/// An atelier about to be made: like [`NewWorkspace`], its recovery phrase
+/// exists only here, and nothing is written before
+/// [`create`](Self::create).
+#[derive(Debug)]
+pub struct NewAtelier {
+    data_folder: PathBuf,
+    keyring: NewWorkspace,
+}
+
+impl NewAtelier {
+    /// The recovery phrase of the atelier to make.
+    pub fn phrase(&self) -> &RecoveryPhrase {
+        self.keyring.phrase()
+    }
+
+    /// Whether this device already holds workspaces, made before ateliers:
+    /// they join the atelier made, with the keys they have.
+    pub fn has_workspaces(&self) -> bool {
+        workspace_folders(&self.data_folder)
+            .iter()
+            .any(|folder| matches!(read_keys_file(&folder.join(KEYS_FILE_NAME)), Ok(Some(_))))
+    }
+
+    /// Makes the atelier, its key kept in `vault`, with the workspaces
+    /// already on this device.
+    ///
+    /// # Errors
+    ///
+    /// Like [`NewWorkspace::create`]. It can be called again.
+    pub fn create(&mut self, vault: &mut dyn KeyVault) -> Result<Atelier, StoreError> {
+        let mut keyring = self.keyring.create(vault)?;
+        let phrase =
+            RecoveryPhrase::from_secret(&self.phrase().secret()).map_err(StoreError::Key)?;
+        keyring.change_keyring(&[KeyringChange::Phrase(phrase)])?;
+        Atelier::settled(&self.data_folder, keyring, vault)
+    }
+}
+
+/// An atelier whose key isn't on this device.
+#[derive(Debug)]
+pub struct LockedAtelier {
+    data_folder: PathBuf,
+    lock: KeyringLock,
+}
+
+#[derive(Debug)]
+enum KeyringLock {
+    Folder(LockedFolder),
+    Missing(MissingDatabase),
+}
+
+impl LockedAtelier {
+    /// Why the phrase is needed.
+    pub fn reason(&self) -> LockReason {
+        match &self.lock {
+            KeyringLock::Folder(folder) => folder.reason().clone(),
+            KeyringLock::Missing(_) => LockReason::KeyNotOnThisComputer,
+        }
+    }
+
+    /// Opens the atelier with its recovery phrase, and keeps its key in
+    /// `vault`.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::WrongPhrase`] in [`StoreError::Key`] for another phrase:
+    /// it can be tried again.
+    pub fn unlock(
+        &mut self,
+        phrase: &RecoveryPhrase,
+        vault: &mut dyn KeyVault,
+    ) -> Result<Atelier, StoreError> {
+        let keyring = match &mut self.lock {
+            KeyringLock::Missing(missing) => missing.start_over(Some(phrase), vault)?,
+            KeyringLock::Folder(folder) => match folder.unlock(phrase, vault)? {
+                OpenedWorkspace::Ready(keyring) => *keyring,
+                OpenedWorkspace::NeedsUpgrade(pending) => {
+                    upgrade_keyring(&self.data_folder, pending)?
+                }
+                OpenedWorkspace::Newer(newer) => {
+                    return Err(StoreError::NewerDatabase {
+                        found: newer.found_layout(),
+                        supported: SCHEMA_VERSION,
+                        written_by: newer.written_by().map(str::to_string),
+                    });
+                }
+            },
+        };
+        Atelier::settled(&self.data_folder, keyring, vault)
+    }
+}
+
+/// The atelier of this device, open: its keyring stays locked for this app
+/// until it is dropped.
+#[derive(Debug)]
+pub struct Atelier {
+    data_folder: PathBuf,
+    keyring: Workspace,
+    /// The keyring's id, which is the atelier's.
+    id: WorkspaceId,
+    key: WorkspaceKey,
+}
+
+impl Atelier {
+    /// The atelier of the keyring just opened, [settled](Self::settle).
+    fn settled(
+        data_folder: &Path,
+        keyring: Workspace,
+        vault: &mut dyn KeyVault,
+    ) -> Result<Self, StoreError> {
+        let (id, key) = keyring
+            .key_to_give()?
+            .ok_or_else(|| StoreError::Database("the keyring has no key".to_string()))?;
+        let mut atelier = Atelier {
+            data_folder: data_folder.to_path_buf(),
+            keyring,
+            id,
+            key,
+        };
+        atelier.settle(vault)?;
+        Ok(atelier)
+    }
+
+    /// Brings the workspaces kept on this device and the keyring together:
+    /// one the keyring lacks (made before ateliers, or whose keyring was
+    /// lost) is added with its key, and each keys file holds its key
+    /// wrapped with this atelier's. One whose key can't be found is left as
+    /// it is.
+    ///
+    /// Done as the atelier opens. Nothing is written when all is in place.
+    fn settle(&mut self, vault: &dyn KeyVault) -> Result<(), StoreError> {
+        let known: HashMap<WorkspaceId, WorkspaceKey> = self.keys()?;
+        for folder in workspace_folders(&self.data_folder) {
+            let keys_path = folder.join(KEYS_FILE_NAME);
+            // Nothing there, or damaged: opening it says so.
+            let Ok(Some(keys_file)) = read_keys_file(&keys_path) else {
+                continue;
+            };
+            let id = keys_file.workspace_id();
+            let wrapped = keys_file.unwrap_key(&self.key);
+            let is_wrapped = wrapped.is_some();
+            let key = known
+                .get(&id)
+                .cloned()
+                .or(wrapped)
+                // The keychain refused, or doesn't have it: tried again at
+                // the next opening.
+                .or_else(|| vault.load(id).ok().flatten());
+            let Some(key) = key else {
+                continue;
+            };
+            if !keys_file.matches(&key).map_err(StoreError::Key)? {
+                continue;
+            }
+            if !known.contains_key(&id) {
+                let mut changes = vec![KeyringChange::Key(id, key.clone())];
+                let name = workspace_summary(&folder, &OneKey(id, key.clone()))?
+                    .and_then(|summary| summary.contents)
+                    .map(|contents| contents.name);
+                changes.extend(name.map(|name| KeyringChange::Named(id, name)));
+                self.keyring.change_keyring(&changes)?;
+            }
+            if !is_wrapped {
+                let keys_file =
+                    KeysFile::in_atelier(id, &key, &self.key).map_err(StoreError::Key)?;
+                write_atomically(&keys_path, &keys_file.encode())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The atelier's id: the one its devices know it by.
+    pub fn id(&self) -> WorkspaceId {
+        self.id
+    }
+
+    /// The keyring, for the sync: its list of devices is the atelier's.
+    pub fn keyring(&self) -> &Workspace {
+        &self.keyring
+    }
+
+    /// [`keyring`](Self::keyring), to merge what other devices send.
+    pub fn keyring_mut(&mut self) -> &mut Workspace {
+        &mut self.keyring
+    }
+
+    /// The workspaces of the atelier, oldest first, kept on this device or
+    /// not, deleted ones included.
+    pub fn workspaces(&self) -> Result<Vec<KeyringWorkspace>, StoreError> {
+        Ok(self.keyring.keyring_contents()?.workspaces)
+    }
+
+    /// The folder of the workspace `id`, `None` if it isn't on this device.
+    pub fn folder_of(&self, id: WorkspaceId) -> Option<PathBuf> {
+        workspace_folders(&self.data_folder)
+            .into_iter()
+            .find(|folder| {
+                matches!(read_keys_file(&folder.join(KEYS_FILE_NAME)),
+                    Ok(Some(keys_file)) if keys_file.workspace_id() == id)
+            })
+    }
+
+    /// Makes a workspace, empty, called `name`, with a key of its own.
+    ///
+    /// # Errors
+    ///
+    /// Like the store, if its folder can't be written.
+    pub fn create_workspace(&mut self, name: &str) -> Result<Workspace, StoreError> {
+        let id = WorkspaceId::new();
+        let key = WorkspaceKey::generate().map_err(StoreError::Key)?;
+        // The folder first: stopped half-way, the next opening adds it.
+        let mut workspace = self.make_folder(id, &key, false)?;
+        workspace.rename_workspace(name);
+        workspace.save_changes()?;
+        self.keyring.change_keyring(&[
+            KeyringChange::Key(id, key),
+            KeyringChange::Named(id, workspace.name().to_string()),
+        ])?;
+        Ok(workspace)
+    }
+
+    /// Makes the folder of the workspace `id`, empty; `joined` if its pages
+    /// come from another device.
+    fn make_folder(
+        &self,
+        id: WorkspaceId,
+        key: &WorkspaceKey,
+        joined: bool,
+    ) -> Result<Workspace, StoreError> {
+        let folder = self
+            .data_folder
+            .join(WORKSPACES_FOLDER_NAME)
+            .join(id.0.to_string());
+        std::fs::create_dir_all(&folder).map_err(|error| io_error(&folder, &error))?;
+        let keys_file = KeysFile::in_atelier(id, key, &self.key).map_err(StoreError::Key)?;
+        make_database(&folder, &keys_file, key, joined)
+    }
+
+    /// Opens the workspace `id` kept on this device, with the key the
+    /// keyring holds.
+    ///
+    /// # Errors
+    ///
+    /// Like [`open_workspace_folder`], and [`StoreError::Database`] if it
+    /// isn't on this device.
+    pub fn open_workspace(
+        &self,
+        id: WorkspaceId,
+        vault: &mut dyn KeyVault,
+    ) -> Result<OpenedFolder, StoreError> {
+        let folder = self.folder_of(id).ok_or_else(|| {
+            StoreError::Database("this workspace isn't on this device".to_string())
+        })?;
+        open_workspace_folder(&folder, &mut self.vault(vault)?)
+    }
+
+    /// Keeps the name of the workspace `id` for the other devices and the
+    /// menus: called when it is renamed, and as it opens.
+    pub fn name_workspace(&mut self, id: WorkspaceId, name: &str) -> Result<(), StoreError> {
+        let known = self
+            .workspaces()?
+            .into_iter()
+            .find(|workspace| workspace.id == id);
+        if known.is_none_or(|workspace| workspace.name == name) {
+            return Ok(());
+        }
+        self.keyring
+            .change_keyring(&[KeyringChange::Named(id, name.to_string())])
+    }
+
+    /// The atelier's recovery phrase, to show it again: ask the system for
+    /// the person first. `None` for an atelier joined by this device before
+    /// it received the phrase.
+    pub fn phrase(&self) -> Result<Option<RecoveryPhrase>, StoreError> {
+        Ok(self.keyring.keyring_contents()?.phrase)
+    }
+
+    /// Whether `phrase` is this atelier's.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Key`] if the key can't be computed.
+    pub fn is_phrase(&self, phrase: &RecoveryPhrase) -> Result<bool, StoreError> {
+        let key = phrase.workspace_key().map_err(StoreError::Key)?;
+        Ok(key.as_bytes() == self.key.as_bytes())
+    }
+
+    /// `vault` with the keys this keyring holds, for whatever opens a
+    /// workspace.
+    pub fn vault<'vault>(
+        &self,
+        vault: &'vault mut dyn KeyVault,
+    ) -> Result<AtelierVault<'vault>, StoreError> {
+        Ok(AtelierVault {
+            atelier: self.id,
+            keys: self.keys()?,
+            device: vault,
+        })
+    }
+
+    fn keys(&self) -> Result<HashMap<WorkspaceId, WorkspaceKey>, StoreError> {
+        Ok(self
+            .workspaces()?
+            .into_iter()
+            .filter_map(|workspace| Some((workspace.id, workspace.key?)))
+            .collect())
+    }
+}
+
+/// The folders of the workspaces under `data_folder`; none if they can't be
+/// listed.
+fn workspace_folders(data_folder: &Path) -> Vec<PathBuf> {
+    folders_under(&data_folder.join(WORKSPACES_FOLDER_NAME)).unwrap_or_default()
+}
+
+/// The keys of an atelier's workspaces, from its keyring, over the vault of
+/// this device: opening a workspace asks the keychain for nothing more than
+/// the atelier's own entries. This device has one peer id and one sync
+/// secret, the atelier's, for all of them.
+pub struct AtelierVault<'vault> {
+    atelier: WorkspaceId,
+    keys: HashMap<WorkspaceId, WorkspaceKey>,
+    device: &'vault mut dyn KeyVault,
+}
+
+impl KeyVault for AtelierVault<'_> {
+    fn load(&self, workspace_id: WorkspaceId) -> Result<Option<WorkspaceKey>, KeyError> {
+        match self.keys.get(&workspace_id) {
+            Some(key) => Ok(Some(key.clone())),
+            None => self.device.load(workspace_id),
+        }
+    }
+
+    fn store(&mut self, workspace_id: WorkspaceId, key: &WorkspaceKey) -> Result<(), KeyError> {
+        if self.keys.contains_key(&workspace_id) {
+            return Ok(());
+        }
+        self.device.store(workspace_id, key)
+    }
+
+    fn load_peer_id(&self, _: WorkspaceId) -> Result<Option<DevicePeerId>, KeyError> {
+        self.device.load_peer_id(self.atelier)
+    }
+
+    fn store_peer_id(&mut self, _: WorkspaceId, peer_id: DevicePeerId) -> Result<(), KeyError> {
+        self.device.store_peer_id(self.atelier, peer_id)
+    }
+
+    fn load_sync_secret(&self, _: WorkspaceId) -> Result<Option<DeviceSyncSecret>, KeyError> {
+        self.device.load_sync_secret(self.atelier)
+    }
+
+    fn store_sync_secret(
+        &mut self,
+        _: WorkspaceId,
+        secret: &DeviceSyncSecret,
+    ) -> Result<(), KeyError> {
+        self.device.store_sync_secret(self.atelier, secret)
+    }
+
+    fn forget(&mut self, workspace_id: WorkspaceId) -> Result<(), KeyError> {
+        self.keys.remove(&workspace_id);
+        self.device.forget(workspace_id)
+    }
+}
+
+/// A vault that holds one key, to look into a workspace not in the keyring
+/// yet.
+struct OneKey(WorkspaceId, WorkspaceKey);
+
+impl KeyVault for OneKey {
+    fn load(&self, workspace_id: WorkspaceId) -> Result<Option<WorkspaceKey>, KeyError> {
+        Ok((workspace_id == self.0).then(|| self.1.clone()))
+    }
+
+    fn store(&mut self, _: WorkspaceId, _: &WorkspaceKey) -> Result<(), KeyError> {
+        Ok(())
+    }
+
+    fn load_peer_id(&self, _: WorkspaceId) -> Result<Option<DevicePeerId>, KeyError> {
+        Ok(None)
+    }
+
+    fn store_peer_id(&mut self, _: WorkspaceId, _: DevicePeerId) -> Result<(), KeyError> {
+        Ok(())
+    }
+
+    fn load_sync_secret(&self, _: WorkspaceId) -> Result<Option<DeviceSyncSecret>, KeyError> {
+        Ok(None)
+    }
+
+    fn store_sync_secret(&mut self, _: WorkspaceId, _: &DeviceSyncSecret) -> Result<(), KeyError> {
+        Ok(())
+    }
+
+    fn forget(&mut self, _: WorkspaceId) -> Result<(), KeyError> {
+        Ok(())
+    }
+}

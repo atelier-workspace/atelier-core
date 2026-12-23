@@ -75,6 +75,16 @@ pub fn workspaces_in(
     root: &Path,
     vault: &dyn KeyVault,
 ) -> Result<Vec<WorkspaceSummary>, StoreError> {
+    let folders = folders_under(root)?;
+    Ok(folders
+        .iter()
+        .filter_map(|folder| workspace_summary(folder, vault).ok().flatten())
+        .collect())
+}
+
+/// The folders directly under `root`, sorted by name; none if `root` doesn't
+/// exist.
+pub(super) fn folders_under(root: &Path) -> Result<Vec<PathBuf>, StoreError> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -85,10 +95,7 @@ pub fn workspaces_in(
         .filter(|path| path.is_dir())
         .collect();
     folders.sort();
-    Ok(folders
-        .iter()
-        .filter_map(|folder| workspace_summary(folder, vault).ok().flatten())
-        .collect())
+    Ok(folders)
 }
 
 /// The first of `folders` holding the workspace that `phrase` opens: asked

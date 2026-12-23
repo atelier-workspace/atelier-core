@@ -48,6 +48,7 @@ mod history;
 mod import_report;
 mod importing;
 mod invariants;
+mod keyring;
 mod links;
 mod moving;
 mod name;
@@ -83,6 +84,7 @@ pub use importing::{
     WebCover,
 };
 pub use invariants::WorkspaceError;
+pub use keyring::{KeyringChange, KeyringContents, KeyringWorkspace};
 pub use moving::{MANY_ROWS_TO_COPY, PagePlace};
 pub use page_history::{HistoryError, VersionId, VersionSummary};
 pub(crate) use page_history::{
@@ -662,6 +664,7 @@ impl Workspace {
         let saved_by = self.undo_actor().cloned().unwrap_or_default();
         let changes = StoreChanges {
             sync_devices: &[],
+            keyring: &[],
             saved_at: now,
             saved_by,
             saved_pages,

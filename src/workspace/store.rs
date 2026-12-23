@@ -147,6 +147,9 @@ pub struct StoreChanges<'workspace> {
     /// Changes of the workspace's list of devices (ADR 0087), written into
     /// the workspace's own document only.
     pub sync_devices: &'workspace [super::SyncDeviceChange],
+    /// Changes of an atelier's keyring (ADR 0106), written into its own
+    /// document only.
+    pub keyring: &'workspace [super::KeyringChange],
     /// When this save happens (seconds since 1970, UTC): the time the saved
     /// documents are marked with, and what the history's rules measure from
     /// (ADR 0079). 0 means "unknown": nothing is archived.
@@ -364,6 +367,12 @@ pub trait PageStore {
     /// A store without that document (in memory) lists none.
     fn load_sync_devices(&self) -> Result<Vec<super::SyncDevice>, StoreError> {
         Ok(Vec::new())
+    }
+
+    /// What the keyring kept in this store holds (ADR 0106): nothing for
+    /// an ordinary workspace, and for a store in memory.
+    fn load_keyring(&self) -> Result<super::KeyringContents, StoreError> {
+        Ok(super::KeyringContents::default())
     }
 
     /// Whether the store holds the asset `asset_id`, without reading it.

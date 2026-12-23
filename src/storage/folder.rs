@@ -274,10 +274,34 @@ fn make_workspace(
             .store_sync_secret(workspace_id, &secret)
             .map_err(StoreError::Key)?;
     }
+    write_folder(folder, &keys_file, key, lock, joined)
+}
+
+/// Makes a workspace of an atelier in `folder`, which holds none yet: its
+/// key is in the keyring, so no vault keeps it (ADR 0106). `joined` if its
+/// pages come from another device.
+pub(super) fn make_database(
+    folder: &Path,
+    keys_file: &KeysFile,
+    key: &WorkspaceKey,
+    joined: bool,
+) -> Result<Workspace, StoreError> {
+    let mut lock = Some(lock_folder(folder)?);
+    write_folder(folder, keys_file, key, &mut lock, joined)
+}
+
+/// Writes the keys file, then the database, and opens it.
+fn write_folder(
+    folder: &Path,
+    keys_file: &KeysFile,
+    key: &WorkspaceKey,
+    lock: &mut Option<File>,
+    joined: bool,
+) -> Result<Workspace, StoreError> {
     write_atomically(&folder.join(KEYS_FILE_NAME), &keys_file.encode())?;
     // A plain database predates every release: it is never upgraded.
     let mut store = open_store(&folder.join(DATABASE_FILE_NAME), key)?;
-    store.set_workspace_id(workspace_id)?;
+    store.set_workspace_id(keys_file.workspace_id())?;
     if joined {
         store.set_waiting_for_its_pages(true)?;
     }
@@ -1088,7 +1112,7 @@ pub(super) fn has_database(database_path: &Path) -> Result<bool, StoreError> {
 /// renamed over the old one, and the rename forced to the disk too.
 /// Without the first sync, the rename could reach the disk before the
 /// bytes, leaving an empty file.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     use std::io::Write;
     let mut temporary_name = path.as_os_str().to_owned();
     temporary_name.push(".new");

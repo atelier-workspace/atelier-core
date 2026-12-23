@@ -944,6 +944,10 @@ impl PageStore for SqlitePageStore {
             .unwrap_or_default())
     }
 
+    fn load_keyring(&self) -> Result<crate::workspace::KeyringContents, StoreError> {
+        super::crdt_copies::load_keyring(&self.connection)
+    }
+
     fn has_asset(&self, asset_id: AssetId) -> Result<bool, StoreError> {
         self.connection
             .query_row(
@@ -1277,6 +1281,7 @@ impl SqlitePageStore {
                 .map(|(parent, listed)| (*parent, listed.as_slice()))
                 .collect(),
             sync_devices: &[],
+            keyring: &[],
             settings: merged.settings.as_ref(),
             workspace_name: merged.name.as_deref(),
             favourites: merged.favourites.as_deref(),

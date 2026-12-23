@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use atelier_core::{
-    CanvasPoint, ElementId, OptionColor, Stroke, StrokeColor, StrokePoint, StrokeTool,
+    BackupFolder, CanvasPoint, ElementId, OptionColor, Stroke, StrokeColor, StrokePoint, StrokeTool,
 };
 use atelier_ffi::stroke_bytes::{FRONT_LAYER, read_strokes, write_strokes};
 use atelier_ffi::{
@@ -724,7 +724,7 @@ fn a_workspace_saved_by_atelier_0_1_0_is_backed_up_upgraded_and_opened() {
     assert_eq!(workspace.new_recovery_phrase().unwrap(), None);
     let backups = root.path().join("Backups").join(id.0.to_string());
     assert_eq!(
-        std::fs::read_dir(&backups).unwrap().count(),
+        BackupFolder::new(&backups).list().unwrap().len(),
         1,
         "one backup from before the upgrade"
     );
@@ -733,7 +733,7 @@ fn a_workspace_saved_by_atelier_0_1_0_is_backed_up_upgraded_and_opened() {
     // Opened again, it is in today's layout: nothing more to upgrade.
     let again = AtelierWorkspace::open(folder.to_string_lossy().to_string(), secrets).unwrap();
     assert!(!again.tree().unwrap().is_empty());
-    assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
+    assert_eq!(BackupFolder::new(&backups).list().unwrap().len(), 1);
 }
 
 #[test]
