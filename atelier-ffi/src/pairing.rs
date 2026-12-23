@@ -17,9 +17,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use atelier_core::{
-    DeviceSyncSecret, KeyVault, OpenedFolder, open_workspace_folder, workspace_summary,
-};
+use atelier_core::{OpenedFolder, open_workspace_folder, workspace_summary};
 use atelier_sync::{DeviceAddress, DeviceId, PairingEvent, PairingGrant, PairingSearch};
 
 use crate::core_thread::CoreThread;
@@ -198,14 +196,16 @@ impl PairingJoin {
         let mut vault = ForeignKeyVault::new(self.secrets.clone());
         workspace.core.run(move |state| {
             state.sync = None;
-            let held = state.workspace.key_to_give()?.map(|(id, _)| id);
-            if held != Some(grant.workspace_id) {
-                return Err(FfiError::Unsupported {
+            if state
+                .workspace
+                .rejoin_sync(grant.workspace_id, &mut vault)?
+            {
+                Ok(())
+            } else {
+                Err(FfiError::Unsupported {
                     message: "the other device gave another workspace".to_string(),
-                });
+                })
             }
-            vault.store_sync_secret(grant.workspace_id, &DeviceSyncSecret::generate()?)?;
-            Ok(())
         })?
     }
 }

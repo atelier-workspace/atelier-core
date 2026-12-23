@@ -109,7 +109,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::block::BlockKind;
-use crate::crypto::{SyncKeys, WorkspaceKey};
+use crate::crypto::{DeviceSyncSecret, KeyVault, SyncKeys, WorkspaceKey};
 use crate::database::PagePropertiesValues;
 use crate::dates::TextDate;
 use crate::ids::{AssetId, DocumentId, WorkspaceId};
@@ -574,6 +574,33 @@ impl Workspace {
             let key = source.key()?.clone();
             Some((source.workspace_id(), key))
         }))
+    }
+
+    /// Lets this device, removed earlier from the workspace's devices, sync
+    /// again: a device that pairs with it gave the workspace `granted`, so
+    /// it takes a new sync secret, kept in `vault`, and is a new device to
+    /// the others. What it holds stays, and is merged once it syncs. The
+    /// app then starts its sync.
+    ///
+    /// Returns `false`, changing nothing, if `granted` is another workspace.
+    ///
+    /// # Errors
+    ///
+    /// Like [`Workspace::sync_keys`], and [`StoreError::Key`] if the secret
+    /// can't be drawn or kept.
+    pub fn rejoin_sync(
+        &self,
+        granted: WorkspaceId,
+        vault: &mut dyn KeyVault,
+    ) -> Result<bool, StoreError> {
+        if self.key_to_give()?.map(|(held, _)| held) != Some(granted) {
+            return Ok(false);
+        }
+        let secret = DeviceSyncSecret::generate().map_err(StoreError::Key)?;
+        vault
+            .store_sync_secret(granted, &secret)
+            .map_err(StoreError::Key)?;
+        Ok(true)
     }
 
     /// Writes every change since the last save to the store, in one

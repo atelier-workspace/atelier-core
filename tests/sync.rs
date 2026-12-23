@@ -371,3 +371,24 @@ fn the_list_of_devices_reaches_every_computer() {
     assert!(imac.is_sync_device_removed(imac_id).unwrap());
     assert!(!imac.is_sync_device_removed(mac_id).unwrap());
 }
+
+#[test]
+fn a_removed_device_takes_a_new_identity_for_its_own_workspace_only() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut vault = MemoryKeyVault::default();
+    let (workspace, _) = create(folder.path(), &mut vault);
+    let (workspace_id, _) = workspace.key_to_give().unwrap().unwrap();
+    let before = vault.device_sync_secret(workspace_id).unwrap();
+
+    assert!(
+        !workspace
+            .rejoin_sync(WorkspaceId::new(), &mut vault)
+            .unwrap()
+    );
+    let kept = vault.device_sync_secret(workspace_id).unwrap();
+    assert_eq!(kept.as_bytes(), before.as_bytes());
+
+    assert!(workspace.rejoin_sync(workspace_id, &mut vault).unwrap());
+    let renewed = vault.device_sync_secret(workspace_id).unwrap();
+    assert_ne!(renewed.as_bytes(), before.as_bytes());
+}
