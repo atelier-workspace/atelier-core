@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::FfiError;
 use crate::core_thread::{CoreState, CoreThread};
-use crate::page::{PageContent, page_content};
+use crate::page::{PageContent, PageFont, page_content};
 use crate::records::{
     ArrowRoute, ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport,
     ColourReport, ConnectionPoint, DocumentDetails, HeldArrow, MoveCarry, MoveReport, NewElement,
@@ -680,6 +680,21 @@ impl AtelierWorkspace {
     ) -> Result<Vec<BoardElement>, FfiError> {
         let ids = parse_ids(&ids)?;
         self.change_shapes(ids, move |board, ids| board.set_route(ids, route.into()))
+    }
+
+    /// Writes the text of the arrows among `ids` in `font`, as one undo
+    /// step, and saves. Returns the arrows that changed, as drawn; empty
+    /// when none did (no arrow, or none with text), and then nothing is
+    /// saved.
+    pub fn set_arrow_font(
+        &self,
+        ids: Vec<String>,
+        font: PageFont,
+    ) -> Result<Vec<BoardElement>, FfiError> {
+        let ids = parse_ids(&ids)?;
+        self.change_shapes(ids, move |board, ids| {
+            board.set_arrow_font(ids, font.into())
+        })
     }
 
     /// The elements and strokes `ids` as a picture in SVG, their text where

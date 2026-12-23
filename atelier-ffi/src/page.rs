@@ -89,6 +89,16 @@ impl From<BlockFont> for PageFont {
     }
 }
 
+impl From<PageFont> for BlockFont {
+    fn from(font: PageFont) -> Self {
+        match font {
+            PageFont::Sans => Self::Sans,
+            PageFont::Serif => Self::Serif,
+            PageFont::Mono => Self::Mono,
+        }
+    }
+}
+
 /// Where a picture, a file or a preview sits across the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum BlockAlign {

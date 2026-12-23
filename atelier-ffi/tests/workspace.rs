@@ -1394,3 +1394,40 @@ fn a_selection_becomes_an_svg_with_the_text_the_app_placed() {
     assert!(svg.contains(">Decide?</text>") && svg.trim_end().ends_with("</svg>"));
     assert_eq!(workspace.board_svg(Vec::new(), Vec::new()).unwrap(), None);
 }
+
+#[test]
+fn an_arrow_s_text_takes_a_font_and_undo_gives_the_last_one_back() {
+    use atelier_ffi::{ElementTag, PageFont};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let elements = workspace.elements().unwrap();
+    let is_arrow = |element: &&atelier_ffi::BoardElement| element.tag == ElementTag::Connector;
+    let arrow = elements
+        .iter()
+        .filter(is_arrow)
+        .find(|arrow| !arrow.text.is_empty())
+        .unwrap();
+    let all: Vec<String> = elements.iter().map(|element| element.id.clone()).collect();
+    let with_text = elements
+        .iter()
+        .filter(is_arrow)
+        .filter(|arrow| !arrow.text.is_empty())
+        .count();
+    assert_eq!(arrow.font, 0, "sans, until another font is chosen");
+
+    let changed = workspace
+        .set_arrow_font(all.clone(), PageFont::Mono)
+        .unwrap();
+    assert_eq!(changed.len(), with_text, "only the arrows with text");
+    assert!(changed.iter().all(|arrow| arrow.font == 2));
+    assert!(
+        workspace
+            .set_arrow_font(all, PageFont::Mono)
+            .unwrap()
+            .is_empty()
+    );
+
+    assert!(workspace.undo().unwrap());
+    let elements = workspace.elements().unwrap();
+    let again = elements.iter().find(|element| element.id == arrow.id);
+    assert_eq!(again.unwrap().font, 0);
+}

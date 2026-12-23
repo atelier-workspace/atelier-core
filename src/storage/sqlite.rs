@@ -132,7 +132,8 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 24: strokes format 2: what an inking engine computes (ADR 0093).
 /// - 25: sticky notes are shapes of their own form; no row changes, but an
 ///   older Atelier can't read a board holding one (ADR 0093).
-pub const SCHEMA_VERSION: u32 = 25;
+/// - 26: whiteboard format 4: the font of an arrow's text (ADR 0108).
+pub const SCHEMA_VERSION: u32 = 26;
 
 /// The start of the `meta` rows saying when a device of the workspace was
 /// last connected to this one: `seen/<its id in hexadecimal>`, holding

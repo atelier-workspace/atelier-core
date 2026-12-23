@@ -79,6 +79,7 @@ use serde::Deserialize;
 
 use crate::database::PagePropertiesValues;
 use crate::page::{InvariantError, Page};
+use crate::whiteboard::saved::WhiteboardV3;
 use crate::whiteboard::{Stroke, Strokes, Whiteboard, WhiteboardError};
 use crate::workspace::WorkspaceSettings;
 
@@ -93,8 +94,13 @@ pub const PAGE_FORMAT_VERSION: u16 = 18;
 /// title, icon, date in the Bin, cards for sub-documents; version 2 (ADR
 /// 0067): the cards become elements of every kind, and the scenes are
 /// added after them; version 3 (ADR 0069): a shape's text and a free text
-/// gain their font, last.
-pub const WHITEBOARD_FORMAT_VERSION: u16 = 3;
+/// gain their font, last; version 4 (ADR 0108): an arrow gains the font of
+/// its text, last.
+pub const WHITEBOARD_FORMAT_VERSION: u16 = 4;
+
+/// The whiteboards of Atelier 0.1.0, still read: its workspaces and its
+/// Atelier files hold them.
+const WHITEBOARD_FORMAT_VERSION_3: u16 = 3;
 
 /// The version written in front of every saved tile of strokes (ADR 0068).
 /// Raised whenever the saved shape of a stroke changes. Version 2 (the
@@ -260,7 +266,8 @@ pub fn encode_whiteboard(whiteboard: &Whiteboard) -> Vec<u8> {
 }
 
 /// Reads back a whiteboard saved by [`encode_whiteboard`], gives it its
-/// `strokes`, saved apart, and checks its rules. Fails like
+/// `strokes`, saved apart, and checks its rules. One of format 3 (Atelier
+/// 0.1.0) is read too, its arrows' text in the interface's font. Fails like
 /// [`decode_page`].
 pub fn decode_whiteboard(bytes: &[u8], strokes: Strokes) -> Result<Whiteboard, PageFormatError> {
     if bytes.len() < VERSION_LENGTH {
@@ -270,7 +277,8 @@ pub fn decode_whiteboard(bytes: &[u8], strokes: Strokes) -> Result<Whiteboard, P
     let version = u16::from_le_bytes([version_bytes[0], version_bytes[1]]);
     let mut whiteboard: Whiteboard = match version {
         WHITEBOARD_FORMAT_VERSION => decode_all(whiteboard_bytes)?,
-        1..WHITEBOARD_FORMAT_VERSION => return Err(PageFormatError::OlderPrototype(version)),
+        WHITEBOARD_FORMAT_VERSION_3 => decode_all::<WhiteboardV3>(whiteboard_bytes)?.into(),
+        1..WHITEBOARD_FORMAT_VERSION_3 => return Err(PageFormatError::OlderPrototype(version)),
         unknown => return Err(PageFormatError::UnknownVersion(unknown)),
     };
     whiteboard.strokes = strokes;
@@ -381,7 +389,7 @@ pub(crate) fn decode_settings(bytes: &[u8]) -> Result<WorkspaceSettings, PageFor
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use uuid::Uuid;
 
     use super::*;
@@ -1053,7 +1061,7 @@ mod tests {
     }
 
     const KNOWN_WHITEBOARD_BYTES: &str = concat!(
-        "0300", // format version 3
+        "0400", // format version 4
         "10",
         "00000000000000000000000000000007", // id (16 bytes)
         "01",
@@ -1088,6 +1096,97 @@ mod tests {
         "10",
         "0000000000000000000000000000000a", // holding the element
     );
+
+    /// A board as Atelier 0.1.0 saved it (made with its code): a rectangle
+    /// saying "Go" in the serif font, an arrow from it saying "then", and a
+    /// text in the fixed-width font after them.
+    pub(crate) const WHITEBOARD_OF_FORMAT_3: &str = concat!(
+        "0300", // format version 3
+        "100000000000000000000000000000000700054b796f746f0000031000000000",
+        "00000000000000000000000a0000000000000000000000c84200007042020000",
+        "0102476f01100000000000000000000000000000000b02000000000000000000",
+        "000000000000000501100000000000000000000000000000000a010100000048",
+        "430000484200000106047468656e100000000000000000000000000000000c04",
+        "00004843000000000000c8420000704203046e6f746501000200",
+    );
+
+    /// The bytes written in hexadecimal in `hex`.
+    pub(crate) fn bytes_of(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_whiteboard_of_format_3_reads_with_its_arrow_in_the_interface_font() {
+        use crate::block::BlockFont;
+        use crate::whiteboard::{ConnectorEnd, ConnectorRoute, ElementSide};
+
+        let bytes = bytes_of(WHITEBOARD_OF_FORMAT_3);
+        let board = decode_whiteboard(&bytes, Strokes::default()).unwrap();
+
+        let read: Vec<_> = board
+            .elements
+            .iter()
+            .map(|element| {
+                (
+                    element.layer,
+                    element.text().unwrap(),
+                    element.font().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (0, "Go", BlockFont::Serif),
+                (1, "then", BlockFont::Sans),
+                (2, "note", BlockFont::Mono),
+            ]
+        );
+        let arrow = board.elements[1].connector().unwrap();
+        assert_eq!(
+            arrow.start,
+            ConnectorEnd::Attached {
+                element: board.elements[0].id,
+                side: Some(ElementSide::Right),
+            }
+        );
+        assert_eq!(
+            arrow.end,
+            ConnectorEnd::Free(crate::whiteboard::CanvasPoint::new(200.0, 50.0))
+        );
+        assert_eq!(arrow.route, ConnectorRoute::Elbow);
+        assert!(arrow.end_arrow && !arrow.start_arrow);
+        assert_eq!(arrow.color, crate::database::OptionColor::Blue);
+        // Cut short, it is damaged, never read as something else.
+        assert!(decode_whiteboard(&bytes[..bytes.len() - 1], Strokes::default()).is_err());
+    }
+
+    #[test]
+    fn the_font_of_an_arrow_s_text_is_saved_after_its_text() {
+        use crate::block::BlockFont;
+
+        let mut board =
+            decode_whiteboard(&bytes_of(WHITEBOARD_OF_FORMAT_3), Strokes::default()).unwrap();
+        board.elements[1].set_font(BlockFont::Mono);
+        let saved = encode_whiteboard(&board);
+        assert_eq!(decode_whiteboard(&saved, Strokes::default()), Ok(board));
+        // "then", then the font: 2 is the fixed-width one.
+        let label = b"\x04then\x02";
+        assert!(saved.windows(label.len()).any(|bytes| bytes == label));
+    }
+
+    #[test]
+    fn a_whiteboard_older_than_0_1_0_is_refused() {
+        let mut bytes = bytes_of(WHITEBOARD_OF_FORMAT_3);
+        bytes[0] = 2;
+        assert_eq!(
+            decode_whiteboard(&bytes, Strokes::default()),
+            Err(PageFormatError::OlderPrototype(2))
+        );
+    }
 
     #[test]
     fn a_whiteboard_from_an_unknown_version_is_refused() {

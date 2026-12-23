@@ -57,12 +57,22 @@ pub(crate) struct FormatVersions {
 }
 
 impl FormatVersions {
-    /// The versions this build of Atelier writes and reads.
+    /// The versions this build of Atelier writes.
     pub(crate) const CURRENT: Self = Self {
         page: PAGE_FORMAT_VERSION,
         whiteboard: WHITEBOARD_FORMAT_VERSION,
         property_values: PROPERTY_VALUES_FORMAT_VERSION,
         strokes: STROKES_FORMAT_VERSION,
+    };
+
+    /// The oldest versions this build reads: those of Atelier 0.1.0.
+    /// **Never raised**: every Atelier file made since 0.1.0 can be
+    /// imported (ADR 0108). A format that changes keeps its older decoders.
+    pub(crate) const OLDEST_READ: Self = Self {
+        page: 18,
+        whiteboard: 3,
+        property_values: 3,
+        strokes: 1,
     };
 }
 
