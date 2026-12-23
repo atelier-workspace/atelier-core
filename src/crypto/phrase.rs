@@ -110,6 +110,21 @@ impl RecoveryPhrase {
         WorkspaceKey::from_bytes(key_bytes.as_ref())
     }
 
+    /// The phrase whose random bytes are `secret`
+    /// ([`secret`](Self::secret)): the one the keyring keeps.
+    ///
+    /// Fails if they aren't those of 24 words.
+    pub(crate) fn from_secret(secret: &[u8]) -> Result<Self, KeyError> {
+        if secret.len() != PHRASE_ENTROPY_LENGTH {
+            return Err(KeyError::InvalidPhrase(
+                "the phrase kept is damaged".to_string(),
+            ));
+        }
+        Mnemonic::from_entropy_in(Language::English, secret)
+            .map(Self)
+            .map_err(|error| KeyError::InvalidPhrase(error.to_string()))
+    }
+
     /// The random bytes the words stand for.
     pub(crate) fn secret(&self) -> Zeroizing<Vec<u8>> {
         Zeroizing::new(self.0.to_entropy())

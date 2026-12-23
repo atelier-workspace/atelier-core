@@ -19,18 +19,21 @@
 //! reads the copies, it will give a document the title its node holds.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use loro::{LoroMap, LoroTree, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-use crate::ids::{AssetId, DocumentId};
+use crate::crypto::{KEY_LENGTH, RecoveryPhrase, WorkspaceKey};
+use crate::ids::{AssetId, DocumentId, WorkspaceId};
 use crate::page::{Page, PageCover, PageIcon};
 use crate::whiteboard::Whiteboard;
 use crate::workspace::{
-    DocumentKind, StoredDocument, SyncDevice, SyncDeviceChange, SyncDeviceId, WorkspaceSettings,
+    DocumentKind, FormerKey, KeyringChange, KeyringContents, KeyringWorkspace, StoredDocument,
+    SyncDevice, SyncDeviceChange, SyncDeviceId, WorkspaceSettings,
 };
 
 use super::shared::{
@@ -55,6 +58,14 @@ const DEVICES: &str = "devices";
 /// The suffixes of a device's keys in [`DEVICES`].
 const DEVICE_NAME: &str = "/name";
 const DEVICE_REMOVED: &str = "/removed";
+
+/// The Loro map of an atelier's keyring (ADR 0110): its phrase, and for
+/// each workspace, by its id, `<id>/key`, `<id>/name`, `<id>/deleted_at`,
+/// and `<id>/held/<device>` for each device that said whether it holds it.
+const KEYRING: &str = "keyring";
+const KEYRING_PHRASE: &str = "phrase";
+/// Before the id of a former key of the atelier.
+const KEYRING_FORMER: &str = "former";
 
 /// The key of a node's document id, as text (not versioned: it never
 /// changes shape).
@@ -143,6 +154,8 @@ pub(crate) struct WorkspaceChanges<'a> {
     pub(crate) favourites: Option<&'a [DocumentId]>,
     /// Changes of the list of devices.
     pub(crate) devices: &'a [SyncDeviceChange],
+    /// Changes of the keyring.
+    pub(crate) keyring: &'a [KeyringChange],
 }
 
 /// What the workspace's copy holds, read back.
@@ -318,7 +331,13 @@ impl WorkspaceCrdt {
                 }
             }
         }
+        write_keyring(&self.sync.document.get_map(KEYRING), changes.keyring)?;
         self.sync.changes_since(&version_before)
+    }
+
+    /// What the document holds of an atelier's keyring.
+    pub(crate) fn read_keyring(&self) -> Result<KeyringContents, CrdtError> {
+        read_keyring(&self.sync.document.get_map(KEYRING))
     }
 
     /// Moves each document whose parent changed under its new parent.
@@ -520,6 +539,107 @@ fn read_devices(map: &LoroMap) -> Result<Vec<SyncDevice>, CrdtError> {
         }
     }
     Ok(devices.into_values().collect())
+}
+
+/// Writes `changes` into the [`KEYRING`] map.
+fn write_keyring(map: &LoroMap, changes: &[KeyringChange]) -> Result<(), CrdtError> {
+    for change in changes {
+        let (key, value) = match change {
+            KeyringChange::Key(id, key) => (format!("{}/key", id.0), encode_field(key.as_bytes())),
+            KeyringChange::Named(id, name) => (format!("{}/name", id.0), encode_field(name)),
+            KeyringChange::Deleted(id, deleted_at) => {
+                (format!("{}/deleted_at", id.0), encode_field(deleted_at))
+            }
+            KeyringChange::Held(id, device, held) => (
+                format!("{}/held/{}", id.0, device.to_hex()),
+                encode_field(held),
+            ),
+            KeyringChange::Phrase(phrase) => (
+                KEYRING_PHRASE.to_string(),
+                encode_field(&phrase.secret().as_slice()),
+            ),
+            KeyringChange::Former(former) => (
+                format!("{KEYRING_FORMER}/{}", Uuid::now_v7()),
+                encode_field(&(former.key.as_bytes(), &former.devices)),
+            ),
+        };
+        write_value(map, &key, value)?;
+    }
+    Ok(())
+}
+
+/// What the [`KEYRING`] map holds. A key this version doesn't know is
+/// skipped: a newer Atelier may keep more there.
+fn read_keyring(map: &LoroMap) -> Result<KeyringContents, CrdtError> {
+    let damaged = |error: crate::crypto::KeyError| CrdtError::Damaged(error.to_string());
+    // Ids sort by creation time: the oldest first.
+    let mut workspaces: BTreeMap<Uuid, KeyringWorkspace> = BTreeMap::new();
+    let mut former_keys: Vec<FormerKey> = Vec::new();
+    for key in map.keys() {
+        let Some((id, field)) = key.split_once('/') else {
+            continue;
+        };
+        if id == KEYRING_FORMER {
+            let former = read_field::<([u8; KEY_LENGTH], BTreeSet<SyncDeviceId>)>(map, &key)?;
+            if let Some((bytes, devices)) = former {
+                let bytes = Zeroizing::new(bytes);
+                let key = WorkspaceKey::from_bytes(bytes.as_ref()).map_err(damaged)?;
+                // Two devices may each have kept it.
+                let same = former_keys
+                    .iter_mut()
+                    .find(|former| former.key.as_bytes() == key.as_bytes());
+                match same {
+                    Some(former) => former.devices.extend(devices),
+                    None => former_keys.push(FormerKey { key, devices }),
+                }
+            }
+            continue;
+        }
+        let Ok(id) = Uuid::parse_str(id) else {
+            continue;
+        };
+        let workspace = workspaces.entry(id).or_insert_with(|| KeyringWorkspace {
+            id: WorkspaceId(id),
+            key: None,
+            name: String::new(),
+            deleted_at: None,
+            devices: BTreeMap::new(),
+        });
+        match field.split_once('/') {
+            None if field == "key" => {
+                let bytes = read_field::<[u8; KEY_LENGTH]>(map, &key)?.map(Zeroizing::new);
+                workspace.key = bytes
+                    .map(|bytes| WorkspaceKey::from_bytes(bytes.as_ref()))
+                    .transpose()
+                    .map_err(damaged)?;
+            }
+            None if field == "name" => {
+                workspace.name = read_field(map, &key)?.unwrap_or_default();
+            }
+            None if field == "deleted_at" => {
+                workspace.deleted_at = read_field(map, &key)?.flatten();
+            }
+            Some(("held", device)) => {
+                if let (Some(device), Some(held)) = (
+                    SyncDeviceId::from_hex(device),
+                    read_field(map, &key)?.flatten(),
+                ) {
+                    workspace.devices.insert(device, held);
+                }
+            }
+            _ => {}
+        }
+    }
+    let phrase = read_field::<Vec<u8>>(map, KEYRING_PHRASE)?
+        .map(Zeroizing::new)
+        .map(|secret| RecoveryPhrase::from_secret(&secret))
+        .transpose()
+        .map_err(damaged)?;
+    Ok(KeyringContents {
+        workspaces: workspaces.into_values().collect(),
+        phrase,
+        former_keys,
+    })
 }
 
 /// The key of a document in the Loro document: its id, as text.

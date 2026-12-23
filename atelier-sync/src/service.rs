@@ -1,25 +1,27 @@
 //! The sync service: its thread, the devices it connects to, and what it
 //! tells the app.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use atelier_core::{
-    AssetId, DeviceSyncSecret, DocumentId, JoiningWorkspace, KeyError, KeyVault, PendingAsset,
+    AssetId, DeviceSyncSecret, DocumentId, KeyError, KeyVault, NewKey, PendingAsset,
     ReceivedChanges, StoreError, SyncChanges, SyncDeviceId, SyncKeys, SyncPacketError,
-    SyncVersions, Workspace, WorkspaceId,
+    SyncVersions, Workspace, WorkspaceId, WorkspaceKey,
 };
 use iroh::endpoint::{QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::connection::run_connection;
 use crate::local_network::LocalNetwork;
+use crate::pairing::{PAIRING_PROTOCOL, PairingRequest, answer_pairing, tidy};
 use crate::{SYNC_PROTOCOL, names};
 
 /// How often the devices found on the network but not connected to are
@@ -27,10 +29,14 @@ use crate::{SYNC_PROTOCOL, names};
 const RECONNECT_EVERY: Duration = Duration::from_secs(10);
 
 /// What the service needs to start.
+///
+/// The service syncs an atelier (ADR 0110): its keyring first, a workspace
+/// of its own whose keys prove a device belongs to the atelier, then each
+/// workspace given to [`SyncService::hold`].
 pub struct SyncConfig {
-    /// The workspace's sync keys ([`Workspace::sync_keys`]).
+    /// The keyring's sync keys ([`Workspace::sync_keys`]).
     pub keys: SyncKeys,
-    /// This device's secret for the workspace
+    /// This device's secret for the atelier
     /// ([`KeyVault::device_sync_secret`](atelier_core::KeyVault::device_sync_secret)).
     /// Its public half is the [`DeviceId`] other devices know this one by.
     pub device_secret: DeviceSyncSecret,
@@ -42,13 +48,17 @@ pub struct SyncConfig {
     pub local_network: bool,
     /// What this device does with the devices it connects to.
     pub role: SyncRole,
+    /// What a device of the atelier that has only a former key is given
+    /// ([`Atelier::new_key`](atelier_core::Atelier::new_key)); `None` if
+    /// there is none.
+    pub new_key: Option<NewKey>,
 }
 
-/// What a device does with the devices of its workspace.
+/// What a device does with the devices of its atelier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncRole {
-    /// It holds the workspace `0`: it tells each device which one, then
-    /// exchanges changes with it.
+    /// It belongs to the atelier `0` (its keyring's id): it tells each
+    /// device which one, then exchanges changes with it.
     Member(WorkspaceId),
     /// It has only the recovery phrase, and looks for a device of the
     /// workspace to learn its id ([`SyncEvent::WorkspaceFound`]); it
@@ -93,23 +103,25 @@ impl SyncConfig {
             device_secret,
             local_network,
             role: SyncRole::Member(source.workspace_id()),
+            new_key: None,
         }))
     }
 
     /// The configuration of a device joining with the recovery phrase
-    /// (ADR 0086): the keys the phrase gives, and a secret drawn for the
-    /// search only. Once the workspace is made, it syncs with the
-    /// configuration [`SyncConfig::for_workspace`] gives.
+    /// (ADR 0086): `key` is the one the phrase gives, and a secret is drawn
+    /// for the search only. Once the atelier is joined, it syncs with the
+    /// configuration [`SyncConfig::for_workspace`] gives its keyring.
     ///
     /// # Errors
     ///
     /// If the system can't give random bytes.
-    pub fn for_joining(joining: &JoiningWorkspace, local_network: bool) -> Result<Self, KeyError> {
+    pub fn for_joining(key: &WorkspaceKey, local_network: bool) -> Result<Self, KeyError> {
         Ok(SyncConfig {
-            keys: joining.sync_keys(),
+            keys: SyncKeys::new(key),
             device_secret: DeviceSyncSecret::generate()?,
             local_network,
             role: SyncRole::Joining,
+            new_key: None,
         })
     }
 }
@@ -232,6 +244,15 @@ impl<T> Reply<T> {
     }
 }
 
+/// A workspace this device holds, for the service to sync.
+#[derive(Clone)]
+pub struct HeldWorkspace {
+    /// The workspace.
+    pub id: WorkspaceId,
+    /// Its sync keys ([`Workspace::sync_keys`]).
+    pub keys: SyncKeys,
+}
+
 /// What the service asks the workspace for (on the app's thread).
 #[derive(Debug)]
 pub enum SyncRequest {
@@ -242,7 +263,20 @@ pub enum SyncRequest {
         /// What the other device holds.
         known: SyncVersions,
         /// Where the changes go.
-        reply: Reply<SyncChanges>,
+        reply: Reply<(SyncChanges, u64)>,
+    },
+    /// A device merged every change saved here until
+    /// [`Workspace::own_saves`] said this.
+    Shared(u64),
+    /// Whether a device at `known`, lacking the assets `missing`, holds all
+    /// the workspace: it is about to be offloaded from here.
+    IsHeldBy {
+        /// The versions the other device holds.
+        known: SyncVersions,
+        /// The assets it lacks.
+        missing: Vec<AssetId>,
+        /// Answers whether it does.
+        reply: Reply<bool>,
     },
     /// Changes another device sent, to merge with
     /// [`Workspace::receive_changes`].
@@ -313,7 +347,20 @@ impl SyncRequest {
                 Ok(Answered::Nothing)
             }
             SyncRequest::ChangesFor { known, reply } => {
-                reply.send(workspace.changes_for(&known)?);
+                let changes = workspace.changes_for(&known)?;
+                reply.send((changes, workspace.own_saves()));
+                Ok(Answered::Nothing)
+            }
+            SyncRequest::Shared(own_saves) => {
+                workspace.changes_shared(own_saves)?;
+                Ok(Answered::Nothing)
+            }
+            SyncRequest::IsHeldBy {
+                known,
+                missing,
+                reply,
+            } => {
+                reply.send(workspace.is_held_by(&known, &missing)?);
                 Ok(Answered::Nothing)
             }
             SyncRequest::Receive { changes, reply, .. } => {
@@ -353,17 +400,22 @@ impl SyncRequest {
 /// What the service tells the app.
 #[derive(Debug)]
 pub enum SyncEvent {
-    /// The service needs the workspace: answer with
-    /// [`SyncRequest::answer`].
-    Request(SyncRequest),
+    /// The service needs a workspace: answer with [`SyncRequest::answer`].
+    Request {
+        /// Which one: the keyring, by the atelier's id, or one given to
+        /// [`SyncService::hold`].
+        workspace: WorkspaceId,
+        /// What it needs.
+        request: SyncRequest,
+    },
     /// A device proved it holds the workspace: the two exchange changes
     /// from now on.
     Connected(DeviceId),
     /// The connection with a device ended.
     Disconnected(DeviceId),
     /// A device of the workspace proved it holds the key and told which
-    /// workspace it is ([`SyncRole::Joining`] only): make it with
-    /// [`JoiningWorkspace::create`], then sync it.
+    /// atelier it is ([`SyncRole::Joining`] only): join it with
+    /// [`Atelier::join`](atelier_core::Atelier::join), then sync it.
     WorkspaceFound {
         /// The device that told it.
         device: DeviceId,
@@ -374,6 +426,25 @@ pub enum SyncEvent {
     /// (ADR 0087): the service stops syncing. The app marks it with
     /// [`Workspace::remove_sync_device`], so that it doesn't start again.
     ThisDeviceRemoved,
+    /// The atelier's recovery phrase was changed, and `device`, which has
+    /// the new key, gave it. The app checks that the device is one of its
+    /// atelier, takes the key
+    /// ([`Atelier::take_new_key`](atelier_core::Atelier::take_new_key)), and
+    /// starts the service again.
+    NewKey {
+        /// The device.
+        device: DeviceId,
+        /// The new key.
+        new_key: NewKey,
+    },
+    /// `device` holds all of `workspace`, which this device
+    /// [offloads](SyncService::offload): its copy here can go.
+    KeptElsewhere {
+        /// The device.
+        device: DeviceId,
+        /// The workspace.
+        workspace: WorkspaceId,
+    },
     /// Changes or an asset start to go to, or come from, a connected
     /// device: the app shows the sync as busy until
     /// [`SyncEvent::Transferred`].
@@ -391,6 +462,12 @@ pub enum SyncEvent {
         /// What went, and which way.
         transfer: Transfer,
     },
+    /// A device without the workspace asks for it (only once
+    /// [`SyncService::accept_pairing`] was told a name).
+    PairingRequest(PairingRequest),
+    /// The request of this device is over (answered, or it gave up): stop
+    /// showing it.
+    PairingEnded(DeviceId),
     /// A device was refused (see [`Refusal`]).
     Refused {
         /// The device.
@@ -412,6 +489,8 @@ pub enum Direction {
 /// What goes between two devices, for the app to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transfer {
+    /// The workspace it is of (the atelier's id for the keyring).
+    pub workspace: WorkspaceId,
     /// Which way.
     pub direction: Direction,
     /// What.
@@ -442,25 +521,38 @@ enum Command {
     Connect(EndpointAddr),
     Found(EndpointAddr),
     Lost(EndpointId),
-    ChangesSaved,
+    ChangesSaved(WorkspaceId),
     Address(oneshot::Sender<EndpointAddr>),
     Remove(EndpointId),
+    AcceptPairing(Option<String>),
+    Hold(Vec<HeldWorkspace>),
+    Offload(HashSet<WorkspaceId>),
     Stop,
 }
 
 /// What tells the app's thread that an event waits.
-type Wake = Box<dyn Fn() + Send + Sync>;
+pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// What the service's tasks share.
 pub(crate) struct Shared {
     pub(crate) endpoint: Endpoint,
     pub(crate) keys: SyncKeys,
     pub(crate) role: SyncRole,
+    /// The atelier's former keys, each with the devices that
+    /// are given [`Shared::new_key`].
+    pub(crate) former: Vec<(SyncKeys, BTreeSet<SyncDeviceId>)>,
+    pub(crate) new_key: Option<NewKey>,
     pub(crate) events: std_mpsc::Sender<SyncEvent>,
     /// Called after each event ([`SyncService::start_waking`]).
     wake: Wake,
-    /// Starts a new exchange on every connection: sent after each save.
-    pub(crate) rounds: broadcast::Sender<()>,
+    /// Starts a new exchange of a workspace on every connection: sent after
+    /// each save of it.
+    pub(crate) rounds: broadcast::Sender<WorkspaceId>,
+    /// The workspaces this device holds, beside the keyring.
+    pub(crate) held: watch::Sender<Vec<HeldWorkspace>>,
+    /// Those among them being offloaded: each connected device is asked
+    /// whether it holds all of them, and none may count on this one.
+    pub(crate) offloading: watch::Sender<HashSet<WorkspaceId>>,
     /// The devices connected to, or being connected to.
     connected: Mutex<HashSet<EndpointId>>,
     /// The devices refused since the service started: not tried again.
@@ -470,6 +562,11 @@ pub(crate) struct Shared {
     /// The devices removed while the service runs: a connection with one
     /// ends.
     pub(crate) removals: broadcast::Sender<EndpointId>,
+    /// The name this device gives to one that pairs, `None` while it
+    /// doesn't accept pairing.
+    pairing_name: Mutex<Option<String>>,
+    /// Whether a pairing request waits for the user.
+    pub(crate) pairing_busy: AtomicBool,
 }
 
 impl Shared {
@@ -542,13 +639,17 @@ impl Shared {
             .remove(&device);
     }
 
+    pub(crate) fn pairing_name(&self) -> Option<String> {
+        self.pairing_name.lock().expect("never poisoned").clone()
+    }
+
     pub(crate) fn refuse(&self, device: EndpointId) {
         self.refused.lock().expect("never poisoned").insert(device);
     }
 }
 
-/// The sync of one workspace on this device, running on a thread of its
-/// own until it is dropped.
+/// The sync of an atelier on this device, running on a thread of its own
+/// until it is dropped.
 pub struct SyncService {
     commands: mpsc::UnboundedSender<Command>,
     events: std_mpsc::Receiver<SyncEvent>,
@@ -582,7 +683,11 @@ impl SyncService {
         config: SyncConfig,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, SyncError> {
-        let wake: Wake = Box::new(wake);
+        Self::start_sharing(config, Arc::new(wake))
+    }
+
+    /// [`start_waking`](Self::start_waking), with a `wake` others call too.
+    pub(crate) fn start_sharing(config: SyncConfig, wake: Wake) -> Result<Self, SyncError> {
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (event_sender, events) = std_mpsc::channel();
         let (ready_sender, ready) = std_mpsc::channel();
@@ -667,10 +772,28 @@ impl SyncService {
         let _ = self.commands.send(Command::Connect(address.0.clone()));
     }
 
-    /// Tells the connected devices this one saved changes: each asks for
+    /// Tells the connected devices this one saved changes of `workspace`
+    /// (the atelier's id for the keyring): each that holds it asks for
     /// them.
-    pub fn changes_saved(&self) {
-        let _ = self.commands.send(Command::ChangesSaved);
+    pub fn changes_saved(&self, workspace: WorkspaceId) {
+        let _ = self.commands.send(Command::ChangesSaved(workspace));
+    }
+
+    /// The workspaces being offloaded, in place of those before: the
+    /// devices that hold them too are asked until one holds all of it
+    /// ([`SyncEvent::KeptElsewhere`]). They stay [held](Self::hold)
+    /// meanwhile, so the last changes go.
+    pub fn offload(&self, workspaces: HashSet<WorkspaceId>) {
+        let _ = self.commands.send(Command::Offload(workspaces));
+    }
+
+    /// The workspaces this device holds from now on, beside the keyring, in
+    /// place of those given before: each is exchanged with the devices that
+    /// hold it too. The app must be ready to answer for them, and may close
+    /// one left out once the requests already sent are answered (one that
+    /// isn't stops that exchange, nothing more).
+    pub fn hold(&self, workspaces: Vec<HeldWorkspace>) {
+        let _ = self.commands.send(Command::Hold(workspaces));
     }
 
     /// Stops syncing with `device`, removed from the workspace
@@ -680,6 +803,15 @@ impl SyncService {
         if let Ok(public_key) = iroh::PublicKey::from_bytes(&device.0) {
             let _ = self.commands.send(Command::Remove(public_key));
         }
+    }
+
+    /// Lets devices that don't have the workspace ask for it, showing them
+    /// `device_name`; `None` stops. Off when the service starts. Only a
+    /// member of a workspace is asked.
+    pub fn accept_pairing(&self, device_name: Option<&str>) {
+        let _ = self
+            .commands
+            .send(Command::AcceptPairing(device_name.map(tidy)));
     }
 
     /// The next event, if there is one: the app calls it between frames.
@@ -717,17 +849,34 @@ async fn run(
             return;
         }
     };
+    let former_keys = match config.new_key.as_ref().map(NewKey::former_keys) {
+        None => Vec::new(),
+        Some(Ok(former_keys)) => former_keys,
+        Some(Err(error)) => {
+            let _ = ready.send(Err(SyncError(error.to_string())));
+            return;
+        }
+    };
     let shared = Arc::new(Shared {
         endpoint: endpoint.clone(),
         keys: config.keys.clone(),
         role: config.role,
+        former: former_keys
+            .into_iter()
+            .map(|former| (SyncKeys::new(&former.key), former.devices))
+            .collect(),
+        new_key: config.new_key.clone(),
         events,
         wake,
-        rounds: broadcast::channel(16).0,
+        rounds: broadcast::channel(64).0,
+        held: watch::channel(Vec::new()).0,
+        offloading: watch::channel(HashSet::new()).0,
         connected: Mutex::new(HashSet::new()),
         refused: Mutex::new(HashSet::new()),
         found: Mutex::new(HashMap::new()),
         removals: broadcast::channel(16).0,
+        pairing_name: Mutex::new(None),
+        pairing_busy: AtomicBool::new(false),
     });
     // The IPv4 socket is always bound: `bind` fails without it.
     let port = endpoint
@@ -768,9 +917,15 @@ async fn run(
             }
             Command::Found(address) => shared.found(address),
             Command::Lost(device) => shared.lost(device),
-            Command::ChangesSaved => {
+            Command::ChangesSaved(workspace) => {
                 // No connection listens: nothing to do.
-                let _ = shared.rounds.send(());
+                let _ = shared.rounds.send(workspace);
+            }
+            Command::Offload(workspaces) => {
+                shared.offloading.send_replace(workspaces);
+            }
+            Command::Hold(held) => {
+                shared.held.send_replace(held);
             }
             Command::Address(reply) => {
                 let _ = reply.send(endpoint.addr());
@@ -778,6 +933,10 @@ async fn run(
             Command::Remove(device) => {
                 shared.refuse(device);
                 let _ = shared.removals.send(device);
+            }
+            Command::AcceptPairing(name) => {
+                let is_member = matches!(shared.role, SyncRole::Member(_));
+                *shared.pairing_name.lock().expect("never poisoned") = name.filter(|_| is_member);
             }
             Command::Stop => break,
         }
@@ -791,7 +950,7 @@ async fn run(
 async fn bind(config: &SyncConfig) -> Result<Endpoint, SyncError> {
     Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::from_bytes(config.device_secret.as_bytes()))
-        .alpns(vec![SYNC_PROTOCOL.to_vec()])
+        .alpns(vec![SYNC_PROTOCOL.to_vec(), PAIRING_PROTOCOL.to_vec()])
         .transport_config(transport_config())
         .relay_mode(RelayMode::Disabled)
         .bind()
@@ -825,6 +984,9 @@ async fn accept_connections(shared: Arc<Shared>) {
             let Ok(connection) = incoming.await else {
                 return;
             };
+            if connection.alpn() == PAIRING_PROTOCOL {
+                return answer_pairing(shared, connection).await;
+            }
             let device = connection.remote_id();
             if !shared.claim(device) {
                 connection.close(0u32.into(), b"already connected");

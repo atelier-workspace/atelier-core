@@ -7,10 +7,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use atelier_core::{
-    CanvasPoint, ElementId, OptionColor, Stroke, StrokeColor, StrokePoint, StrokeTool,
+    BackupFolder, CanvasPoint, ElementId, OptionColor, Stroke, StrokeColor, StrokePoint, StrokeTool,
 };
 use atelier_ffi::stroke_bytes::{FRONT_LAYER, read_strokes, write_strokes};
-use atelier_ffi::{AtelierWorkspace, BoardElement, DocumentTag, ElementTag, FfiError, SecretStore};
+use atelier_ffi::{
+    AtelierDraft, AtelierWorkspace, BoardElement, DocumentTag, ElementTag, FfiError, SecretStore,
+};
 
 /// A key vault in memory, standing for the iOS Keychain.
 #[derive(Default)]
@@ -25,6 +27,11 @@ impl SecretStore for MemorySecrets {
 
     fn write_secret(&self, account: String, secret: Vec<u8>) -> Result<(), FfiError> {
         self.entries.lock().unwrap().insert(account, secret);
+        Ok(())
+    }
+
+    fn delete_secret(&self, account: String) -> Result<(), FfiError> {
+        self.entries.lock().unwrap().remove(&account);
         Ok(())
     }
 }
@@ -87,7 +94,7 @@ fn drawn_stroke(places: &[(f32, f32)]) -> Stroke {
 fn the_sample_opens_with_its_tree_and_a_board_ready_to_draw() {
     let (_folder, _path, _secrets, workspace) = sample();
 
-    let phrase = workspace.new_recovery_phrase().unwrap().unwrap();
+    let phrase = workspace.recovery_phrase().unwrap().unwrap();
     assert_eq!(phrase.split(' ').count(), 24);
     let tree = workspace.tree().unwrap();
     let thoughts = tree.iter().find(|entry| entry.title == "Thoughts").unwrap();
@@ -178,8 +185,7 @@ fn a_drag_carries_the_ink_on_a_shape_and_undo_takes_back_one_command_at_a_time()
 
     // Reopened: the stroke and the move are saved.
     drop(workspace);
-    let reopened = AtelierWorkspace::open(path, secrets).unwrap();
-    assert_eq!(reopened.new_recovery_phrase().unwrap(), None);
+    let reopened = AtelierWorkspace::open(path, None, secrets).unwrap();
     let welcome = reopened
         .boards()
         .unwrap()
@@ -230,7 +236,7 @@ fn a_locked_workspace_says_so() {
     drop(workspace);
     let other_device = Arc::new(MemorySecrets::default());
     assert!(matches!(
-        AtelierWorkspace::open(path, other_device),
+        AtelierWorkspace::open(path, None, other_device),
         Err(FfiError::Locked)
     ));
 }
@@ -746,7 +752,7 @@ fn a_workspace_saved_by_atelier_0_1_0_is_backed_up_upgraded_and_opened() {
     let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../tests/fixtures/workspaces/v0.1.0");
     let root = tempfile::tempdir().unwrap();
-    let folder = root.path().join("Workspace");
+    let folder = root.path().join("workspaces").join("from-0.1.0");
     std::fs::create_dir_all(&folder).unwrap();
     for name in ["workspace.db", "keys"] {
         std::fs::copy(golden.join(name), folder.join(name)).unwrap();
@@ -773,22 +779,23 @@ fn a_workspace_saved_by_atelier_0_1_0_is_backed_up_upgraded_and_opened() {
         )
         .unwrap();
 
-    let workspace =
-        AtelierWorkspace::open(folder.to_string_lossy().to_string(), secrets.clone()).unwrap();
+    let data_folder = root.path().to_string_lossy().to_string();
+    let draft = AtelierDraft::new(data_folder.clone(), secrets.clone()).unwrap();
+    assert!(draft.has_workspaces());
+    let workspace = draft.create(None, false).unwrap();
     assert!(!workspace.tree().unwrap().is_empty());
-    assert_eq!(workspace.new_recovery_phrase().unwrap(), None);
-    let backups = root.path().join("Backups").join(id.0.to_string());
+    let backups = root.path().join("backups").join(id.0.to_string());
     assert_eq!(
-        std::fs::read_dir(&backups).unwrap().count(),
+        BackupFolder::new(&backups).list().unwrap().len(),
         1,
         "one backup from before the upgrade"
     );
     drop(workspace);
 
     // Opened again, it is in today's layout: nothing more to upgrade.
-    let again = AtelierWorkspace::open(folder.to_string_lossy().to_string(), secrets).unwrap();
+    let again = AtelierWorkspace::open(data_folder, None, secrets).unwrap();
     assert!(!again.tree().unwrap().is_empty());
-    assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
+    assert_eq!(BackupFolder::new(&backups).list().unwrap().len(), 1);
 }
 
 #[test]
@@ -895,7 +902,7 @@ fn the_app_changes_form_fill_and_colour_of_shapes_each_one_undo_step() {
 
     // The change survives reopening.
     drop(workspace);
-    let reopened = AtelierWorkspace::open(path, secrets).unwrap();
+    let reopened = AtelierWorkspace::open(path, None, secrets).unwrap();
     let welcome = reopened
         .boards()
         .unwrap()
@@ -1048,7 +1055,7 @@ fn an_arrows_end_pulled_again_moves_without_a_second_arrow() {
     let undone = element_of(&workspace, &arrow.id).unwrap();
     assert_eq!(undone.held, [left.id.clone(), ink.clone()]);
     drop(workspace);
-    let reopened = AtelierWorkspace::open(path, secrets).unwrap();
+    let reopened = AtelierWorkspace::open(path, None, secrets).unwrap();
     let board = reopened.boards().unwrap().into_iter();
     let board = board.into_iter().find(|b| b.title == "Welcome board");
     reopened.open_whiteboard(board.unwrap().id).unwrap();
@@ -1280,6 +1287,23 @@ fn a_stroke_that_becomes_a_shape_hands_its_arrows_over() {
     assert!(workspace.undo().unwrap());
     let undone = element_of(&workspace, &arrow.id).unwrap();
     assert_eq!(undone.held, [left.id, ink]);
+}
+
+#[test]
+fn a_new_whiteboard_is_listed_last_and_opens() {
+    let temporary = tempfile::tempdir().unwrap();
+    let folder = temporary.path().join("Empty").to_string_lossy().to_string();
+    let draft = AtelierDraft::new(folder, Arc::new(MemorySecrets::default())).unwrap();
+    let workspace = draft.create(Some("Home".to_string()), false).unwrap();
+
+    let id = workspace.create_whiteboard("Ideas".to_string()).unwrap();
+
+    let last = workspace.tree().unwrap().pop().unwrap();
+    assert_eq!(
+        (last.id.as_str(), last.title.as_str()),
+        (id.as_str(), "Ideas")
+    );
+    workspace.open_whiteboard(id).unwrap();
 }
 
 #[test]

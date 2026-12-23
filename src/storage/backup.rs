@@ -5,7 +5,9 @@
 //! the phrase alone opens a backup on any computer. Named
 //! `Atelier 2026-11-29 14-30-05.atelierbackup` (local time), it is also a
 //! plain SQLCipher database: renamed `workspace.db` in an empty folder, the
-//! app opens it like a workspace whose keys file is missing (ADR 0007).
+//! app opens it like a workspace whose keys file is missing (ADR 0007). The
+//! workspace's keys file is kept next to the backups: copied with one, it
+//! lets the phrase of the workspace's atelier open it (ADR 0110).
 //!
 //! - [`BackupSource`]: where a workspace's database is, and its key. Taken
 //!   from an open workspace ([`Workspace::backup_source`]); it can be sent
@@ -46,6 +48,7 @@ use uuid::Uuid;
 
 use super::FIRST_RELEASED_SCHEMA_VERSION;
 use super::folder::lock_folder;
+use super::folder::{KEYS_FILE_NAME, write_atomically};
 use super::sqlite::{
     SCHEMA_VERSION, database_error, io_error, remove_if_present, sibling, sync_folder_of,
     written_by_version,
@@ -415,6 +418,21 @@ impl BackupFolder {
         Ok(backups)
     }
 
+    /// Keeps the workspace's keys file next to its backups: put back with a
+    /// backup in an empty folder, on any computer, it lets the atelier's
+    /// recovery phrase open it (ADR 0110). A workspace without one (tests)
+    /// has nothing to keep.
+    fn keep_keys_file(&self, source: &BackupSource) -> Result<(), BackupError> {
+        let keys_path = source.database_path.with_file_name(KEYS_FILE_NAME);
+        let bytes = match std::fs::read(&keys_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(io_error(&keys_path, &error).into()),
+        };
+        write_atomically(&self.folder.join(KEYS_FILE_NAME), &bytes)?;
+        Ok(())
+    }
+
     /// Makes a backup of `source` now, of the given kind, and returns it.
     /// Deletes what an interrupted backup left first. Never deletes a
     /// backup: [`prune`](Self::prune) does, once this one is made.
@@ -448,6 +466,7 @@ impl BackupFolder {
                 .map_err(|error| BackupError::Store(StoreError::Database(error.to_string())))?;
         };
         source.copy_to(&path)?;
+        self.keep_keys_file(source)?;
         let size = std::fs::metadata(&path)
             .map_err(|error| io_error(&path, &error))?
             .len();

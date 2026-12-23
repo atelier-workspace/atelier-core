@@ -52,6 +52,7 @@ fn device_on(role: SyncRole, key_byte: u8, secret_byte: u8, local_network: bool)
         device_secret: DeviceSyncSecret::from_bytes(&[secret_byte; 32]).unwrap(),
         local_network,
         role,
+        new_key: None,
     })
     .unwrap();
     Device {
@@ -71,7 +72,7 @@ impl Device {
     fn pump(&mut self) {
         while let Some(event) = self.service.wait_event(Duration::from_millis(5)) {
             match event {
-                SyncEvent::Request(request) => {
+                SyncEvent::Request { request, .. } => {
                     request.answer(&mut self.workspace).unwrap();
                 }
                 SyncEvent::Connected(_) => self.connected += 1,
@@ -84,6 +85,9 @@ impl Device {
                     self.transferring -= 1;
                     self.transfers.push(transfer);
                 }
+                // Nothing here is offloaded, nor accepts pairing.
+                SyncEvent::NewKey { .. } | SyncEvent::KeptElsewhere { .. } => {}
+                SyncEvent::PairingRequest(_) | SyncEvent::PairingEnded(_) => {}
             }
         }
     }
@@ -135,7 +139,7 @@ fn what_one_device_saves_reaches_the_other() {
         .workspace
         .edit_page(journal, |page| page.replace_text(1, 14..14, " and basil"));
     tablet.workspace.save_changes().unwrap();
-    tablet.service.changes_saved();
+    tablet.service.changes_saved(garden);
     until(&mut mac, &mut tablet, |mac, _| {
         text_of(&mut mac.workspace, journal).as_deref() == Some("Sowed tomatoes and basil")
     });
@@ -169,7 +173,7 @@ fn an_image_follows_its_page() {
             .push(Block::new(BlockKind::Image { image: photo }, ""));
     });
     mac.workspace.save_changes().unwrap();
-    mac.service.changes_saved();
+    mac.service.changes_saved(garden);
     until(&mut mac, &mut tablet, |_, tablet| {
         tablet.workspace.asset(photo).is_some()
     });
@@ -271,6 +275,7 @@ fn a_device_knows_its_own_id_before_it_starts() {
         device_secret: DeviceSyncSecret::from_bytes(&[3; 32]).unwrap(),
         local_network: false,
         role: SyncRole::Member(WorkspaceId::new()),
+        new_key: None,
     };
     let this_device = config.this_device();
     let service = SyncService::start(config).unwrap();

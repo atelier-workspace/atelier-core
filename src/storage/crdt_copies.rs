@@ -39,8 +39,8 @@ use crate::storage::sqlite::{
 };
 use crate::whiteboard::{Strokes, Whiteboard};
 use crate::workspace::{
-    CopyDifference, ItemCounts, StoreChanges, StoreError, SyncCopyCheck, SyncCopyDifference,
-    SyncDeviceChange, compare_copy, compare_whiteboard_copy,
+    CopyDifference, ItemCounts, KeyringContents, StoreChanges, StoreError, SyncCopyCheck,
+    SyncCopyDifference, compare_copy, compare_whiteboard_copy,
 };
 
 /// The tables of the Loro copies, apart so the upgrade to layout 19
@@ -353,23 +353,26 @@ pub(crate) fn write_workspace(
                 settings: changes.settings,
                 favourites: changes.favourites,
                 devices: changes.sync_devices,
+                keyring: changes.keyring,
             }),
             Writing::Whole => {
                 let saved = saved_workspace(connection)
                     .map_err(|error| CrdtError::Damaged(error.to_string()))?;
-                write_whole_workspace(crdt, &saved, changes.sync_devices)
+                write_whole_workspace(crdt, &saved, changes)
             }
         },
     )
 }
 
-/// Writes all of `saved` into `crdt`, with this save's changes of the
-/// list of devices: that list is kept in the copy alone, so a new copy
-/// starts from them (and gets the rest from the other devices).
+/// Writes all of `saved` into `crdt`, with this save's `changes` of the
+/// list of devices and of the keyring: both are kept in the copy alone, so
+/// a new copy starts from them (and gets the rest from the other devices;
+/// a keyring also from the workspaces next to it,
+/// [`Atelier::settle`](crate::Atelier::settle)).
 fn write_whole_workspace(
     crdt: &mut WorkspaceCrdt,
     saved: &WorkspaceTree,
-    devices: &[SyncDeviceChange],
+    changes: &StoreChanges<'_>,
 ) -> Result<Option<Vec<u8>>, CrdtError> {
     let mut orders: Vec<(Option<DocumentId>, Vec<DocumentId>)> = vec![(None, Vec::new())];
     orders.extend(
@@ -403,7 +406,8 @@ fn write_whole_workspace(
         name: saved.name.as_deref(),
         settings: saved.settings.as_ref(),
         favourites: Some(&saved.favourites),
-        devices,
+        devices: changes.sync_devices,
+        keyring: changes.keyring,
     })
 }
 
@@ -432,6 +436,18 @@ pub(crate) fn load_workspace(connection: &Connection) -> Result<Option<Workspace
         .crdt
         .and_then(|crdt| crdt.read_workspace())
         .map(Some)
+        .map_err(|error| damaged(WORKSPACE_COPY, &error))
+}
+
+/// What the keyring's Loro copy holds, nothing if it has none yet.
+pub(crate) fn load_keyring(connection: &Connection) -> Result<KeyringContents, StoreError> {
+    let Some(saved) = open_copy::<WorkspaceCrdt>(connection, WORKSPACE_COPY, opening_peer_id())?
+    else {
+        return Ok(KeyringContents::default());
+    };
+    saved
+        .crdt
+        .and_then(|crdt| crdt.read_keyring())
         .map_err(|error| damaged(WORKSPACE_COPY, &error))
 }
 

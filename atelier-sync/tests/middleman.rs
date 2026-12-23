@@ -44,6 +44,7 @@ impl Device {
             device_secret: DeviceSyncSecret::from_bytes(&[secret_byte; 32]).unwrap(),
             local_network: false,
             role: SyncRole::Member(workspace_id),
+            new_key: None,
         })
         .unwrap();
         Device {
@@ -58,7 +59,7 @@ impl Device {
     fn pump(&mut self) {
         while let Some(event) = self.service.wait_event(Duration::from_millis(5)) {
             match event {
-                SyncEvent::Request(request) => {
+                SyncEvent::Request { request, .. } => {
                     let _ = request.answer(&mut self.workspace);
                 }
                 SyncEvent::Connected(_) => self.accepted += 1,

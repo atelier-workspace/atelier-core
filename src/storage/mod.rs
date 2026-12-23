@@ -19,11 +19,16 @@ mod backup;
 mod crdt_copies;
 mod folder;
 mod format;
+mod library;
 mod migrations;
 mod page_versions;
 mod sqlite;
 mod sync_exchange;
 
+pub use atelier::{
+    Atelier, AtelierVault, KEPT_AFTER_DELETION, KeptWorkspace, LockedAtelier, NewAtelier,
+    OpenedAtelier, WorkspacePlace, open_atelier,
+};
 pub use backup::{
     AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
     BackupSource, BackupSummary, KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS, inspect_backup,
@@ -34,7 +39,12 @@ pub use folder::{
     LockReason, LockedFolder, MissingDatabase, NewWorkspace, NewerWorkspace, OpenedFolder,
     OpenedWorkspace, PendingUpgrade, UpgradedWorkspace, open_workspace_folder,
 };
+pub use library::{
+    WorkspaceContents, WorkspaceSummary, folder_with_phrase, remove_workspace_folder,
+    workspace_summary, workspaces_in,
+};
 
+mod atelier;
 mod atelier_file;
 pub use atelier_file::ATELIER_FILE_EXTENSION;
 pub(crate) use atelier_file::{

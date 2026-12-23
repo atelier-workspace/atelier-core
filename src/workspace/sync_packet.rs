@@ -18,14 +18,14 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{SyncChanges, SyncVersions};
+use super::{NewKey, SyncChanges, SyncVersions};
 use crate::crypto::{KeyError, SyncKeys};
 use crate::ids::{AssetId, WorkspaceId};
 use crate::storage::SCHEMA_VERSION;
 
 /// The version of the packets' format, raised whenever their header or
 /// the shape of a [`SyncMessage`] changes.
-pub const SYNC_PACKET_FORMAT_VERSION: u16 = 4;
+pub const SYNC_PACKET_FORMAT_VERSION: u16 = 5;
 
 /// The first bytes of every packet.
 const PACKET_MAGIC: &[u8; 4] = b"ATSY";
@@ -56,6 +56,21 @@ pub enum SyncMessage {
     /// The receiver was removed from the workspace (ADR 0087): the sender
     /// hangs up, and so will every device that knows it.
     Removed,
+    /// The workspaces of the atelier the sender holds now (ADR 0110): each
+    /// one both devices hold is exchanged on a stream of its own.
+    Holds(Vec<WorkspaceId>),
+    /// The sender merged the changes received: it holds them from now on.
+    Merged,
+    /// The sender is about to offload this workspace, and asks whether the
+    /// receiver holds all of it.
+    MayIForget,
+    /// The answer to [`SyncMessage::MayIForget`]: the versions the sender
+    /// holds, and the assets it lacks. `None` if it is offloading the
+    /// workspace too: neither may count on the other.
+    Keeps(Option<(SyncVersions, Vec<AssetId>)>),
+    /// The atelier's recovery phrase was changed: the receiver, which has
+    /// only a former key, takes this one. Sealed with that former key.
+    NewKey(NewKey),
 }
 
 /// Why a packet was refused.

@@ -19,6 +19,7 @@ fn config(workspace: WorkspaceId, secret_byte: u8, local_network: bool) -> SyncC
         device_secret: DeviceSyncSecret::from_bytes(&[secret_byte; 32]).unwrap(),
         local_network,
         role: SyncRole::Member(workspace),
+        new_key: None,
     }
 }
 
@@ -40,7 +41,10 @@ fn connections(service: SyncService, for_how_long: Duration) -> usize {
     while let Some(left) = for_how_long.checked_sub(start.elapsed()) {
         match service.wait_event(left) {
             Some(SyncEvent::Connected(_)) => connections += 1,
-            Some(SyncEvent::Request(SyncRequest::IsRemoved { reply, .. })) => reply.send(false),
+            Some(SyncEvent::Request {
+                request: SyncRequest::IsRemoved { reply, .. },
+                ..
+            }) => reply.send(false),
             _ => {}
         }
     }

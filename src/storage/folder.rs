@@ -53,7 +53,9 @@ use super::sqlite::{
     DatabasePeek, SCHEMA_VERSION, connect_with_key, encrypt_plain_database, io_error,
     is_plain_database, peek_database, sync_folder_of,
 };
-use crate::crypto::{KeyError, KeyVault, KeysFile, RecoveryPhrase, SyncKeys, WorkspaceKey};
+use crate::crypto::{
+    DeviceSyncSecret, KeyError, KeyVault, KeysFile, RecoveryPhrase, SyncKeys, WorkspaceKey,
+};
 use crate::ids::WorkspaceId;
 use crate::workspace::{PageStore, StoreError, Workspace};
 
@@ -151,7 +153,18 @@ impl NewWorkspace {
     /// [`StoreError::Database`] if the folder already holds a database
     /// (one saved before encryption): its pages would be mixed into the
     /// other device's.
-    pub fn join(mut self, phrase: &RecoveryPhrase) -> Result<JoiningWorkspace, StoreError> {
+    pub fn join(self, phrase: &RecoveryPhrase) -> Result<JoiningWorkspace, StoreError> {
+        let key = phrase.workspace_key().map_err(StoreError::Key)?;
+        self.join_with_key(key)
+    }
+
+    /// [`join`](Self::join) with the workspace's key itself, as pairing
+    /// gives it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] if the folder already holds a database.
+    pub fn join_with_key(mut self, key: WorkspaceKey) -> Result<JoiningWorkspace, StoreError> {
         if has_database(&self.folder.join(DATABASE_FILE_NAME))? {
             return Err(StoreError::Database(
                 "this folder already holds pages: a workspace can only be joined in an \
@@ -159,7 +172,6 @@ impl NewWorkspace {
                     .to_string(),
             ));
         }
-        let key = phrase.workspace_key().map_err(StoreError::Key)?;
         Ok(JoiningWorkspace {
             folder: self.folder.clone(),
             key,
@@ -253,10 +265,43 @@ fn make_workspace(
 ) -> Result<Workspace, StoreError> {
     let keys_file = KeysFile::new(workspace_id, key).map_err(StoreError::Key)?;
     vault.store(workspace_id, key).map_err(StoreError::Key)?;
+    if joined {
+        // A copy joined again is a new device to the others. An earlier
+        // copy may have left its sync secret in the vault, and the device
+        // it names may have been removed: kept, it would stay refused.
+        let secret = DeviceSyncSecret::generate().map_err(StoreError::Key)?;
+        vault
+            .store_sync_secret(workspace_id, &secret)
+            .map_err(StoreError::Key)?;
+    }
+    write_folder(folder, &keys_file, key, lock, joined)
+}
+
+/// Makes a workspace of an atelier in `folder`, which holds none yet: its
+/// key is in the keyring, so no vault keeps it (ADR 0110). `joined` if its
+/// pages come from another device.
+pub(super) fn make_database(
+    folder: &Path,
+    keys_file: &KeysFile,
+    key: &WorkspaceKey,
+    joined: bool,
+) -> Result<Workspace, StoreError> {
+    let mut lock = Some(lock_folder(folder)?);
+    write_folder(folder, keys_file, key, &mut lock, joined)
+}
+
+/// Writes the keys file, then the database, and opens it.
+fn write_folder(
+    folder: &Path,
+    keys_file: &KeysFile,
+    key: &WorkspaceKey,
+    lock: &mut Option<File>,
+    joined: bool,
+) -> Result<Workspace, StoreError> {
     write_atomically(&folder.join(KEYS_FILE_NAME), &keys_file.encode())?;
     // A plain database predates every release: it is never upgraded.
     let mut store = open_store(&folder.join(DATABASE_FILE_NAME), key)?;
-    store.set_workspace_id(workspace_id)?;
+    store.set_workspace_id(keys_file.workspace_id())?;
     if joined {
         store.set_waiting_for_its_pages(true)?;
     }
@@ -583,12 +628,11 @@ impl LockedFolder {
         phrase: &RecoveryPhrase,
         vault: &mut dyn KeyVault,
     ) -> Result<OpenedWorkspace, StoreError> {
-        let key = phrase.workspace_key().map_err(StoreError::Key)?;
-        if let Some(keys_file) = &self.keys_file
-            && !keys_file.matches(&key).map_err(StoreError::Key)?
-        {
-            return Err(StoreError::Key(KeyError::WrongPhrase));
+        let key = match &self.keys_file {
+            Some(keys_file) => keys_file.key_from(phrase),
+            None => phrase.workspace_key(),
         }
+        .map_err(StoreError::Key)?;
         let database_path = self.folder.join(DATABASE_FILE_NAME);
         let opening = match open_or_upgrade(&database_path, &key, self.plan) {
             Ok(opening) => opening,
@@ -772,13 +816,7 @@ impl MissingDatabase {
     fn key_with(&self, phrase: Option<&RecoveryPhrase>) -> Result<WorkspaceKey, StoreError> {
         match (&self.key, phrase) {
             (Some(key), _) => Ok(key.clone()),
-            (None, Some(phrase)) => {
-                let key = phrase.workspace_key().map_err(StoreError::Key)?;
-                if !self.keys_file.matches(&key).map_err(StoreError::Key)? {
-                    return Err(StoreError::Key(KeyError::WrongPhrase));
-                }
-                Ok(key)
-            }
+            (None, Some(phrase)) => self.keys_file.key_from(phrase).map_err(StoreError::Key),
             (None, None) => Err(StoreError::Key(KeyError::WrongPhrase)),
         }
     }
@@ -1047,7 +1085,7 @@ pub(crate) fn lock_folder(folder: &Path) -> Result<File, StoreError> {
 }
 
 /// The keys file, `None` if the folder has none.
-fn read_keys_file(keys_path: &Path) -> Result<Option<KeysFile>, StoreError> {
+pub(super) fn read_keys_file(keys_path: &Path) -> Result<Option<KeysFile>, StoreError> {
     match std::fs::read(keys_path) {
         Ok(bytes) => KeysFile::decode(&bytes).map(Some).map_err(StoreError::Key),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1057,7 +1095,7 @@ fn read_keys_file(keys_path: &Path) -> Result<Option<KeysFile>, StoreError> {
 
 /// Whether the folder holds a database with something in it. An empty file
 /// (created, never written) is removed and counts as none.
-fn has_database(database_path: &Path) -> Result<bool, StoreError> {
+pub(super) fn has_database(database_path: &Path) -> Result<bool, StoreError> {
     match std::fs::metadata(database_path) {
         Ok(metadata) if metadata.len() > 0 => Ok(true),
         Ok(_) => {
@@ -1074,7 +1112,7 @@ fn has_database(database_path: &Path) -> Result<bool, StoreError> {
 /// renamed over the old one, and the rename forced to the disk too.
 /// Without the first sync, the rename could reach the disk before the
 /// bytes, leaving an empty file.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     use std::io::Write;
     let mut temporary_name = path.as_os_str().to_owned();
     temporary_name.push(".new");
@@ -1164,6 +1202,30 @@ mod tests {
             .iter()
             .map(|&document| workspace.info(document).unwrap().title.clone())
             .collect()
+    }
+
+    #[test]
+    fn joining_a_workspace_again_gives_this_device_a_new_sync_identity() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut vault = MemoryKeyVault::default();
+        let workspace_id = WorkspaceId::new();
+        // What an earlier copy of this workspace left in the keychain: the
+        // other devices may have removed the device known by it.
+        let earlier = vault.device_sync_secret(workspace_id).unwrap();
+
+        let OpenedFolder::New(new) =
+            open_workspace_folder(&folder.path().join("again"), &mut vault).unwrap()
+        else {
+            panic!("a new folder creates a workspace");
+        };
+        let phrase = RecoveryPhrase::generate().unwrap();
+        new.join(&phrase)
+            .unwrap()
+            .create(workspace_id, &mut vault)
+            .unwrap();
+
+        let now = vault.device_sync_secret(workspace_id).unwrap();
+        assert_ne!(now.as_bytes(), earlier.as_bytes());
     }
 
     #[test]

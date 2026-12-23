@@ -48,9 +48,11 @@ mod history;
 mod import_report;
 mod importing;
 mod invariants;
+mod keyring;
 mod links;
 mod moving;
 mod name;
+mod new_key;
 mod page_history;
 mod placing;
 #[cfg(test)]
@@ -83,7 +85,9 @@ pub use importing::{
     WebCover,
 };
 pub use invariants::WorkspaceError;
+pub use keyring::{FormerKey, KeyringChange, KeyringContents, KeyringWorkspace};
 pub use moving::{MANY_ROWS_TO_COPY, PagePlace};
+pub use new_key::NewKey;
 pub use page_history::{HistoryError, VersionId, VersionSummary};
 pub(crate) use page_history::{
     PrunableVersion, SavedState, archives_old_content, versions_to_prune,
@@ -110,10 +114,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::block::BlockKind;
-use crate::crypto::SyncKeys;
+use crate::crypto::{DeviceSyncSecret, KeyVault, SyncKeys, WorkspaceKey};
 use crate::database::PagePropertiesValues;
 use crate::dates::TextDate;
-use crate::ids::{AssetId, DocumentId};
+use crate::ids::{AssetId, DocumentId, WorkspaceId};
 use crate::page::{InvariantError, Page, PageCover, PageIcon, ViewBlock};
 use crate::whiteboard::{DocumentConnection, SceneName, Strokes, Whiteboard};
 use history::UndoHistory;
@@ -359,6 +363,11 @@ pub struct Workspace {
     root_order_changed: bool,
     /// Goes up by one with every change (see [`Workspace::revision`]).
     revision: u64,
+    /// See [`Workspace::own_saves`].
+    own_saves: u64,
+    /// Whether the store is known to be marked as holding changes no other
+    /// device has.
+    is_marked_unshared: bool,
     /// Pages that could not be read from the store, waiting for the app to
     /// show them (see [`Workspace::take_load_errors`]).
     load_errors: Vec<StoreError>,
@@ -501,6 +510,8 @@ impl Workspace {
             deleted_documents: HashSet::new(),
             root_order_changed: false,
             revision: 0,
+            own_saves: 0,
+            is_marked_unshared: false,
             load_errors: Vec::new(),
             page_repairs: Vec::new(),
             history: UndoHistory::default(),
@@ -563,6 +574,47 @@ impl Workspace {
             .and_then(|source| source.key().map(SyncKeys::new)))
     }
 
+    /// The workspace's id and key, to give to a device that pairs with this
+    /// one once its user allowed it: the key opens everything, so nothing
+    /// else should ask for it. `Ok(None)` for a workspace that doesn't sync.
+    ///
+    /// # Errors
+    ///
+    /// Like [`Workspace::sync_keys`].
+    pub fn key_to_give(&self) -> Result<Option<(WorkspaceId, WorkspaceKey)>, StoreError> {
+        Ok(self.store.backup_source()?.and_then(|source| {
+            let key = source.key()?.clone();
+            Some((source.workspace_id(), key))
+        }))
+    }
+
+    /// Lets this device, removed earlier from the workspace's devices, sync
+    /// again: a device that pairs with it gave the workspace `granted`, so
+    /// it takes a new sync secret, kept in `vault`, and is a new device to
+    /// the others. What it holds stays, and is merged once it syncs. The
+    /// app then starts its sync.
+    ///
+    /// Returns `false`, changing nothing, if `granted` is another workspace.
+    ///
+    /// # Errors
+    ///
+    /// Like [`Workspace::sync_keys`], and [`StoreError::Key`] if the secret
+    /// can't be drawn or kept.
+    pub fn rejoin_sync(
+        &self,
+        granted: WorkspaceId,
+        vault: &mut dyn KeyVault,
+    ) -> Result<bool, StoreError> {
+        if self.key_to_give()?.map(|(held, _)| held) != Some(granted) {
+            return Ok(false);
+        }
+        let secret = DeviceSyncSecret::generate().map_err(StoreError::Key)?;
+        vault
+            .store_sync_secret(granted, &secret)
+            .map_err(StoreError::Key)?;
+        Ok(true)
+    }
+
     /// Writes every change since the last save to the store, in one
     /// transaction: created and changed pages, deleted documents, the
     /// order of pages that moved, the settings, the name and the favourites. Does nothing if nothing
@@ -622,6 +674,7 @@ impl Workspace {
         let saved_by = self.undo_actor().cloned().unwrap_or_default();
         let changes = StoreChanges {
             sync_devices: &[],
+            keyring: &[],
             saved_at: now,
             saved_by,
             saved_pages,
@@ -640,7 +693,14 @@ impl Workspace {
                 })
                 .collect(),
         };
+        if !self.is_marked_unshared {
+            // Before the save: a mark too many is taken off at the next
+            // exchange, one missing would lose the change in a deletion.
+            self.store.set_unshared_changes(true)?;
+        }
         self.store.save_changes(&changes)?;
+        self.is_marked_unshared = true;
+        self.own_saves += 1;
         for document_id in &self.unsaved_documents {
             if let Some(whiteboard) = self.loaded_whiteboards.get(document_id) {
                 self.saved_strokes

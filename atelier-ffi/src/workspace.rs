@@ -1,5 +1,6 @@
-//! [`AtelierWorkspace`]: one opened workspace, and the whiteboard the app
-//! shows. Every method runs on the core thread ([`crate::core_thread`]).
+//! [`AtelierWorkspace`]: the atelier's open workspace, and the whiteboard
+//! the app shows. How it opens, and the atelier's other workspaces, are in
+//! [`atelier`](crate::atelier). Every method runs on the core thread ([`crate::core_thread`]).
 //!
 //! The board calls are coarse commands (ADR 0093): "put these strokes",
 //! "move these elements", never one call per field. Each command that
@@ -11,34 +12,28 @@
 //! [`end_move`]: AtelierWorkspace::end_move
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
-use std::time::SystemTime;
 
 use atelier_core::{
-    AssetId, BackupFolder, BlockFont, BoardSvgText, BoardText, BoardTextSize, CalendarDate,
-    CanvasOffset, CanvasPoint, CanvasRect, CanvasSize, Caret, Connector, ConnectorEnd,
-    ConnectorRoute, DOCUMENT_CARD_SIZE, DocumentCard, DocumentId, DocumentKind, EditKind,
-    ElementId, ElementKind, ElementSide, OpenedFolder, OpenedWorkspace, OptionColor, PageCaret,
-    PagePlace, PendingUpgrade, RecoveryPhrase, Scene, SceneId, Shape, ShapeForm, TEXT_SIZE,
-    Whiteboard, WhiteboardElement, Workspace, WorkspaceId, board_svg, open_workspace_folder,
+    AssetId, BlockFont, BoardSvgText, BoardText, BoardTextSize, CalendarDate, CanvasOffset,
+    CanvasPoint, CanvasRect, CanvasSize, Caret, Connector, ConnectorEnd, ConnectorRoute,
+    DOCUMENT_CARD_SIZE, DocumentCard, DocumentId, DocumentKind, EditKind, ElementId, ElementKind,
+    ElementSide, OptionColor, PageCaret, PagePlace, Scene, SceneId, Shape, ShapeForm, TEXT_SIZE,
+    Whiteboard, WhiteboardElement, Workspace, board_svg,
 };
 use uuid::Uuid;
 
 use crate::FfiError;
-use crate::core_thread::{CoreState, CoreThread};
+use crate::core_thread::CoreThread;
 use crate::page::{PageContent, PageFont, page_content};
 use crate::records::{
     ArrowRoute, ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport,
     ColourReport, ConnectionPoint, DocumentDetails, HeldArrow, MoveCarry, MoveReport, NewElement,
     NewElementKind, PlacedText, SceneInfo, Side, TreeEntry, UndoState, option_color, rect_values,
 };
-use crate::sample::fill_sample_workspace;
 use crate::stroke_bytes::{FRONT_LAYER, read_strokes, write_strokes};
-use crate::vault::{ForeignKeyVault, SecretStore};
 
-/// An opened workspace. Every method may be called from any thread (the
+/// The atelier of this iPad, on one open workspace. Every method may be called from any thread (the
 /// app calls it from its `CoreClient` actor); it blocks until the core
 /// thread has answered.
 #[derive(uniffi::Object)]
@@ -48,56 +43,22 @@ pub struct AtelierWorkspace {
 
 #[uniffi::export]
 impl AtelierWorkspace {
-    /// Opens the workspace in `folder`, keeping its key in `secrets`. An
-    /// empty folder gets a new, empty workspace: its recovery phrase is
-    /// then in [`new_recovery_phrase`](Self::new_recovery_phrase).
-    ///
-    /// A workspace saved by an older Atelier is backed up (in `Backups`,
-    /// next to `folder`) and upgraded first (ADR 0037): it can take a
-    /// moment for a large workspace.
-    ///
-    /// Fails with [`FfiError::Locked`] if the key is not in `secrets`, and
-    /// with [`FfiError::Unsupported`] for a folder this version can't open
-    /// (saved by a newer Atelier, or its database missing).
-    #[uniffi::constructor]
-    pub fn open(folder: String, secrets: Arc<dyn SecretStore>) -> Result<Arc<Self>, FfiError> {
-        Self::start(folder, secrets, false)
+    /// The workspace's name, empty until the user names it.
+    pub fn name(&self) -> Result<String, FfiError> {
+        self.core.run(|state| state.workspace.name().to_string())
     }
 
-    /// [`open`](Self::open), filling a new workspace with the sample
-    /// content of the first prototype (see `sample`). A workspace that
-    /// already exists opens as it is.
-    #[uniffi::constructor]
-    pub fn open_sample(
-        folder: String,
-        secrets: Arc<dyn SecretStore>,
-    ) -> Result<Arc<Self>, FfiError> {
-        Self::start(folder, secrets, true)
-    }
-
-    /// Opens the workspace in `folder` whose key `secrets` lost
-    /// ([`FfiError::Locked`]), with its recovery `phrase`, and keeps the key
-    /// again.
-    ///
-    /// Fails with [`FfiError::Phrase`] if it isn't this workspace's.
-    #[uniffi::constructor]
-    pub fn unlock(
-        folder: String,
-        phrase: String,
-        secrets: Arc<dyn SecretStore>,
-    ) -> Result<Arc<Self>, FfiError> {
-        let phrase = RecoveryPhrase::parse(&phrase)?;
-        let core = CoreThread::start(move || {
-            open_folder(PathBuf::from(folder), secrets, false, Some(phrase))
-        })?;
-        Ok(Arc::new(Self { core }))
-    }
-
-    /// The recovery phrase of the workspace this opening made, its words
-    /// apart by spaces; `None` for a workspace that existed. Show it to the
-    /// user once: it is kept nowhere else.
-    pub fn new_recovery_phrase(&self) -> Result<Option<String>, FfiError> {
-        self.core.run(|state| state.new_phrase.clone())
+    /// Names the workspace, without the spaces around the name, and saves.
+    /// An empty name changes nothing.
+    pub fn rename(&self, name: String) -> Result<(), FfiError> {
+        self.core.run(move |state| {
+            state.workspace.rename_workspace(&name);
+            state.workspace.save_changes()?;
+            if let (Some(open), Some(atelier)) = (state.open, state.atelier.as_mut()) {
+                atelier.name_workspace(open, state.workspace.name())?;
+            }
+            state.atelier_changed()
+        })?
     }
 
     /// Every document of the tree, depth first, in the sidebar's order
@@ -130,6 +91,16 @@ impl AtelierWorkspace {
             }
             entries
         })
+    }
+
+    /// Makes an empty whiteboard at the top of the workspace, listed last,
+    /// and returns its id.
+    pub fn create_whiteboard(&self, title: String) -> Result<String, FfiError> {
+        self.core.run(move |state| {
+            let id = state.workspace.create_whiteboard(title);
+            state.workspace.save_changes()?;
+            Ok(id.0.to_string())
+        })?
     }
 
     /// The whiteboards at the top of the workspace, in the sidebar's order.
@@ -1035,18 +1006,6 @@ impl AtelierWorkspace {
 }
 
 impl AtelierWorkspace {
-    /// Starts the core thread, which opens (or makes) the workspace.
-    fn start(
-        folder: String,
-        secrets: Arc<dyn SecretStore>,
-        with_sample: bool,
-    ) -> Result<Arc<Self>, FfiError> {
-        let core = CoreThread::start(move || {
-            open_folder(PathBuf::from(folder), secrets, with_sample, None)
-        })?;
-        Ok(Arc::new(Self { core }))
-    }
-
     /// Runs `change` on the open board as one undo step, saves when it
     /// returned ids, and returns those elements as drawn.
     fn change_shapes(
@@ -1207,94 +1166,6 @@ fn drawn_element(
         .element_record(id, |document| title_of(workspace, document))
         .map(BoardElement::from)
         .ok_or_else(board_gone)
-}
-
-/// Opens (or makes) the workspace in `folder`, on the core thread; with
-/// its recovery `phrase` if its key is lost.
-fn open_folder(
-    folder: PathBuf,
-    secrets: Arc<dyn SecretStore>,
-    with_sample: bool,
-    phrase: Option<RecoveryPhrase>,
-) -> Result<CoreState, FfiError> {
-    let mut vault = ForeignKeyVault::new(secrets);
-    let (workspace, new_phrase) = match open_workspace_folder(&folder, &mut vault)? {
-        OpenedFolder::Unlocked(workspace) => (workspace, None),
-        OpenedFolder::New(mut new_workspace) => {
-            let phrase = new_workspace.phrase().words().join(" ");
-            let mut workspace = new_workspace.create(&mut vault)?;
-            if with_sample {
-                fill_sample_workspace(&mut workspace)?;
-            }
-            (workspace, Some(phrase))
-        }
-        OpenedFolder::Locked(mut locked) => {
-            let phrase = phrase.ok_or(FfiError::Locked)?;
-            match locked.unlock(&phrase, &mut vault)? {
-                OpenedWorkspace::Ready(workspace) => (*workspace, None),
-                OpenedWorkspace::NeedsUpgrade(pending) => (upgrade(&folder, pending)?, None),
-                OpenedWorkspace::Newer(_) => return Err(saved_by_a_newer_atelier()),
-            }
-        }
-        OpenedFolder::DatabaseMissing(_) => {
-            return Err(FfiError::Unsupported {
-                message: "the workspace's database is missing".to_string(),
-            });
-        }
-        OpenedFolder::NeedsUpgrade(pending) => (upgrade(&folder, pending)?, None),
-        OpenedFolder::Newer(_) => return Err(saved_by_a_newer_atelier()),
-    };
-    Ok(opened_state(workspace, new_phrase, &mut vault))
-}
-
-/// What the core thread holds of a workspace just opened. The workspace
-/// writes its sync copies as this device from now on; if `vault` can't say
-/// which it is, as a device drawn for this opening, which is as safe (ADR
-/// 0083 §3).
-pub(crate) fn opened_state(
-    mut workspace: Workspace,
-    new_phrase: Option<String>,
-    vault: &mut ForeignKeyVault,
-) -> CoreState {
-    let _ = workspace.use_this_device_peer_id(vault);
-    CoreState {
-        workspace,
-        board_id: None,
-        moving: None,
-        new_phrase,
-        sync: None,
-    }
-}
-
-/// Upgrades a workspace saved by an older Atelier (ADR 0037): backed up,
-/// upgraded in one transaction, then opened.
-fn upgrade(folder: &Path, pending: PendingUpgrade) -> Result<Workspace, FfiError> {
-    let backups = backups_of(folder, pending.workspace_id());
-    let upgraded = pending
-        .upgrade(&backups, SystemTime::now())
-        .map_err(|failed| FfiError::Store {
-            message: format!("the workspace could not be upgraded: {}", failed.error),
-        })?;
-    Ok(upgraded.open()?)
-}
-
-fn saved_by_a_newer_atelier() -> FfiError {
-    FfiError::Unsupported {
-        message: "the workspace was saved by a newer version of Atelier".to_string(),
-    }
-}
-
-/// Where the backups of the workspace `workspace_id` in `folder` go:
-/// `Backups/<id>` next to the workspace folder (in the app's own data, as
-/// the desktop keeps them in its data folder).
-fn backups_of(folder: &Path, workspace_id: WorkspaceId) -> BackupFolder {
-    BackupFolder::new(
-        folder
-            .parent()
-            .unwrap_or(folder)
-            .join("Backups")
-            .join(workspace_id.0.to_string()),
-    )
 }
 
 /// Loads the board `board_id` if needed, and returns it.

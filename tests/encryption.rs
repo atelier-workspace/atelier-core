@@ -362,6 +362,10 @@ fn a_kept_key_that_no_longer_opens_falls_back_to_the_phrase() {
 struct RefusingVault;
 
 impl KeyVault for RefusingVault {
+    fn forget(&mut self, _: WorkspaceId) -> Result<(), KeyError> {
+        Err(KeyError::Vault("access denied".to_string()))
+    }
+
     fn load(&self, _: WorkspaceId) -> Result<Option<WorkspaceKey>, KeyError> {
         Err(KeyError::Vault("access denied".to_string()))
     }

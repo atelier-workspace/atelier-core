@@ -14,14 +14,17 @@
 //!
 //! Main types:
 //!
-//! - [`AtelierWorkspace`]: one opened workspace and the whiteboard shown.
+//! - [`AtelierWorkspace`]: this iPad's atelier (ADR 0110), the workspace
+//!   open and the whiteboard shown.
 //!   The core's `Workspace` is not `Send`, so it lives on a thread of its
 //!   own and every call is a job sent to that thread (`core_thread`).
 //! - [`SecretStore`]: the iOS Keychain, implemented in Swift and handed to
 //!   the core as its key vault ([`vault`]).
-//! - [`SyncListener`]: what Swift hears of the sync with the workspace's
-//!   other devices, and [`WorkspaceJoin`]: taking a workspace another
-//!   device holds, with its recovery phrase ([`sync`], [`join`]).
+//! - [`SyncListener`]: what Swift hears of the sync with the atelier's
+//!   other devices ([`sync`]).
+//! - [`AtelierDraft`], [`AtelierJoin`] and [`PairingJoin`]: a new atelier,
+//!   or the one another device has, with its recovery phrase or without
+//!   ([`atelier`], [`pairing`]).
 //! - [`stroke_bytes`]: strokes cross the boundary as bytes in a versioned
 //!   layout, never as records; Swift turns them into PencilKit strokes,
 //!   each keeping its Atelier id as its `PKStroke.id`.
@@ -34,10 +37,11 @@
 
 uniffi::setup_scaffolding!();
 
+pub mod atelier;
 mod core_thread;
 pub mod error;
-pub mod join;
 pub mod page;
+pub mod pairing;
 pub mod records;
 mod refine;
 pub mod sample;
@@ -49,12 +53,16 @@ pub mod sync;
 pub mod vault;
 pub mod workspace;
 
+pub use atelier::{
+    AtelierDraft, AtelierGrant, AtelierJoin, JoinListener, ListedWorkspace, PlaceTag,
+    new_recovery_phrase, phrase_words,
+};
 pub use error::FfiError;
-pub use join::{JoinListener, WorkspaceJoin, phrase_words};
 pub use page::{
     BlockAlign, BlockContent, BlockTarget, CoverImage, DocumentIcon, PageBlock, PageContent,
     PageFont, RunKind, TableRow, TargetKind, TextRun,
 };
+pub use pairing::{PairingJoin, PairingUpdate};
 pub use records::{
     ArrowRoute, ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport,
     ColourReport, ConnectionPoint, DocumentDetails, DocumentTag, ElementTag, HeldArrow, MoveCarry,

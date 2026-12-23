@@ -81,12 +81,6 @@ fn each_config_says_what_the_device_does() {
     assert_eq!(member.role, SyncRole::Member(workspace_id));
 
     let phrase = atelier_core::RecoveryPhrase::generate().unwrap();
-    let OpenedFolder::New(new) =
-        open_workspace_folder(&root.path().join("new"), &mut vault).unwrap()
-    else {
-        panic!("empty folder");
-    };
-    let joining = new.join(&phrase).unwrap();
-    let config = SyncConfig::for_joining(&joining, false).unwrap();
+    let config = SyncConfig::for_joining(&phrase.workspace_key().unwrap(), false).unwrap();
     assert_eq!(config.role, SyncRole::Joining);
 }

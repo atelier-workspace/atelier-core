@@ -427,6 +427,12 @@ fn select_asset(connection: &Connection, asset_id: AssetId) -> Result<Option<Vec
         .map_err(database_error)
 }
 
+/// The marks kept in the `meta` table while they hold: the pages of a
+/// workspace just joined are on their way, and some saved change never
+/// reached another device.
+const WAITING_FOR_PAGES: &str = "waiting_for_pages";
+const UNSHARED_CHANGES: &str = "unshared_changes";
+
 impl SqlitePageStore {
     /// Opens the **unencrypted** database at `path`, creating it (and its
     /// tables) if the file doesn't exist: for tests, and to read databases
@@ -652,6 +658,29 @@ impl SqlitePageStore {
                 problems.join("; ")
             )))
         }
+    }
+
+    /// Whether the database bears `mark`.
+    fn has_mark(&self, mark: &str) -> Result<bool, StoreError> {
+        self.connection
+            .query_row("SELECT 1 FROM meta WHERE name = ?1", [mark], |_| Ok(()))
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(database_error)
+    }
+
+    /// Puts `mark` on the database, or takes it off.
+    fn set_mark(&mut self, mark: &str, present: bool) -> Result<(), StoreError> {
+        self.check_writable()?;
+        let statement = if present {
+            "INSERT INTO meta (name, value) VALUES (?1, 1) ON CONFLICT (name) DO NOTHING"
+        } else {
+            "DELETE FROM meta WHERE name = ?1"
+        };
+        self.connection
+            .execute(statement, [mark])
+            .map(|_| ())
+            .map_err(database_error)
     }
 
     /// The id of the workspace this database belongs to, `None` if it was
@@ -945,6 +974,10 @@ impl PageStore for SqlitePageStore {
             .unwrap_or_default())
     }
 
+    fn load_keyring(&self) -> Result<crate::workspace::KeyringContents, StoreError> {
+        super::crdt_copies::load_keyring(&self.connection)
+    }
+
     fn has_asset(&self, asset_id: AssetId) -> Result<bool, StoreError> {
         self.connection
             .query_row(
@@ -958,15 +991,19 @@ impl PageStore for SqlitePageStore {
     }
 
     fn is_waiting_for_its_pages(&self) -> Result<bool, StoreError> {
-        self.connection
-            .query_row(
-                "SELECT 1 FROM meta WHERE name = 'waiting_for_pages'",
-                [],
-                |_| Ok(()),
-            )
-            .optional()
-            .map(|row| row.is_some())
-            .map_err(database_error)
+        self.has_mark(WAITING_FOR_PAGES)
+    }
+
+    fn has_unshared_changes(&self) -> Result<bool, StoreError> {
+        self.has_mark(UNSHARED_CHANGES)
+    }
+
+    fn set_unshared_changes(&mut self, unshared: bool) -> Result<(), StoreError> {
+        self.set_mark(UNSHARED_CHANGES, unshared)
+    }
+
+    fn become_workspace(&mut self, workspace_id: WorkspaceId) -> Result<(), StoreError> {
+        self.set_workspace_id(workspace_id)
     }
 
     fn load_sync_last_seen(
@@ -1016,17 +1053,7 @@ impl PageStore for SqlitePageStore {
     }
 
     fn set_waiting_for_its_pages(&mut self, waiting: bool) -> Result<(), StoreError> {
-        self.check_writable()?;
-        let statement = if waiting {
-            "INSERT INTO meta (name, value) VALUES ('waiting_for_pages', 1)
-             ON CONFLICT (name) DO NOTHING"
-        } else {
-            "DELETE FROM meta WHERE name = 'waiting_for_pages'"
-        };
-        self.connection
-            .execute(statement, [])
-            .map(|_| ())
-            .map_err(database_error)
+        self.set_mark(WAITING_FOR_PAGES, waiting)
     }
 
     fn backup_source(&self) -> Result<Option<BackupSource>, StoreError> {
@@ -1319,6 +1346,7 @@ impl SqlitePageStore {
                 .map(|(parent, listed)| (*parent, listed.as_slice()))
                 .collect(),
             sync_devices: &[],
+            keyring: &[],
             settings: merged.settings.as_ref(),
             workspace_name: merged.name.as_deref(),
             favourites: merged.favourites.as_deref(),
@@ -1943,6 +1971,39 @@ pub(crate) fn encrypt_plain_database(path: &Path, key: &WorkspaceKey) -> Result<
     remove_if_present(&sibling(path, "wal"))?;
     remove_if_present(&sibling(path, "shm"))?;
     Ok(())
+}
+
+/// Copies the database at `path`, encrypted with `key`, to `copy_path`, a
+/// new file encrypted with `copy_key`. The first may be open meanwhile.
+pub(crate) fn copy_with_another_key(
+    path: &Path,
+    key: &WorkspaceKey,
+    copy_path: &Path,
+    copy_key: &WorkspaceKey,
+) -> Result<(), StoreError> {
+    let connection = connect_with_key(path, key)?;
+    let layout = layout_version(&connection)?;
+    connection
+        .execute(
+            "ATTACH DATABASE ?1 AS copy KEY ?2",
+            params![
+                copy_path.to_string_lossy(),
+                copy_key.sqlcipher_raw_key().as_str()
+            ],
+        )
+        .map_err(database_error)?;
+    connection
+        .execute_batch("PRAGMA copy.auto_vacuum = INCREMENTAL;")
+        .map_err(database_error)?;
+    connection
+        .query_row("SELECT sqlcipher_export('copy')", [], |_| Ok(()))
+        .map_err(database_error)?;
+    connection
+        .execute_batch(&format!(
+            "PRAGMA copy.user_version = {layout}; DETACH DATABASE copy;"
+        ))
+        .map_err(database_error)?;
+    sync_folder_of(copy_path)
 }
 
 /// Forces the folder holding `path` to the disk, so that a file just

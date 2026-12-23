@@ -147,6 +147,9 @@ pub struct StoreChanges<'workspace> {
     /// Changes of the workspace's list of devices (ADR 0087), written into
     /// the workspace's own document only.
     pub sync_devices: &'workspace [super::SyncDeviceChange],
+    /// Changes of an atelier's keyring (ADR 0110), written into its own
+    /// document only.
+    pub keyring: &'workspace [super::KeyringChange],
     /// When this save happens (seconds since 1970, UTC): the time the saved
     /// documents are marked with, and what the history's rules measure from
     /// (ADR 0079). 0 means "unknown": nothing is archived.
@@ -378,6 +381,12 @@ pub trait PageStore {
         Ok(Vec::new())
     }
 
+    /// What the keyring kept in this store holds (ADR 0110): nothing for
+    /// an ordinary workspace, and for a store in memory.
+    fn load_keyring(&self) -> Result<super::KeyringContents, StoreError> {
+        Ok(super::KeyringContents::default())
+    }
+
     /// Whether the store holds the asset `asset_id`, without reading it.
     fn has_asset(&self, asset_id: AssetId) -> Result<bool, StoreError> {
         Ok(self.load_asset(asset_id)?.is_some())
@@ -407,6 +416,25 @@ pub trait PageStore {
 
     /// Marks the workspace as waiting for its pages, or not any more.
     fn set_waiting_for_its_pages(&mut self, _waiting: bool) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Whether some saved change never reached another device
+    /// ([`Workspace::has_unshared_changes`]). The default store never says
+    /// so.
+    ///
+    /// [`Workspace::has_unshared_changes`]: super::Workspace::has_unshared_changes
+    fn has_unshared_changes(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Keeps whether some saved change never reached another device.
+    fn set_unshared_changes(&mut self, _unshared: bool) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Makes this the store of another workspace, `workspace_id`.
+    fn become_workspace(&mut self, _workspace_id: WorkspaceId) -> Result<(), StoreError> {
         Ok(())
     }
 

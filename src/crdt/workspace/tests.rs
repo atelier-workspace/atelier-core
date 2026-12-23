@@ -89,6 +89,7 @@ fn write_some(
         settings: None,
         favourites: Some(&sidebar.favourites),
         devices: &[],
+        keyring: &[],
     })
     .unwrap()
 }

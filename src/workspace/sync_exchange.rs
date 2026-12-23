@@ -28,7 +28,7 @@ use super::assets::{MAX_FILE_BYTES, PendingAsset};
 use super::importing::place_cards;
 use super::{DocumentKind, StoreChanges, StoreError, Workspace, sub_pages_of, trash};
 use crate::block::BlockKind;
-use crate::ids::{AssetId, DocumentId};
+use crate::ids::{AssetId, DocumentId, WorkspaceId};
 use crate::page::Page;
 
 /// Which changes one device holds of each document of the workspace: what
@@ -297,6 +297,73 @@ impl Workspace {
             ..Default::default()
         })?;
         self.revision += 1;
+        Ok(true)
+    }
+
+    /// How many times this device saved changes of its own since the
+    /// workspace opened: taken with [`Workspace::changes_for`], it says
+    /// later which of them another device has
+    /// ([`Workspace::changes_shared`]).
+    pub fn own_saves(&self) -> u64 {
+        self.own_saves
+    }
+
+    /// Another device merged every change saved until [`own_saves`] said
+    /// `own_saves`.
+    ///
+    /// [`own_saves`]: Workspace::own_saves
+    ///
+    /// # Errors
+    ///
+    /// Like the store, if it can't write.
+    pub fn changes_shared(&mut self, own_saves: u64) -> Result<(), StoreError> {
+        if own_saves == self.own_saves && !self.is_read_only() && self.has_unshared_changes()? {
+            self.set_unshared_changes(false)?;
+        }
+        Ok(())
+    }
+
+    /// Whether some change saved here never reached another device: if the
+    /// workspace is deleted elsewhere, this copy is kept (ADR 0110 §8).
+    ///
+    /// # Errors
+    ///
+    /// Like the store, if it can't be read.
+    pub fn has_unshared_changes(&self) -> Result<bool, StoreError> {
+        self.store.has_unshared_changes()
+    }
+
+    pub(crate) fn set_unshared_changes(&mut self, unshared: bool) -> Result<(), StoreError> {
+        self.store.set_unshared_changes(unshared)?;
+        self.is_marked_unshared = unshared;
+        Ok(())
+    }
+
+    /// Makes this copy another workspace, `workspace_id`.
+    pub(crate) fn become_workspace(&mut self, workspace_id: WorkspaceId) -> Result<(), StoreError> {
+        self.store.become_workspace(workspace_id)
+    }
+
+    /// Whether the device whose [`Workspace::sync_versions`] are `known`,
+    /// and that lacks the assets `missing`, holds all this one does: this
+    /// copy can go (ADR 0110 §5).
+    ///
+    /// # Errors
+    ///
+    /// Like [`Workspace::changes_for`].
+    pub fn is_held_by(
+        &mut self,
+        known: &SyncVersions,
+        missing: &[AssetId],
+    ) -> Result<bool, StoreError> {
+        if !self.changes_for(known)?.is_empty() {
+            return Ok(false);
+        }
+        for asset_id in missing {
+            if self.store.has_asset(*asset_id)? {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 

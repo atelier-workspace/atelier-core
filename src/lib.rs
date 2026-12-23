@@ -83,10 +83,14 @@ pub use block::{
 };
 pub use caret::Caret;
 pub use clipboard::{decode_blocks, decode_board_clip, encode_blocks, encode_board_clip};
+/// Wipes a secret from memory when dropped: for the crates that carry one.
+pub use zeroize::Zeroizing;
+
 pub use crypto::{
     DeviceSyncSecret, InsecureFileKeyVault, KEY_LENGTH, KEYS_FORMAT_VERSION, KeyError, KeyVault,
-    KeysFile, MemoryKeyVault, NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PROOF_LENGTH,
-    RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase, SyncKeys, SystemKeyVault, WorkspaceKey,
+    KeysFile, MemoryKeyVault, NotSealedWithTheseKeys, PACKET_NONCE_LENGTH, PAIRING_CODE_DIGITS,
+    PROOF_LENGTH, PairingMessage, PairingNonce, RECOVERY_PHRASE_WORD_COUNT, RecoveryPhrase,
+    SyncKeys, SystemKeyVault, WorkspaceKey, new_pairing_nonce, pairing_code, pairing_commitment,
 };
 pub use database::{
     BoardColumn, CardSize, ColumnWidth, Currency, DataSource, Database, DatabaseError, DateTarget,
@@ -125,16 +129,19 @@ pub use search::{
     excerpt, first_match, search_words,
 };
 pub use storage::{
-    ATELIER_FILE_EXTENSION, AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile,
-    BackupFolder, BackupKind, BackupSource, BackupSummary, DATABASE_FILE_NAME,
-    FIRST_RELEASED_SCHEMA_VERSION, FailedUpgrade, JoiningWorkspace, KEPT_DAYS, KEPT_MONTHS,
-    KEPT_WEEKS, KEYS_FILE_NAME, LOCK_FILE_NAME, LockReason, LockedFolder, MissingDatabase,
-    NewWorkspace, NewerWorkspace, OpenedFolder, OpenedWorkspace, PAGE_FORMAT_VERSION,
-    PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade, SCHEMA_VERSION,
-    STROKES_FORMAT_VERSION, SqlitePageStore, UpgradedWorkspace, WHITEBOARD_FORMAT_VERSION,
-    decode_page, decode_property_values, decode_strokes, decode_whiteboard, encode_page,
-    encode_property_values, encode_strokes, encode_whiteboard, inspect_backup,
-    open_workspace_folder, restore_backup,
+    ATELIER_FILE_EXTENSION, AUTOMATIC_BACKUP_INTERVAL, Atelier, AtelierVault, BACKUP_EXTENSION,
+    BackupError, BackupFile, BackupFolder, BackupKind, BackupSource, BackupSummary,
+    DATABASE_FILE_NAME, FIRST_RELEASED_SCHEMA_VERSION, FailedUpgrade, JoiningWorkspace,
+    KEPT_AFTER_DELETION, KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS, KEYS_FILE_NAME, KeptWorkspace,
+    LOCK_FILE_NAME, LockReason, LockedAtelier, LockedFolder, MissingDatabase, NewAtelier,
+    NewWorkspace, NewerWorkspace, OpenedAtelier, OpenedFolder, OpenedWorkspace,
+    PAGE_FORMAT_VERSION, PROPERTY_VALUES_FORMAT_VERSION, PageFormatError, PendingUpgrade,
+    SCHEMA_VERSION, STROKES_FORMAT_VERSION, SqlitePageStore, UpgradedWorkspace,
+    WHITEBOARD_FORMAT_VERSION, WorkspaceContents, WorkspacePlace, WorkspaceSummary, decode_page,
+    decode_property_values, decode_strokes, decode_whiteboard, encode_page, encode_property_values,
+    encode_strokes, encode_whiteboard, folder_with_phrase, inspect_backup, open_atelier,
+    open_workspace_folder, remove_workspace_folder, restore_backup, workspace_summary,
+    workspaces_in,
 };
 pub use text::{next_boundary, next_word_end, previous_boundary, previous_word_start};
 pub use text_table::{MAX_TABLE_SIDE, NEW_TABLE_SIZE, TextTable};
@@ -154,13 +161,14 @@ pub use whiteboard::{
 };
 pub use workspace::{
     Actor, AssetError, AssetReader, CloseError, CopyDifference, DataSourceState, DocumentFacts,
-    DocumentInfo, DocumentKind, EditKind, HistoryError, ImageKind, ImportDestination, ImportJob,
-    ImportProgress, ImportReport, ImportedPageNotes, ItemCounts, LinkDirection, LinkedPage,
-    MANY_ROWS_TO_COPY, MAX_DEVICE_NAME_CHARS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore,
-    PageCaret, PageDeletion, PagePlace, PageStore, PastedRows, PendingAsset, ReceivedChanges,
-    ReportedNote, SYNC_PACKET_FORMAT_VERSION, SavedWhiteboard, StoreChanges, StoreError,
-    StoredDocument, SyncChanges, SyncCopyCheck, SyncCopyDifference, SyncDevice, SyncDeviceChange,
-    SyncDeviceId, SyncMessage, SyncPacketError, SyncVersions, TidyUp, UpcomingReminder, VersionId,
+    DocumentInfo, DocumentKind, EditKind, FormerKey, HistoryError, ImageKind, ImportDestination,
+    ImportJob, ImportProgress, ImportReport, ImportedPageNotes, ItemCounts, KeyringChange,
+    KeyringContents, KeyringWorkspace, LinkDirection, LinkedPage, MANY_ROWS_TO_COPY,
+    MAX_DEVICE_NAME_CHARS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MemoryPageStore, NewKey, PageCaret,
+    PageDeletion, PagePlace, PageStore, PastedRows, PendingAsset, ReceivedChanges, ReportedNote,
+    SYNC_PACKET_FORMAT_VERSION, SavedWhiteboard, StoreChanges, StoreError, StoredDocument,
+    SyncChanges, SyncCopyCheck, SyncCopyDifference, SyncDevice, SyncDeviceChange, SyncDeviceId,
+    SyncMessage, SyncPacketError, SyncVersions, TidyUp, UpcomingReminder, VersionId,
     VersionSummary, ViewSource, ViewStart, ViewsOwner, WebCover, Workspace, WorkspaceError,
     WorkspaceSettings, WorkspaceUpgrade, WorkspaceVersions, image_size,
 };
