@@ -1,4 +1,4 @@
-//! The thread that owns the workspace.
+//! The thread that owns the atelier and its open workspace.
 //!
 //! The core's `Workspace` holds its store as a `Box<dyn PageStore>` with
 //! no `Send` bound, so it can't move between threads; UniFFI objects, on
@@ -11,24 +11,29 @@
 use std::sync::mpsc;
 use std::thread;
 
-use atelier_core::{DocumentId, ElementId, Workspace};
+use atelier_core::{Atelier, DocumentId, ElementId, Workspace, WorkspaceId};
 
 use crate::FfiError;
 use crate::sync::SyncRun;
+use crate::vault::ForeignKeyVault;
 
 /// What the core thread holds.
 pub(crate) struct CoreState {
-    /// The opened workspace.
+    /// The workspace open; an empty one, never saved, while `open` is
+    /// `None`.
     pub(crate) workspace: Workspace,
+    /// Which one it is.
+    pub(crate) open: Option<WorkspaceId>,
+    /// This iPad's atelier. `None` only once joining another failed badly.
+    pub(crate) atelier: Option<Atelier>,
+    /// The Keychain.
+    pub(crate) vault: ForeignKeyVault,
     /// The whiteboard the board calls work on, once one is opened.
     pub(crate) board_id: Option<DocumentId>,
     /// What a drag moves, from its start to its end: the moves of one drag
     /// are one undo step.
     pub(crate) moving: Option<Vec<ElementId>>,
-    /// The recovery phrase of a workspace made by this opening, to show
-    /// the user once.
-    pub(crate) new_phrase: Option<String>,
-    /// The sync with the workspace's other devices, while it is on.
+    /// The sync with the atelier's other devices, while it is on.
     pub(crate) sync: Option<SyncRun>,
 }
 

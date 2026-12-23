@@ -455,6 +455,16 @@ impl AtelierSync {
         Ok(())
     }
 
+    /// The app opened `workspace`, the one it last [said](Self::set_open): the
+    /// other devices hear this one holds it.
+    pub fn opened(
+        &mut self,
+        atelier: &mut Atelier,
+        workspace: &Workspace,
+    ) -> Result<(), StoreError> {
+        self.note_pages(atelier, workspace)
+    }
+
     /// Keeps that this device holds the open `workspace`, once it has pages.
     fn note_pages(
         &mut self,

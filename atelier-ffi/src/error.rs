@@ -14,12 +14,15 @@ pub enum FfiError {
         /// What went wrong, in the core's words.
         message: String,
     },
-    /// The workspace exists but its key is not on this device: the
+    /// There is no atelier on this device yet: make one
+    /// ([`AtelierDraft`](crate::AtelierDraft)) or join one.
+    NoAtelier,
+    /// The atelier exists but its key is not on this device: the
     /// recovery phrase is needed
     /// ([`AtelierWorkspace::unlock`](crate::AtelierWorkspace::unlock)).
     Locked,
     /// The recovery phrase typed is not one (a word missing or misspelt), or
-    /// not this workspace's.
+    /// not this atelier's.
     Phrase {
         /// What is wrong with it.
         message: String,
@@ -29,11 +32,6 @@ pub enum FfiError {
     Unsupported {
         /// What was found.
         message: String,
-    },
-    /// The workspace to join is already on this device.
-    AlreadyHere {
-        /// The folder that holds it.
-        folder: String,
     },
     /// The thread that owns the workspace has stopped (it panicked).
     CoreThreadStopped,
@@ -48,12 +46,10 @@ impl fmt::Display for FfiError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Store { message } => write!(formatter, "store error: {message}"),
-            Self::Locked => write!(formatter, "the workspace needs its recovery phrase"),
+            Self::NoAtelier => write!(formatter, "there is no atelier on this device"),
+            Self::Locked => write!(formatter, "the atelier needs its recovery phrase"),
             Self::Phrase { message } => write!(formatter, "recovery phrase: {message}"),
             Self::Unsupported { message } => write!(formatter, "unsupported: {message}"),
-            Self::AlreadyHere { folder } => {
-                write!(formatter, "this workspace is already here, in {folder}")
-            }
             Self::CoreThreadStopped => write!(formatter, "the core thread has stopped"),
             Self::Callback { message } => write!(formatter, "callback failed: {message}"),
         }

@@ -11,9 +11,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use atelier_core::{
-    AssetId, DeviceSyncSecret, DocumentId, JoiningWorkspace, KeyError, KeyVault, PendingAsset,
-    ReceivedChanges, StoreError, SyncChanges, SyncDeviceId, SyncKeys, SyncPacketError,
-    SyncVersions, Workspace, WorkspaceId,
+    AssetId, DeviceSyncSecret, DocumentId, KeyError, KeyVault, PendingAsset, ReceivedChanges,
+    StoreError, SyncChanges, SyncDeviceId, SyncKeys, SyncPacketError, SyncVersions, Workspace,
+    WorkspaceId, WorkspaceKey,
 };
 use iroh::endpoint::{QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr};
@@ -103,16 +103,16 @@ impl SyncConfig {
     }
 
     /// The configuration of a device joining with the recovery phrase
-    /// (ADR 0086): the keys the phrase gives, and a secret drawn for the
-    /// search only. Once the workspace is made, it syncs with the
-    /// configuration [`SyncConfig::for_workspace`] gives.
+    /// (ADR 0086): `key` is the one the phrase gives, and a secret is drawn
+    /// for the search only. Once the atelier is joined, it syncs with the
+    /// configuration [`SyncConfig::for_workspace`] gives its keyring.
     ///
     /// # Errors
     ///
     /// If the system can't give random bytes.
-    pub fn for_joining(joining: &JoiningWorkspace, local_network: bool) -> Result<Self, KeyError> {
+    pub fn for_joining(key: &WorkspaceKey, local_network: bool) -> Result<Self, KeyError> {
         Ok(SyncConfig {
-            keys: joining.sync_keys(),
+            keys: SyncKeys::new(key),
             device_secret: DeviceSyncSecret::generate()?,
             local_network,
             role: SyncRole::Joining,
@@ -408,8 +408,8 @@ pub enum SyncEvent {
     /// The connection with a device ended.
     Disconnected(DeviceId),
     /// A device of the workspace proved it holds the key and told which
-    /// workspace it is ([`SyncRole::Joining`] only): make it with
-    /// [`JoiningWorkspace::create`], then sync it.
+    /// atelier it is ([`SyncRole::Joining`] only): join it with
+    /// [`Atelier::join`](atelier_core::Atelier::join), then sync it.
     WorkspaceFound {
         /// The device that told it.
         device: DeviceId,

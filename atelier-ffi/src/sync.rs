@@ -10,16 +10,14 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use atelier_core::{StoreError, SyncDevice, SyncDeviceId, SyncPacketError, Workspace, WorkspaceId};
+use atelier_core::{SyncDevice, SyncDeviceId, SyncPacketError};
 use atelier_sync::{
-    Announcement, Answered, DeviceAddress, DeviceId, PairingRequest, Refusal, SERVICE_NAME,
-    SyncConfig, SyncEvent, SyncRole, SyncService,
+    Announcement, AtelierEvent, AtelierSync, DeviceAddress, DeviceId, PairingRequest, Refusal,
+    SERVICE_NAME, SyncEvent,
 };
 
 use crate::core_thread::{CoreState, Waker};
-use crate::vault::{ForeignKeyVault, SecretStore};
 use crate::{AtelierWorkspace, FfiError};
 
 /// What the app announces with Bonjour, so that the other devices find this
@@ -110,7 +108,21 @@ pub trait SyncListener: Send + Sync {
     /// Changes of another device were merged, and saved.
     fn changes_received(&self, received: ReceivedDocuments);
 
-    /// A device without the workspace asks for it: show its name and the
+    /// The workspaces of the atelier, their names or their places changed: read
+    /// [`AtelierWorkspace::workspaces`] again. The one open may have been
+    /// deleted by another device: the app opens another then.
+    fn atelier_changed(&self);
+
+    /// The workspace `id` was to be [offloaded](AtelierWorkspace::offload):
+    /// it is gone from this iPad (`done`), or stays, the other device having
+    /// left first.
+    fn offload_ended(&self, id: String, done: bool);
+
+    /// Another device deleted a workspace while this iPad held changes
+    /// nobody else has: they are in a new workspace called `name`.
+    fn changes_kept_as(&self, name: String);
+
+    /// A device without the atelier asks for it: show its name and the
     /// code, then answer with
     /// [`AtelierWorkspace::answer_pairing`].
     fn pairing_requested(&self, id: String, device_name: String, code: String);
@@ -121,11 +133,7 @@ pub trait SyncListener: Send + Sync {
 
 /// The sync while it is on, held by the core thread.
 pub(crate) struct SyncRun {
-    /// `None` once this device was removed: nothing syncs any more.
-    service: Option<SyncService>,
-    /// The workspace synced.
-    workspace: WorkspaceId,
-    this_device: SyncDeviceId,
+    pub(crate) sync: AtelierSync,
     listener: Arc<dyn SyncListener>,
     connected: Vec<DeviceId>,
     /// How many transfers are on their way, by device.
@@ -142,65 +150,37 @@ pub(crate) struct SyncRun {
 }
 
 impl SyncRun {
-    /// Starts the sync of the workspace. `Ok(None)` if it doesn't sync, or
-    /// if this device was removed from it.
+    /// Starts the sync of the atelier. `Ok(None)` if this device was removed
+    /// from it.
     fn start(
         state: &mut CoreState,
         device_name: &str,
-        secrets: Arc<dyn SecretStore>,
         listener: Arc<dyn SyncListener>,
         waker: Waker,
     ) -> Result<Option<SyncAnnouncement>, FfiError> {
         // The one before says goodbye first: it has the same id.
         state.sync = None;
-        let workspace = &mut state.workspace;
-        let mut vault = ForeignKeyVault::new(secrets);
+        let atelier = state.atelier.as_mut().ok_or(FfiError::NoAtelier)?;
         // The app finds the devices itself: iOS keeps mDNS to its Bonjour.
-        let Some(config) = SyncConfig::for_workspace(workspace, &mut vault, false)? else {
-            return Ok(None);
-        };
-        let this_device = config.this_device();
-        let SyncRole::Member(workspace_id) = config.role else {
-            return Ok(None);
-        };
-        let service = if workspace.is_sync_device_removed(this_device)? {
-            None
-        } else {
-            let is_named = workspace
-                .sync_devices()?
-                .iter()
-                .any(|device| device.id == this_device && !device.name.is_empty());
-            if !is_named {
-                workspace.name_sync_device(this_device, device_name)?;
-            }
-            let service =
-                SyncService::start_waking(config, move || waker.wake()).map_err(|error| {
-                    FfiError::Store {
-                        message: error.to_string(),
-                    }
-                })?;
-            // Other devices may ask this one for the workspace while it
-            // syncs.
-            let own_name = workspace
-                .sync_devices()?
-                .into_iter()
-                .find(|device| device.id == this_device)
-                .map_or_else(|| device_name.to_string(), |device| device.name);
-            service.accept_pairing(Some(&own_name));
-            Some(service)
-        };
-        let announcement = service
-            .as_ref()
-            .map(|service| service.announcement().into());
+        let sync = AtelierSync::start(
+            atelier,
+            state.open.is_some().then_some(&state.workspace),
+            device_name,
+            &mut state.vault,
+            false,
+            move || waker.wake(),
+        )
+        .map_err(|error| FfiError::Store {
+            message: error.to_string(),
+        })?;
+        let announcement = sync.announcement().map(Into::into);
         state.sync = Some(SyncRun {
-            service,
-            workspace: workspace_id,
-            this_device,
+            sync,
             listener,
             connected: Vec::new(),
             transferring: HashMap::new(),
             refused: None,
-            told_revision: workspace.revision(),
+            told_revision: state.workspace.revision(),
             told_status: None,
             pairing: HashMap::new(),
         });
@@ -224,52 +204,73 @@ impl SyncRun {
         let revision = state.workspace.revision();
         if revision != run.told_revision && !state.workspace.has_unsaved_changes() {
             run.told_revision = revision;
-            if let Some(service) = &run.service {
-                service.changes_saved(run.workspace);
-            }
+            run.sync.changes_saved();
         }
-        // The next event, not all of them at once: an event can end the
-        // service.
-        while let Some(event) = run.service.as_ref().and_then(SyncService::try_event) {
-            // What fails here is tried again at the next exchange: the
-            // service only learns that the workspace couldn't answer.
-            let _ = run.take_event(state, event);
+        while let Some(event) = run.next_event(state) {
+            run.take_event(state, event);
         }
         run.tell_status(state);
         state.sync = Some(run);
     }
 
-    fn take_event(&mut self, state: &mut CoreState, event: SyncEvent) -> Result<(), StoreError> {
-        let workspace = &mut state.workspace;
+    fn next_event(&mut self, state: &mut CoreState) -> Option<AtelierEvent> {
+        let open = state.open.is_some().then_some(&mut state.workspace);
+        self.sync.next_event(state.atelier.as_mut()?, open)
+    }
+
+    fn take_event(&mut self, state: &CoreState, event: AtelierEvent) {
         match event {
-            SyncEvent::Request { request, .. } => {
-                if let Answered::Changes(received) = request.answer(workspace)?
-                    && !received.is_empty()
-                {
-                    // The other device holds what it sent: nothing to tell.
-                    self.told_revision = workspace.revision();
-                    let documents = || {
-                        received
-                            .saved_documents
-                            .iter()
-                            .chain(&received.removed_documents)
-                    };
-                    self.listener.changes_received(ReceivedDocuments {
-                        open_board_changed: documents().any(|id| Some(*id) == state.board_id),
-                        documents: documents().map(|id| id.0.to_string()).collect(),
-                    });
-                    self.apply_removals(workspace.sync_devices()?);
-                }
+            AtelierEvent::Changes(received) => {
+                // The other device holds what it sent: nothing to tell.
+                self.told_revision = state.workspace.revision();
+                let documents = || {
+                    received
+                        .saved_documents
+                        .iter()
+                        .chain(&received.removed_documents)
+                };
+                self.listener.changes_received(ReceivedDocuments {
+                    open_board_changed: documents().any(|id| Some(*id) == state.board_id),
+                    documents: documents().map(|id| id.0.to_string()).collect(),
+                });
             }
+            AtelierEvent::Asset(_) => self.told_revision = state.workspace.revision(),
+            AtelierEvent::AtelierChanged | AtelierEvent::BackgroundChanged(_) => {
+                self.listener.atelier_changed();
+            }
+            AtelierEvent::Offloaded(id) => {
+                self.listener.offload_ended(id.0.to_string(), true);
+                self.listener.atelier_changed();
+            }
+            AtelierEvent::OffloadStopped(id) => {
+                self.listener.offload_ended(id.0.to_string(), false);
+            }
+            AtelierEvent::KeptAsNew(_, name) => {
+                self.listener.changes_kept_as(name);
+                self.listener.atelier_changed();
+            }
+            AtelierEvent::Removed => {
+                self.connected.clear();
+                self.transferring.clear();
+            }
+            AtelierEvent::Service(event) => self.take_service_event(event),
+            // Tried again at the next exchange.
+            AtelierEvent::Failed(_) => {}
+        }
+    }
+
+    fn take_service_event(&mut self, event: SyncEvent) {
+        match event {
             SyncEvent::Connected(device) => {
                 self.connected.push(device);
                 self.refused = None;
-                workspace.sync_device_seen(device.sync_id(), seconds_since_1970())?;
+                // Workspaces it holds can be offloaded now.
+                self.listener.atelier_changed();
             }
             SyncEvent::Disconnected(device) => {
                 self.connected.retain(|connected| *connected != device);
                 self.transferring.remove(&device);
-                workspace.sync_device_seen(device.sync_id(), seconds_since_1970())?;
+                self.listener.atelier_changed();
             }
             SyncEvent::Transferring { device, .. } => {
                 *self.transferring.entry(device).or_default() += 1;
@@ -280,8 +281,8 @@ impl SyncRun {
                 }
             }
             SyncEvent::Refused { refusal, .. } => {
-                // Another workspace's device nearby is the usual case, not
-                // a problem (ADR 0088).
+                // Another atelier's device nearby is the usual case, not a
+                // problem (ADR 0088).
                 self.refused = match refusal {
                     Refusal::Packet(SyncPacketError::NewerLayout(_)) => {
                         Some(SyncState::NeedsUpdateHere)
@@ -291,10 +292,6 @@ impl SyncRun {
                     }
                     _ => self.refused.take(),
                 };
-            }
-            SyncEvent::ThisDeviceRemoved => {
-                self.stop();
-                workspace.remove_sync_device(self.this_device)?;
             }
             SyncEvent::PairingRequest(request) => {
                 let id = request.device.sync_id().to_hex();
@@ -310,56 +307,17 @@ impl SyncRun {
                 self.pairing.remove(&id);
                 self.listener.pairing_ended(id);
             }
-            // Only a device joining is told which workspace it is, and
-            // nothing is offloaded here.
-            SyncEvent::WorkspaceFound { .. } | SyncEvent::KeptElsewhere { .. } => {}
+            // Only a device joining is told which atelier it is, and
+            // `AtelierSync` keeps the others.
+            SyncEvent::WorkspaceFound { .. }
+            | SyncEvent::Request { .. }
+            | SyncEvent::KeptElsewhere { .. }
+            | SyncEvent::ThisDeviceRemoved => {}
         }
-        Ok(())
-    }
-
-    /// The app renamed or removed `changed`: the other devices are told,
-    /// and the listener.
-    fn devices_changed(
-        &mut self,
-        workspace: &Workspace,
-        changed: SyncDeviceId,
-    ) -> Result<(), FfiError> {
-        let listed = workspace.sync_devices()?;
-        let own_name = listed
-            .iter()
-            .find(|device| device.id == self.this_device)
-            .map(|device| device.name.clone());
-        if let Some(service) = &self.service {
-            if changed == self.this_device {
-                service.accept_pairing(own_name.as_deref());
-            }
-            service.changes_saved(self.workspace);
-        }
-        self.apply_removals(listed);
-        self.tell_status_of(workspace);
-        Ok(())
-    }
-
-    /// Lets go of the devices `listed` as removed, or stops if this one is.
-    fn apply_removals(&mut self, listed: Vec<SyncDevice>) {
-        for device in listed.iter().filter(|device| device.removed) {
-            if device.id == self.this_device {
-                return self.stop();
-            }
-            if let Some(service) = &self.service {
-                service.remove(device.id);
-            }
-        }
-    }
-
-    fn stop(&mut self) {
-        self.service = None;
-        self.connected.clear();
-        self.transferring.clear();
     }
 
     fn status(&self, listed: Vec<SyncDevice>) -> SyncStatus {
-        let state = if self.service.is_none() {
+        let state = if self.sync.is_removed() {
             SyncState::Removed
         } else if self.transferring.values().any(|count| *count > 0) {
             SyncState::Syncing
@@ -373,7 +331,7 @@ impl SyncRun {
             .filter(|device| !device.removed)
             .map(|device| SyncDeviceInfo {
                 id: device.id.to_hex(),
-                is_this_device: device.id == self.this_device,
+                is_this_device: device.id == self.sync.this_device(),
                 is_connected: self
                     .connected
                     .iter()
@@ -387,11 +345,11 @@ impl SyncRun {
 
     /// Tells the listener where the sync stands, if that changed.
     fn tell_status(&mut self, state: &CoreState) {
-        self.tell_status_of(&state.workspace);
-    }
-
-    fn tell_status_of(&mut self, workspace: &Workspace) {
-        let Ok(listed) = workspace.sync_devices() else {
+        let Some(Ok(listed)) = state
+            .atelier
+            .as_ref()
+            .map(|atelier| atelier.keyring().sync_devices())
+        else {
             return;
         };
         let status = self.status(listed);
@@ -402,10 +360,26 @@ impl SyncRun {
     }
 }
 
-/// The device of the workspace's list whose id is written `id`.
+impl CoreState {
+    /// Tells the sync which workspace was just opened.
+    pub(crate) fn sync_opened(&mut self) -> Result<(), FfiError> {
+        if let (Some(run), Some(atelier)) = (&mut self.sync, &mut self.atelier) {
+            run.told_revision = self.workspace.revision();
+            if self.open.is_some() {
+                run.sync.opened(atelier, &self.workspace)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The device of the atelier's list whose id is written `id`.
 fn listed_device(state: &CoreState, id: &str) -> Result<SyncDeviceId, FfiError> {
     state
-        .workspace
+        .atelier
+        .as_ref()
+        .ok_or(FfiError::NoAtelier)?
+        .keyring()
         .sync_devices()?
         .into_iter()
         .find(|device| !device.removed && device.id.to_hex() == id)
@@ -424,12 +398,6 @@ pub(crate) fn sockets(addresses: &[String], port: u16) -> Vec<SocketAddr> {
         .collect()
 }
 
-fn seconds_since_1970() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
-}
-
 #[uniffi::export]
 impl AtelierWorkspace {
     /// Starts syncing with the workspace's other devices on the local
@@ -442,12 +410,11 @@ impl AtelierWorkspace {
     pub fn start_sync(
         &self,
         device_name: String,
-        secrets: Arc<dyn SecretStore>,
         listener: Arc<dyn SyncListener>,
     ) -> Result<Option<SyncAnnouncement>, FfiError> {
         let waker = self.core.waker();
         self.core
-            .run(move |state| SyncRun::start(state, &device_name, secrets, listener, waker))?
+            .run(move |state| SyncRun::start(state, &device_name, listener, waker))?
     }
 
     /// The user's answer to the pairing request of the device `id`
@@ -457,15 +424,17 @@ impl AtelierWorkspace {
         self.core.run(move |state| {
             let request = state.sync.as_mut().and_then(|run| run.pairing.remove(&id));
             match request {
-                Some(request) if allow => request.allow(&state.workspace),
+                Some(request) if allow => {
+                    let atelier = state.atelier.as_ref().ok_or(FfiError::NoAtelier)?;
+                    Ok(request.allow(atelier.keyring())?)
+                }
                 Some(request) => {
                     request.refuse();
                     Ok(())
                 }
                 None => Ok(()),
             }
-        })??;
-        Ok(())
+        })?
     }
 
     /// Names the device `id` of the workspace's list, this one or another;
@@ -475,18 +444,15 @@ impl AtelierWorkspace {
     pub fn rename_sync_device(&self, id: String, name: String) -> Result<(), FfiError> {
         self.core.run(move |state| {
             let device = listed_device(state, &id)?;
-            if state.workspace.name_sync_device(device, &name)?
-                && let Some(run) = state.sync.as_mut()
-            {
-                run.devices_changed(&state.workspace, device)?;
-            }
-            Ok(())
+            let atelier = state.atelier.as_mut().ok_or(FfiError::NoAtelier)?;
+            atelier.keyring_mut().name_sync_device(device, &name)?;
+            state.atelier_changed()
         })?
     }
 
     /// Removes the device `id` from the workspace: no device syncs with it
     /// any more. It keeps its copy, and can ask to sync again
-    /// ([`PairingJoin::rejoin`](crate::PairingJoin::rejoin)).
+    /// ([`AtelierWorkspace::join_atelier`]).
     ///
     /// Fails with [`FfiError::Unsupported`] for a device that isn't listed,
     /// or for this one.
@@ -496,17 +462,15 @@ impl AtelierWorkspace {
             if state
                 .sync
                 .as_ref()
-                .is_some_and(|run| run.this_device == device)
+                .is_some_and(|run| run.sync.this_device() == device)
             {
                 return Err(FfiError::Unsupported {
                     message: "a device can't remove itself".to_string(),
                 });
             }
-            state.workspace.remove_sync_device(device)?;
-            if let Some(run) = state.sync.as_mut() {
-                run.devices_changed(&state.workspace, device)?;
-            }
-            Ok(())
+            let atelier = state.atelier.as_mut().ok_or(FfiError::NoAtelier)?;
+            atelier.keyring_mut().remove_sync_device(device)?;
+            state.atelier_changed()
         })?
     }
 
@@ -526,7 +490,7 @@ impl AtelierWorkspace {
         port: u16,
     ) -> Result<(), FfiError> {
         self.core.run(move |state| {
-            let service = state.sync.as_ref().and_then(|run| run.service.as_ref());
+            let service = state.sync.as_ref().and_then(|run| run.sync.service());
             if let Some(service) = service
                 && let Some(device) = DeviceAddress::announced(&name, sockets(&addresses, port))
             {
@@ -538,7 +502,7 @@ impl AtelierWorkspace {
     /// Tells the sync that the service `name` left the network.
     pub fn device_lost(&self, name: String) -> Result<(), FfiError> {
         self.core.run(move |state| {
-            if let Some(service) = state.sync.as_ref().and_then(|run| run.service.as_ref()) {
+            if let Some(service) = state.sync.as_ref().and_then(|run| run.sync.service()) {
                 service.lost(&name);
             }
         })
@@ -547,20 +511,14 @@ impl AtelierWorkspace {
     /// Where the sync stands.
     pub fn sync_status(&self) -> Result<SyncStatus, FfiError> {
         self.core.run(|state| {
+            let atelier = state.atelier.as_ref().ok_or(FfiError::NoAtelier)?;
             Ok(match &state.sync {
-                Some(run) => run.status(state.workspace.sync_devices()?),
+                Some(run) => run.status(atelier.keyring().sync_devices()?),
                 None => SyncStatus {
                     state: SyncState::Off,
                     devices: Vec::new(),
                 },
             })
         })?
-    }
-
-    /// Whether the workspace, joined from another device, still waits for
-    /// its first documents (ADR 0086).
-    pub fn is_waiting_for_documents(&self) -> Result<bool, FfiError> {
-        self.core
-            .run(|state| Ok(state.workspace.is_waiting_for_its_pages()?))?
     }
 }

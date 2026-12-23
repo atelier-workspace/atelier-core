@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,9 +14,10 @@ use atelier_core::{
 };
 use atelier_ffi::stroke_bytes::{FRONT_LAYER, read_strokes, write_strokes};
 use atelier_ffi::{
-    AtelierWorkspace, FfiError, JoinListener, NewElement, NewElementKind, PairingJoin,
-    PairingUpdate, ReceivedDocuments, SecretStore, SyncAnnouncement, SyncListener, SyncState,
-    SyncStatus, WorkspaceJoin, phrase_words,
+    AtelierDraft, AtelierGrant, AtelierJoin, AtelierWorkspace, FfiError, JoinListener,
+    ListedWorkspace, NewElement, NewElementKind, PairingJoin, PairingUpdate, PlaceTag,
+    ReceivedDocuments, SecretStore, SyncAnnouncement, SyncListener, SyncState, SyncStatus,
+    phrase_words,
 };
 
 /// How long a test waits for the devices before it fails.
@@ -59,6 +60,8 @@ struct Heard {
     received: Mutex<Vec<ReceivedDocuments>>,
     /// The pairing requests: device id, name and code.
     requests: Mutex<Vec<(String, String, String)>>,
+    offloads: Mutex<Vec<(String, bool)>>,
+    kept_as: Mutex<Vec<String>>,
 }
 
 impl SyncListener for Heard {
@@ -75,6 +78,16 @@ impl SyncListener for Heard {
     }
 
     fn pairing_ended(&self, _id: String) {}
+
+    fn atelier_changed(&self) {}
+
+    fn offload_ended(&self, id: String, done: bool) {
+        self.offloads.lock().unwrap().push((id, done));
+    }
+
+    fn changes_kept_as(&self, name: String) {
+        self.kept_as.lock().unwrap().push(name);
+    }
 }
 
 struct Woken(Mutex<Sender<()>>);
@@ -108,11 +121,7 @@ impl Device {
 
     fn start_sync(&self) -> Option<SyncAnnouncement> {
         self.workspace
-            .start_sync(
-                self.name.to_string(),
-                self.secrets.clone(),
-                self.heard.clone(),
-            )
+            .start_sync(self.name.to_string(), self.heard.clone())
             .unwrap()
     }
 
@@ -120,6 +129,22 @@ impl Device {
         self.workspace
             .device_found(other.name.clone(), here(), other.port)
             .unwrap();
+    }
+
+    /// The workspace called `name`, as this device lists it.
+    fn listed(&self, name: &str) -> Option<ListedWorkspace> {
+        let workspaces = self.workspace.workspaces().unwrap();
+        workspaces.into_iter().find(|listed| listed.name == name)
+    }
+
+    fn has(&self, name: &str, place: PlaceTag) -> bool {
+        self.listed(name)
+            .is_some_and(|listed| listed.place == place)
+    }
+
+    fn open(&self, name: &str) {
+        let id = self.listed(name).unwrap().id;
+        self.workspace.switch_to(Some(id)).unwrap();
     }
 
     fn state(&self) -> SyncState {
@@ -206,52 +231,52 @@ fn folder_in(temporary: &Path, name: &str) -> String {
     temporary.join(name).to_string_lossy().to_string()
 }
 
-/// Looks for the workspace of `phrase`, told where `mac` is.
-fn join(
-    temporary: &Path,
-    phrase: &str,
-    mac: &SyncAnnouncement,
-) -> (Arc<WorkspaceJoin>, Arc<MemorySecrets>, Receiver<()>) {
-    let secrets = Arc::new(MemorySecrets::default());
-    let (sender, woken) = channel();
-    let join = WorkspaceJoin::search(
-        folder_in(temporary, "iPad"),
-        phrase.to_string(),
-        Vec::new(),
-        secrets.clone(),
-        Arc::new(Woken(Mutex::new(sender))),
-    )
-    .unwrap();
-    join.device_found(mac.name.clone(), here(), mac.port);
-    (join, secrets, woken)
-}
+const SAMPLE: &str = "Sample workspace";
 
-/// A Mac with the sample workspace, and an iPad that joined it: both
-/// connected, their welcome board open.
-fn mac_and_ipad(temporary: &Path) -> (Device, Device) {
+/// A Mac whose atelier has the sample workspace, syncing.
+fn mac_alone(temporary: &Path) -> (Device, SyncAnnouncement) {
     let secrets = Arc::new(MemorySecrets::default());
     let workspace =
         AtelierWorkspace::open_sample(folder_in(temporary, "Mac"), secrets.clone()).unwrap();
-    let phrase = workspace.new_recovery_phrase().unwrap().unwrap();
     let mac = Device::new(workspace, secrets, "MacBook");
-    let mac_announced = mac.start_sync().unwrap();
+    let announced = mac.start_sync().unwrap();
+    (mac, announced)
+}
 
-    let (join, secrets, woken) = join(temporary, &phrase, &mac_announced);
+/// What the phrase of `mac`'s atelier gives once it answered.
+fn found_with_the_phrase(mac: &Device, mac_announced: &SyncAnnouncement) -> Arc<AtelierGrant> {
+    let phrase = mac.workspace.recovery_phrase().unwrap().unwrap();
+    let (sender, woken) = channel();
+    let join = AtelierJoin::search(phrase, Arc::new(Woken(Mutex::new(sender)))).unwrap();
+    join.device_found(mac_announced.name.clone(), here(), mac_announced.port);
     // The Mac sees it too: whichever has the smaller id dials.
     mac.sees(&join.announcement());
-    let workspace = loop {
+    loop {
         woken.recv_timeout(PATIENCE).expect("the Mac answered");
-        if let Some(workspace) = join.open_if_found().unwrap() {
-            break workspace;
+        if let Some(grant) = join.grant_if_found() {
+            return grant;
         }
-    };
-    let ipad = Device::new(workspace, secrets, "iPad");
-    assert!(ipad.workspace.is_waiting_for_documents().unwrap());
-    connect(&mac, &mac_announced, &ipad);
-    until("the documents arrive", || {
-        !ipad.workspace.is_waiting_for_documents().unwrap()
-    });
+    }
+}
 
+/// A Mac with the sample workspace, and an iPad that joined its atelier:
+/// both connected, their welcome board open.
+fn mac_and_ipad(temporary: &Path) -> (Device, Device) {
+    let (mac, mac_announced) = mac_alone(temporary);
+    let grant = found_with_the_phrase(&mac, &mac_announced);
+    let secrets = Arc::new(MemorySecrets::default());
+    let workspace =
+        AtelierWorkspace::join(folder_in(temporary, "iPad"), grant, secrets.clone()).unwrap();
+    let ipad = Device::new(workspace, secrets, "iPad");
+    assert_eq!(ipad.workspace.open_workspace_id().unwrap(), None);
+    connect(&mac, &mac_announced, &ipad);
+    until("the documents arrive", || ipad.has(SAMPLE, PlaceTag::Here));
+    ipad.open(SAMPLE);
+    open_welcome_board(&mac, &ipad);
+    (mac, ipad)
+}
+
+fn open_welcome_board(mac: &Device, ipad: &Device) {
     let board = mac
         .workspace
         .boards()
@@ -259,10 +284,9 @@ fn mac_and_ipad(temporary: &Path) -> (Device, Device) {
         .into_iter()
         .find(|board| board.title == "Welcome board")
         .unwrap();
-    for device in [&mac, &ipad] {
+    for device in [mac, ipad] {
         device.workspace.open_whiteboard(board.id.clone()).unwrap();
     }
-    (mac, ipad)
 }
 
 /// Starts the iPad's sync, and tells each where the other is.
@@ -388,40 +412,13 @@ fn each_device_knows_the_others_name() {
 }
 
 #[test]
-fn a_workspace_already_on_the_device_is_not_joined_twice() {
-    let temporary = tempfile::tempdir().unwrap();
-    let here = folder_in(temporary.path(), "Home");
-    let secrets = Arc::new(MemorySecrets::default());
-    let workspace = AtelierWorkspace::open(here.clone(), secrets.clone()).unwrap();
-    let phrase = workspace.new_recovery_phrase().unwrap().unwrap();
+fn a_misspelt_phrase_is_told_apart() {
     let (sender, _woken) = channel();
-
-    let refused = WorkspaceJoin::search(
-        folder_in(temporary.path(), "Again"),
-        phrase,
-        vec![here.clone()],
-        secrets,
-        Arc::new(Woken(Mutex::new(sender))),
-    );
-
-    assert!(matches!(refused, Err(FfiError::AlreadyHere { folder }) if folder == here));
-}
-
-#[test]
-fn a_misspelt_phrase_is_told_apart_and_leaves_the_folder_empty() {
-    let temporary = tempfile::tempdir().unwrap();
-    let folder = folder_in(temporary.path(), "iPad");
-    let (sender, _woken) = channel();
-    let refused = WorkspaceJoin::search(
-        folder.clone(),
+    let refused = AtelierJoin::search(
         "garden tomato".to_string(),
-        Vec::new(),
-        Arc::new(MemorySecrets::default()),
         Arc::new(Woken(Mutex::new(sender))),
     );
     assert!(matches!(refused, Err(FfiError::Phrase { .. })));
-    let made = AtelierWorkspace::open(folder, Arc::new(MemorySecrets::default())).unwrap();
-    assert!(made.new_recovery_phrase().unwrap().is_some());
 }
 
 #[test]
@@ -430,25 +427,24 @@ fn a_lost_key_comes_back_with_the_phrase() {
     let folder = folder_in(temporary.path(), "iPad");
     let made =
         AtelierWorkspace::open_sample(folder.clone(), Arc::new(MemorySecrets::default())).unwrap();
-    let phrase = made.new_recovery_phrase().unwrap().unwrap();
+    let phrase = made.recovery_phrase().unwrap().unwrap();
+    assert!(made.is_recovery_phrase(phrase.clone()).unwrap());
     drop(made);
 
     let secrets = Arc::new(MemorySecrets::default());
-    let locked = AtelierWorkspace::open(folder.clone(), secrets.clone());
+    let locked = AtelierWorkspace::open(folder.clone(), None, secrets.clone());
     assert!(matches!(locked, Err(FfiError::Locked)));
     let another = atelier_core::RecoveryPhrase::generate().unwrap();
-    let wrong = AtelierWorkspace::unlock(
-        folder.clone(),
-        another.to_text().to_string(),
-        secrets.clone(),
-    );
+    let another = another.to_text().to_string();
+    let wrong = AtelierWorkspace::unlock(folder.clone(), another.clone(), secrets.clone());
     assert!(matches!(wrong, Err(FfiError::Phrase { .. })));
 
     let unlocked = AtelierWorkspace::unlock(folder.clone(), phrase, secrets.clone()).unwrap();
     assert!(!unlocked.tree().unwrap().is_empty());
+    assert!(!unlocked.is_recovery_phrase(another).unwrap());
     drop(unlocked);
     // The key is kept again.
-    AtelierWorkspace::open(folder, secrets).unwrap();
+    AtelierWorkspace::open(folder, None, secrets).unwrap();
 }
 
 #[test]
@@ -457,15 +453,11 @@ fn a_word_is_offered_from_its_first_letters() {
     assert_eq!(phrase_words("a".to_string(), 3).len(), 3);
 }
 
-/// An iPad keeping its keys in `secrets`, told where the Mac is, that asked
-/// it for the workspace and was allowed.
-fn paired(
-    mac: &Device,
-    mac_announced: &SyncAnnouncement,
-    secrets: Arc<MemorySecrets>,
-) -> Arc<PairingJoin> {
+/// What the Mac gives an iPad, told where it is, that asked it for its
+/// atelier and was allowed.
+fn paired(mac: &Device, mac_announced: &SyncAnnouncement) -> Arc<AtelierGrant> {
     let (sender, _woken) = channel();
-    let pairing = PairingJoin::start(secrets.clone(), Arc::new(Woken(Mutex::new(sender)))).unwrap();
+    let pairing = PairingJoin::start(Arc::new(Woken(Mutex::new(sender)))).unwrap();
     pairing.device_found(mac_announced.name.clone(), here(), mac_announced.port);
     let id = loop_until(&pairing, |update| match update {
         PairingUpdate::Found { id, .. } => Some(id),
@@ -485,7 +477,7 @@ fn paired(
     loop_until(&pairing, |update| {
         (update == PairingUpdate::Allowed).then_some(())
     });
-    pairing
+    pairing.grant().unwrap()
 }
 
 /// The first update `wanted` makes something of.
@@ -510,38 +502,99 @@ fn loop_until<Found>(
 #[test]
 fn a_paired_ipad_gets_the_documents_without_the_phrase() {
     let temporary = tempfile::tempdir().unwrap();
-    let secrets = Arc::new(MemorySecrets::default());
-    let workspace =
-        AtelierWorkspace::open_sample(folder_in(temporary.path(), "Mac"), secrets.clone()).unwrap();
-    let mac = Device::new(workspace, secrets, "MacBook");
-    let mac_announced = mac.start_sync().unwrap();
-    let secrets = Arc::new(MemorySecrets::default());
-    let pairing = paired(&mac, &mac_announced, secrets.clone());
+    let (mac, mac_announced) = mac_alone(temporary.path());
+    let grant = paired(&mac, &mac_announced);
 
-    let workspace = pairing
-        .confirm(folder_in(temporary.path(), "iPad"), Vec::new())
-        .unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let folder = folder_in(temporary.path(), "iPad");
+    let workspace = AtelierWorkspace::join(folder, grant, secrets.clone()).unwrap();
     let ipad = Device::new(workspace, secrets, "iPad");
     connect(&mac, &mac_announced, &ipad);
 
-    until("the documents arrive", || {
-        !ipad.workspace.is_waiting_for_documents().unwrap()
-    });
+    until("the documents arrive", || ipad.has(SAMPLE, PlaceTag::Here));
+    ipad.open(SAMPLE);
     assert_eq!(
         ipad.workspace.tree().unwrap().len(),
         mac.workspace.tree().unwrap().len()
     );
+    // It can show the phrase it never typed.
+    assert_eq!(
+        ipad.workspace.recovery_phrase().unwrap(),
+        mac.workspace.recovery_phrase().unwrap()
+    );
 }
 
 #[test]
-fn a_paired_device_that_holds_the_workspace_syncs_again_as_a_new_one() {
+fn an_ipad_with_its_own_atelier_joins_with_its_workspaces() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (mac, mac_announced) = mac_alone(temporary.path());
+    let secrets = Arc::new(MemorySecrets::default());
+    let draft = AtelierDraft::new(folder_in(temporary.path(), "iPad"), secrets.clone()).unwrap();
+    let workspace = draft.create(Some("Sketches".to_string()), false).unwrap();
+    workspace.create_whiteboard("Boat".to_string()).unwrap();
+    let ipad = Device::new(workspace, secrets, "iPad");
+
+    ipad.workspace
+        .join_atelier(paired(&mac, &mac_announced))
+        .unwrap();
+    assert!(ipad.listed("Sketches").unwrap().is_open);
+    connect(&mac, &mac_announced, &ipad);
+
+    until("each has the other's", || {
+        mac.has("Sketches", PlaceTag::Here) && ipad.has(SAMPLE, PlaceTag::Here)
+    });
+    mac.open("Sketches");
+    assert_eq!(mac.workspace.boards().unwrap()[0].title, "Boat");
+}
+
+#[test]
+fn a_workspace_is_made_offloaded_downloaded_and_deleted_from_the_ipad() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (mac, ipad) = mac_and_ipad(temporary.path());
+
+    let id = ipad
+        .workspace
+        .create_workspace("Travel".to_string())
+        .unwrap();
+    ipad.workspace
+        .create_whiteboard("Kyoto".to_string())
+        .unwrap();
+    until("the Mac has it", || mac.has("Travel", PlaceTag::Here));
+    assert!(!ipad.workspace.offload(id.clone()).unwrap(), "it is open");
+
+    ipad.open(SAMPLE);
+    until("it can be offloaded", || {
+        ipad.workspace.offload(id.clone()).unwrap()
+    });
+    until("it is gone", || ipad.has("Travel", PlaceTag::Elsewhere));
+    assert_eq!(*ipad.heard.offloads.lock().unwrap(), [(id.clone(), true)]);
+
+    ipad.workspace.download(id.clone()).unwrap();
+    until("it is back", || ipad.has("Travel", PlaceTag::Here));
+    ipad.open("Travel");
+    assert_eq!(ipad.workspace.boards().unwrap()[0].title, "Kyoto");
+
+    ipad.open(SAMPLE);
+    ipad.workspace.delete_workspace(id.clone()).unwrap();
+    let is_deleted = |device: &Device| {
+        let listed = device.listed("Travel").unwrap();
+        matches!(listed.place, PlaceTag::Deleted { .. })
+    };
+    until("the Mac deleted it", || is_deleted(&mac));
+    ipad.workspace.restore_workspace(id).unwrap();
+    until("the Mac has it again", || mac.has("Travel", PlaceTag::Here));
+    assert!(ipad.heard.kept_as.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_removed_device_joins_again_as_a_new_one() {
     let temporary = tempfile::tempdir().unwrap();
     let (mac, ipad) = mac_and_ipad(temporary.path());
     let mac_announced = mac.start_sync().unwrap();
     let earlier = ipad.secrets.sync_secrets();
-    let pairing = paired(&mac, &mac_announced, ipad.secrets.clone());
+    let grant = paired(&mac, &mac_announced);
 
-    pairing.rejoin(ipad.workspace.clone()).unwrap();
+    ipad.workspace.join_atelier(grant).unwrap();
 
     assert_ne!(ipad.secrets.sync_secrets(), earlier);
     connect(&mac, &mac_announced, &ipad);
@@ -643,8 +696,11 @@ fn what_both_sides_changed_while_apart_is_merged_when_the_device_returns() {
         .unwrap();
     assert!(!mac.texts().contains(&"new on the iPad".to_string()));
 
-    let pairing = paired(&mac, &mac_announced, ipad.secrets.clone());
-    pairing.rejoin(ipad.workspace.clone()).unwrap();
+    ipad.workspace
+        .join_atelier(paired(&mac, &mac_announced))
+        .unwrap();
+    ipad.open(SAMPLE);
+    ipad.workspace.open_whiteboard(board.clone()).unwrap();
     connect(&mac, &mac_announced, &ipad);
     until("both converge", || mac.texts() == ipad.texts());
     std::thread::sleep(Duration::from_secs(1));

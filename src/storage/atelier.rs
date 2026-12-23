@@ -439,6 +439,18 @@ impl Atelier {
         self.id
     }
 
+    /// The app's data folder it is kept in.
+    pub fn data_folder(&self) -> &Path {
+        &self.data_folder
+    }
+
+    /// Where the backups of the workspace `id` go.
+    pub fn backups_of(&self, id: WorkspaceId) -> PathBuf {
+        self.data_folder
+            .join(BACKUPS_FOLDER_NAME)
+            .join(id.0.to_string())
+    }
+
     /// The keyring, for the sync: its list of devices is the atelier's.
     pub fn keyring(&self) -> &Workspace {
         &self.keyring
@@ -586,10 +598,7 @@ impl Atelier {
     /// device, if they are there.
     fn discard(&self, id: WorkspaceId) -> Result<(), StoreError> {
         let discarded = self.data_folder.join(DISCARDED_FOLDER_NAME);
-        let backups = self
-            .data_folder
-            .join(BACKUPS_FOLDER_NAME)
-            .join(id.0.to_string());
+        let backups = self.backups_of(id);
         for folder in self.folder_of(id).into_iter().chain([backups]) {
             if !folder.exists() {
                 continue;
