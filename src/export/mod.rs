@@ -33,6 +33,7 @@
 mod atelier_file;
 mod base_file;
 mod board_html;
+mod board_svg;
 mod html_files;
 mod markdown_files;
 mod plan;
@@ -52,6 +53,7 @@ use crate::workspace::{DocumentKind, ImageKind, Workspace};
 
 use crate::storage::ATELIER_FILE_EXTENSION;
 use atelier_file::AtelierFileWriter;
+pub use board_svg::{BoardSvgText, board_svg};
 use plan::{ExportPlan, PlannedDocument, relative_link};
 
 /// The format of an export.

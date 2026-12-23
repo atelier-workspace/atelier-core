@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::Whiteboard;
-use super::connector::{ConnectorEnd, ElementSide, Holder, PathEnds};
+use super::connector::{ConnectorEnd, ConnectorRoute, ElementSide, Holder, PathEnds};
 use super::element::{ElementKind, MIN_ELEMENT_SIZE, ShapeForm, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize};
 use super::holding::{ArrowPaths, can_hold, paths_of_arrows};
@@ -792,6 +792,19 @@ impl Whiteboard {
         self.change_shapes(ids, |element| element.set_shape_filled(filled))
     }
 
+    /// Makes the arrows among `ids` go `route`'s way, and returns the ones
+    /// that changed, in the board's order. Their ends, heads, label and
+    /// colour stay; what is no arrow is left alone.
+    pub fn set_route(&mut self, ids: &[ElementId], route: ConnectorRoute) -> Vec<ElementId> {
+        self.change_shapes(ids, |element| match &mut element.kind {
+            ElementKind::Connector(connector) if connector.route != route => {
+                connector.route = route;
+                true
+            }
+            _ => false,
+        })
+    }
+
     /// Applies `change` to the elements among `ids`, and returns the ids
     /// of those it reported as changed.
     fn change_shapes(
@@ -1025,12 +1038,45 @@ impl Whiteboard {
 mod tests {
     use super::*;
     use crate::whiteboard::{
-        Connector, ConnectorRoute, PILL_SIZE, SHAPE_SIZE, Shape, ShapeForm, StrokePoint,
-        StrokeTool, TABLE_CELL_SIZE,
+        Connector, PILL_SIZE, SHAPE_SIZE, Shape, ShapeForm, StrokePoint, StrokeTool,
+        TABLE_CELL_SIZE,
     };
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> CanvasRect {
         CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(width, height))
+    }
+
+    #[test]
+    fn a_route_is_given_to_the_arrows_only_and_keeps_the_rest_of_them() {
+        let mut board = Whiteboard::new("Plan");
+        let square = add_square(&mut board, 0.0, 0.0);
+        let mut connector = Connector::new(
+            ConnectorEnd::Attached {
+                element: square,
+                side: None,
+            },
+            ConnectorEnd::Free(CanvasPoint::new(500.0, 300.0)),
+            ConnectorRoute::Curved,
+            true,
+        );
+        connector.label = "then".to_string();
+        let arrow = board.add_element(WhiteboardElement::new(
+            ElementKind::Connector(connector.clone()),
+            rect(0.0, 0.0, 0.0, 0.0),
+        ));
+
+        assert_eq!(
+            board.set_route(&[square, arrow], ConnectorRoute::Elbow),
+            [arrow]
+        );
+        connector.route = ConnectorRoute::Elbow;
+        let changed = board.elements.iter().find(|element| element.id == arrow);
+        assert_eq!(
+            changed.map(|element| &element.kind),
+            Some(&ElementKind::Connector(connector))
+        );
+        // The way it already goes changes nothing.
+        assert_eq!(board.set_route(&[arrow], ConnectorRoute::Elbow), []);
     }
 
     fn add_square(board: &mut Whiteboard, x: f32, y: f32) -> ElementId {

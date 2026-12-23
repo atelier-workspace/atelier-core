@@ -687,3 +687,39 @@ fn reminders_are_found_from_the_index_after_reopening() {
     assert_eq!(upcoming[0].page, travel);
     assert!(workspace.page(travel).is_none(), "read from the index only");
 }
+
+#[test]
+fn the_facts_of_a_board_count_its_ink_and_its_images_once_saved() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut workspace = open(&folder.path().join("workspace.db"));
+    let board = workspace.create_whiteboard("Plan");
+    assert_eq!(workspace.document_facts(board), Ok(None), "not saved yet");
+
+    workspace.save_changes().unwrap();
+    let empty = workspace.document_facts(board).unwrap().unwrap();
+    assert!(empty.saved_at.is_some());
+    assert!(empty.size_in_bytes > 0);
+
+    let stroke = atelier_core::Stroke {
+        id: atelier_core::ElementId::new(),
+        layer: 0,
+        tool: atelier_core::StrokeTool::Pen,
+        color: atelier_core::StrokeColor::Named(atelier_core::OptionColor::Blue),
+        width: 32,
+        started_at: 0.0,
+        transform: None,
+        mask: None,
+        random_seed: 0,
+        engine: None,
+        points: (0..200u32)
+            .map(|step| {
+                let place = atelier_core::CanvasPoint::new(step as f32, (step % 7) as f32);
+                atelier_core::StrokePoint::new(place, step * 8)
+            })
+            .collect(),
+    };
+    workspace.edit_whiteboard(board, |board| board.add_stroke(stroke));
+    workspace.save_changes().unwrap();
+    let drawn = workspace.document_facts(board).unwrap().unwrap();
+    assert!(drawn.size_in_bytes > empty.size_in_bytes);
+}
