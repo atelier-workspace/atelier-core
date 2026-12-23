@@ -16,9 +16,10 @@ use crate::page::PageIcon;
 use crate::storage::sqlite::{NO_SCENES, database_error, document_id_from_bytes};
 use crate::storage::{PageFormatError, WHITEBOARD_FORMAT_VERSION, encode_whiteboard};
 use crate::text_table::TextTable;
+use crate::whiteboard::saved::ConnectorV3;
 use crate::whiteboard::{
-    BoardText, BoardTextSize, CanvasRect, Connector, DocumentCard, ElementKind, Scene, SceneName,
-    Shape, ShapeForm, Whiteboard, WhiteboardElement,
+    BoardText, BoardTextSize, CanvasRect, DocumentCard, ElementKind, Scene, SceneName, Shape,
+    ShapeForm, Whiteboard, WhiteboardElement,
 };
 use crate::workspace::StoreError;
 
@@ -58,7 +59,7 @@ enum ElementKindV2 {
         title: String,
         color: OptionColor,
     },
-    Connector(Connector),
+    Connector(ConnectorV3),
     Table(TextTable),
     Image {
         image: AssetId,
@@ -106,7 +107,7 @@ impl From<ElementKindV2> for ElementKind {
                 font: BlockFont::Sans,
             }),
             ElementKindV2::Section { title, color } => ElementKind::Section { title, color },
-            ElementKindV2::Connector(connector) => ElementKind::Connector(connector),
+            ElementKindV2::Connector(connector) => ElementKind::Connector(connector.into()),
             ElementKindV2::Table(table) => ElementKind::Table(table),
             ElementKindV2::Image { image } => ElementKind::Image { image },
             ElementKindV2::File { file, name, size } => ElementKind::File { file, name, size },

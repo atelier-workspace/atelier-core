@@ -314,6 +314,7 @@ fn elements_of_every_kind(workspace: &mut Workspace, whiteboard: DocumentId) {
         };
         let mut arrow = Connector::new(held(0), held(1), ConnectorRoute::Curved, true);
         arrow.label = "leads to".to_string();
+        arrow.font = BlockFont::Serif;
         let kinds = [
             (ElementKind::Connector(arrow), CanvasRect::default()),
             (

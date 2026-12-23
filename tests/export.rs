@@ -4,8 +4,9 @@
 use std::time::Instant;
 
 use atelier_core::{
-    Block, BlockKind, ExportError, ExportFormat, ExportJob, ExportProgress, MemoryKeyVault,
-    OpenedFolder, open_workspace_folder,
+    Block, BlockFont, BlockKind, CanvasPoint, CanvasRect, Connector, ConnectorEnd, ConnectorRoute,
+    ElementKind, ExportError, ExportFormat, ExportJob, ExportProgress, MemoryKeyVault,
+    OpenedFolder, WhiteboardElement, Workspace, open_workspace_folder,
 };
 
 /// A small PNG: only its header is read.
@@ -62,4 +63,37 @@ fn an_encrypted_workspace_exports_its_images_decrypted() {
         .err(),
         Some(ExportError::InsideWorkspace)
     );
+}
+
+#[test]
+fn the_text_of_an_arrow_is_exported_in_its_font() {
+    let root = tempfile::tempdir().unwrap();
+    let mut workspace = Workspace::new();
+    let board = workspace.create_whiteboard("Plan");
+    workspace.edit_whiteboard(board, |board| {
+        for (label, font) in [("plain", BlockFont::Sans), ("typed", BlockFont::Mono)] {
+            let mut arrow = Connector::new(
+                ConnectorEnd::Free(CanvasPoint::new(0.0, 0.0)),
+                ConnectorEnd::Free(CanvasPoint::new(300.0, 0.0)),
+                ConnectorRoute::Straight,
+                true,
+            );
+            arrow.label = label.to_string();
+            arrow.font = font;
+            board.add_element(WhiteboardElement::new(
+                ElementKind::Connector(arrow),
+                CanvasRect::default(),
+            ));
+        }
+    });
+
+    let destination = root.path().join("Plan export");
+    ExportJob::new(&workspace, &[board], ExportFormat::Html, &destination)
+        .unwrap()
+        .run(&mut workspace)
+        .unwrap();
+
+    let html = std::fs::read_to_string(destination.join("Plan.html")).unwrap();
+    assert!(html.contains("<div class=\"arrow-label\"><span>plain</span>"));
+    assert!(html.contains("<div class=\"arrow-label mono\"><span>typed</span>"));
 }

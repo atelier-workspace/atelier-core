@@ -5,11 +5,9 @@
 //! It keeps older readers: it only adds rows, and an older Atelier still
 //! reads every whiteboard from `page_content` and `whiteboard_strokes`.
 //!
-//! It reads the whiteboards with this build's decoders, so the saved
-//! whiteboards must be in the current format when it runs: every step
-//! before writes them so. **A future step that changes the whiteboard or
-//! strokes format must make this one read whiteboard format 3 with a
-//! frozen copy.**
+//! It reads the whiteboards with this build's decoders, which read
+//! whiteboard format 3 (what layout 19 holds) and today's (what the steps
+//! before write, for an older workspace). **They must go on reading both.**
 
 use rusqlite::{Transaction, params};
 

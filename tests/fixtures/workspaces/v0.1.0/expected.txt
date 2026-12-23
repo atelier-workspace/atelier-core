@@ -1845,6 +1845,7 @@ Whiteboard {
                     end_arrow: true,
                     color: Default,
                     label: "leads to",
+                    font: Sans,
                 },
             ),
         },

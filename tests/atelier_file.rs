@@ -8,8 +8,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use atelier_core::{
-    Block, BlockKind, DocumentId, DocumentKind, ExportError, ExportFiles, ExportFormat, ExportJob,
-    ImportDestination, ImportJob, ImportReport, Workspace, encode_page, encode_whiteboard,
+    Block, BlockFont, BlockKind, DocumentId, DocumentKind, ExportError, ExportFiles, ExportFormat,
+    ExportJob, ImportDestination, ImportJob, ImportReport, Workspace, encode_page,
+    encode_whiteboard,
 };
 
 /// Exports `roots` of `workspace` to `folder/name.atelier`.
@@ -334,4 +335,56 @@ fn a_damaged_document_is_left_out_and_the_rest_imported() {
         report.notes,
         ["1 document of the file couldn't be read and was left out"]
     );
+}
+
+// --- Files of older versions ---------------------------------------------------
+
+/// The Atelier files kept from older versions, each made by that version
+/// itself from `golden_content`. They are never deleted: every new version
+/// reads every file made since 0.1.0 (ADR 0108).
+fn files_of_older_versions() -> Vec<PathBuf> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/atelier_files");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "atelier")
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn every_file_made_since_0_1_0_is_read_whole() {
+    let files = files_of_older_versions();
+    assert!(files.len() >= 2, "{files:?}");
+    for file in files {
+        let mut workspace = Workspace::new();
+        let report = import_file(&mut workspace, &file, ImportDestination::TopLevel);
+        assert_eq!(report.notes, Vec::<String>::new(), "{file:?}: nothing lost");
+        assert_eq!(report.report_page, None, "{file:?}");
+        let boards: Vec<DocumentId> = report
+            .created
+            .iter()
+            .copied()
+            .filter(|&id| workspace.info(id).unwrap().kind == DocumentKind::Whiteboard)
+            .collect();
+        let mut arrow_fonts = Vec::new();
+        let mut strokes = 0;
+        for board in boards {
+            let board = workspace.open_whiteboard(board).unwrap();
+            strokes += board.strokes.len();
+            arrow_fonts.extend(
+                board
+                    .elements
+                    .iter()
+                    .filter(|element| element.text() == Some("leads to"))
+                    .map(|element| element.font()),
+            );
+        }
+        assert_eq!(arrow_fonts, [Some(BlockFont::Sans)], "{file:?}");
+        assert!(strokes > 0, "{file:?}");
+    }
 }

@@ -52,8 +52,14 @@ pub enum ElementRecordKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArrowRecord {
     /// The path the core routes, from start to end, as straight pieces
-    /// (curves and round corners already cut into pieces).
+    /// (curves and round corners already cut into pieces). Its ends are the
+    /// exact points it is joined to: where an app puts its handles.
     pub path: Vec<CanvasPoint>,
+    /// The path to draw: [`path`](Self::path), except that an end held by
+    /// something stops just outside of its edge (see
+    /// [`Whiteboard::drawn_connector_paths`]). The arrowheads go at its
+    /// ends.
+    pub drawn_path: Vec<CanvasPoint>,
     /// How it goes from one end to the other.
     pub route: ConnectorRoute,
     /// Whether its start has an arrowhead.
@@ -114,10 +120,13 @@ impl Whiteboard {
         document_title: impl Fn(DocumentId) -> Option<String>,
     ) -> Vec<ElementRecord> {
         let paths = self.connector_paths();
+        let drawn_paths = self.drawn_connector_paths();
         self.drawing_order()
             .into_iter()
             .filter_map(|drawn| match drawn {
-                Drawn::Element(element) => Some(record_of(element, &paths, &document_title)),
+                Drawn::Element(element) => {
+                    Some(record_of(element, &paths, &drawn_paths, &document_title))
+                }
                 Drawn::Stroke(_) => None,
             })
             .collect()
@@ -135,7 +144,8 @@ impl Whiteboard {
 
     /// The records of the elements among `ids`, in the board's order: what
     /// an app draws again after a change. Goes over the strokes once at
-    /// most, whatever the number of arrows held by one.
+    /// most for each of an arrow's two paths, whatever the number of arrows
+    /// held by one.
     pub fn element_records_among(
         &self,
         ids: &[ElementId],
@@ -148,18 +158,20 @@ impl Whiteboard {
             .filter(|element| ids.contains(&element.id))
             .collect();
         let paths = self.paths_among(chosen.iter().copied());
+        let drawn_paths = self.drawn_paths_among(chosen.iter().copied());
         chosen
             .into_iter()
-            .map(|element| record_of(element, &paths, &document_title))
+            .map(|element| record_of(element, &paths, &drawn_paths, &document_title))
             .collect()
     }
 }
 
 /// The record of `element`, with what drawing it needs from the board
-/// (`paths`: an arrow's).
+/// (`paths` and `drawn_paths`: an arrow's).
 fn record_of(
     element: &WhiteboardElement,
     paths: &ArrowPaths,
+    drawn_paths: &ArrowPaths,
     document_title: &impl Fn(DocumentId) -> Option<String>,
 ) -> ElementRecord {
     let mut record = ElementRecord {
@@ -203,6 +215,7 @@ fn record_of(
             record.kind = ElementRecordKind::Connector;
             record.arrow = Some(ArrowRecord {
                 path: paths.get(&element.id).cloned().unwrap_or_default(),
+                drawn_path: drawn_paths.get(&element.id).cloned().unwrap_or_default(),
                 route: connector.route,
                 start_arrow: connector.start_arrow,
                 end_arrow: connector.end_arrow,
@@ -322,5 +335,40 @@ mod tests {
         assert_eq!(arrow_record.end, Some(second));
         assert!(arrow_record.end_arrow);
         assert_eq!(record.frame, board.bounds_of(arrow).unwrap());
+    }
+
+    #[test]
+    fn an_arrow_record_is_drawn_outside_of_what_holds_it() {
+        let mut board = Whiteboard::new("Plan");
+        let ellipse = board.add_element(WhiteboardElement::new(
+            ElementKind::Shape(Shape::new(ShapeForm::Ellipse)),
+            rect(400.0, 0.0, 100.0, 100.0),
+        ));
+        let start = CanvasPoint::new(0.0, 50.0);
+        let arrow = board.add_element(WhiteboardElement::new(
+            ElementKind::Connector(Connector::new(
+                ConnectorEnd::Free(start),
+                ConnectorEnd::Attached {
+                    element: ellipse,
+                    side: None,
+                },
+                ConnectorRoute::Straight,
+                true,
+            )),
+            CanvasRect::default(),
+        ));
+
+        let alone = board.element_record(arrow, |_| None).unwrap();
+
+        let record = alone.arrow.clone().unwrap();
+        assert_eq!(record.path.last(), Some(&CanvasPoint::new(400.0, 50.0)));
+        assert!(
+            record.drawn_path.last().unwrap().x < 400.0,
+            "the tip stops before the edge"
+        );
+        assert_eq!(record.drawn_path[0], start, "a free end doesn't move");
+        assert_eq!(Some(record.drawn_path), board.drawn_connector_path(arrow));
+        let among_all = board.element_records(|_| None);
+        assert!(among_all.contains(&alone), "both ways give the same record");
     }
 }

@@ -73,7 +73,7 @@ use crate::storage::{
 };
 use crate::whiteboard::{DocumentConnection, SceneName, Strokes, TileId, Whiteboard};
 use crate::workspace::{
-    Actor, AssetReader, DocumentKind, PageStore, ReadStoredAssets, ReceivedChanges,
+    Actor, AssetReader, DocumentFacts, DocumentKind, PageStore, ReadStoredAssets, ReceivedChanges,
     SavedWhiteboard, StoreChanges, StoreError, StoredDocument, SyncChanges, SyncCopyCheck,
     SyncVersions, TidyUp, VersionId, VersionSummary, WorkspaceSettings, WorkspaceUpgrade,
     WorkspaceVersions, settings_from_bytes, time_from_text,
@@ -132,7 +132,8 @@ const PLAIN_SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 /// - 24: strokes format 2: what an inking engine computes (ADR 0093).
 /// - 25: sticky notes are shapes of their own form; no row changes, but an
 ///   older Atelier can't read a board holding one (ADR 0093).
-pub const SCHEMA_VERSION: u32 = 25;
+/// - 26: whiteboard format 4: the font of an arrow's text (ADR 0108).
+pub const SCHEMA_VERSION: u32 = 26;
 
 /// The start of the `meta` rows saying when a device of the workspace was
 /// last connected to this one: `seen/<its id in hexadecimal>`, holding
@@ -1189,6 +1190,47 @@ impl PageStore for SqlitePageStore {
             })
             .optional()
             .map_err(database_error)
+    }
+
+    fn load_document_facts(
+        &self,
+        document_id: DocumentId,
+        assets: &[AssetId],
+    ) -> Result<Option<DocumentFacts>, StoreError> {
+        let id = document_id.0.as_bytes();
+        let row: Option<(i64, i64)> = self
+            .connection
+            .prepare_cached(
+                "SELECT saved_at,
+                    coalesce((SELECT length(content) FROM page_content WHERE id = ?1), 0)
+                    + coalesce((SELECT length(property_values)
+                                FROM page_properties_values WHERE id = ?1), 0)
+                    + coalesce((SELECT sum(length(content))
+                                FROM whiteboard_strokes WHERE whiteboard = ?1), 0)
+                 FROM pages WHERE id = ?1",
+            )
+            .map_err(database_error)?
+            .query_row(params![id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(database_error)?;
+        let Some((saved_at, mut size)) = row else {
+            return Ok(None);
+        };
+        let mut asset_size = self
+            .connection
+            .prepare_cached("SELECT length(content) FROM assets WHERE id = ?1")
+            .map_err(database_error)?;
+        for asset in assets {
+            let bytes: Option<i64> = asset_size
+                .query_row(params![asset.0.as_bytes()], |row| row.get(0))
+                .optional()
+                .map_err(database_error)?;
+            size += bytes.unwrap_or(0);
+        }
+        Ok(Some(DocumentFacts {
+            saved_at: u64::try_from(saved_at).ok().filter(|&at| at > 0),
+            size_in_bytes: u64::try_from(size).unwrap_or(0),
+        }))
     }
 
     fn list_versions(&self, page_id: DocumentId) -> Result<Vec<VersionSummary>, StoreError> {

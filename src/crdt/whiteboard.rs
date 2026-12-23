@@ -12,6 +12,7 @@ use std::sync::Arc;
 use loro::LoroMap;
 
 use crate::ids::ElementId;
+use crate::whiteboard::saved::ElementV3;
 use crate::whiteboard::{CanvasPoint, ElementKind, Stroke, Strokes, Whiteboard, WhiteboardElement};
 
 use super::shared::{
@@ -36,8 +37,12 @@ const BOARD: &str = "board";
 /// scenes… one value for now.
 const BOARD_FIELDS: &str = "fields";
 
-/// The version written in front of every element value.
-const ELEMENT_VALUE_FORMAT_VERSION: u16 = 1;
+/// The version written in front of the value of an arrow whose text has a
+/// font of its own (ADR 0108).
+const ELEMENT_VALUE_FORMAT_VERSION: u16 = 2;
+/// The version written in front of every other element value, as Atelier
+/// 0.1.0 did: see [`encode_element_value`].
+const ELEMENT_VALUE_FORMAT_VERSION_1: u16 = 1;
 /// The version written in front of every stroke value.
 const STROKE_VALUE_FORMAT_VERSION: u16 = 2;
 /// The stroke values of strokes format 1 (ADR 0068), still read: a copy
@@ -115,11 +120,7 @@ impl WhiteboardCrdt {
         write_order(&document.get_movable_list(ELEMENT_ORDER), &target_order)?;
         let element_values = document.get_map(ELEMENT_VALUES);
         for (element, key) in board.elements.iter().zip(&target_order) {
-            write_value(
-                &element_values,
-                key,
-                encode_versioned(ELEMENT_VALUE_FORMAT_VERSION, element),
-            )?;
+            write_value(&element_values, key, encode_element_value(element))?;
         }
 
         write_strokes(
@@ -345,13 +346,40 @@ fn element_at(element_values: &LoroMap, key: &str) -> Result<Option<WhiteboardEl
     let Some(value) = binary_value(element_values.get(key)) else {
         return Ok(None);
     };
-    let element: WhiteboardElement = decode_versioned(&value, ELEMENT_VALUE_FORMAT_VERSION)?;
+    let element = decode_element_value(&value)?;
     if key_of(element.id) != key {
         return Err(CrdtError::Damaged(format!(
             "the value of {key} is another element's"
         )));
     }
     Ok(Some(element))
+}
+
+/// An element's value in a copy.
+///
+/// Only an arrow whose text left the interface's font needs format 2; the
+/// others are written in format 1, byte for byte as before. Writing them
+/// all in format 2 would change every arrow of a board the first time it
+/// is saved after an update, and those changes could win over what another
+/// device really did to the same arrows meanwhile.
+fn encode_element_value(element: &WhiteboardElement) -> Vec<u8> {
+    if let Some(plain_arrow) = ElementV3::of_plain_arrow(element) {
+        return encode_versioned(ELEMENT_VALUE_FORMAT_VERSION_1, &plain_arrow);
+    }
+    let version = match element.kind {
+        ElementKind::Connector(_) => ELEMENT_VALUE_FORMAT_VERSION,
+        _ => ELEMENT_VALUE_FORMAT_VERSION_1,
+    };
+    encode_versioned(version, element)
+}
+
+/// The element [`encode_element_value`] wrote, in either format.
+fn decode_element_value(bytes: &[u8]) -> Result<WhiteboardElement, CrdtError> {
+    if bytes.starts_with(&ELEMENT_VALUE_FORMAT_VERSION_1.to_le_bytes()) {
+        let old: ElementV3 = decode_versioned(bytes, ELEMENT_VALUE_FORMAT_VERSION_1)?;
+        return Ok(old.into());
+    }
+    decode_versioned(bytes, ELEMENT_VALUE_FORMAT_VERSION)
 }
 
 /// The key of an element or a stroke in the Loro document: its id, as

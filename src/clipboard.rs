@@ -27,7 +27,8 @@ use crate::whiteboard::BoardClip;
 const PREFIX: &str = "atelier-blocks/3:";
 
 /// What starts the text of copied whiteboard elements, the same way.
-const BOARD_PREFIX: &str = "atelier-board/1:";
+/// Version 2: an arrow gained the font of its text (ADR 0108).
+const BOARD_PREFIX: &str = "atelier-board/2:";
 
 /// Writes blocks as clipboard text (see the module documentation).
 pub fn encode_blocks(blocks: &[Block]) -> String {

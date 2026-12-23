@@ -56,9 +56,9 @@ pub use page::{
     PageFont, RunKind, TableRow, TargetKind, TextRun,
 };
 pub use records::{
-    ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport, ColourReport,
-    ConnectionPoint, DocumentTag, ElementTag, HeldArrow, MoveCarry, MoveReport, NewElement,
-    NewElementKind, SceneInfo, Side, TreeEntry, UndoState,
+    ArrowRoute, ArrowTarget, ArrowTip, BoardElement, BoardReport, BoardSummary, ChangeReport,
+    ColourReport, ConnectionPoint, DocumentDetails, DocumentTag, ElementTag, HeldArrow, MoveCarry,
+    MoveReport, NewElement, NewElementKind, PlacedText, SceneInfo, Side, TreeEntry, UndoState,
 };
 pub use refine::{RefinedDrawing, RefinedKind, WaveMeasures, refine_stroke, wave_line};
 pub use shapes::{
