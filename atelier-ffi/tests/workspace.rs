@@ -438,13 +438,54 @@ fn shapes_and_arrowheads_come_with_the_lines_the_desktop_draws() {
         arrow.start_head.is_empty(),
         "an arrow points at its end only"
     );
-    let path: Vec<CanvasPoint> = arrow
-        .path
+    let drawn_path: Vec<CanvasPoint> = arrow
+        .drawn_path
         .chunks(2)
         .map(|pair| CanvasPoint::new(pair[0], pair[1]))
         .collect();
-    assert_eq!(arrow.end_head, flat(&arrowhead(&path).unwrap()));
-    assert_eq!(&arrow.end_head[2..4], &arrow.path[arrow.path.len() - 2..]);
+    assert_eq!(arrow.end_head, flat(&arrowhead(&drawn_path).unwrap()));
+    assert_eq!(
+        &arrow.end_head[2..4],
+        &arrow.drawn_path[arrow.drawn_path.len() - 2..]
+    );
+}
+
+#[test]
+fn an_arrow_is_drawn_outside_of_the_shapes_and_keeps_its_exact_anchors() {
+    use atelier_core::ShapeForm;
+    use atelier_ffi::{NewElement, NewElementKind};
+    let (_folder, _path, _secrets, workspace) = sample();
+    let shape = |form: ShapeForm, x: f32| NewElement {
+        kind: NewElementKind::Shape,
+        centre_x: x,
+        centre_y: 3000.0,
+        width: 100.0,
+        height: 100.0,
+        form: ShapeForm::ALL
+            .iter()
+            .position(|known| *known == form)
+            .unwrap() as u8,
+        color: 0,
+        text: String::new(),
+        document_id: String::new(),
+    };
+    let left = workspace
+        .add_element(shape(ShapeForm::Rectangle, 0.0))
+        .unwrap();
+    let ellipse = workspace
+        .add_element(shape(ShapeForm::Ellipse, 400.0))
+        .unwrap();
+    assert!(ellipse.drawn_path.is_empty(), "only an arrow has a path");
+
+    let arrow = workspace
+        .connect(left.id.clone(), ellipse.id.clone(), None, None)
+        .unwrap();
+
+    let ends = |path: &[f32]| (path[0], path[path.len() - 2]);
+    assert_eq!(ends(&arrow.path), (50.0, 350.0), "the exact anchors");
+    let (start, end) = ends(&arrow.drawn_path);
+    assert!(start > 50.0, "the start is out of the rectangle: {start}");
+    assert!(end < 350.0, "the tip is out of the ellipse: {end}");
 }
 
 #[test]
@@ -547,6 +588,27 @@ fn the_app_makes_and_renames_scenes_each_one_undo_step() {
     assert_eq!(workspace.scenes().unwrap().last().unwrap().name, scene.name);
     assert!(workspace.undo().unwrap());
     assert_eq!(workspace.scenes().unwrap().len(), before);
+}
+
+#[test]
+fn a_scene_read_again_frames_its_elements_where_they_moved() {
+    let (_folder, _path, _secrets, workspace) = sample();
+    let decide = element_with_text(&workspace.elements().unwrap(), "Decide?").clone();
+    let scene = workspace
+        .create_scene(vec![decide.id.clone()])
+        .unwrap()
+        .unwrap();
+
+    workspace
+        .move_elements(vec![decide.id.clone()], 700.0, -300.0)
+        .unwrap();
+
+    let scenes = workspace.scenes().unwrap();
+    let moved = scenes.iter().find(|known| known.id == scene.id).unwrap();
+    let elements = workspace.elements().unwrap();
+    assert_eq!(moved.bounds, element_with_text(&elements, "Decide?").frame);
+    assert_eq!(moved.bounds[0], scene.bounds[0] + 700.0);
+    assert_eq!(moved.bounds[1], scene.bounds[1] - 300.0);
 }
 
 #[test]

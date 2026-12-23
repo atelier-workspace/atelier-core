@@ -59,7 +59,7 @@ pub fn board_svg(
         bounds.size.height += SECTION_TITLE_HEIGHT;
     }
     let bounds = bounds.grown_by(MARGIN);
-    let paths = whiteboard.connector_paths();
+    let paths = whiteboard.drawn_connector_paths();
     let (width, height) = (number(bounds.size.width), number(bounds.size.height));
     let mut svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"{} {} {width} {height}\">\n",
@@ -81,7 +81,7 @@ pub fn board_svg(
     Some(svg)
 }
 
-/// One element without its text; `path` is an arrow's.
+/// One element without its text; `path` is the one an arrow is drawn along.
 fn element(element: &WhiteboardElement, path: Option<&Vec<CanvasPoint>>) -> String {
     let frame = element.frame;
     match &element.kind {
@@ -285,5 +285,37 @@ mod tests {
         // The arrow, its head, and the stroke.
         assert_eq!(svg.matches("<polyline").count(), 3);
         assert!(svg.contains(line_color(OptionColor::Red)));
+    }
+
+    #[test]
+    fn a_held_arrow_stops_outside_of_the_shapes() {
+        let mut board = Whiteboard::new("Plan");
+        let left = board.add_element(shape(ShapeForm::Rectangle, 0.0));
+        let right = board.add_element(shape(ShapeForm::Ellipse, 400.0));
+        let held = |element| ConnectorEnd::Attached {
+            element,
+            side: None,
+        };
+        let arrow = board.add_element(WhiteboardElement::new(
+            ElementKind::Connector(Connector::new(
+                held(left),
+                held(right),
+                ConnectorRoute::Straight,
+                true,
+            )),
+            CanvasRect::default(),
+        ));
+
+        let svg = board_svg(&board, &[left, right, arrow], &[]).unwrap();
+
+        let drawn = board.drawn_connector_path(arrow).unwrap();
+        let head = arrowhead(&drawn).unwrap();
+        for expected in [points(&drawn), points(&head)] {
+            assert!(
+                svg.contains(&format!("<polyline points=\"{expected}\"")),
+                "{expected} is not in {svg}"
+            );
+        }
+        assert_ne!(Some(drawn), board.connector_path(arrow));
     }
 }
