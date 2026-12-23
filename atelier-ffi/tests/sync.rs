@@ -606,3 +606,63 @@ fn a_device_cannot_remove_itself_nor_a_device_it_does_not_list() {
     assert!(matches!(itself, Err(FfiError::Unsupported { .. })));
     assert!(matches!(unknown, Err(FfiError::Unsupported { .. })));
 }
+
+#[test]
+fn what_both_sides_changed_while_apart_is_merged_when_the_device_returns() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (mac, ipad) = mac_and_ipad(temporary.path());
+    let mac_announced = mac.start_sync().unwrap();
+    connect(&mac, &mac_announced, &ipad);
+    let board = mac.workspace.boards().unwrap()[0].id.clone();
+    mac.workspace.open_whiteboard(board.clone()).unwrap();
+    ipad.workspace.open_whiteboard(board.clone()).unwrap();
+    let both = mac.add(NewElementKind::Text, "written by both");
+    let deleted = mac.add(NewElementKind::Text, "deleted on the Mac");
+    until("the iPad has them", || {
+        ipad.texts().contains(&"deleted on the Mac".to_string())
+    });
+
+    mac.workspace
+        .remove_sync_device(id_of(&mac, "iPad"))
+        .unwrap();
+    until("the iPad is told", || ipad.state() == SyncState::Removed);
+    mac.add(NewElementKind::Text, "new on the Mac");
+    ipad.add(NewElementKind::Text, "new on the iPad");
+    mac.workspace
+        .set_text(both.clone(), "the Mac's words".to_string())
+        .unwrap();
+    ipad.workspace
+        .set_text(both, "the iPad's words".to_string())
+        .unwrap();
+    mac.workspace.remove(vec![deleted.clone()]).unwrap();
+    ipad.workspace
+        .set_text(deleted, "edited on the iPad".to_string())
+        .unwrap();
+    ipad.workspace
+        .create_whiteboard("Made apart".to_string())
+        .unwrap();
+    assert!(!mac.texts().contains(&"new on the iPad".to_string()));
+
+    let pairing = paired(&mac, &mac_announced, ipad.secrets.clone());
+    pairing.rejoin(ipad.workspace.clone()).unwrap();
+    connect(&mac, &mac_announced, &ipad);
+    until("both converge", || mac.texts() == ipad.texts());
+    std::thread::sleep(Duration::from_secs(1));
+
+    assert_eq!(mac.texts(), ipad.texts());
+    assert!(mac.texts().contains(&"new on the Mac".to_string()));
+    assert!(mac.texts().contains(&"new on the iPad".to_string()));
+    // The same element changed on both: one whole version wins.
+    let kept = |words: &str| mac.texts().contains(&words.to_string());
+    assert!(kept("the Mac's words") != kept("the iPad's words"));
+    // Deleted on one side, changed on the other: the deletion wins.
+    assert!(!kept("deleted on the Mac") && !kept("edited on the iPad"));
+    let titles: Vec<String> = mac
+        .workspace
+        .tree()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.title)
+        .collect();
+    assert!(titles.contains(&"Made apart".to_string()), "{titles:?}");
+}
