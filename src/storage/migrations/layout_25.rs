@@ -22,8 +22,7 @@ mod tests {
 
     #[test]
     fn the_step_changes_nothing_but_drops_older_readers() {
-        let step = STEPS.last().unwrap();
-        assert_eq!(step.from, 24);
+        let step = STEPS.iter().find(|step| step.from == 24).unwrap();
         assert!(!step.keeps_older_readers);
 
         let mut connection = rusqlite::Connection::open_in_memory().unwrap();

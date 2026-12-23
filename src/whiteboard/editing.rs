@@ -20,6 +20,7 @@ use super::element::{ElementKind, MIN_ELEMENT_SIZE, ShapeForm, WhiteboardElement
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize};
 use super::holding::{ArrowPaths, can_hold, paths_of_arrows};
 use super::strokes::Stroke;
+use crate::block::BlockFont;
 use crate::database::OptionColor;
 use crate::ids::{DocumentId, ElementId, SceneId};
 use crate::text_table::TextTable;
@@ -805,6 +806,21 @@ impl Whiteboard {
         })
     }
 
+    /// Writes the text of the arrows among `ids` in `font`, and returns the
+    /// ones that changed, in the board's order. An arrow without text and
+    /// what is no arrow are left alone: nothing would show.
+    pub fn set_arrow_font(&mut self, ids: &[ElementId], font: BlockFont) -> Vec<ElementId> {
+        self.change_shapes(ids, |element| match &mut element.kind {
+            ElementKind::Connector(connector)
+                if connector.font != font && !connector.label.is_empty() =>
+            {
+                connector.font = font;
+                true
+            }
+            _ => false,
+        })
+    }
+
     /// Applies `change` to the elements among `ids`, and returns the ids
     /// of those it reported as changed.
     fn change_shapes(
@@ -1044,6 +1060,40 @@ mod tests {
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> CanvasRect {
         CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(width, height))
+    }
+
+    #[test]
+    fn a_font_is_given_only_to_arrows_with_text() {
+        let mut board = Whiteboard::new("Plan");
+        let mut shape = Shape::new(ShapeForm::Rectangle);
+        shape.text = "Start".to_string();
+        let shape = board.add_element(WhiteboardElement::new(
+            ElementKind::Shape(shape),
+            rect(0.0, 0.0, 100.0, 60.0),
+        ));
+        let mut arrow_saying = |label: &str| {
+            let mut connector = Connector::new(
+                ConnectorEnd::Free(CanvasPoint::new(0.0, 0.0)),
+                ConnectorEnd::Free(CanvasPoint::new(500.0, 300.0)),
+                ConnectorRoute::Curved,
+                true,
+            );
+            connector.label = label.to_string();
+            board.add_element(WhiteboardElement::new(
+                ElementKind::Connector(connector),
+                CanvasRect::default(),
+            ))
+        };
+        let (labelled, silent) = (arrow_saying("then"), arrow_saying(""));
+        let all = [shape, labelled, silent];
+
+        assert_eq!(board.set_arrow_font(&all, BlockFont::Mono), [labelled]);
+        assert_eq!(board.set_arrow_font(&all, BlockFont::Mono), []);
+
+        let font_of = |id| board.element(id).unwrap().font();
+        assert_eq!(font_of(labelled), Some(BlockFont::Mono));
+        assert_eq!(font_of(silent), Some(BlockFont::Sans));
+        assert_eq!(font_of(shape), Some(BlockFont::Sans));
     }
 
     #[test]

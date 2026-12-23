@@ -12,6 +12,7 @@ use super::element::{ElementKind, ShapeForm, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect};
 use super::outline::{ARROWHEAD_HALF_ANGLE, ARROWHEAD_LENGTH};
 use super::strokes::Stroke;
+use crate::block::BlockFont;
 use crate::database::OptionColor;
 use crate::ids::ElementId;
 
@@ -56,6 +57,8 @@ pub struct Connector {
     pub color: OptionColor,
     /// The text at its middle, on one line (may be empty).
     pub label: String,
+    /// The font of that text: one of the blocks' fonts.
+    pub font: BlockFont,
 }
 
 impl Connector {
@@ -75,6 +78,7 @@ impl Connector {
             end_arrow,
             color: OptionColor::Default,
             label: String::new(),
+            font: BlockFont::Sans,
         }
     }
 

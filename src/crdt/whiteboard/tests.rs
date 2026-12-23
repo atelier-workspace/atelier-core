@@ -1,6 +1,7 @@
 use proptest::prelude::*;
 
 use super::*;
+use crate::block::BlockFont;
 use crate::database::OptionColor;
 use crate::ids::{DocumentId, SceneId};
 use crate::whiteboard::{
@@ -545,12 +546,17 @@ const STROKE_VALUE_OF_FORMAT_1: &str = concat!(
     "02040801ac02013c2d",                 // 1 right, 2 down, 8 ms later
 );
 
+/// The bytes written in hexadecimal in `hex`.
+fn bytes_of(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+        .collect()
+}
+
 #[test]
 fn a_stroke_value_of_format_1_reads_as_a_stroke_of_today() {
-    let bytes: Vec<u8> = (0..STROKE_VALUE_OF_FORMAT_1.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&STROKE_VALUE_OF_FORMAT_1[index..index + 2], 16).unwrap())
-        .collect();
+    let bytes = bytes_of(STROKE_VALUE_OF_FORMAT_1);
     let stroke = decode_stroke_value(&bytes).unwrap();
     assert_eq!(stroke.id, ElementId(uuid::Uuid::from_u128(12)));
     assert_eq!(stroke.tool, StrokeTool::Highlighter);
@@ -593,4 +599,80 @@ fn a_sticky_note_is_written_and_read_back_as_a_note() {
     let saved = encode_whiteboard(&board);
     let strokes = board.strokes.clone();
     assert_eq!(decode_whiteboard(&saved, strokes), Ok(board));
+}
+
+/// `arrow` with its text in `font`.
+fn in_font(mut arrow: WhiteboardElement, font: BlockFont) -> WhiteboardElement {
+    arrow.set_font(font);
+    arrow
+}
+
+/// The bytes a copy holds for `element`.
+fn value_of(crdt: &WhiteboardCrdt, element: ElementId) -> Vec<u8> {
+    binary_value(
+        crdt.sync
+            .document
+            .get_map(ELEMENT_VALUES)
+            .get(&key_of(element)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_arrow_from_0_1_0_reads_with_its_text_in_the_interface_font() {
+    // The arrow of `WHITEBOARD_OF_FORMAT_3`, as a copy of 0.1.0 holds it.
+    let bytes = bytes_of(concat!(
+        "0100",                                     // element value format 1
+        "100000000000000000000000000000000b",       // id (16 bytes)
+        "02",                                       // layer 1
+        "00000000000000000000000000000000",         // no frame of its own
+        "05",                                       // an arrow
+        "01100000000000000000000000000000000a0101", // held by the right side
+        "000000484300004842",                       // to the point (200, 50)
+        "00",                                       // elbow
+        "0001",                                     // a head at its end only
+        "06",                                       // blue
+        "047468656e",                               // "then"
+    ));
+    let arrow = decode_element_value(&bytes).unwrap();
+    assert_eq!(arrow.text(), Some("then"));
+    assert_eq!(arrow.font(), Some(BlockFont::Sans));
+    assert_eq!(arrow.color(), Some(OptionColor::Blue));
+    // Written again, not one byte changes: updating Atelier writes nothing.
+    assert_eq!(encode_element_value(&arrow), bytes);
+}
+
+#[test]
+fn only_an_arrow_in_another_font_takes_the_new_format() {
+    let mut board = sample_board();
+    let arrow = board.elements[2].id;
+    let mut crdt = written(&board, LAPTOP);
+    for element in &board.elements {
+        assert_eq!(value_of(&crdt, element.id)[..2], [1, 0]);
+    }
+
+    for (font, format) in [
+        (BlockFont::Serif, 2),
+        (BlockFont::Mono, 2),
+        (BlockFont::Sans, 1),
+    ] {
+        board.change_element(arrow, |arrow| arrow.set_font(font));
+        crdt.write_whiteboard(&board, None).unwrap();
+        assert_eq!(value_of(&crdt, arrow)[..2], [format, 0]);
+        assert_eq!(crdt.read_whiteboard(), Ok(as_read_back(&board)));
+    }
+}
+
+#[test]
+fn a_font_chosen_on_one_device_reaches_the_other_with_its_other_changes() {
+    let mut board = sample_board();
+    board.elements[2] = labelled(board.elements[2].clone(), "then");
+    let mut on_laptop = board.clone();
+    on_laptop.elements[2] = in_font(board.elements[2].clone(), BlockFont::Serif);
+    let mut on_tablet = board.clone();
+    on_tablet.elements[0].frame.origin.x += 50.0;
+
+    let merged = merged(&board, &on_laptop, &on_tablet);
+    assert_eq!(merged.elements[2].font(), Some(BlockFont::Serif));
+    assert_eq!(merged.elements[0], on_tablet.elements[0]);
 }

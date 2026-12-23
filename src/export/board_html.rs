@@ -154,7 +154,8 @@ fn element(
                 svg.push_str(&html_at(
                     around,
                     &format!(
-                        "<div class=\"arrow-label\"><span>{}</span></div>",
+                        "<div class=\"arrow-label{}\"><span>{}</span></div>",
+                        font_class(connector.font),
                         escape(&connector.label)
                     ),
                 ));

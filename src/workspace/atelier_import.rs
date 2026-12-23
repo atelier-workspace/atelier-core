@@ -276,31 +276,37 @@ impl AtelierFileImport {
     }
 }
 
-/// Refuses a file whose saved formats aren't this version's: an older one
-/// can't be converted before the first release (ADR 0009), a newer one is
-/// unknown.
+/// Refuses a file one of whose saved formats this version can't read: older
+/// than Atelier 0.1.0's ([`FormatVersions::OLDEST_READ`]), or newer than
+/// this version's.
 fn check_versions(manifest: &Manifest) -> Result<(), ImportError> {
     if manifest.format != FORMAT_NAME {
         return Err(ImportError::UnsupportedVersion {
             version: manifest.format.clone(),
         });
     }
-    let file = manifest.versions;
-    let current = FormatVersions::CURRENT;
-    if file == current {
-        return Ok(());
-    }
-    let pairs = [
-        (file.page, current.page),
-        (file.whiteboard, current.whiteboard),
-        (file.property_values, current.property_values),
-        (file.strokes, current.strokes),
-    ];
+    let in_order = |versions: FormatVersions| {
+        [
+            versions.page,
+            versions.whiteboard,
+            versions.property_values,
+            versions.strokes,
+        ]
+    };
+    let in_file = in_order(manifest.versions);
+    let is_past = |limits: FormatVersions, past: fn(&u16, &u16) -> bool| {
+        in_file
+            .iter()
+            .zip(&in_order(limits))
+            .any(|(version, limit)| past(version, limit))
+    };
     let written_by = manifest.written_by.clone();
-    if pairs.iter().any(|(in_file, here)| in_file > here) {
+    if is_past(FormatVersions::CURRENT, u16::gt) {
         Err(ImportError::NewerAtelierFile { written_by })
-    } else {
+    } else if is_past(FormatVersions::OLDEST_READ, u16::lt) {
         Err(ImportError::OlderAtelierFile { written_by })
+    } else {
+        Ok(())
     }
 }
 
@@ -471,9 +477,17 @@ mod tests {
     }
 
     #[test]
-    fn a_file_in_older_formats_is_refused_naming_its_version() {
+    fn a_file_in_the_formats_of_0_1_0_is_read() {
+        assert_eq!(
+            check_versions(&manifest_with(FormatVersions::OLDEST_READ)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_file_older_than_0_1_0_is_refused_naming_its_version() {
         let older = FormatVersions {
-            page: FormatVersions::CURRENT.page - 1,
+            page: FormatVersions::OLDEST_READ.page - 1,
             ..FormatVersions::CURRENT
         };
         assert_eq!(

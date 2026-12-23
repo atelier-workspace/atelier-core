@@ -242,6 +242,31 @@ mod tests {
     }
 
     #[test]
+    fn the_text_of_an_arrow_is_in_its_font() {
+        let mut board = Whiteboard::new("Plan");
+        let mut connector = Connector::new(
+            ConnectorEnd::Free(CanvasPoint::new(0.0, 0.0)),
+            ConnectorEnd::Free(CanvasPoint::new(200.0, 0.0)),
+            ConnectorRoute::Straight,
+            true,
+        );
+        connector.label = "then".to_string();
+        let arrow = board.add_element(WhiteboardElement::new(
+            ElementKind::Connector(connector),
+            CanvasRect::default(),
+        ));
+        for (font, family) in [
+            (BlockFont::Sans, "system-ui"),
+            (BlockFont::Serif, "ui-serif"),
+            (BlockFont::Mono, "ui-monospace"),
+        ] {
+            board.change_element(arrow, |arrow| arrow.set_font(font));
+            let svg = board_svg(&board, &[arrow], &[line_of(arrow, "then")]).unwrap();
+            assert!(svg.contains(&format!("font-family=\"{family}")), "{svg}");
+        }
+    }
+
+    #[test]
     fn arrows_and_ink_are_drawn_too() {
         let mut board = Whiteboard::new("Plan");
         let arrow = board.add_element(WhiteboardElement::new(
