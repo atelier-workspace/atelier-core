@@ -8,13 +8,14 @@
 #   4. boundary     (the core must never depend on a UI library, see ADR 0002,
 #                    nor on the network, which lives in atelier-sync, ADR 0083)
 #   5. modules      (which module of the core may use which, scripts/module-boundaries.txt)
+#   6. script tests (the check of a release branch, scripts/check-release.sh)
 #
 # Usage, from anywhere in the repository:
 #
 #   scripts/check.sh
 #
-# The script stops at the first failure and exits with a non-zero code, so it
-# can also be used by CI later.
+# The script stops at the first failure and exits with a non-zero code, so GitHub
+# runs it too (.github/workflows/ci.yml).
 
 # -e: stop on the first failing command. -u: error on undefined variables.
 # -o pipefail: a pipeline fails if any command in it fails.
@@ -55,5 +56,8 @@ step "Modules: no new dependency between the core's modules"
 # The table is scripts/module-boundaries.txt; the tests are for the check itself.
 python3 scripts/test-check-boundaries.py
 python3 scripts/check-boundaries.py
+
+step "Script tests"
+scripts/test-check-release.sh
 
 step "All checks passed"

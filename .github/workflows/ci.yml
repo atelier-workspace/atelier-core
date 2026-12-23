@@ -1,0 +1,71 @@
+# Continuous integration: at each push on a release branch (ADR 0111), or on
+# demand, runs `scripts/check.sh` on macOS and Linux, and says whether the
+# core has everything its release needs. Pushes to `proto` run nothing:
+# `scripts/check.sh` runs before every commit.
+name: CI
+
+on:
+  push:
+    branches: ["release/**"]
+  # The "Run workflow" button of the Actions tab, on any branch.
+  workflow_dispatch:
+
+# A new push on the same branch cancels the run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# The workflow can only read the repository.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Only the line numbers, enough for a panic's backtrace: the full debug
+  # information fills the Linux runner's disk.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  requirements:
+    name: Release requirements
+    if: startsWith(github.ref_name, 'release/')
+    runs-on: ubuntu-22.04
+    steps:
+      # Every branch and tag: the check compares this one with them.
+      - name: Clone the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check what the release needs
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: scripts/check-release.sh "${BRANCH}"
+
+  checks:
+    name: Checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # Let the other system finish if one fails: both results are useful.
+      fail-fast: false
+      matrix:
+        # Ubuntu 22.04 is also the system the Linux release is built on.
+        os: [macos-latest, ubuntu-22.04]
+    steps:
+      - name: Clone the core
+        uses: actions/checkout@v4
+
+      - name: Install the Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+
+      - name: Cache compiled dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Core checks
+        run: scripts/check.sh
