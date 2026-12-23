@@ -98,7 +98,9 @@ pub use database::{
 pub use dates::{
     CalendarDate, CalendarMonth, CalendarWeek, Reminder, TextDate, TimeOfDay, WEEKS_SHOWN,
 };
-pub use export::{ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport};
+pub use export::{
+    BoardSvgText, ExportError, ExportFormat, ExportJob, ExportProgress, ExportReport, board_svg,
+};
 pub use ids::{
     AssetId, BlockId, DevicePeerId, DocumentId, ElementId, PropertyId, SceneId, SelectOptionId,
     ViewId, WorkspaceId,
