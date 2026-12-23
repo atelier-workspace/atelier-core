@@ -146,8 +146,13 @@ pub struct BoardElement {
     pub font_size: f32,
     /// The font: 0 sans, 1 serif, 2 mono.
     pub font: u8,
-    /// An arrow's path, worked out by the core; empty for other kinds.
+    /// An arrow's path, worked out by the core; empty for other kinds. Its
+    /// ends are the exact points it is joined to: where its handles go.
     pub path: Vec<f32>,
+    /// The path to draw an arrow along: `path`, except that a held end
+    /// stops just outside of the edge of what holds it; empty for other
+    /// kinds.
+    pub drawn_path: Vec<f32>,
     /// A shape's edge as the desktop draws it (round corners and tips),
     /// closed: its last point joins its first; x, y pairs in board units.
     /// Empty for other kinds.
@@ -155,8 +160,8 @@ pub struct BoardElement {
     /// A line drawn inside a shape, open (the front of a cylinder's lid);
     /// empty when it has none.
     pub inner_line: Vec<f32>,
-    /// The arrowhead at an arrow's start, an open V (side, tip, side);
-    /// empty when it has none.
+    /// The arrowhead at the start of an arrow's `drawn_path`, an open V
+    /// (side, tip, side); empty when it has none.
     pub start_head: Vec<f32>,
     /// The arrowhead at an arrow's end, like `start_head`.
     pub end_head: Vec<f32>,
@@ -198,10 +203,10 @@ impl From<ElementRecord> for BoardElement {
                 return Vec::new();
             }
             let head = if at_start {
-                let backwards: Vec<CanvasPoint> = arrow.path.iter().rev().copied().collect();
+                let backwards: Vec<CanvasPoint> = arrow.drawn_path.iter().rev().copied().collect();
                 arrowhead(&backwards)
             } else {
-                arrowhead(&arrow.path)
+                arrowhead(&arrow.drawn_path)
             };
             head.map(|points| point_values(&points)).unwrap_or_default()
         };
@@ -222,6 +227,9 @@ impl From<ElementRecord> for BoardElement {
             font: record.font.map_or(0, |font| font as u8),
             path: arrow
                 .map(|arrow| point_values(&arrow.path))
+                .unwrap_or_default(),
+            drawn_path: arrow
+                .map(|arrow| point_values(&arrow.drawn_path))
                 .unwrap_or_default(),
             outline: outline
                 .as_ref()
