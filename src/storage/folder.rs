@@ -604,12 +604,11 @@ impl LockedFolder {
         phrase: &RecoveryPhrase,
         vault: &mut dyn KeyVault,
     ) -> Result<OpenedWorkspace, StoreError> {
-        let key = phrase.workspace_key().map_err(StoreError::Key)?;
-        if let Some(keys_file) = &self.keys_file
-            && !keys_file.matches(&key).map_err(StoreError::Key)?
-        {
-            return Err(StoreError::Key(KeyError::WrongPhrase));
+        let key = match &self.keys_file {
+            Some(keys_file) => keys_file.key_from(phrase),
+            None => phrase.workspace_key(),
         }
+        .map_err(StoreError::Key)?;
         let database_path = self.folder.join(DATABASE_FILE_NAME);
         let opening = match open_or_upgrade(&database_path, &key, self.plan) {
             Ok(opening) => opening,
@@ -793,13 +792,7 @@ impl MissingDatabase {
     fn key_with(&self, phrase: Option<&RecoveryPhrase>) -> Result<WorkspaceKey, StoreError> {
         match (&self.key, phrase) {
             (Some(key), _) => Ok(key.clone()),
-            (None, Some(phrase)) => {
-                let key = phrase.workspace_key().map_err(StoreError::Key)?;
-                if !self.keys_file.matches(&key).map_err(StoreError::Key)? {
-                    return Err(StoreError::Key(KeyError::WrongPhrase));
-                }
-                Ok(key)
-            }
+            (None, Some(phrase)) => self.keys_file.key_from(phrase).map_err(StoreError::Key),
             (None, None) => Err(StoreError::Key(KeyError::WrongPhrase)),
         }
     }

@@ -19,7 +19,8 @@
 //! - `keys_file`: the keys file;
 //! - `sync_keys`: the keys sync encrypts its packets and proves the
 //!   workspace with, derived from the workspace key;
-//! - `vault`: where this computer keeps its keys.
+//! - `vault`: where this computer keeps its keys;
+//! - `wrapping`: a workspace key encrypted with its atelier's (ADR 0106).
 
 mod key;
 mod keys_file;
@@ -27,6 +28,7 @@ mod pairing;
 mod phrase;
 mod sync_keys;
 mod vault;
+mod wrapping;
 
 use std::fmt;
 
