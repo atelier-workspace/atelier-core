@@ -24,10 +24,10 @@ const PIECES_PER_TIP: usize = 8;
 const LID_SHARE: f32 = 0.2;
 
 /// How long an arrowhead's sides are, in canvas units.
-const ARROWHEAD_LENGTH: f32 = 12.0;
+pub(super) const ARROWHEAD_LENGTH: f32 = 12.0;
 
 /// Half the angle between an arrowhead's sides.
-const ARROWHEAD_HALF_ANGLE: f32 = PI / 6.0;
+pub(super) const ARROWHEAD_HALF_ANGLE: f32 = PI / 6.0;
 
 /// The lines of a shape.
 #[derive(Clone, Debug, PartialEq)]

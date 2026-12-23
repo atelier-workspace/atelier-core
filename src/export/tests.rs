@@ -1446,5 +1446,5 @@ fn an_arrow_held_by_ink_is_exported() {
     let folder = tempfile::tempdir().unwrap();
     export(&mut workspace, &[board], ExportFormat::Html, folder.path());
     let html = read(folder.path(), "Ideas.html");
-    assert!(html.contains("points=\"100,50 300,50\""), "{html}");
+    assert!(html.contains("points=\"102,50 300,50\""), "{html}");
 }

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::Whiteboard;
-use super::connector::{ConnectorEnd, ConnectorRoute, ElementSide, Holder};
+use super::connector::{ConnectorEnd, ConnectorRoute, ElementSide, Holder, PathEnds};
 use super::element::{ElementKind, MIN_ELEMENT_SIZE, ShapeForm, WhiteboardElement};
 use super::geometry::{CanvasOffset, CanvasPoint, CanvasRect, CanvasSize};
 use super::holding::{ArrowPaths, can_hold, paths_of_arrows};
@@ -286,7 +286,12 @@ impl BoardClip {
 
     /// The rectangle holding everything copied, `None` if there is nothing.
     pub fn bounds(&self) -> Option<CanvasRect> {
-        let paths = paths_of_arrows(&self.elements, &self.elements, || self.strokes.iter());
+        let paths = paths_of_arrows(
+            &self.elements,
+            &self.elements,
+            || self.strokes.iter(),
+            PathEnds::Anchors,
+        );
         let element_bounds = self
             .elements
             .iter()
