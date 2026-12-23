@@ -17,7 +17,7 @@ use atelier_core::{
 };
 use iroh::endpoint::{QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::connection::run_connection;
 use crate::local_network::LocalNetwork;
@@ -29,10 +29,14 @@ use crate::{SYNC_PROTOCOL, names};
 const RECONNECT_EVERY: Duration = Duration::from_secs(10);
 
 /// What the service needs to start.
+///
+/// The service syncs an atelier (ADR 0106): its keyring first, a workspace
+/// of its own whose keys prove a device belongs to the atelier, then each
+/// workspace given to [`SyncService::hold`].
 pub struct SyncConfig {
-    /// The workspace's sync keys ([`Workspace::sync_keys`]).
+    /// The keyring's sync keys ([`Workspace::sync_keys`]).
     pub keys: SyncKeys,
-    /// This device's secret for the workspace
+    /// This device's secret for the atelier
     /// ([`KeyVault::device_sync_secret`](atelier_core::KeyVault::device_sync_secret)).
     /// Its public half is the [`DeviceId`] other devices know this one by.
     pub device_secret: DeviceSyncSecret,
@@ -46,11 +50,11 @@ pub struct SyncConfig {
     pub role: SyncRole,
 }
 
-/// What a device does with the devices of its workspace.
+/// What a device does with the devices of its atelier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncRole {
-    /// It holds the workspace `0`: it tells each device which one, then
-    /// exchanges changes with it.
+    /// It belongs to the atelier `0` (its keyring's id): it tells each
+    /// device which one, then exchanges changes with it.
     Member(WorkspaceId),
     /// It has only the recovery phrase, and looks for a device of the
     /// workspace to learn its id ([`SyncEvent::WorkspaceFound`]); it
@@ -234,6 +238,15 @@ impl<T> Reply<T> {
     }
 }
 
+/// A workspace this device holds, for the service to sync.
+#[derive(Clone)]
+pub struct HeldWorkspace {
+    /// The workspace.
+    pub id: WorkspaceId,
+    /// Its sync keys ([`Workspace::sync_keys`]).
+    pub keys: SyncKeys,
+}
+
 /// What the service asks the workspace for (on the app's thread).
 #[derive(Debug)]
 pub enum SyncRequest {
@@ -355,9 +368,14 @@ impl SyncRequest {
 /// What the service tells the app.
 #[derive(Debug)]
 pub enum SyncEvent {
-    /// The service needs the workspace: answer with
-    /// [`SyncRequest::answer`].
-    Request(SyncRequest),
+    /// The service needs a workspace: answer with [`SyncRequest::answer`].
+    Request {
+        /// Which one: the keyring, by the atelier's id, or one given to
+        /// [`SyncService::hold`].
+        workspace: WorkspaceId,
+        /// What it needs.
+        request: SyncRequest,
+    },
     /// A device proved it holds the workspace: the two exchange changes
     /// from now on.
     Connected(DeviceId),
@@ -420,6 +438,8 @@ pub enum Direction {
 /// What goes between two devices, for the app to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transfer {
+    /// The workspace it is of (the atelier's id for the keyring).
+    pub workspace: WorkspaceId,
     /// Which way.
     pub direction: Direction,
     /// What.
@@ -450,15 +470,16 @@ enum Command {
     Connect(EndpointAddr),
     Found(EndpointAddr),
     Lost(EndpointId),
-    ChangesSaved,
+    ChangesSaved(WorkspaceId),
     Address(oneshot::Sender<EndpointAddr>),
     Remove(EndpointId),
     AcceptPairing(Option<String>),
+    Hold(Vec<HeldWorkspace>),
     Stop,
 }
 
 /// What tells the app's thread that an event waits.
-type Wake = Box<dyn Fn() + Send + Sync>;
+pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// What the service's tasks share.
 pub(crate) struct Shared {
@@ -468,8 +489,11 @@ pub(crate) struct Shared {
     pub(crate) events: std_mpsc::Sender<SyncEvent>,
     /// Called after each event ([`SyncService::start_waking`]).
     wake: Wake,
-    /// Starts a new exchange on every connection: sent after each save.
-    pub(crate) rounds: broadcast::Sender<()>,
+    /// Starts a new exchange of a workspace on every connection: sent after
+    /// each save of it.
+    pub(crate) rounds: broadcast::Sender<WorkspaceId>,
+    /// The workspaces this device holds, beside the keyring.
+    pub(crate) held: watch::Sender<Vec<HeldWorkspace>>,
     /// The devices connected to, or being connected to.
     connected: Mutex<HashSet<EndpointId>>,
     /// The devices refused since the service started: not tried again.
@@ -565,8 +589,8 @@ impl Shared {
     }
 }
 
-/// The sync of one workspace on this device, running on a thread of its
-/// own until it is dropped.
+/// The sync of an atelier on this device, running on a thread of its own
+/// until it is dropped.
 pub struct SyncService {
     commands: mpsc::UnboundedSender<Command>,
     events: std_mpsc::Receiver<SyncEvent>,
@@ -600,7 +624,11 @@ impl SyncService {
         config: SyncConfig,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, SyncError> {
-        let wake: Wake = Box::new(wake);
+        Self::start_sharing(config, Arc::new(wake))
+    }
+
+    /// [`start_waking`](Self::start_waking), with a `wake` others call too.
+    pub(crate) fn start_sharing(config: SyncConfig, wake: Wake) -> Result<Self, SyncError> {
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (event_sender, events) = std_mpsc::channel();
         let (ready_sender, ready) = std_mpsc::channel();
@@ -685,10 +713,20 @@ impl SyncService {
         let _ = self.commands.send(Command::Connect(address.0.clone()));
     }
 
-    /// Tells the connected devices this one saved changes: each asks for
+    /// Tells the connected devices this one saved changes of `workspace`
+    /// (the atelier's id for the keyring): each that holds it asks for
     /// them.
-    pub fn changes_saved(&self) {
-        let _ = self.commands.send(Command::ChangesSaved);
+    pub fn changes_saved(&self, workspace: WorkspaceId) {
+        let _ = self.commands.send(Command::ChangesSaved(workspace));
+    }
+
+    /// The workspaces this device holds from now on, beside the keyring, in
+    /// place of those given before: each is exchanged with the devices that
+    /// hold it too. The app must be ready to answer for them, and may close
+    /// one left out once the requests already sent are answered (one that
+    /// isn't stops that exchange, nothing more).
+    pub fn hold(&self, workspaces: Vec<HeldWorkspace>) {
+        let _ = self.commands.send(Command::Hold(workspaces));
     }
 
     /// Stops syncing with `device`, removed from the workspace
@@ -750,7 +788,8 @@ async fn run(
         role: config.role,
         events,
         wake,
-        rounds: broadcast::channel(16).0,
+        rounds: broadcast::channel(64).0,
+        held: watch::channel(Vec::new()).0,
         connected: Mutex::new(HashSet::new()),
         refused: Mutex::new(HashSet::new()),
         found: Mutex::new(HashMap::new()),
@@ -797,9 +836,12 @@ async fn run(
             }
             Command::Found(address) => shared.found(address),
             Command::Lost(device) => shared.lost(device),
-            Command::ChangesSaved => {
+            Command::ChangesSaved(workspace) => {
                 // No connection listens: nothing to do.
-                let _ = shared.rounds.send(());
+                let _ = shared.rounds.send(workspace);
+            }
+            Command::Hold(held) => {
+                shared.held.send_replace(held);
             }
             Command::Address(reply) => {
                 let _ = reply.send(endpoint.addr());

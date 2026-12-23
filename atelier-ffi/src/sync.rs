@@ -12,10 +12,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use atelier_core::{StoreError, SyncDevice, SyncDeviceId, SyncPacketError, Workspace};
+use atelier_core::{StoreError, SyncDevice, SyncDeviceId, SyncPacketError, Workspace, WorkspaceId};
 use atelier_sync::{
     Announcement, Answered, DeviceAddress, DeviceId, PairingRequest, Refusal, SERVICE_NAME,
-    SyncConfig, SyncEvent, SyncService,
+    SyncConfig, SyncEvent, SyncRole, SyncService,
 };
 
 use crate::core_thread::{CoreState, Waker};
@@ -123,6 +123,8 @@ pub trait SyncListener: Send + Sync {
 pub(crate) struct SyncRun {
     /// `None` once this device was removed: nothing syncs any more.
     service: Option<SyncService>,
+    /// The workspace synced.
+    workspace: WorkspaceId,
     this_device: SyncDeviceId,
     listener: Arc<dyn SyncListener>,
     connected: Vec<DeviceId>,
@@ -158,6 +160,9 @@ impl SyncRun {
             return Ok(None);
         };
         let this_device = config.this_device();
+        let SyncRole::Member(workspace_id) = config.role else {
+            return Ok(None);
+        };
         let service = if workspace.is_sync_device_removed(this_device)? {
             None
         } else {
@@ -189,6 +194,7 @@ impl SyncRun {
             .map(|service| service.announcement().into());
         state.sync = Some(SyncRun {
             service,
+            workspace: workspace_id,
             this_device,
             listener,
             connected: Vec::new(),
@@ -219,7 +225,7 @@ impl SyncRun {
         if revision != run.told_revision && !state.workspace.has_unsaved_changes() {
             run.told_revision = revision;
             if let Some(service) = &run.service {
-                service.changes_saved();
+                service.changes_saved(run.workspace);
             }
         }
         // The next event, not all of them at once: an event can end the
@@ -236,7 +242,7 @@ impl SyncRun {
     fn take_event(&mut self, state: &mut CoreState, event: SyncEvent) -> Result<(), StoreError> {
         let workspace = &mut state.workspace;
         match event {
-            SyncEvent::Request(request) => {
+            SyncEvent::Request { request, .. } => {
                 if let Answered::Changes(received) = request.answer(workspace)?
                     && !received.is_empty()
                 {
@@ -326,7 +332,7 @@ impl SyncRun {
             if changed == self.this_device {
                 service.accept_pairing(own_name.as_deref());
             }
-            service.changes_saved();
+            service.changes_saved(self.workspace);
         }
         self.apply_removals(listed);
         self.tell_status_of(workspace);

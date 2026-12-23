@@ -58,7 +58,7 @@ impl Device {
     fn pump(&mut self) {
         while let Some(event) = self.service.wait_event(Duration::from_millis(5)) {
             match event {
-                SyncEvent::Request(request) => {
+                SyncEvent::Request { request, .. } => {
                     let _ = request.answer(&mut self.workspace);
                 }
                 SyncEvent::Connected(_) => self.accepted += 1,

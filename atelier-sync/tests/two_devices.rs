@@ -71,7 +71,7 @@ impl Device {
     fn pump(&mut self) {
         while let Some(event) = self.service.wait_event(Duration::from_millis(5)) {
             match event {
-                SyncEvent::Request(request) => {
+                SyncEvent::Request { request, .. } => {
                     request.answer(&mut self.workspace).unwrap();
                 }
                 SyncEvent::Connected(_) => self.connected += 1,
@@ -137,7 +137,7 @@ fn what_one_device_saves_reaches_the_other() {
         .workspace
         .edit_page(journal, |page| page.replace_text(1, 14..14, " and basil"));
     tablet.workspace.save_changes().unwrap();
-    tablet.service.changes_saved();
+    tablet.service.changes_saved(garden);
     until(&mut mac, &mut tablet, |mac, _| {
         text_of(&mut mac.workspace, journal).as_deref() == Some("Sowed tomatoes and basil")
     });
@@ -171,7 +171,7 @@ fn an_image_follows_its_page() {
             .push(Block::new(BlockKind::Image { image: photo }, ""));
     });
     mac.workspace.save_changes().unwrap();
-    mac.service.changes_saved();
+    mac.service.changes_saved(garden);
     until(&mut mac, &mut tablet, |_, tablet| {
         tablet.workspace.asset(photo).is_some()
     });

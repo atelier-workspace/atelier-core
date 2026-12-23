@@ -25,7 +25,9 @@ mod page_versions;
 mod sqlite;
 mod sync_exchange;
 
-pub use atelier::{Atelier, AtelierVault, LockedAtelier, NewAtelier, OpenedAtelier, open_atelier};
+pub use atelier::{
+    Atelier, AtelierVault, KeptWorkspace, LockedAtelier, NewAtelier, OpenedAtelier, open_atelier,
+};
 pub use backup::{
     AUTOMATIC_BACKUP_INTERVAL, BACKUP_EXTENSION, BackupError, BackupFile, BackupFolder, BackupKind,
     BackupSource, BackupSummary, KEPT_DAYS, KEPT_MONTHS, KEPT_WEEKS, inspect_backup,

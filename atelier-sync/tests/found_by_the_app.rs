@@ -40,7 +40,10 @@ fn connections(service: SyncService, for_how_long: Duration) -> usize {
     while let Some(left) = for_how_long.checked_sub(start.elapsed()) {
         match service.wait_event(left) {
             Some(SyncEvent::Connected(_)) => connections += 1,
-            Some(SyncEvent::Request(SyncRequest::IsRemoved { reply, .. })) => reply.send(false),
+            Some(SyncEvent::Request {
+                request: SyncRequest::IsRemoved { reply, .. },
+                ..
+            }) => reply.send(false),
             _ => {}
         }
     }
